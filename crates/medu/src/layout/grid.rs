@@ -477,6 +477,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
     let mut y = 0.0;
     let mut capacity = regions.height;
     let mut region_fresh = regions.fresh;
+    // The region being filled and those after it.
+    let mut cur = regions;
     let mut first_region = true;
     let mut body_rows_in_region = 0usize;
     let mut header_pending = false;
@@ -506,7 +508,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             out.push(frame);
             placed.clear();
             y = 0.0;
-            capacity = regions.rest;
+            cur = cur.next();
+            capacity = cur.height;
             region_fresh = true;
             first_region = false;
             body_rows_in_region = 0;
@@ -546,7 +549,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             row = end;
             continue;
         }
-        let can_move = regions.can_break && (body_rows_in_region > 0 || !region_fresh);
+        let can_move = cur.can_break && (body_rows_in_region > 0 || !region_fresh);
         if can_move {
             if body_rows_in_region == 0 && first_region {
                 // Nothing but the header fits: leave the region empty so the
@@ -555,7 +558,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                 y = 0.0;
                 header_pending = true;
                 out.push(Frame::new(Size::new(l.total_width, 0.0)));
-                capacity = regions.rest;
+                cur = cur.next();
+                capacity = cur.height;
                 region_fresh = true;
                 first_region = false;
             } else {
@@ -568,7 +572,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             continue;
         }
         // The group does not fit an untouched region.
-        let splittable = regions.can_break
+        let splittable = cur.can_break
             && end == row + 1
             && (0..ncols).filter_map(|x| l.slot(x, row)).all(|ci| {
                 let c = &g.cells[ci];
@@ -582,9 +586,9 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         }
         // Split the row: every cell flows through the regions.
         let first_h = (capacity - y - reserve_footer(g.repeat)).max(0.0);
-        let rest_h =
-            (regions.rest - if g.repeat { header_block } else { 0.0 } - reserve_footer(g.repeat))
-                .max(1.0);
+        let taken = if g.repeat { header_block } else { 0.0 } + reserve_footer(g.repeat);
+        let rest_h = (cur.rest - taken).max(1.0);
+        let again_h = (cur.again_height - taken).max(1.0);
         let mut cell_parts: Vec<(usize, Vec<Frame>)> = Vec::new();
         let mut seen = Vec::new();
         for x in 0..ncols {
@@ -600,6 +604,9 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                 width,
                 height: (first_h - inset_v).max(0.0),
                 full: (first_h - inset_v).max(0.0),
+                again: cur.again,
+                again_height: (again_h - inset_v).max(1.0),
+                more: cur.more,
                 rest: (rest_h - inset_v).max(1.0),
                 can_break: true,
                 fresh: true,
@@ -611,18 +618,18 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         let count = cell_parts.iter().map(|(_, f)| f.len()).max().unwrap_or(1);
         for part in 0..count {
             let is_last = part + 1 == count;
-            let avail = if part == 0 { first_h } else { rest_h };
+            let avail = if part == 0 {
+                first_h
+            } else {
+                (cur.height - taken).max(1.0)
+            };
             let mut h: Abs = 0.0;
             for (ci, frames) in &cell_parts {
                 if let Some(f) = frames.get(part) {
                     h = h.max(f.size.h + g.cells[*ci].inset.vertical());
                 }
             }
-            let h = if is_last {
-                h
-            } else {
-                h.max(avail.min(regions.rest))
-            };
+            let h = if is_last { h } else { h.max(avail) };
             for (ci, frames) in &mut cell_parts {
                 if let Some(f) = frames.get_mut(part) {
                     parts.push((*ci, y, std::mem::take(f)));
@@ -649,14 +656,16 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
 
     if footer > 0 {
         // The footer of the last region; it moves on if it does not fit.
-        if !g.repeat
-            && footer_h > capacity - y + 1e-6
-            && regions.can_break
-            && body_rows_in_region > 0
-        {
+        if !g.repeat && footer_h > capacity - y + 1e-6 && cur.can_break && body_rows_in_region > 0 {
             finish_region!(false);
             // Nothing after the footer looks at these any more.
-            let _ = (capacity, region_fresh, first_region, body_rows_in_region);
+            let _ = (
+                capacity,
+                cur,
+                region_fresh,
+                first_region,
+                body_rows_in_region,
+            );
         }
         place_rows!(body_end, g.rows);
     }
@@ -861,6 +870,16 @@ impl<'a, 'g> Layouter<'a, 'g> {
                         g.lines.rows.clone()
                     } else {
                         self.hline(boundary, x)
+                    };
+                    // Where the table goes on in another region, its edge
+                    // closes the part that stands here.
+                    let inside = boundary > 0 && boundary < g.rows;
+                    let stroke = if inside && i == 0 && boundary == p.row {
+                        stroke.or_else(|| g.lines.top.clone())
+                    } else if inside && i + 1 == placed.len() && boundary == p.row + 1 {
+                        stroke.or_else(|| g.lines.bottom.clone())
+                    } else {
+                        stroke
                     };
                     match (&mut run, stroke) {
                         (Some((_, end, s)), Some(st)) if *s == st => {

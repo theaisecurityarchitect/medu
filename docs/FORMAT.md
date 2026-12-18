@@ -182,6 +182,58 @@ Margins may be given as `inside` and `outside` for double-sided documents.
 }
 ```
 
+## Columns
+
+`columns` sets content side by side in `count` columns (2 by default) with a
+`gutter` between them. The first column is filled before the second, and
+content that does not fit goes on over the page; `colbreak` moves to the next
+column. With `"balance": true` the columns end at the same height, as long as
+the content ends on the page it begins on or on the next one. To set whole
+pages in columns use `columns` in `page`.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    {
+      "type": "columns",
+      "count": 2,
+      "balance": true,
+      "content": ["The first paragraph of the text.", "The second one.", "The third."]
+    }
+  ]
+}
+```
+
+## Placing, turning, scaling
+
+- `place` puts content over the page without taking up room. `align` says
+  where in the container: `"bottom right"`, or only `"right"` for the height
+  the text has come to. `dx` and `dy` move it from there.
+- `move` draws content elsewhere by `dx` and `dy`; its room stays.
+- `rotate` turns by `angle`, clockwise, around `origin` (the centre by
+  default).
+- `scale` takes `x` and `y` as a factor (`"150%"`) or as the size to reach
+  (`"4cm"`); with one of them the other follows. Negative factors mirror.
+- `skew` slants by the angles `ax` and `ay`.
+- `hide` keeps the room of its content but shows nothing. The content is not
+  in the PDF at all, so it cannot be found there either.
+
+Turned, scaled and slanted content keeps the room it had before; with
+`"reflow": true` it takes the room it covers.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "place", "align": "top right", "content": ["DRAFT"] },
+    { "type": "rotate", "angle": 90, "reflow": true, "content": ["Set upright"] },
+    { "type": "scale", "x": "150%", "reflow": true, "content": ["Larger"] },
+    ["A word ", { "type": "box", "content": [{ "type": "skew", "ax": "-12deg", "content": ["slanted"] }] }, " in a line."]
+  ]
+}
+```
+
 ## Pictures
 
 ```json

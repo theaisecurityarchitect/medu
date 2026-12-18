@@ -52,6 +52,13 @@ pub struct Regions {
     pub height: Abs,
     /// The full height of the first region, the base for relative heights.
     pub full: Abs,
+    /// How many regions of height `again_height` come next, before those of
+    /// height `rest`: the other columns beside this one.
+    pub again: usize,
+    /// The height of those regions.
+    pub again_height: Abs,
+    /// Whether regions of height `rest` follow after them.
+    pub more: bool,
     /// The height of every further region.
     pub rest: Abs,
     /// Whether there are further regions.
@@ -71,6 +78,9 @@ impl Regions {
             width,
             height: f64::INFINITY,
             full: f64::INFINITY,
+            again: 0,
+            again_height: 0.0,
+            more: false,
             rest: f64::INFINITY,
             can_break: false,
             fresh: true,
@@ -84,6 +94,9 @@ impl Regions {
             width,
             height,
             full: height,
+            again: 0,
+            again_height: 0.0,
+            more: false,
             rest: height,
             can_break: false,
             fresh: true,
@@ -91,9 +104,35 @@ impl Regions {
         }
     }
 
+    /// The height of the region after this one.
+    pub fn next_height(&self) -> Abs {
+        if self.again > 0 {
+            self.again_height
+        } else {
+            self.rest
+        }
+    }
+
+    /// The regions that are left once this one is done.
+    pub fn next(&self) -> Self {
+        let height = self.next_height();
+        let again = self.again.saturating_sub(1);
+        Self {
+            height,
+            full: height,
+            again,
+            can_break: self.can_break && (again > 0 || self.more),
+            fresh: true,
+            ..*self
+        }
+    }
+
     /// Whether moving on to the next region can give more room.
     pub fn may_progress(&self) -> bool {
-        self.can_break && (!self.fresh || self.rest > self.height + 1e-6)
+        self.can_break
+            && (!self.fresh
+                || self.next_height() > self.height + 1e-6
+                || (self.more && self.rest > self.height + 1e-6))
     }
 }
 
@@ -148,6 +187,8 @@ pub struct Engine<'a> {
     font_lists: std::collections::HashSet<usize>,
     /// The footnotes that have their place at the foot of a page.
     pub notes_placed: std::collections::HashSet<u32>,
+    /// Whether the heights of columns are being balanced right now.
+    pub balancing: bool,
     /// Natural widths of table cells that were measured already.
     pub measured: HashMap<MeasureKey, Abs>,
 }
@@ -186,6 +227,7 @@ impl<'a> Engine<'a> {
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
             depth: 0,
+            balancing: false,
             measured: HashMap::new(),
             notes_placed: std::collections::HashSet::new(),
             font_lists: std::collections::HashSet::new(),

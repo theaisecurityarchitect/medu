@@ -439,6 +439,16 @@ fn hostile_values_are_errors_not_crashes() {
         r#"{"medu":1,"content":[{"type":"stack","items":["a",{"type":"space","amount":"0fr"},"b"]}]}"#,
         r#"{"medu":1,"content":[{"type":"stack","spacing":"0fr","items":["a","b"]}]}"#,
         r#"{"medu":1,"content":[["a",{"type":"space","amount":"0fr"},"b"]]}"#,
+        // Transformations and columns at their limits.
+        r#"{"medu":1,"content":[{"type":"rotate","angle":1000000,"reflow":true,"content":["x"]}]}"#,
+        r#"{"medu":1,"content":[{"type":"skew","ax":90,"ay":90,"reflow":true,"content":["x"]}]}"#,
+        r#"{"medu":1,"content":[{"type":"scale","x":"0%","reflow":true,"content":["x"]}]}"#,
+        r#"{"medu":1,"content":[{"type":"scale","x":"900000%","reflow":true,"content":[{"type":"scale","x":"900000%","reflow":true,"content":[{"type":"scale","x":"900000%","reflow":true,"content":["x"]}]}]}]}"#,
+        r#"{"medu":1,"content":[{"type":"scale","x":"9e6pt","content":[]}]}"#,
+        r#"{"medu":1,"content":[{"type":"move","dx":"9e6pt","dy":"-9e6pt","content":["x"]}]}"#,
+        r#"{"medu":1,"content":[{"type":"place","align":"bottom right","dx":"-9e6pt","content":["x"]}]}"#,
+        r#"{"medu":1,"page":{"height":"auto"},"content":[{"type":"columns","count":16,"balance":true,"gutter":"9e6pt","content":["x","y"]}]}"#,
+        r#"{"medu":1,"page":{"height":"2cm","margin":"9mm"},"content":["a",{"type":"columns","balance":true,"content":["x","y","z",{"type":"colbreak"},{"type":"colbreak"},{"type":"colbreak"},"w"]}]}"#,
         r#"{"medu":1,"content":[{"type":"line","stroke":{"dash":[0,0]}}]}"#,
         r#"{"medu":1,"info":{"subject":"]]>\u0000","author":["&\u0000\u0001\uffff"]},"content":["x"]}"#,
     ];
@@ -1038,6 +1048,12 @@ fn nesting_counts_elements_once() {
         (r#"{"type":"box","content":["#, "]}"),
         (r#"{"type":"quote","block":true,"content":["#, "]}"),
         (r#"{"type":"figure","content":["#, "]}"),
+        (r#"{"type":"columns","balance":true,"content":["#, "]}"),
+        (r#"{"type":"place","content":["#, "]}"),
+        (
+            r#"{"type":"rotate","angle":5,"reflow":true,"content":["#,
+            "]}",
+        ),
         (
             r#"{"type":"terms","items":[{"term":"t","description":["#,
             "]}]}",
@@ -1372,4 +1388,179 @@ fn pdf_standards_refuse_what_they_cannot_hold() {
             "{version}"
         );
     }
+}
+
+// ---- columns and transformations ----
+
+fn layout_of(json: &str) -> medu::layout::pages::Layout {
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).expect("valid document");
+    medu::layout(&doc, &FontBook::new(), &limits).expect("layout")
+}
+
+/// Where each run of text starts, through all groups.
+fn text_places(frame: &Frame, ts: medu::geom::Transform, out: &mut Vec<(String, f64, f64)>) {
+    use medu::geom::Transform;
+    for (pos, item) in &frame.items {
+        match item {
+            Item::Text(run) => {
+                let p = ts.apply(*pos);
+                out.push((run.text.clone(), p.x, p.y));
+            }
+            Item::Group(g) => {
+                let local = Transform::translate(pos.x, pos.y).pre_concat(g.transform);
+                text_places(&g.frame, ts.pre_concat(local), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn places(json: &str, page: usize) -> Vec<(String, f64, f64)> {
+    let layout = layout_of(json);
+    let mut out = Vec::new();
+    text_places(
+        &layout.pages[page].frame,
+        medu::geom::Transform::IDENTITY,
+        &mut out,
+    );
+    out
+}
+
+fn place_of(places: &[(String, f64, f64)], text: &str) -> (f64, f64) {
+    let (_, x, y) = places
+        .iter()
+        .find(|(t, _, _)| t.contains(text))
+        .unwrap_or_else(|| panic!("{text} in {places:?}"));
+    (*x, *y)
+}
+
+fn items(n: usize) -> String {
+    (0..n)
+        .map(|i| format!(r#""item {i:03}""#))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Columns begin under what came before, fill one after the other, and go
+/// on with the full height of the next page. Nothing is lost.
+#[test]
+fn columns_fill_in_order_over_pages() {
+    let json = format!(
+        r#"{{"medu":1,"page":{{"paper":"a6"}},"content":["Intro",
+            {{"type":"columns","count":2,"content":[{}]}},"After"]}}"#,
+        items(60)
+    );
+    let layout = layout_of(&json);
+    // The first column of the second page is full, so what follows the
+    // columns starts a third.
+    assert_eq!(layout.pages.len(), 3);
+    assert!(page_texts(&json)[2].contains("After"));
+    let all = page_texts(&json).concat();
+    let mut from = 0;
+    for i in 0..60 {
+        let at = all[from..].find(&format!("item {i:03}")).expect("in order");
+        from += at;
+    }
+    let first = places(&json, 0);
+    let intro = place_of(&first, "Intro");
+    let left = place_of(&first, "item 000");
+    let right = first
+        .iter()
+        .filter(|(t, x, _)| t.starts_with("item") && *x > left.0 + 50.0)
+        .map(|(_, _, y)| *y)
+        .fold(f64::INFINITY, f64::min);
+    assert!(left.1 > intro.1);
+    assert!((right - left.1).abs() < 0.01, "{right} and {}", left.1);
+    // On the next page the columns start at the top.
+    let second = places(&json, 1);
+    let top = second.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
+    assert!(top < left.1);
+}
+
+#[test]
+fn balanced_columns_end_together() {
+    for (n, page) in [(12, 0), (60, 1)] {
+        let json = format!(
+            r#"{{"medu":1,"page":{{"paper":"a6"}},"content":["Intro",
+                {{"type":"columns","count":2,"balance":true,"content":[{}]}}]}}"#,
+            items(n)
+        );
+        let layout = layout_of(&json);
+        assert_eq!(layout.pages.len(), page + 1);
+        let here = places(&json, page);
+        let here: Vec<_> = here.iter().filter(|p| p.0.starts_with("item")).collect();
+        let split = here.iter().map(|p| p.1).fold(0.0, f64::max) - 1.0;
+        let count = |right: bool| here.iter().filter(|p| (p.1 > split) == right).count();
+        assert!(count(false).abs_diff(count(true)) <= 1, "{here:?}");
+        let last = page_texts(&json).concat();
+        assert!(last.contains(&format!("item {:03}", n - 1)));
+    }
+}
+
+#[test]
+fn tables_break_over_columns() {
+    let rows: Vec<String> = (0..70).map(|i| format!(r#"["r{i:03}","x"]"#)).collect();
+    let json = format!(
+        r#"{{"medu":1,"page":{{"paper":"a6"}},"content":["Intro",
+            {{"type":"columns","content":[{{"type":"table","columns":2,
+              "header":[["H","X"]],"rows":[{}]}}]}}]}}"#,
+        rows.join(",")
+    );
+    let text = page_texts(&json).concat();
+    for i in 0..70 {
+        assert_eq!(text.matches(&format!("r{i:03}")).count(), 1, "row {i}");
+    }
+    for (_, _, y) in places(&json, 0) {
+        assert!(
+            y < 420.0 - 35.0 + 1.0,
+            "a row stands below the page body: {y}"
+        );
+    }
+}
+
+#[test]
+fn placed_content_takes_no_room() {
+    let plain = places(r#"{"medu":1,"content":["One","Two"]}"#, 0);
+    let json = r#"{"medu":1,"content":["One",
+        {"type":"place","align":"bottom right","content":["Corner"]},
+        {"type":"place","align":"right","content":["Beside"]},"Two"]}"#;
+    let with = places(json, 0);
+    assert_eq!(place_of(&plain, "Two"), place_of(&with, "Two"));
+    assert_eq!(place_of(&with, "Beside").1, place_of(&with, "Two").1);
+    let (x, y) = place_of(&with, "Corner");
+    assert!(x > 450.0 && y > 750.0, "{x} {y}");
+}
+
+#[test]
+fn turned_and_scaled_content_takes_its_room_on_request() {
+    let after = |middle: &str| {
+        let json = format!(r#"{{"medu":1,"content":["One",{middle},"Two"]}}"#);
+        place_of(&places(&json, 0), "Two").1
+    };
+    let rect = r#"{"type":"rect","width":"100pt","height":"20pt"}"#;
+    let plain = after(rect);
+    let turned = |reflow: bool| {
+        after(&format!(
+            r#"{{"type":"rotate","angle":90,"reflow":{reflow},"content":[{rect}]}}"#
+        ))
+    };
+    assert!((turned(false) - plain).abs() < 0.01);
+    assert!((turned(true) - plain - 80.0).abs() < 0.01);
+    let scaled = after(&format!(
+        r#"{{"type":"scale","y":"40pt","reflow":true,"content":[{rect}]}}"#
+    ));
+    assert!((scaled - plain - 20.0).abs() < 0.01);
+}
+
+/// What is hidden is in no part of the file, but keeps its room.
+#[test]
+fn hidden_content_is_not_written() {
+    let shown = r#"{"medu":1,"content":["One",{"type":"block","content":["Secret"]},"Two"]}"#;
+    let hidden = r#"{"medu":1,"content":["One",{"type":"hide","content":["Secret"]},"Two"]}"#;
+    assert!(!page_texts(hidden)[0].contains("Secret"));
+    assert_eq!(
+        place_of(&places(shown, 0), "Two"),
+        place_of(&places(hidden, 0), "Two")
+    );
 }

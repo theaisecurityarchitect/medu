@@ -1448,6 +1448,111 @@ object! {
     flatten(style: StyleProps)
 }
 
+object! {
+    /// Content set in several columns side by side.
+    pub struct Columns {
+        /// What is set in columns.
+        pub content: Content,
+        /// The number of columns, 1 to 16.
+        pub count: usize = 2,
+        /// The space between columns, 4 % of the width by default.
+        pub gutter: Option<Rel>,
+        /// Whether the columns are made equally high where the content ends. This works for content that ends on the page it begins on or on the next. Otherwise the first column is filled first.
+        pub balance: bool,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Content placed over the page without taking up room. What follows is laid out as if it were not there.
+    pub struct Place {
+        /// What is placed.
+        pub content: Content,
+        /// Where it stands in the surrounding container. With a vertical part such as "bottom right" it is placed in the container as a whole; without one at the height where the text has come to.
+        pub align: Option<Align>,
+        /// How far it is moved to the right.
+        pub dx: Rel,
+        /// How far it is moved down.
+        pub dy: Rel,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Content drawn at another place than where it has its room.
+    pub struct Move {
+        /// What is moved.
+        pub content: Content,
+        /// How far to the right.
+        pub dx: Rel,
+        /// How far down.
+        pub dy: Rel,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Content turned around a point.
+    pub struct Rotate {
+        /// What is turned.
+        pub content: Content,
+        /// The angle; positive turns clockwise.
+        pub angle: Angle,
+        /// The point that stays in place: the centre by default, or for example "top left".
+        pub origin: Option<Align>,
+        /// Whether the turned content takes the room it covers. By default it keeps the room it would have unturned.
+        pub reflow: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Content made larger or smaller.
+    pub struct Scale {
+        /// What is scaled.
+        pub content: Content,
+        /// The horizontal scale such as "150%", or the width to reach, such as "4cm". Negative values mirror. By default the same as y.
+        pub x: Option<Rel>,
+        /// The vertical scale such as "150%", or the height to reach. By default the same as x.
+        pub y: Option<Rel>,
+        /// The point that stays in place: the centre by default.
+        pub origin: Option<Align>,
+        /// Whether the scaled content takes the room it covers.
+        pub reflow: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Content slanted along one or both axes.
+    pub struct Skew {
+        /// What is slanted.
+        pub content: Content,
+        /// The horizontal angle.
+        pub ax: Angle,
+        /// The vertical angle.
+        pub ay: Angle,
+        /// The point that stays in place: the centre by default.
+        pub origin: Option<Align>,
+        /// Whether the slanted content takes the room it covers.
+        pub reflow: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Content that keeps its room but is not shown. It is not written to the PDF at all.
+    pub struct Hide {
+        /// What is hidden.
+        pub content: Content,
+    }
+    flatten(style: StyleProps)
+}
+
 /// An element of a document.
 #[derive(Debug, Clone, PartialEq)]
 // Nodes live in vectors that are built once; boxing the large ones would
@@ -1485,6 +1590,13 @@ pub enum Node {
     PageNumber(PageNumber),
     PageCount(PageCount),
     Pad(Pad),
+    Columns(Columns),
+    Place(Place),
+    Move(Move),
+    Rotate(Rotate),
+    Scale(Scale),
+    Skew(Skew),
+    Hide(Hide),
 }
 
 impl Node {
@@ -1539,6 +1651,13 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("page_number", "The number of the current page."),
     ("page_count", "The number of pages."),
     ("pad", "Space around content."),
+    ("columns", "Content in columns."),
+    ("place", "Content placed without taking up room."),
+    ("move", "Content drawn at another place."),
+    ("rotate", "Content turned by an angle."),
+    ("scale", "Content made larger or smaller."),
+    ("skew", "Slanted content."),
+    ("hide", "Content that keeps its room but is not shown."),
 ];
 
 /// Other spellings of element names.
@@ -1816,6 +1935,27 @@ impl Node {
             "page_number" => Self::PageNumber(decode_map(m, cx)),
             "page_count" => Self::PageCount(decode_map(m, cx)),
             "pad" => Self::Pad(decode_map(m, cx)),
+            "columns" => {
+                let c: Columns = decode_map(m, cx);
+                if !(1..=16).contains(&c.count) {
+                    cx.key("count", |cx| cx.error("there can be 1 to 16 columns", None));
+                    return None;
+                }
+                Self::Columns(c)
+            }
+            "place" => Self::Place(decode_map(m, cx)),
+            "move" => Self::Move(decode_map(m, cx)),
+            "rotate" => Self::Rotate(decode_map(m, cx)),
+            "scale" => {
+                let s: Scale = decode_map(m, cx);
+                if s.x.is_none() && s.y.is_none() {
+                    cx.error("scale needs \"x\", \"y\" or both", None);
+                    return None;
+                }
+                Self::Scale(s)
+            }
+            "skew" => Self::Skew(decode_map(m, cx)),
+            "hide" => Self::Hide(decode_map(m, cx)),
             _ => {
                 let mut names: Vec<&str> = ELEMENTS.iter().map(|(n, _)| *n).collect();
                 names.extend(SPAN_KINDS);
@@ -1918,6 +2058,13 @@ impl Decode for Node {
             el!("page_number", PageNumber);
             el!("page_count", PageCount);
             el!("pad", Pad);
+            el!("columns", Columns);
+            el!("place", Place);
+            el!("move", Move);
+            el!("rotate", Rotate);
+            el!("scale", Scale);
+            el!("skew", Skew);
+            el!("hide", Hide);
             json!({
                 "description": "An element. Every element may also carry \"style\": the name of a style, or an array of names.",
                 "oneOf": variants

@@ -514,7 +514,7 @@ impl Transform {
         Self {
             sx: 1.0,
             ky: ay.rad().tan(),
-            kx: -ax.rad().tan(),
+            kx: ax.rad().tan(),
             sy: 1.0,
             tx: 0.0,
             ty: 0.0,
@@ -539,6 +539,18 @@ impl Transform {
             self.sx * p.x + self.kx * p.y + self.tx,
             self.ky * p.x + self.sy * p.y + self.ty,
         )
+    }
+
+    /// Whether content under this transformation can be drawn: no part is
+    /// out of all proportion, and the content keeps an area.
+    pub fn is_drawable(self) -> bool {
+        [self.sx, self.ky, self.kx, self.sy]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() < 1.0e6)
+            && [self.tx, self.ty]
+                .iter()
+                .all(|v| v.is_finite() && v.abs() < 1.0e9)
+            && (self.sx * self.sy - self.kx * self.ky).abs() > 1.0e-9
     }
 
     /// Whether this is the identity.

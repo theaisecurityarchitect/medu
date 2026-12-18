@@ -31,10 +31,10 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Headers, footers, page numbers and their patterns; changes of the page setup within a document
 - [ ] Page breaks (also to odd or even), column breaks, weak spacing
 - [ ] Blocks and boxes: size, inset, outset, radius, stroke, fill, clipping, keeping together, sticky
-- [ ] Columns, also within blocks, and balancing
+- [x] Columns, also within blocks, and balancing
 - [ ] Stack, grid, alignment, padding, horizontal and vertical space, repeat
 - [ ] Placement and floating elements, page-wide floats in columns
-- [ ] Move, rotate, scale, skew, hide
+- [x] Move, rotate, scale, skew, hide
 - [ ] Sizes that depend on the available space
 
 ## 4. Document elements

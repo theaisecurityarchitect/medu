@@ -247,6 +247,11 @@ impl Exporter {
                         self.frame(surface, &g.frame, p, ts, depth + 1)?;
                     } else {
                         let local = Transform::translate(p.x, p.y).pre_concat(g.transform);
+                        // Content blown up beyond what numbers in a PDF can
+                        // hold, or squeezed to nothing, cannot be seen.
+                        if !ts.pre_concat(local).is_drawable() {
+                            continue;
+                        }
                         surface.push_transform(&ktransform(local));
                         let clipped = g.clip.as_ref().and_then(|c| path_of(c));
                         if let Some(path) = &clipped {

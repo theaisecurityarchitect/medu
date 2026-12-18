@@ -301,6 +301,36 @@ impl Frame {
         ));
     }
 
+    /// Takes out everything that is drawn. Places that can be linked to and
+    /// the calls of footnotes stay.
+    pub fn hide(&mut self) {
+        self.items.retain_mut(|(_, item)| match item {
+            Item::Group(group) => {
+                group.frame.hide();
+                group.clip = None;
+                !group.frame.items.is_empty()
+            }
+            Item::Anchor(_) | Item::Note(_) => true,
+            _ => false,
+        });
+    }
+
+    /// Puts all items into a group with this transformation.
+    pub fn transform(&mut self, transform: Transform) {
+        let mut inner = Frame::new(self.size);
+        inner.items = std::mem::take(&mut self.items);
+        if !inner.items.is_empty() {
+            self.items.push((
+                Point::ZERO,
+                Item::Group(Group {
+                    frame: inner,
+                    transform,
+                    clip: None,
+                }),
+            ));
+        }
+    }
+
     /// Moves all items.
     pub fn translate(&mut self, by: Point) {
         if by == Point::ZERO {

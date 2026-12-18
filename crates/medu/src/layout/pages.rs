@@ -174,6 +174,13 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             Node::Block(b) => walk(&b.content.0, f),
             Node::InlineBox(b) => walk(&b.content.0, f),
             Node::Pad(p) => walk(&p.content.0, f),
+            Node::Columns(c) => walk(&c.content.0, f),
+            Node::Place(p) => walk(&p.content.0, f),
+            Node::Move(m) => walk(&m.content.0, f),
+            Node::Rotate(r) => walk(&r.content.0, f),
+            Node::Scale(s) => walk(&s.content.0, f),
+            Node::Skew(s) => walk(&s.content.0, f),
+            Node::Hide(h) => walk(&h.content.0, f),
             Node::Rect(r) => walk(&r.content.0, f),
             Node::Figure(fig) => {
                 walk(&fig.content.0, f);
@@ -675,6 +682,9 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 width: col_w,
                 height: body_h,
                 full: body_h,
+                again: 0,
+                again_height: 0.0,
+                more: !rp.auto_height,
                 rest: body_h,
                 can_break: !rp.auto_height,
                 fresh: true,
