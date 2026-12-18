@@ -4,6 +4,7 @@ pub mod chart;
 pub mod flow;
 pub mod grid;
 pub mod inline;
+pub mod math;
 pub mod pages;
 
 use std::collections::{BTreeSet, HashMap};
@@ -312,6 +313,8 @@ pub struct Engine<'a> {
     pub in_figure: bool,
     /// The last number given to an element.
     elements: u64,
+    /// The font for formulas, once it is known.
+    pub math_font: Option<Font>,
     /// Natural widths of table cells that were measured already.
     pub measured: HashMap<MeasureKey, Abs>,
 }
@@ -361,6 +364,7 @@ impl<'a> Engine<'a> {
             caption: None,
             in_figure: false,
             elements: 0,
+            math_font: None,
             measured: HashMap::new(),
             notes_placed: std::collections::HashSet::new(),
             font_lists: HashMap::new(),
@@ -618,7 +622,7 @@ impl<'a> Engine<'a> {
                     .map_or(String::new(), |h| format!("; {h}"));
                 let shown: String = r.to.chars().take(80).collect();
                 self.warn(format!(
-                    "a reference points to \"{shown}\", but no heading, figure or table has that label{hint}"
+                    "a reference points to \"{shown}\", but no heading, figure, table or equation has that label{hint}"
                 ));
             }
             return ("??".into(), None);

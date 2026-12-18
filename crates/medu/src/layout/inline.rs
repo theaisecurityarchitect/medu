@@ -4,6 +4,7 @@
 //! (`typst-layout`, `inline/linebreak.rs` and `inline/line.rs`, Apache-2.0),
 //! so that both systems break the same text the same way. See `NOTICE`.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -55,7 +56,9 @@ impl SGlyph {
 /// A piece of the paragraph before shaping.
 enum Seg {
     Text(Rc<Style>),
-    Object(Frame),
+    /// Something that is no text, and the space after it unless the line
+    /// ends there.
+    Object(Frame, Abs),
     /// A gap: a fixed width, a share of what the line has left, and what
     /// is repeated across it.
     Space(Abs, f64, Option<Rc<Leader>>),
@@ -82,6 +85,7 @@ enum PItem {
         range: Range<usize>,
         level: u8,
         frame: Frame,
+        after: Abs,
     },
     Space {
         at: usize,
@@ -107,12 +111,18 @@ struct Collector {
     segs: Vec<(Range<usize>, Seg)>,
     /// Which quotations are open in this paragraph.
     quoter: crate::quotes::Quoter,
+    /// Whether a formula was the last thing added.
+    after_formula: bool,
 }
 
 impl Collector {
     fn push_text(&mut self, s: &str, style: &Rc<Style>) {
         if s.is_empty() {
             return;
+        }
+        if std::mem::take(&mut self.after_formula) && !s.starts_with(char::is_whitespace) {
+            // A sign right after a formula stays with it.
+            self.push_text("\u{2060}", style);
         }
         let quoted;
         let mut s = s;
@@ -157,7 +167,28 @@ impl Collector {
     fn push_object(&mut self, frame: Frame) {
         let start = self.text.len();
         self.text.push(OBJ);
-        self.segs.push((start..self.text.len(), Seg::Object(frame)));
+        self.segs
+            .push((start..self.text.len(), Seg::Object(frame, 0.0)));
+    }
+
+    /// Adds a formula: parts between which the line may end. It stays with
+    /// a word or sign right beside it.
+    fn push_parts(&mut self, parts: Vec<super::math::Part>, style: &Rc<Style>) {
+        if self
+            .text
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace())
+        {
+            self.push_text("\u{2060}", style);
+        }
+        for part in parts {
+            let start = self.text.len();
+            self.text.push(OBJ);
+            self.segs
+                .push((start..self.text.len(), Seg::Object(part.frame, part.after)));
+        }
+        self.after_formula = true;
     }
 
     fn push_space(&mut self, width: Abs) {
@@ -310,6 +341,18 @@ fn collect(
                 collect(engine, &link.text.0, &inner, width, out)?;
             }
             Node::Linebreak(_) => out.push_text("\n", style),
+            Node::Math(m, formula) => {
+                let st = super::math::style_around(&m.style, style);
+                let fonts = m.style.font.as_ref().map(|f| f.0.as_slice());
+                let mut parts = super::math::inline(engine, formula, &st, fonts)?;
+                let words = m.alt.as_deref().unwrap_or(&formula.words);
+                // All parts are one formula, also on two lines.
+                let tags = engine.tag(crate::frame::Role::Formula(words.into()));
+                for part in &mut parts {
+                    part.frame.tag(tags.clone());
+                }
+                out.push_parts(parts, &st);
+            }
             Node::Code(c) => {
                 let st = code_style(c, style);
                 for (i, line) in code_lines(engine, c).iter().enumerate() {
@@ -703,6 +746,44 @@ fn shape(
     Ok(out)
 }
 
+/// Runs of text with the places they start at.
+pub type Runs = Vec<(Abs, TextRun)>;
+
+/// Sets a few words on one line, as in a formula. Returns them with their
+/// width.
+pub fn text_runs(engine: &mut Engine, text: &str, style: &Rc<Style>) -> Result<(Runs, Abs)> {
+    let rtl = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
+    let glyphs = shape(engine, text, 0..text.len(), style, rtl)?;
+    let mut out: Runs = Vec::new();
+    let mut x = 0.0;
+    for g in glyphs.iter().filter(|g| !g.hidden) {
+        if out.last().is_none_or(|(_, run)| run.font != g.font) {
+            let run = TextRun {
+                font: g.font.clone(),
+                size: style.size,
+                fill: style.color.clone(),
+                stroke: style.text_stroke.clone(),
+                lang: style.lang.clone(),
+                text: text.to_owned(),
+                glyphs: Vec::new(),
+                link: style.link.as_ref().map(|l| l.id),
+            };
+            out.push((x, run));
+        }
+        if let Some((_, run)) = out.last_mut() {
+            run.glyphs.push(Glyph {
+                id: g.id,
+                x_advance: g.adv,
+                x_offset: g.x_off,
+                y_offset: g.y_off,
+                range: g.start..g.end,
+            });
+        }
+        x += g.adv;
+    }
+    Ok((out, x))
+}
+
 /// What kind of break ends a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Breakpoint {
@@ -726,6 +807,8 @@ struct Prepared {
     justifiables: Vec<u32>,
     /// Cluster starts before which a break needs reshaping.
     unsafe_at: Vec<bool>,
+    /// The space in a formula that ends at an offset.
+    gaps: HashMap<usize, Abs>,
     rtl: bool,
     any_rtl: bool,
     /// For every byte offset, the item and the glyph that end at or span
@@ -901,6 +984,10 @@ impl Prepared {
                 justify: self.justify && bp != Breakpoint::Mandatory,
                 dash: false,
             };
+            // The space in a formula is not needed where the line ends.
+            if trimmed > start {
+                m.width -= self.gaps.get(&trimmed).copied().unwrap_or(0.0);
+            }
             let line = &self.text[r];
             let soft = matches!(bp, Breakpoint::Hyphen(..)) || line.ends_with(SHY);
             if soft {
@@ -941,6 +1028,7 @@ enum LItem<'a> {
     Object {
         level: u8,
         frame: &'a Frame,
+        after: Abs,
     },
     Space {
         level: u8,
@@ -1002,11 +1090,17 @@ impl Prepared {
                         });
                     }
                 }
-                PItem::Object { level, frame, .. } => {
+                PItem::Object {
+                    level,
+                    frame,
+                    after,
+                    ..
+                } => {
                     if ir.start >= start && ir.end <= trimmed {
                         items.push(LItem::Object {
                             level: *level,
                             frame,
+                            after: if ir.end == trimmed { 0.0 } else { *after },
                         });
                     }
                 }
@@ -1130,7 +1224,7 @@ impl Prepared {
                         }
                     }
                 }
-                LItem::Object { frame, .. } => m.width += frame.size.w,
+                LItem::Object { frame, after, .. } => m.width += frame.size.w + after,
                 LItem::Space { width, .. } => m.width += *width,
             }
         }
@@ -1336,7 +1430,8 @@ fn overhang(c: char) -> f64 {
     }
 }
 
-fn top_edge(style: &Style, font: &Font) -> Abs {
+/// How far a line of text in a font reaches above its baseline.
+pub fn top_edge(style: &Style, font: &Font) -> Abs {
     let m = font.metrics();
     style.size
         * match style.top_edge {
@@ -1347,7 +1442,8 @@ fn top_edge(style: &Style, font: &Font) -> Abs {
         }
 }
 
-fn bottom_edge(style: &Style, font: &Font) -> Abs {
+/// How far a line of text in a font reaches below its baseline.
+pub fn bottom_edge(style: &Style, font: &Font) -> Abs {
     let m = font.metrics();
     style.size
         * match style.bottom_edge {
@@ -1523,7 +1619,7 @@ impl Prepared {
                     }
                     x += w;
                 }
-                LItem::Object { frame, .. } => {
+                LItem::Object { frame, after, .. } => {
                     top = top.max(frame.baseline());
                     bottom = bottom.max(frame.size.h - frame.baseline());
                     let mut f = (*frame).clone();
@@ -1540,7 +1636,7 @@ impl Prepared {
                             tags: Vec::new(),
                         }),
                     ));
-                    x += w;
+                    x += w + after;
                 }
                 LItem::Text {
                     style,
@@ -1730,6 +1826,7 @@ pub fn layout_par(
         text: String::new(),
         segs: Vec::new(),
         quoter: crate::quotes::Quoter::new(),
+        after_formula: false,
     };
     let hang = style.abs(style.hanging_indent).max(0.0);
     if indent_first {
@@ -1779,10 +1876,11 @@ pub fn layout_par(
                 },
                 width,
             }),
-            Seg::Object(frame) => items.push(PItem::Object {
+            Seg::Object(frame, after) => items.push(PItem::Object {
                 level: level_at(range.start),
                 range,
                 frame,
+                after,
             }),
             Seg::Text(st) => {
                 // Split where the direction changes.
@@ -1813,6 +1911,7 @@ pub fn layout_par(
     let mut shrink = vec![0.0; n + 1];
     let mut justifiables = vec![0u32; n + 1];
     let mut unsafe_at = vec![false; n + 1];
+    let mut gaps = HashMap::new();
     for item in &items {
         match item {
             PItem::Text { glyphs, .. } => {
@@ -1829,7 +1928,17 @@ pub fn layout_par(
                     }
                 }
             }
-            PItem::Object { range, frame, .. } => widths[range.start + 1] += frame.size.w,
+            PItem::Object {
+                range,
+                frame,
+                after,
+                ..
+            } => {
+                widths[range.start + 1] += frame.size.w + after;
+                if *after != 0.0 {
+                    gaps.insert(range.end, *after);
+                }
+            }
             PItem::Space { at, width, .. } => {
                 let i = (*at).min(n.saturating_sub(1)) + 1;
                 if n > 0 {
@@ -1890,6 +1999,7 @@ pub fn layout_par(
         shrink,
         justifiables,
         unsafe_at,
+        gaps,
         rtl,
         any_rtl,
         cover,

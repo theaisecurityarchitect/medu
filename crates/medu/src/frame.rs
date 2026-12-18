@@ -303,6 +303,8 @@ pub enum Role {
     },
     /// A picture or drawing, and what it shows in words.
     Figure(Option<Arc<str>>),
+    /// A formula, in plain characters or words.
+    Formula(Arc<str>),
     /// The caption of a figure or table.
     Caption,
     /// A quotation.

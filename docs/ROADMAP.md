@@ -63,11 +63,13 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Data Matrix, Aztec, PDF417, Code 39, ITF and GS1-128; digits under the bars
 
 ## 6. Mathematics
-- [ ] A formula notation in a string, and formulas as structured JSON
-- [ ] Inline and block equations, numbering, alignment over lines, breaking over pages
-- [ ] OpenType math fonts: attachments, limits, fractions, roots, primes, accents, stretched brackets
-- [ ] Matrices, vectors, cases, binomials, cancel, under- and overbraces
-- [ ] Styles and alphabets, operators, spacing classes, symbols by name
+- [x] The formula notation of LaTeX in a string
+- [ ] Formulas as structured JSON
+- [x] Inline and block equations, numbering, references, alignment over lines
+- [ ] Equations of several lines that break over pages, with a number for each line
+- [x] OpenType math fonts: attachments, limits, fractions, roots, primes, accents, stretched brackets
+- [x] Matrices, vectors, cases, binomials, cancel, under- and overbraces
+- [x] Styles and alphabets, operators, spacing classes, symbols by name
 
 ## 7. Templates and data
 - [x] Reusable components with parameters

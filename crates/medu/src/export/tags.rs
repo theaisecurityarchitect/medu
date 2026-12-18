@@ -111,7 +111,7 @@ impl Structure {
                 Role::Artifact(kind) => place.artifact = Some(kind),
                 _ => {
                     place.node = self.child(place.node, tag.id, &tag.role);
-                    if matches!(tag.role, Role::Figure(_)) {
+                    if matches!(tag.role, Role::Figure(_) | Role::Formula(_)) {
                         place.figure = Some(place.node);
                     }
                 }
@@ -363,6 +363,7 @@ fn kind(role: Role) -> TagKind {
             }
         }
         Role::Figure(alt) => KTag::Figure(alt.map(|a| a.to_string())).into(),
+        Role::Formula(alt) => KTag::Formula(Some(alt.to_string())).into(),
         Role::Caption => KTag::Caption.into(),
         Role::Quote => KTag::BlockQuote.into(),
         Role::Contents => KTag::TOC.into(),

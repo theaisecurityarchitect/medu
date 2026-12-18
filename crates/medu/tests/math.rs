@@ -1,0 +1,475 @@
+//! Formulas: what is read and refused, where things stand, and that odd
+//! formulas do no harm.
+
+use std::time::{Duration, Instant};
+
+use medu::font::FontBook;
+use medu::frame::{Frame, Item};
+use medu::geom::{Point, Transform};
+use medu::layout::pages::Layout;
+use medu::{Error, Limits};
+use serde_json::{Value, json};
+
+fn document(content: Value) -> String {
+    json!({
+        "medu": 1,
+        "info": { "title": "T", "date": "2026-01-31" },
+        "page": { "width": "300pt", "height": "400pt", "margin": "20pt" },
+        "content": content
+    })
+    .to_string()
+}
+
+fn layout_of(json: &str) -> Layout {
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).unwrap_or_else(|e| panic!("{e}\n{json:.400}"));
+    medu::layout(&doc, &FontBook::new(), &limits).unwrap_or_else(|e| panic!("{e}\n{json:.400}"))
+}
+
+/// A run of text: what it says, where it starts, its size and width.
+#[derive(Debug, Clone)]
+struct Run {
+    text: String,
+    at: Point,
+    size: f64,
+    width: f64,
+}
+
+fn runs(layout: &Layout) -> Vec<Run> {
+    fn visit(frame: &Frame, ts: Transform, out: &mut Vec<Run>) {
+        for (pos, item) in &frame.items {
+            let here = ts.pre_concat(Transform::translate(pos.x, pos.y));
+            match item {
+                Item::Text(run) => out.push(Run {
+                    text: run.text.clone(),
+                    at: here.apply(Point::default()),
+                    size: run.size,
+                    width: run.width(),
+                }),
+                Item::Group(g) => visit(&g.frame, here.pre_concat(g.transform), out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for page in &layout.pages {
+        visit(&page.frame, Transform::IDENTITY, &mut out);
+    }
+    out
+}
+
+fn equation(tex: &str) -> Vec<Run> {
+    runs(&layout_of(&document(
+        json!([{ "type": "equation", "tex": tex }]),
+    )))
+}
+
+fn find<'a>(runs: &'a [Run], text: &str) -> &'a Run {
+    let mut found = runs.iter().filter(|r| r.text == text);
+    let one = found.next().unwrap_or_else(|| panic!("{text}: {runs:?}"));
+    assert!(found.next().is_none(), "{text} twice: {runs:?}");
+    one
+}
+
+/// What is wrong with a formula.
+fn refused(tex: &str) -> String {
+    let doc = document(json!([{ "type": "equation", "tex": tex }]));
+    match medu::parse(&doc, &Limits::default()) {
+        Err(Error::Invalid(list)) => {
+            assert_eq!(list[0].path, "/content/0/tex", "{list:?}");
+            format!(
+                "{} {}",
+                list[0].message,
+                list[0].hint.clone().unwrap_or_default()
+            )
+        }
+        other => panic!("{tex}: {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn wrong_formulas_say_what_is_wrong() {
+    for (tex, word) in [
+        (r"\frak", "\\frak"),
+        (r"\alhpa", "did you mean \\alpha?"),
+        (r"\frac{a}", "\\frac"),
+        (r"{a", "brace"),
+        (r"a}", "}"),
+        (r"\left( a", "\\right"),
+        (r"a^b^c", "^"),
+        (r"a_b_c", "_"),
+        (r"\begin{pmatrix}a", "pmatrix"),
+        (r"\begin{nothing}a\end{nothing}", "nothing"),
+        (r"\begin{pmatrix}a\end{bmatrix}", "bmatrix"),
+        (r"\newcommand{\x}{y}", "commands of their own"),
+        (r"a \over b", "\\frac"),
+        (r"a \label{x}", "label"),
+        (r"100%", "\\%"),
+        (r"\hspace{wide}", "width"),
+        (r"\textcolor{nocolour}{x}", "colo"),
+        ("\\", "backslash"),
+        (&"{".repeat(60), "deep"),
+        (&"x".repeat(100_001), "long"),
+    ] {
+        let said = refused(tex);
+        assert!(said.contains(word), "{tex:.40}: {said}");
+    }
+    let doc = document(json!([{ "type": "equation" }, [{ "type": "math", "tex": 5 }]]));
+    assert!(medu::parse(&doc, &Limits::default()).is_err());
+}
+
+#[test]
+fn exponents_and_indices_are_small_and_shifted() {
+    let runs = equation("x_i^n");
+    let (x, i, n) = (&runs[0], find(&runs, "𝑖"), find(&runs, "𝑛"));
+    assert_eq!(x.text, "𝑥");
+    assert!((i.size / x.size - 0.7).abs() < 0.01 && i.size == n.size);
+    assert!(n.at.y < x.at.y - 3.0 && i.at.y > x.at.y + 1.0);
+    // They stand above each other.
+    assert!((i.at.x - n.at.x).abs() < 1.5);
+    let runs = equation("2^{3^{4^5}}");
+    let sizes: Vec<f64> = runs.iter().map(|r| r.size).collect();
+    assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2] && sizes[2] == sizes[3]);
+}
+
+#[test]
+fn limits_are_beside_the_sum_only_in_a_line() {
+    let block = equation(r"\sum_a^b");
+    let (sum, a, b) = (find(&block, "∑"), find(&block, "𝑎"), find(&block, "𝑏"));
+    assert!((a.at.x - sum.at.x).abs() < sum.width && (b.at.x - sum.at.x).abs() < sum.width);
+    assert!(a.at.y > sum.at.y && b.at.y < sum.at.y);
+    let line = runs(&layout_of(&document(
+        json!([["x ", { "type": "math", "tex": r"\sum_a^b" }]]),
+    )));
+    let (sum, a) = (find(&line, "∑"), find(&line, "𝑎"));
+    assert!(a.at.x >= sum.at.x + sum.width - 1.0);
+    // An integral keeps them beside it, unless told otherwise.
+    let beside = equation(r"\int_a");
+    assert!(find(&beside, "𝑎").at.x > find(&beside, "∫").at.x + 2.0);
+    let below = equation(r"\int\limits_a");
+    assert!(find(&below, "𝑎").at.y > find(&beside, "𝑎").at.y);
+}
+
+#[test]
+fn signs_have_the_space_they_need() {
+    let gap = |tex: &str, l: &str, r: &str| {
+        let runs = equation(tex);
+        let (l, r) = (find(&runs, l), find(&runs, r));
+        (r.at.x - l.at.x - l.width) / l.size
+    };
+    assert!((gap("1=2", "1", "=") - 5.0 / 18.0).abs() < 0.01);
+    assert!((gap("1+2", "+", "2") - 2.0 / 9.0).abs() < 0.01);
+    assert!((gap("1,2", ",", "2") - 1.0 / 6.0).abs() < 0.01);
+    // A minus without anything before it belongs to what follows.
+    assert!(gap("-1", "−", "1").abs() < 0.01);
+    assert!(gap("3=-1", "−", "1").abs() < 0.01);
+    assert!(gap("(1", "(", "1").abs() < 0.01);
+    // In an exponent there is none.
+    assert!(gap("x^{1+2}", "1", "+").abs() < 0.01);
+    assert!(gap("{1}{2}", "1", "2").abs() < 0.01);
+}
+
+#[test]
+fn brackets_grow_with_what_they_hold() {
+    // A bracket made of parts is one run with many glyphs.
+    let glyphs = |tex: &str| {
+        let layout = layout_of(&document(json!([{ "type": "equation", "tex": tex }])));
+        fn count(frame: &Frame, out: &mut Vec<(usize, u16)>) {
+            for (_, item) in &frame.items {
+                match item {
+                    Item::Text(run) if run.text == "(" => {
+                        out.push((run.glyphs.len(), run.glyphs[0].id));
+                    }
+                    Item::Group(g) => count(&g.frame, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        count(&layout.pages[0].frame, &mut out);
+        out[0]
+    };
+    let small = glyphs("(x)");
+    assert_eq!(glyphs(r"\left(x\right)"), small);
+    let larger = glyphs(r"\left(\frac{1}{2}\right)");
+    assert!(larger.0 == 1 && larger.1 != small.1);
+    let rows = ["1"; 12].join(r"\\");
+    let tall = glyphs(&format!(r"\begin{{pmatrix}}{rows}\end{{pmatrix}}"));
+    assert!(tall.0 > 2, "{tall:?}");
+}
+
+#[test]
+fn lines_are_aligned_at_their_signs() {
+    let runs = equation(r"a+b+c &= 1 \\ d &= 2");
+    let signs: Vec<&Run> = runs.iter().filter(|r| r.text == "=").collect();
+    assert_eq!(signs.len(), 2);
+    assert!((signs[0].at.x - signs[1].at.x).abs() < 0.01);
+    assert!(signs[1].at.y > signs[0].at.y + 10.0);
+}
+
+#[test]
+fn equations_are_numbered_and_referenced() {
+    let layout = layout_of(&document(json!([
+        { "type": "equation", "tex": "a=b" },
+        { "type": "equation", "tex": "c=d", "label": "first" },
+        { "type": "equation", "tex": "e=f", "numbering": "[A]" },
+        { "type": "equation", "tex": "g=h", "label": "bare", "numbering": "none" },
+        ["See ", { "type": "ref", "to": "first" }, "; ", { "type": "ref", "to": "bare" }],
+        { "type": "equation", "tex": "i=j", "label": "named", "supplement": "Eq." },
+        [{ "type": "ref", "to": "named" }]
+    ])));
+    let runs = runs(&layout);
+    let (number, c) = (find(&runs, "(1)"), find(&runs, "𝑐"));
+    // At the end of the line, on the baseline of the formula.
+    assert!(
+        (number.at.x + number.width - 280.0).abs() < 0.1,
+        "{number:?}"
+    );
+    assert!((number.at.y - c.at.y).abs() < 0.1);
+    find(&runs, "[B]");
+    let all: String = runs.iter().map(|r| r.text.as_str()).collect();
+    let all = all.replace('\u{a0}', " ");
+    assert!(all.contains("See Equation 1; Equation"), "{all}");
+    assert!(all.contains("Eq. 3"), "{all}");
+    assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+}
+
+#[test]
+fn a_number_without_room_goes_below() {
+    let wide = "a".repeat(42);
+    let layout = layout_of(&document(
+        json!([{ "type": "equation", "tex": wide, "numbering": "(1)" }, "AFTER"]),
+    ));
+    let runs = runs(&layout);
+    let (number, after) = (find(&runs, "(1)"), find(&runs, "AFTER"));
+    assert!(number.at.y > runs[0].at.y + 8.0 && number.at.y < after.at.y - 8.0);
+    let too_wide = document(json!([{ "type": "equation", "tex": "a".repeat(90) }]));
+    let layout = layout_of(&too_wide);
+    assert!(layout.warnings.iter().any(|w| w.contains("wider")));
+}
+
+#[test]
+fn a_formula_in_a_line_breaks_after_its_signs() {
+    for (justify, breaks) in [(false, "simple"), (true, "optimized")] {
+        let long: Vec<String> = (0..40).map(|i| format!("a_{{{i}}}")).collect();
+        let doc = json!({
+            "medu": 1, "justify": justify, "linebreaks": breaks,
+            "page": { "width": "300pt", "height": "400pt", "margin": "20pt" },
+            "content": [["Words before ", { "type": "math", "tex": long.join("+") }, ", and after."]]
+        });
+        let layout = layout_of(&doc.to_string());
+        let runs = runs(&layout);
+        assert_eq!(runs.iter().filter(|r| r.text == "𝑎").count(), 40);
+        let mut lines: Vec<Vec<&Run>> = Vec::new();
+        let body = runs.iter().filter(|r| r.size > 10.0);
+        for run in body {
+            assert!(run.at.x + run.width < 280.5, "{run:?}");
+            match lines.last_mut() {
+                Some(line) if (line[0].at.y - run.at.y).abs() < 1.0 => line.push(run),
+                _ => lines.push(vec![run]),
+            }
+        }
+        assert!(lines.len() >= 3);
+        for pair in lines.windows(2) {
+            assert_eq!(pair[0].last().expect("run").text, "+");
+            // The space of the sign does not move the next line.
+            assert!((pair[1][0].at.x - 20.0).abs() < 0.5, "{:?}", pair[1][0]);
+        }
+    }
+}
+
+#[test]
+fn a_sign_after_a_formula_stays_with_it() {
+    for before in 0..40 {
+        let doc = document(json!([[
+            "x ".repeat(before),
+            "(",
+            { "type": "math", "tex": "y" },
+            "), z"
+        ]]));
+        let runs = runs(&layout_of(&doc));
+        let y = find(&runs, "𝑦").at.y;
+        for run in runs.iter().filter(|r| r.text.contains(['(', ')'])) {
+            assert!((run.at.y - y).abs() < 0.1, "{before}: {runs:?}");
+        }
+    }
+}
+
+#[test]
+fn formulas_are_described_and_fit_archives() {
+    for standard in ["ua-1", "a-2a", "a-1b", "a-4"] {
+        let doc = json!({
+            "medu": 1, "info": { "title": "T", "date": "2026-01-31" },
+            "pdf": { "standard": standard },
+            "content": [
+                { "type": "heading", "text": ["About ", { "type": "math", "tex": "E=mc^2" }] },
+                { "type": "equation", "tex": r"\frac{a}{b}", "label": "x" },
+                { "type": "equation", "tex": "x", "alt": "the unknown" }
+            ]
+        });
+        let out = medu::render_pdf(&doc.to_string(), &FontBook::new(), &Limits::default())
+            .unwrap_or_else(|e| panic!("{standard}: {e}"));
+        let has = |words: &[u8]| out.pdf.windows(words.len()).any(|w| w == words);
+        assert!(has(b"About E = mc^2") || standard == "a-1b", "{standard}");
+        if standard != "a-1b" {
+            assert!(has(b"(a/b)") && has(b"the unknown"), "{standard}");
+        }
+    }
+}
+
+#[test]
+fn a_font_without_measures_is_not_used() {
+    let layout = layout_of(&document(
+        json!([{ "type": "equation", "tex": "x", "font": "Libertinus Serif" }]),
+    ));
+    assert!(layout.warnings.iter().any(|w| w.contains("no measures")));
+    let doc = medu::parse(
+        &document(json!([{ "type": "equation", "tex": "x" }])),
+        &Limits::default(),
+    )
+    .expect("parse");
+    let mut book = FontBook::empty();
+    book.add(include_bytes!("../fonts/LibertinusSerif-Regular.otf").to_vec());
+    let err = medu::layout(&doc, &book, &Limits::default()).expect_err("no font");
+    assert!(err.to_string().contains("formulas"), "{err}");
+}
+
+/// Formulas put together at random are set or refused, quickly, and none
+/// makes a page that cannot be written.
+#[test]
+fn odd_formulas_do_no_harm() {
+    let parts = [
+        "x",
+        "1",
+        "+",
+        "=",
+        "(",
+        ")",
+        "{",
+        "}",
+        "^",
+        "_",
+        "&",
+        r"\\",
+        "'",
+        r"\frac",
+        r"\sqrt",
+        "[",
+        "]",
+        r"\left",
+        r"\right",
+        r"\middle",
+        "|",
+        r"\sum",
+        r"\int",
+        r"\hat",
+        r"\widehat",
+        r"\overline",
+        r"\underbrace",
+        r"\text",
+        r"\mathbf",
+        r"\limits",
+        r"\,",
+        r"\quad",
+        r"\begin{pmatrix}",
+        r"\end{pmatrix}",
+        r"\begin{cases}",
+        r"\end{cases}",
+        r"\hline",
+        r"\begin{array}{c|c}",
+        r"\end{array}",
+        r"\big",
+        r"\Bigg",
+        r"\xrightarrow",
+        r"\cancel",
+        r"\boxed",
+        r"\phantom",
+        r"\vphantom",
+        r"\substack",
+        r"\overset",
+        r"\binom",
+        r"\not",
+        r"\hspace{-9999cm}",
+        r"\hspace{1000000em}",
+        r"\operatorname",
+        "é",
+        "中",
+        "א",
+        "\u{301}",
+        "😀",
+        " ",
+        "$",
+        "#",
+        "%",
+        "~",
+        "\u{0}",
+        "\n",
+        r"\displaystyle",
+        r"\scriptscriptstyle",
+    ];
+    let mut seed = 7u64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % n
+    };
+    let started = Instant::now();
+    let fonts = FontBook::new();
+    let limits = Limits::default();
+    let mut set = 0;
+    for _ in 0..6000 {
+        let count = 1 + next(12);
+        let tex: String = (0..count)
+            .map(|_| format!("{} ", parts[next(parts.len())]))
+            .collect();
+        let doc = document(json!([
+            { "type": "equation", "tex": tex, "numbering": "(1)" },
+            ["a ", { "type": "math", "tex": tex }, " b"]
+        ]));
+        if medu::parse(&doc, &limits).is_ok() {
+            set += 1;
+            medu::render_pdf(&doc, &fonts, &limits).unwrap_or_else(|e| panic!("{tex}: {e}"));
+        }
+    }
+    assert!(set > 300, "{set}");
+    assert!(
+        started.elapsed() < Duration::from_secs(100),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn large_formulas_take_time_in_proportion() {
+    let started = Instant::now();
+    for tex in [
+        "x+".repeat(40_000),
+        "x_1^2".repeat(15_000),
+        r"\frac12".repeat(12_000),
+        format!("{}x{}", r"\sqrt{".repeat(39), "}".repeat(39)),
+        format!("{}x{}", r"\left(".repeat(39), r"\right)".repeat(39)),
+        "1&".repeat(40_000),
+        r"1\\".repeat(30_000),
+        format!(
+            r"\left(\begin{{matrix}}{}\end{{matrix}}\right)",
+            r"1\\".repeat(20_000)
+        ),
+    ] {
+        let doc = document(json!([
+            { "type": "equation", "tex": tex },
+            [{ "type": "math", "tex": tex }]
+        ]));
+        // Either it is set, or a limit is named.
+        if let Ok(doc) = medu::parse(&doc, &Limits::default())
+            && let Err(e) = medu::layout(&doc, &FontBook::new(), &Limits::default())
+        {
+            let said = e.to_string();
+            let limit = ["longer than", "too much room", "pages"];
+            assert!(limit.iter().any(|l| said.contains(l)), "{tex:.20}: {said}");
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+}

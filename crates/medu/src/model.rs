@@ -1881,7 +1881,7 @@ keyword! {
 }
 
 object! {
-    /// A reference to a labelled heading, figure or table: "Figure 3", "Section 2.1", or its page.
+    /// A reference to a labelled heading, figure, table or equation: "Figure 3", "Section 2.1", or its page.
     pub struct Ref {
         /// The label of the target.
         pub to: String,
@@ -2106,6 +2106,59 @@ object! {
     flatten(style: StyleProps)
 }
 
+object! {
+    /// A formula in a line of text.
+    pub struct InlineMath {
+        /// The formula in the notation of LaTeX, such as "\\frac{a}{b}".
+        pub tex: String,
+        /// The formula in words, for those who cannot see it. By default it is written in plain characters.
+        pub alt: Option<String>,
+    }
+    flatten(style: StyleProps)
+    required(tex)
+}
+
+object! {
+    /// A formula on a line of its own, with a number if it has one.
+    pub struct Equation {
+        /// The formula in the notation of LaTeX. "&" aligns several lines, "\\\\" ends a line.
+        pub tex: String,
+        /// The numbering pattern, such as "(1)". An equation with a label is numbered unless this is "none".
+        pub numbering: Option<String>,
+        /// A name by which the equation can be referenced.
+        pub label: Option<String>,
+        /// The word in front of the number in references, such as "Equation". By default it follows from the language.
+        pub supplement: Option<String>,
+        /// The formula in words, for those who cannot see it. By default it is written in plain characters.
+        pub alt: Option<String>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    flatten(style: StyleProps, serial: Serial)
+    required(tex)
+}
+
+/// Reads the formula of an element.
+fn read_formula(
+    tex: &str,
+    m: &Map<String, Value>,
+    cx: &mut Cx,
+) -> Option<std::sync::Arc<crate::math::Formula>> {
+    // A formula that is missing or no text was reported already.
+    if !m.get("tex").is_some_and(Value::is_string) {
+        return None;
+    }
+    match crate::math::parse(tex) {
+        Ok(formula) => Some(std::sync::Arc::new(formula)),
+        Err((message, hint)) => {
+            cx.key("tex", |cx| cx.error(message, hint));
+            None
+        }
+    }
+}
+
 /// An element of a document.
 #[derive(Debug, Clone, PartialEq)]
 // Nodes live in vectors that are built once; boxing the large ones would
@@ -2142,6 +2195,8 @@ pub enum Node {
     Image(Image),
     Barcode(Barcode, std::sync::Arc<crate::barcode::Symbol>),
     Chart(Box<Chart>),
+    Math(InlineMath, std::sync::Arc<crate::math::Formula>),
+    Equation(Box<Equation>, std::sync::Arc<crate::math::Formula>),
     Repeat(Repeat),
     Figure(Figure),
     Ref(Ref),
@@ -2178,6 +2233,7 @@ impl Node {
                 | Self::Repeat(_)
                 | Self::RunningHeading(_)
                 | Self::Pieces(_)
+                | Self::Math(..)
         ) || matches!(self, Self::Quote(q) if !q.block)
     }
 }
@@ -2214,6 +2270,8 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("image", "A picture."),
     ("chart", "A chart of numbers."),
     ("barcode", "A QR code or bar code."),
+    ("math", "A formula in a line of text."),
+    ("equation", "A formula on a line of its own."),
     ("repeat", "Content repeated across the rest of a line."),
     ("figure", "A figure with a number and a caption."),
     ("ref", "A reference to a labelled element."),
@@ -2269,6 +2327,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("pagenumber", "page_number"),
     ("pagecount", "page_count"),
     ("padding", "pad"),
+    ("formula", "equation"),
+    ("inline_math", "math"),
+    ("display_math", "equation"),
 ];
 
 /// Follows `extends` and collects the named styles to merge, base first.
@@ -2422,6 +2483,7 @@ pub const NOT_FOR_STYLES: &[&str] = &[
     "rows",
     "items",
     "src",
+    "tex",
     "path",
     "points",
     "value",
@@ -2553,6 +2615,17 @@ impl Node {
                     return None;
                 }
                 Self::Code(c)
+            }
+            "math" => {
+                let e: InlineMath = decode_map(m, cx);
+                let formula = read_formula(&e.tex, m, cx)?;
+                Self::Math(e, formula)
+            }
+            "equation" => {
+                let mut e: Equation = decode_map(m, cx);
+                e.serial = Serial(cx.serial());
+                let formula = read_formula(&e.tex, m, cx)?;
+                Self::Equation(Box::new(e), formula)
             }
             "repeat" => Self::Repeat(decode_map(m, cx)),
             "figure" => {
@@ -2740,6 +2813,8 @@ impl Decode for Node {
             el!("code", Code);
             el!("barcode", Barcode);
             el!("chart", Chart);
+            el!("math", InlineMath);
+            el!("equation", Equation);
             el!("repeat", Repeat);
             el!("figure", Figure);
             el!("ref", Ref);

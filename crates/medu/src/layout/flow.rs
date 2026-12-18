@@ -1787,6 +1787,17 @@ impl Flow<'_, '_, '_> {
                 let below = spacing_of(chart.below, style);
                 self.single(frame, &st, above, below, false, idx)?;
             }
+            Node::Equation(e, formula) => {
+                let mut st = super::math::style_around(&e.style, style);
+                if e.style.align.is_none() {
+                    st = st.with(|s| s.align = HAlign::Center);
+                }
+                let width = self.child_regions().width;
+                let frame = layout_equation(self.engine, e, formula, &st, width)?;
+                let above = spacing_of(e.above, style);
+                let below = spacing_of(e.below, style);
+                self.single(frame, &st, above, below, false, idx)?;
+            }
             Node::Barcode(b, symbol) => {
                 let width = self.child_regions().width;
                 let frame = layout_barcode(self.engine, b, symbol, style, width)?;
@@ -2341,6 +2352,91 @@ fn layout_barcode(
             alt => Role::Figure(Some(alt.unwrap_or(&symbol.words).into())),
         });
         frame.tag(tags);
+    }
+    Ok(frame)
+}
+
+/// A formula of its own: in the middle of the column, its number at the end
+/// of the line.
+fn layout_equation(
+    engine: &mut Engine,
+    e: &model::Equation,
+    formula: &crate::math::Formula,
+    style: &Rc<Style>,
+    width: Abs,
+) -> Result<Frame> {
+    let known = engine.info.equations.get(&e.serial.0).cloned();
+    let mut body = super::math::block(
+        engine,
+        formula,
+        style,
+        e.style.font.as_ref().map(|f| f.0.as_slice()),
+    )?;
+    let words = e.alt.as_deref().unwrap_or(&formula.words);
+    let tags = engine.tag(Role::Formula(words.into()));
+    body.tag(tags);
+    let size = body.size;
+    if width.is_finite() && size.w > width + 0.5 {
+        engine.warn(format!(
+            "a formula is {:.0} pt wider than its column; break it into lines with \\\\",
+            size.w - width
+        ));
+    }
+    let mut frame = Frame::new(Size::new(size.w, size.h));
+    frame.baseline = body.baseline;
+    let number = known.as_ref().and_then(|k| k.number.clone());
+    if let Some(number) = number {
+        let line = [Node::Text(number)];
+        let st = style.with(|s| s.align = HAlign::Start);
+        let regions = Regions {
+            expand: false,
+            ..Regions::unbounded(width)
+        };
+        let mut number = layout_inline_block(engine, &line, &st, regions)?;
+        let tags = engine.tag(Role::Label);
+        number.tag(tags);
+        let gap = 0.5 * style.size;
+        let full = if width.is_finite() {
+            width
+        } else {
+            size.w + 2.0 * (number.size.w + gap)
+        };
+        // The formula stands in the middle of the column, or of what the
+        // number leaves if that is too narrow.
+        let free = full - number.size.w - gap;
+        let mut x = (full - size.w) * halign_factor(style);
+        let rtl = style.rtl();
+        x = if rtl {
+            x.max(number.size.w + gap)
+        } else {
+            x.min(free - size.w)
+        };
+        let (base, own) = (body.baseline(), number.baseline());
+        let lines = matches!(&formula.body, crate::math::Math::Table(t) if t.lines);
+        let nx = if rtl { 0.0 } else { full - number.size.w };
+        let (mut top, mut at) = if lines {
+            (0.0, (size.h - number.size.h) / 2.0)
+        } else {
+            (0.0, base - own)
+        };
+        if size.w > free {
+            // No room beside it: the number goes below.
+            x = ((full - size.w) * halign_factor(style)).max(0.0);
+            at = size.h + gap;
+        }
+        if at < 0.0 {
+            top = -at;
+            at = 0.0;
+        }
+        frame.size = Size::new(full, (top + size.h).max(at + number.size.h));
+        frame.baseline = Some(top + base);
+        frame.push_frame(Point::new(x, top), body);
+        frame.push_frame(Point::new(nx, at), number);
+    } else {
+        frame.push_frame(Point::ZERO, body);
+    }
+    if let Some(known) = known {
+        frame.prepend(Point::ZERO, Item::Anchor(known.anchor));
     }
     Ok(frame)
 }

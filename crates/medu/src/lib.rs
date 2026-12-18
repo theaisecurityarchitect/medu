@@ -25,6 +25,7 @@ pub mod highlight;
 pub mod image;
 pub mod invoice;
 pub mod layout;
+pub mod math;
 pub mod model;
 pub mod numbering;
 pub mod paint;

@@ -75,6 +75,7 @@ fn for_contents(nodes: &[Node]) -> Vec<Node> {
             match node {
                 Node::Heading(h) => h.serial = model::Serial::default(),
                 Node::Figure(f) => f.serial = model::Serial::default(),
+                Node::Equation(e, _) => e.serial = model::Serial::default(),
                 Node::Table(t) => {
                     t.serial = model::Serial::default();
                     t.label = None;
@@ -118,29 +119,59 @@ pub struct Positions {
 /// Words Medu writes itself, by language.
 pub fn word(lang: &str, key: &str) -> &'static str {
     let lang = lang.get(..2).unwrap_or("en").to_ascii_lowercase();
-    let row: [&'static str; 5] = match lang.as_str() {
+    let row: [&'static str; 6] = match lang.as_str() {
         "de" => [
             "Abbildung",
             "Tabelle",
             "Abschnitt",
             "Seite",
             "Inhaltsverzeichnis",
+            "Gleichung",
         ],
-        "fr" => ["Fig.", "Tableau", "Section", "page", "Table des matières"],
-        "es" => ["Figura", "Tabla", "Sección", "página", "Índice"],
-        "it" => ["Figura", "Tabella", "Sezione", "pag.", "Indice"],
-        "nl" => ["Figuur", "Tabel", "Hoofdstuk", "pagina", "Inhoudsopgave"],
-        "pt" => ["Figura", "Tabela", "Seção", "página", "Sumário"],
-        "pl" => ["Rysunek", "Tabela", "Sekcja", "strona", "Spis treści"],
-        "sv" => ["Figur", "Tabell", "Avsnitt", "sida", "Innehåll"],
-        "da" => ["Figur", "Tabel", "Afsnit", "side", "Indhold"],
-        _ => ["Figure", "Table", "Section", "page", "Contents"],
+        "fr" => [
+            "Fig.",
+            "Tableau",
+            "Section",
+            "page",
+            "Table des matières",
+            "Équation",
+        ],
+        "es" => ["Figura", "Tabla", "Sección", "página", "Índice", "Ecuación"],
+        "it" => [
+            "Figura",
+            "Tabella",
+            "Sezione",
+            "pag.",
+            "Indice",
+            "Equazione",
+        ],
+        "nl" => [
+            "Figuur",
+            "Tabel",
+            "Hoofdstuk",
+            "pagina",
+            "Inhoudsopgave",
+            "Vergelijking",
+        ],
+        "pt" => ["Figura", "Tabela", "Seção", "página", "Sumário", "Equação"],
+        "pl" => [
+            "Rysunek",
+            "Tabela",
+            "Sekcja",
+            "strona",
+            "Spis treści",
+            "Równanie",
+        ],
+        "sv" => ["Figur", "Tabell", "Avsnitt", "sida", "Innehåll", "Ekvation"],
+        "da" => ["Figur", "Tabel", "Afsnit", "side", "Indhold", "Ligning"],
+        _ => ["Figure", "Table", "Section", "page", "Contents", "Equation"],
     };
     match key {
         "figure" => row[0],
         "table" => row[1],
         "section" => row[2],
         "page" => row[3],
+        "equation" => row[5],
         _ => row[4],
     }
 }
@@ -167,6 +198,9 @@ pub struct DocInfo {
     pub targets: HashMap<String, Target>,
     /// Figures by the number they were given when the document was read.
     pub figures: HashMap<u32, FigureInfo>,
+    /// The numbers and anchors of equations, by the number they were given
+    /// when the document was read.
+    pub equations: HashMap<u32, HeadingInfo>,
     /// The language of the document.
     pub lang: String,
     /// The footnotes in document order.
@@ -267,6 +301,8 @@ macro_rules! inside {
             | Node::Image(_)
             | Node::Barcode(..)
             | Node::Chart(_)
+            | Node::Math(..)
+            | Node::Equation(..)
             | Node::Code(_)
             | Node::Pieces(_)
             | Node::Ref(_)
@@ -305,10 +341,13 @@ fn change(nodes: &mut Vec<Node>, f: &mut impl FnMut(&mut Vec<Node>)) {
 pub fn plain_text(nodes: &[Node]) -> String {
     let mut out = String::new();
     walk(nodes, &mut |n| {
-        if let Node::Text(s) | Node::Code(crate::model::Code { text: s, .. }) = n
-            && out.len() < 4096
-        {
-            out.push_str(s);
+        if out.len() >= 4096 {
+            return;
+        }
+        match n {
+            Node::Text(s) | Node::Code(crate::model::Code { text: s, .. }) => out.push_str(s),
+            Node::Math(m, f) => out.push_str(m.alt.as_deref().unwrap_or(&f.words)),
+            _ => {}
         }
     });
     out
@@ -351,6 +390,7 @@ pub fn analyze(doc: &Document) -> DocInfo {
     let mut counters: Vec<u64> = Vec::new();
     let mut figure_counts: HashMap<String, u64> = HashMap::new();
     let mut index = 0usize;
+    let mut equations = 0u64;
     walk(&doc.content.0, &mut |node| match node {
         Node::Heading(h) => {
             let level = usize::from(h.level.clamp(1, 6));
@@ -417,6 +457,44 @@ pub fn analyze(doc: &Document) -> DocInfo {
                     },
                 );
             }
+        }
+        Node::Equation(e, _) => {
+            let label = claim(&mut info, &e.label);
+            let usual = label.as_ref().map(|_| "(1)");
+            let pattern = e.numbering.as_deref().or(usual);
+            let number = pattern.filter(|p| *p != "none").map(|pattern| {
+                equations += 1;
+                match Numbering::parse(pattern) {
+                    Some(n) => n.apply(&[equations]),
+                    None => equations.to_string(),
+                }
+            });
+            let anchor: Arc<str> = match &label {
+                Some(l) => Arc::from(l.as_str()),
+                None => Arc::from(format!("\u{1}equation-{index}")),
+            };
+            index += 1;
+            if let Some(label) = label {
+                let name = e
+                    .supplement
+                    .clone()
+                    .unwrap_or_else(|| word(&lang, "equation").to_owned());
+                let bare = number.as_ref().map(|n| {
+                    let inner = n.trim_matches(|c: char| "()[]".contains(c));
+                    inner.to_owned()
+                });
+                info.targets.insert(
+                    label,
+                    Target {
+                        title: name.clone(),
+                        supplement: name,
+                        number: bare,
+                        anchor: anchor.clone(),
+                    },
+                );
+            }
+            info.equations
+                .insert(e.serial.0, HeadingInfo { number, anchor });
         }
         Node::Footnote(n) => {
             let at = info.footnotes.len();

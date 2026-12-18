@@ -278,6 +278,7 @@ dependencies = [
  "harfrust",
  "hypher",
  "krilla",
+ "read-fonts 0.47.0",
  "roxmltree",
  "serde_json",
  "unicode-bidi",

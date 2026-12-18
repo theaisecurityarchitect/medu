@@ -438,6 +438,53 @@ the `series` gives one number for each label, or `null` where there is none.
 - `alt` describes the chart for those who cannot see it. Without one, all its
   numbers are the description.
 
+## Formulas
+
+Formulas are written in the notation of LaTeX. `math` is a formula in a line of
+text, `equation` one on a line of its own.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    ["The area is ", { "type": "math", "tex": "A = \\pi r^2" }, ", see ",
+     { "type": "ref", "to": "gauss" }, "."],
+    { "type": "equation", "label": "gauss",
+      "tex": "\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}" },
+    { "type": "equation",
+      "tex": "(a+b)^2 &= a^2 + 2ab + b^2 \\\\ &\\ge 4ab" }
+  ]
+}
+```
+
+In JSON every backslash is written twice, so that `\\` at the end of a line of
+a formula becomes four.
+
+- `numbering` such as `"(1)"` numbers an equation. One with a `label` has a
+  number anyway, unless `numbering` is `"none"`. A `ref` shows "Equation 1" in
+  the language of the document; `supplement` is another word for it.
+- `&` aligns several lines at a sign, also in more than one pair of columns.
+- In a line of text a formula may go on in the next line after a sign such as
+  `+` or `=`.
+- `alt` says in words what the formula means, for those who cannot see it.
+  Without one it is told in plain characters, such as "a^2 + b^2 = c^2".
+- `font` is another font for the signs. It needs the measures that fonts for
+  formulas have (an OpenType `MATH` table). Words in `\text{}` are in the font
+  of the text around.
+
+What is known: fractions and binomials (`\frac`, `\dfrac`, `\tfrac`, `\cfrac`,
+`\binom`), roots, `\left … \middle … \right` and `\big` to `\Bigg`, accents,
+lines, braces and arrows above and below, `\overset`, `\underset`, `\substack`,
+`\limits`, the alphabets `\mathbf`, `\mathbb`, `\mathcal`, `\mathscr`,
+`\mathfrak`, `\mathsf`, `\mathtt`, `\mathrm` and `\boldsymbol`, `\text`,
+`\operatorname`, `\textcolor`, `\cancel`, `\boxed`, `\phantom`, the sizes
+`\displaystyle` to `\scriptscriptstyle`, the environments `matrix` and its
+kinds, `cases`, `array`, `aligned`, `gathered` and `split`, and the usual signs
+and functions. A name that is not known is an error with a suggestion. There
+are no definitions of your own (`\newcommand`); a template repeats things
+instead. `{{` begins a placeholder of a template, also in a formula; write
+`{ {` where two braces are meant.
+
 ## Pictures
 
 ```json
