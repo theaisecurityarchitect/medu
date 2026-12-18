@@ -265,6 +265,10 @@ pub enum Role {
     Part,
     /// A paragraph.
     Paragraph,
+    /// The title of the document.
+    Title,
+    /// Program code.
+    Code,
     /// A heading with its level and text.
     Heading(u8, Arc<str>),
     /// A list.

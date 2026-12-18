@@ -490,6 +490,36 @@ A `quote` in a line gets the quotation marks of the language. With
 }
 ```
 
+## Title and code
+
+`title` shows the title of the document, large and bold; without `text` it is
+the one in `info`. It is no heading: it has no number and is not in the
+contents.
+
+`code` is program code, or any text in which every space and every line
+counts. Alone it is a block, among other text it stands in the line. Known
+for its colours are Rust, Python, JavaScript and TypeScript, JSON, Java,
+Kotlin, C and C++, C#, Go, Swift, PHP, CSS, Ruby, shell scripts, YAML, TOML,
+SQL, XML and HTML; set `language` to the name.
+
+```json
+{
+  "medu": 1,
+  "info": { "title": "Getting started" },
+  "content": [
+    { "type": "title" },
+    ["Call ", { "type": "code", "text": "medu check" }, " first."],
+    { "type": "block", "fill": "#f6f8fa", "inset": "8pt", "radius": "4pt", "content":
+      { "type": "code", "language": "rust", "line-numbers": true, "marked-lines": [2],
+        "text": "fn main() {\n    println!(\"Hello\");\n}" } }
+  ]
+}
+```
+
+Long lines are broken. `first-line` is the number of the first line, `tab` the
+columns a tab reaches to. For another look, give `code` the usual text
+properties, or set them for all with a style named `"code"`.
+
 ## Lists
 
 ```json

@@ -204,6 +204,60 @@ pub fn span_style(
     }
 }
 
+/// The style of code: a font in which all letters are equally wide, a little
+/// smaller, and nothing that changes what is written.
+pub fn code_style(c: &crate::model::Code, outer: &Rc<Style>) -> Rc<Style> {
+    static FONT: std::sync::OnceLock<std::sync::Arc<[String]>> = std::sync::OnceLock::new();
+    let font = FONT.get_or_init(|| std::sync::Arc::from(["DejaVu Sans Mono".to_owned()]));
+    let p = &c.style;
+    outer.apply(p).with(|s| {
+        if p.font.is_none() {
+            s.fonts = font.clone();
+        }
+        if p.size.is_none() {
+            s.size = outer.size * 0.8;
+        }
+        if p.lang.is_none() {
+            s.lang = std::sync::Arc::from("en");
+        }
+        s.hyphenate = Some(p.hyphenate.unwrap_or(false));
+        s.smart_quotes = p.smart_quotes.unwrap_or(SmartQuotes::Off);
+        s.overhang = p.overhang.unwrap_or(false);
+        s.ligatures = p.ligatures.unwrap_or(false);
+    })
+}
+
+/// The lines of code in coloured pieces.
+pub fn code_lines(engine: &mut Engine, c: &crate::model::Code) -> Vec<crate::highlight::Line> {
+    if let Some(name) = &c.language
+        && !crate::highlight::knows(name)
+    {
+        let shown: String = name.chars().take(40).collect();
+        let hint = crate::decode::closest(name, crate::highlight::names())
+            .map_or(String::new(), |n| format!("; did you mean \"{n}\"?"));
+        engine.warn(format!(
+            "there are no colours for code in \"{shown}\"{hint}"
+        ));
+    }
+    let text = crate::highlight::even_out(&c.text, c.tab.clamp(1, 32) as usize);
+    // An end of line at the very end begins no further line.
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    crate::highlight::lines(text, c.language.as_deref())
+}
+
+fn push_pieces(line: &crate::highlight::Line, style: &Rc<Style>, out: &mut Collector) {
+    use crate::highlight::Class;
+    // One style for each class, so that equal neighbours are shaped together.
+    let mut styles: [Option<Rc<Style>>; Class::ALL.len()] = Default::default();
+    for (text, class) in line {
+        let st = styles[*class as usize].get_or_insert_with(|| match class.color() {
+            Some(color) => style.with(|s| s.color = color.into()),
+            None => style.clone(),
+        });
+        out.push_text(text, st);
+    }
+}
+
 fn collect(
     engine: &mut Engine,
     nodes: &[Node],
@@ -237,6 +291,16 @@ fn collect(
                 collect(engine, &link.text.0, &inner, width, out)?;
             }
             Node::Linebreak(_) => out.push_text("\n", style),
+            Node::Code(c) => {
+                let st = code_style(c, style);
+                for (i, line) in code_lines(engine, c).iter().enumerate() {
+                    if i > 0 {
+                        out.push_text("\n", &st);
+                    }
+                    push_pieces(line, &st, out);
+                }
+            }
+            Node::Pieces(line) => push_pieces(line, style, out),
             Node::PageNumber(p) => {
                 let text = if engine.page.place > 0 {
                     engine.page_number_text(p.numbering.as_deref())

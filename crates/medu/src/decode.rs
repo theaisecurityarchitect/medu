@@ -54,6 +54,8 @@ pub struct Cx<'a> {
     dropped: usize,
     /// Style objects by name, merged under elements before they are decoded.
     pub styles: Option<&'a Map<String, Value>>,
+    /// The title of the document, for where it is shown.
+    pub title: Option<&'a str>,
     /// The deepest nesting of elements allowed.
     pub max_depth: usize,
     depth: usize,
@@ -77,6 +79,7 @@ impl<'a> Cx<'a> {
             problems: Vec::new(),
             dropped: 0,
             styles: None,
+            title: None,
             max_depth,
             depth: 0,
             style_room: 64 << 20,

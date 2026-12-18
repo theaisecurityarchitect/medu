@@ -265,6 +265,8 @@ fn kind(role: Role) -> TagKind {
     match role {
         Role::Part | Role::Artifact(_) => KTag::Div.into(),
         Role::Paragraph => KTag::P.into(),
+        Role::Title => KTag::Title.into(),
+        Role::Code => KTag::Code.into(),
         Role::Heading(level, title) => KTag::Hn(
             NonZeroU16::new(u16::from(level)).unwrap_or(NonZeroU16::MIN),
             Some(title.to_string()),

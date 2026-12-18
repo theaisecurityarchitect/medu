@@ -171,6 +171,7 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
         match node {
             Node::Par(p) => walk(&p.text.0, f),
             Node::Heading(h) => walk(&h.text.0, f),
+            Node::Title(t) => walk(t.text.as_ref().map_or(&[], |t| &t.0), f),
             Node::Span(s) => walk(&s.text.0, f),
             Node::Link(l) => walk(&l.text.0, f),
             Node::Block(b) => walk(&b.content.0, f),
@@ -234,6 +235,8 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             | Node::Curve(_)
             | Node::Image(_)
             | Node::Barcode(..)
+            | Node::Code(_)
+            | Node::Pieces(_)
             | Node::Ref(_)
             | Node::Outline(_)
             | Node::RunningHeading(_)
@@ -247,7 +250,7 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
 pub fn plain_text(nodes: &[Node]) -> String {
     let mut out = String::new();
     walk(nodes, &mut |n| {
-        if let Node::Text(s) = n
+        if let Node::Text(s) | Node::Code(crate::model::Code { text: s, .. }) = n
             && out.len() < 4096
         {
             out.push_str(s);

@@ -631,6 +631,45 @@ object! {
 }
 
 object! {
+    /// The title of the document, as shown on the page.
+    pub struct Title {
+        /// The text. By default the title in info.
+        pub text: Option<Inline>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Program code or other text in which every space and line counts. It stands as a block of its own, or in a line of text if it is among other text.
+    pub struct Code {
+        /// The code.
+        pub text: String,
+        /// The language, for colours: "rust", "python", "json", "sql", "html" and others. Without it all has one colour.
+        pub language: Option<String>,
+        /// Whether lines are numbered. Only in a block.
+        pub line_numbers: bool,
+        /// The number of the first line.
+        pub first_line: u32 = 1,
+        /// Numbers of lines to mark with a background. Only in a block.
+        pub marked_lines: Vec<u32>,
+        /// The background of marked lines, a light yellow by default.
+        pub marked_fill: Option<Paint>,
+        /// Up to which column a tab reaches: a multiple of this number.
+        pub tab: u32 = 2,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    flatten(style: StyleProps)
+    required(text)
+}
+
+object! {
     /// A section heading.
     pub struct Heading {
         /// The text of the heading.
@@ -1682,6 +1721,10 @@ pub enum Node {
     Text(String),
     Par(Par),
     Heading(Heading),
+    Title(Title),
+    Code(Code),
+    /// Pieces of code; made while a page is laid out, never read from JSON.
+    Pieces(crate::highlight::Line),
     Span(Span),
     Link(Link),
     Linebreak(Linebreak),
@@ -1737,6 +1780,7 @@ impl Node {
                 | Self::Footnote(_)
                 | Self::Repeat(_)
                 | Self::RunningHeading(_)
+                | Self::Pieces(_)
         ) || matches!(self, Self::Quote(q) if !q.block)
     }
 }
@@ -1745,6 +1789,8 @@ impl Node {
 const ELEMENTS: &[(&str, &str)] = &[
     ("paragraph", "A paragraph of text."),
     ("heading", "A section heading."),
+    ("title", "The title of the document."),
+    ("code", "Program code."),
     ("link", "A link."),
     ("linebreak", "A forced line break."),
     ("space", "Vertical space between blocks."),
@@ -2064,6 +2110,27 @@ impl Node {
                 cx.barcode_room -= symbol.cost();
                 Self::Barcode(b, std::sync::Arc::new(symbol))
             }
+            "title" => {
+                let mut t: Title = decode_map(m, cx);
+                if t.text.is_none() && !m.contains_key("text") {
+                    match cx.title {
+                        Some(title) => t.text = Some(Inline(vec![Node::Text(title.into())])),
+                        None => cx.error(
+                            "the title has no text, and info has no title",
+                            Some("set \"text\" here or \"title\" in \"info\"".into()),
+                        ),
+                    }
+                }
+                Self::Title(t)
+            }
+            "code" => {
+                let c: Code = decode_map(m, cx);
+                if !(1..=32).contains(&c.tab) {
+                    cx.key("tab", |cx| cx.error("a tab is 1 to 32 columns wide", None));
+                    return None;
+                }
+                Self::Code(c)
+            }
             "repeat" => Self::Repeat(decode_map(m, cx)),
             "figure" => Self::Figure(decode_map(m, cx)),
             "ref" => Self::Ref(decode_map(m, cx)),
@@ -2241,6 +2308,8 @@ impl Decode for Node {
             el!("polygon", Polygon);
             el!("curve", Curve);
             el!("image", Image);
+            el!("title", Title);
+            el!("code", Code);
             el!("barcode", Barcode);
             el!("repeat", Repeat);
             el!("figure", Figure);

@@ -602,9 +602,22 @@ impl Flow<'_, '_> {
         let _ = outer_size;
         let tags = self.engine.tag(role);
         tag_all(&mut lines, &tags);
-        let spacing = style.abs(style.par_spacing);
+        let spacing = (style.abs(style.par_spacing), PAR);
+        self.lines(lines, style, spacing, spacing, idx)
+    }
+
+    /// Places the lines of a text, so that no single line is left alone at
+    /// the end or the beginning of a page.
+    fn lines(
+        &mut self,
+        lines: Vec<Frame>,
+        style: &Rc<Style>,
+        above: (Abs, u8),
+        below: (Abs, u8),
+        idx: usize,
+    ) -> Result<()> {
         let leading = style.abs(style.leading);
-        self.space(spacing, PAR);
+        self.space(above.0, above.1);
         let len = lines.len();
         let h = |i: usize| lines.get(i).map_or(0.0, |f: &Frame| f.size.h);
         let prevent = len >= 2;
@@ -634,8 +647,114 @@ impl Flow<'_, '_> {
             }
             self.push_frame(line, halign_factor(style), style.valign, false, idx);
         }
-        self.space(spacing, PAR);
+        self.space(below.0, below.1);
         Ok(())
+    }
+
+    /// Places the lines of a heading, all together and with what follows.
+    fn heading_lines(
+        &mut self,
+        lines: Vec<Frame>,
+        st: &Rc<Style>,
+        above: Abs,
+        below: Abs,
+        idx: usize,
+    ) {
+        let leading = st.abs(st.leading);
+        self.space(above, BLOCK);
+        let total: Abs = lines.iter().map(|l| l.size.h).sum::<Abs>()
+            + leading * lines.len().saturating_sub(1) as f64;
+        if !self.make_room(total, total) {
+            return;
+        }
+        for (i, line) in lines.into_iter().enumerate() {
+            if i > 0 {
+                self.space(leading, LEADING);
+            }
+            self.push_frame(line, halign_factor(st), st.valign, true, idx);
+        }
+        self.space(below, BLOCK);
+    }
+
+    /// A block of code, line by line.
+    fn code(&mut self, c: &model::Code, style: &Rc<Style>, idx: usize) -> Result<()> {
+        let st = super::inline::code_style(c, style).with(|s| {
+            if c.style.justify.is_none() {
+                s.justify = false;
+            }
+            s.first_line_indent = Length::ZERO;
+        });
+        let source = super::inline::code_lines(self.engine, c);
+        let width = self.regions.width;
+        let number = |i: usize| u64::from(c.first_line) + i as u64;
+        let muted = st.with(|s| {
+            s.color = crate::geom::Color::Luma(0.45, 1.0).into();
+        });
+        // Numbers stand to the right of a column as wide as the last one.
+        let gap = st.size;
+        let mut gutter = 0.0;
+        if c.line_numbers {
+            let last = Node::Text(number(source.len() - 1).to_string());
+            let widest = layout_par(self.engine, &[last], &muted, f64::INFINITY, false, false)?;
+            gutter = widest.first().map_or(0.0, |f| f.size.w) + gap;
+            // Where there is no room for numbers and code, the code matters.
+            if gutter > width * 0.5 {
+                gutter = 0.0;
+            }
+        }
+        let paragraph = self.engine.tag(Role::Paragraph);
+        let mut tags = paragraph.clone();
+        tags.extend(self.engine.tag(Role::Code));
+        let leading = st.abs(st.leading);
+        let marked: std::collections::HashSet<u64> =
+            c.marked_lines.iter().map(|n| u64::from(*n)).collect();
+        let yellow = crate::geom::Color::Rgb(1.0, 0.953, 0.749, 1.0);
+        let mark = c.marked_fill.clone().unwrap_or(yellow.into());
+        let mut frames = Vec::with_capacity(source.len());
+        for (i, mut line) in source.into_iter().enumerate() {
+            if line.is_empty() {
+                // An empty line is as high as any other.
+                line.push(("\u{200b}".into(), crate::highlight::Class::Plain));
+            }
+            let mut lines = layout_par(
+                self.engine,
+                &[Node::Pieces(line)],
+                &st,
+                width - gutter,
+                self.regions.expand,
+                false,
+            )?;
+            tag_all(&mut lines, &tags);
+            let is_marked = marked.contains(&number(i));
+            if gutter == 0.0 && !is_marked {
+                frames.append(&mut lines);
+                continue;
+            }
+            for (k, line) in lines.into_iter().enumerate() {
+                let mut frame = Frame::new(Size::new(line.size.w + gutter, line.size.h));
+                frame.baseline = line.baseline;
+                if is_marked {
+                    let size = Size::new(frame.size.w, line.size.h + leading);
+                    let at = Point::new(0.0, -leading / 2.0);
+                    frame.push(at, Item::Shape(Shape::rect(size, mark.clone())));
+                }
+                if gutter > 0.0 && k == 0 {
+                    let text = Node::Text(number(i).to_string());
+                    let set =
+                        layout_par(self.engine, &[text], &muted, f64::INFINITY, false, false)?;
+                    if let Some(mut n) = set.into_iter().next() {
+                        n.tag(self.engine.tag(Role::Artifact(ArtifactKind::Decoration)));
+                        let x = gutter - gap - n.size.w;
+                        frame.push_frame(Point::new(x, line.baseline() - n.baseline()), n);
+                    }
+                }
+                frame.push_frame(Point::new(gutter, 0.0), line);
+                frames.push(frame);
+            }
+        }
+        let above = spacing_of(c.above, &st);
+        let below = spacing_of(c.below, &st);
+        self.lines(frames, &st, above, below, idx)
     }
 
     fn node(&mut self, node: &Node, style: &Rc<Style>, idx: usize) -> Result<()> {
@@ -716,21 +835,35 @@ impl Flow<'_, '_> {
                     .engine
                     .tag(Role::Heading(h.level.clamp(1, 6), title.into()));
                 tag_all(&mut lines, &tags);
-                let leading = st.abs(st.leading);
-                self.space(above, BLOCK);
-                let total: Abs = lines.iter().map(|l| l.size.h).sum::<Abs>()
-                    + leading * lines.len().saturating_sub(1) as f64;
-                if !self.make_room(total, total) {
-                    return Ok(());
-                }
-                for (i, line) in lines.into_iter().enumerate() {
-                    if i > 0 {
-                        self.space(leading, LEADING);
-                    }
-                    self.push_frame(line, halign_factor(&st), st.valign, true, idx);
-                }
-                self.space(below, BLOCK);
+                self.heading_lines(lines, &st, above, below, idx);
             }
+            Node::Title(t) => {
+                let st = style.apply(&t.style).with(|s| {
+                    if t.style.size.is_none() {
+                        s.size = style.size * 1.7;
+                    }
+                    if t.style.weight.is_none() {
+                        s.weight = 700;
+                    }
+                    if t.style.justify.is_none() {
+                        s.justify = false;
+                    }
+                    if t.style.hyphenate.is_none() {
+                        s.hyphenate = Some(false);
+                    }
+                });
+                let text = t.text.as_ref().map_or(&[][..], |t| &t.0);
+                let (width, expand) = (self.regions.width, self.regions.expand);
+                let mut lines = layout_par(self.engine, text, &st, width, expand, false)?;
+                let tags = self.engine.tag(Role::Title);
+                tag_all(&mut lines, &tags);
+                let space = |l: Option<Length>, default: f64| {
+                    l.map_or(default * st.size, |l| l.at(style.size))
+                };
+                let (above, below) = (space(t.above, 1.125), space(t.below, 0.75));
+                self.heading_lines(lines, &st, above, below, idx);
+            }
+            Node::Code(c) => self.code(c, style, idx)?,
             Node::Space(s) => match s.amount {
                 Spacing::Rel(rel) => {
                     let amount = rel.resolve(style.size, self.regions.full);

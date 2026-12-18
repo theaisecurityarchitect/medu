@@ -20,6 +20,7 @@ pub mod font;
 pub mod format;
 pub mod frame;
 pub mod geom;
+pub mod highlight;
 pub mod image;
 pub mod layout;
 pub mod model;
@@ -238,6 +239,10 @@ fn parse_here(
             other => cx.key("styles", |cx| cx.expected("an object of styles", other)),
         }
     }
+    cx.title = map
+        .get("info")
+        .and_then(|info| info.get("title"))
+        .and_then(serde_json::Value::as_str);
     let doc = Document::decode(&value, &mut cx);
     if let Some(date) = doc.as_ref().and_then(|d| d.info.date.as_deref())
         && !export::pdf::date_is_valid(date)

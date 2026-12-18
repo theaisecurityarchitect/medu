@@ -23,7 +23,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Smart quotes by language, dashes, non-breaking and soft characters, explicit line breaks
 - [ ] Emphasis, strong, underline, overline, strike, highlight, sub- and superscript, upper and lower case
 - [ ] Fill and stroke of text, gradients on text, baseline shift, colour emoji
-- [ ] Raw text and code blocks with line numbers and syntax highlighting
+- [x] Code in lines and blocks with line numbers, marked lines and colours for about twenty languages
 - [ ] Paragraph line numbers
 
 ## 3. Page and layout
@@ -38,7 +38,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Sizes that depend on the available space
 
 ## 4. Document elements
-- [ ] Title, headings with numbering and outline control
+- [x] Title, headings with numbering and outline control
 - [ ] Bulleted, numbered and term lists: nesting, markers, patterns, tight and wide
 - [ ] Tables: automatic, fixed and fractional columns, row and column spans, strokes per edge, striping, repeated header and footer, headers of several levels, breaking rows over pages
 - [ ] Figures with captions, kinds, supplements, placement

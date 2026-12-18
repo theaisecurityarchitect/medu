@@ -2160,3 +2160,69 @@ fn codes_are_drawn_and_described() {
     let err = medu::parse(&json, &limits).expect_err("too many");
     assert!(err.to_string().contains("too many codes"), "{err}");
 }
+
+// ---- title and code ----
+
+#[test]
+fn title_and_code() {
+    let json = r##"{"medu":1,"lang":"de","info":{"title":"Erste Schritte","date":"2026-01-31"},
+        "pdf":{"standard":["a-2a","ua-1"]},"styles":{"code":{"size":"9pt"}},"content":[
+        {"type":"title"},
+        ["Der Befehl ", {"type":"code","text":"a \"b\"  c"}, " prüft."],
+        {"type":"code","language":"rust","line_numbers":true,"first_line":9,"marked_lines":[10],
+         "text":"fn main() {\n\tlet s = \"x\";\r\n\n}\n"}
+    ]}"##;
+    let text = &page_texts(json)[0];
+    for part in ["Erste Schritte", "a \"b\"  c", "  let s = \"x\";"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for number in ["9", "10", "11", "12"] {
+        assert!(text.contains(number), "{number}: {text}");
+    }
+    // The end of line at the end is no line of its own.
+    assert!(!text.contains("13"), "{text}");
+    let out = medu::render_pdf(json, &FontBook::new(), &Limits::default()).expect("render");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(has(&out.pdf, "/S/Code"));
+}
+
+#[test]
+fn title_and_code_are_checked() {
+    let limits = Limits::default();
+    for (bad, path) in [
+        (r#"{"type":"title"}"#, "/content/0"),
+        (r#"{"type":"code"}"#, "/content/0"),
+        (r#"{"type":"code","text":"x","tab":0}"#, "/content/0/tab"),
+        (
+            r#"{"type":"code","text":"x","tab":4000000000}"#,
+            "/content/0/tab",
+        ),
+    ] {
+        match medu::parse(&format!(r#"{{"medu":1,"content":[{bad}]}}"#), &limits) {
+            Err(medu::Error::Invalid(p)) => assert_eq!(p[0].path, path, "{bad}: {p:?}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    let out = medu::render_pdf(
+        r#"{"medu":1,"content":[{"type":"code","language":"rustt","text":""},
+            {"type":"block","width":"1pt","content":{"type":"code","line_numbers":true,"first_line":4294967295,"text":"a\nb"}}]}"#,
+        &FontBook::new(),
+        &limits,
+    )
+    .expect("render");
+    assert!(out.warnings[0].contains("rust"), "{:?}", out.warnings);
+}
+
+/// A long listing runs over the pages and loses no line.
+#[test]
+fn code_over_pages() {
+    let code: Vec<String> = (0..200).map(|i| format!("line_{i}();")).collect();
+    let json = serde_json::json!({"medu":1,"content":[
+        {"type":"code","language":"js","line_numbers":true,"text":code.join("\n")}]});
+    let pages = page_texts(&json.to_string());
+    assert!(pages.len() > 1);
+    let all = pages.concat();
+    for line in &code {
+        assert_eq!(all.matches(line.as_str()).count(), 1, "{line}");
+    }
+}
