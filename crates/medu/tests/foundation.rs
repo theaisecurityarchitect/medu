@@ -665,3 +665,187 @@ fn template_limits_apply() {
     let err = medu::parse(json, &limits).expect_err("too large");
     assert!(err.to_string().contains("more than 1000 values"), "{err}");
 }
+
+// ---- pictures ----
+
+const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+fn logo() -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/data/logo.png",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("logo")
+}
+
+fn render_with(json: &str, files: &medu::Files, limits: &Limits) -> Result<medu::Rendered, Error> {
+    medu::render(&medu::Input {
+        json,
+        data: None,
+        fonts: &FontBook::new(),
+        files,
+        limits,
+    })
+}
+
+fn images_of(frame: &Frame, out: &mut Vec<medu::frame::ImageItem>) {
+    for (_, item) in &frame.items {
+        match item {
+            Item::Image(image) => out.push(image.clone()),
+            Item::Group(g) => images_of(&g.frame, out),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn pictures_from_files_and_data_addresses() {
+    let mut files = medu::Files::new();
+    assert!(files.insert("logo.png", logo()));
+    let json = format!(
+        r#"{{"medu":1,"content":[
+            {{"type":"image","src":"logo.png"}},
+            {{"type":"image","src":"logo.png","width":"3cm"}},
+            {{"type":"image","src":"{PIXEL}","width":"1cm","height":"2cm","fit":"stretch"}}
+        ]}}"#
+    );
+    let limits = Limits::default();
+    let out = render_with(&json, &files, &limits).expect("render");
+    assert_eq!(out.pages, 1);
+    assert!(out.warnings.is_empty());
+
+    let doc = medu::parse(&json, &limits).expect("valid");
+    let layout = medu::layout_with_files(&doc, &FontBook::new(), &files, &limits).expect("layout");
+    let mut images = Vec::new();
+    images_of(&layout.pages[0].frame, &mut images);
+    assert_eq!(images.len(), 3);
+    // 120 pixels at 144 dpi are 60pt.
+    assert!(
+        (images[0].size.w - 60.0).abs() < 0.01,
+        "{:?}",
+        images[0].size
+    );
+    assert!((images[0].size.h - 60.0).abs() < 0.01);
+    assert!((images[1].size.w - 85.04).abs() < 0.01);
+    assert!((images[1].size.h - 85.04).abs() < 0.01);
+    assert!((images[2].size.w - 28.35).abs() < 0.01);
+    assert!((images[2].size.h - 56.69).abs() < 0.01);
+}
+
+#[test]
+fn a_picture_that_was_not_handed_over_is_an_error() {
+    let mut files = medu::Files::new();
+    files.insert("logo.png", logo());
+    for src in [
+        "logo.pgn",
+        "/etc/passwd",
+        "../logo.png",
+        "https://example.com/x.png",
+        "file:///etc/hosts",
+    ] {
+        let json = format!(r#"{{"medu":1,"content":[{{"type":"image","src":"{src}"}}]}}"#);
+        let err = render_with(&json, &files, &Limits::default()).expect_err("no such file");
+        assert!(matches!(err, Error::Layout(_)), "{err:?}");
+    }
+    let json = r#"{"medu":1,"content":[{"type":"image","src":"logo.pgn"}]}"#;
+    let err = render_with(json, &files, &Limits::default()).expect_err("no such file");
+    assert!(err.to_string().contains("logo.png"), "{err}");
+}
+
+#[test]
+fn limit_picture_pixels() {
+    let mut files = medu::Files::new();
+    files.insert("logo.png", logo());
+    let json = r#"{"medu":1,"content":[{"type":"image","src":"logo.png"}]}"#;
+    let limits = Limits {
+        max_image_pixels: 1000,
+        ..Limits::default()
+    };
+    let err = render_with(json, &files, &limits).expect_err("too many pixels");
+    assert!(err.to_string().contains("120 x 120"), "{err}");
+    let limits = Limits {
+        max_total_image_pixels: 14_400 + 10,
+        ..Limits::default()
+    };
+    assert!(render_with(json, &files, &limits).is_ok());
+    let two = format!(
+        r#"{{"medu":1,"content":[{{"type":"image","src":"logo.png"}},{{"type":"image","src":"logo.png"}},{{"type":"image","src":"{PIXEL}"}},{{"type":"image","src":"{}"}}]}}"#,
+        PIXEL.replace("data:image/png", "data:image/x-png")
+    );
+    // The same file twice counts once; two different ones add up.
+    let limits = Limits {
+        max_total_image_pixels: 14_400 + 1,
+        ..Limits::default()
+    };
+    assert!(render_with(&two, &files, &limits).is_err());
+}
+
+/// Damaged pictures are refused; nothing crashes and nothing hangs.
+#[test]
+fn damaged_pictures_never_crash() {
+    let good = logo();
+    let mut noise = Noise(7);
+    for round in 0..120 {
+        let mut bytes = good.clone();
+        match round % 3 {
+            0 => bytes.truncate(noise.below(bytes.len())),
+            1 => {
+                for _ in 0..4 {
+                    let i = 8 + noise.below(bytes.len() - 8);
+                    bytes[i] = (noise.next() & 0xff) as u8;
+                }
+            }
+            _ => {
+                // A header that promises a huge picture.
+                bytes[16..24].copy_from_slice(&[0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff]);
+            }
+        }
+        let mut files = medu::Files::new();
+        files.insert("p", bytes);
+        let json = r#"{"medu":1,"content":[{"type":"image","src":"p","width":"2cm"}]}"#;
+        let started = std::time::Instant::now();
+        let _ = render_with(json, &files, &Limits::default());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    for src in [
+        "data:",
+        "data:image/png;base64,",
+        "data:image/png;base64,AAAA",
+        "data:image/png;base64,%%%",
+        "data:image/png,plain",
+    ] {
+        let json = format!(r#"{{"medu":1,"content":[{{"type":"image","src":"{src}"}}]}}"#);
+        assert!(
+            render_with(&json, &medu::Files::new(), &Limits::default()).is_err(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn odd_picture_sizes_are_harmless() {
+    let mut files = medu::Files::new();
+    files.insert("logo.png", logo());
+    for (w, h) in [
+        ("0", "0"),
+        ("-5cm", "3cm"),
+        ("1e30pt", "1e30pt"),
+        ("100%", "100%"),
+        ("1fr", "auto"),
+        ("1e-30pt", "5cm"),
+    ] {
+        for fit in ["cover", "contain", "stretch"] {
+            let json = format!(
+                r#"{{"medu":1,"content":[{{"type":"image","src":"logo.png","width":"{w}","height":"{h}","fit":"{fit}"}},
+                    ["text ", {{"type":"image","src":"logo.png","width":"{w}","height":"{h}","fit":"{fit}"}}]]}}"#
+            );
+            let limits = Limits {
+                max_pages: 20,
+                ..Limits::default()
+            };
+            if let Ok(out) = render_with(&json, &files, &limits) {
+                assert!(out.pages <= 20);
+            }
+        }
+    }
+}

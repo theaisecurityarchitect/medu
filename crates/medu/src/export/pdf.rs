@@ -118,6 +118,8 @@ fn ktransform(t: Transform) -> KTransform {
 
 struct Exporter {
     fonts: HashMap<usize, krilla::text::Font>,
+    /// Pictures by the address of their data, so that one file is embedded once.
+    images: HashMap<(usize, bool), krilla::image::Image>,
     anchors: HashMap<Arc<str>, (usize, Point)>,
     /// Links found on the current page: area corners in page coordinates.
     links: Vec<([Point; 4], Destination)>,
@@ -188,6 +190,38 @@ impl Exporter {
         }
     }
 
+    fn image(
+        &mut self,
+        surface: &mut Surface,
+        pos: Point,
+        item: &crate::frame::ImageItem,
+    ) -> Result<(), PdfError> {
+        use crate::image::ImageFormat;
+        let Some(size) = krilla::geom::Size::from_wh(item.size.w as f32, item.size.h as f32) else {
+            return Ok(());
+        };
+        let key = (Arc::as_ptr(&item.picture.data) as usize, item.smooth);
+        let image = match self.images.get(&key) {
+            Some(image) => image.clone(),
+            None => {
+                let data: krilla::Data = item.picture.data.clone().into();
+                let made = match item.picture.format {
+                    ImageFormat::Png => krilla::image::Image::from_png(data, item.smooth),
+                    ImageFormat::Jpeg => krilla::image::Image::from_jpeg(data, item.smooth),
+                    ImageFormat::Gif => krilla::image::Image::from_gif(data, item.smooth),
+                    ImageFormat::WebP => krilla::image::Image::from_webp(data, item.smooth),
+                }
+                .map_err(|e| PdfError(format!("a picture cannot be read: {e}")))?;
+                self.images.insert(key, made.clone());
+                made
+            }
+        };
+        surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
+        surface.draw_image(image, size);
+        surface.pop();
+        Ok(())
+    }
+
     /// Draws a frame. `ts` maps the frame's coordinates to the page; it is
     /// tracked to place links, which live outside the page content.
     fn frame(
@@ -206,6 +240,7 @@ impl Exporter {
             match item {
                 Item::Text(run) => self.text(surface, p, run)?,
                 Item::Shape(shape) => self.shape(surface, p, shape),
+                Item::Image(image) => self.image(surface, p, image)?,
                 Item::Group(g) => {
                     if g.transform.is_identity() && g.clip.is_none() {
                         self.frame(surface, &g.frame, p, ts, depth + 1)?;
@@ -280,6 +315,7 @@ pub fn export_pdf(layout: &Layout, info: &Info, lang: &str) -> Result<Vec<u8>, P
     let mut document = krilla::Document::new();
     let mut ex = Exporter {
         fonts: HashMap::new(),
+        images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),
         links: Vec::new(),
     };

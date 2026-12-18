@@ -25,6 +25,8 @@ pub enum Error {
     Limit(String),
     /// No usable font.
     Font(String),
+    /// A picture cannot be used.
+    Image(String),
 }
 
 impl std::fmt::Display for Error {
@@ -32,6 +34,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Limit(m) => write!(f, "limit reached: {m}"),
             Self::Font(m) => write!(f, "font problem: {m}"),
+            Self::Image(m) => write!(f, "picture problem: {m}"),
         }
     }
 }
@@ -109,6 +112,12 @@ pub struct PageCx {
 pub struct Engine<'a> {
     /// The fonts.
     pub fonts: &'a FontBook,
+    /// The files the document may name.
+    pub files: &'a crate::image::Files,
+    /// Pictures already looked at, by their source.
+    pictures: HashMap<String, std::sync::Arc<crate::image::Picture>>,
+    /// The pixels of all different pictures so far.
+    picture_pixels: u64,
     /// The limits.
     pub limits: &'a Limits,
     /// Notes for the author of the document; layout went on.
@@ -133,9 +142,17 @@ pub struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     /// A new engine.
-    pub fn new(fonts: &'a FontBook, limits: &'a Limits, info: &'a pages::DocInfo) -> Self {
+    pub fn new(
+        fonts: &'a FontBook,
+        files: &'a crate::image::Files,
+        limits: &'a Limits,
+        info: &'a pages::DocInfo,
+    ) -> Self {
         Self {
             fonts,
+            files,
+            pictures: HashMap::new(),
+            picture_pixels: 0,
             limits,
             warnings: Vec::new(),
             page: PageCx::default(),
@@ -192,6 +209,55 @@ impl<'a> Engine<'a> {
         self.fonts
             .select_first(&style.fonts, style.weight, style.italic)
             .ok_or_else(|| Error::Font("no fonts are available".into()))
+    }
+
+    /// The picture a source names: a file handed over, or a `data:`
+    /// address.
+    pub fn picture(&mut self, src: &str) -> Result<std::sync::Arc<crate::image::Picture>> {
+        if let Some(p) = self.pictures.get(src) {
+            return Ok(p.clone());
+        }
+        let shown: String = src.chars().take(60).collect();
+        let data = match crate::image::data_uri(src) {
+            Some(Ok(bytes)) => std::sync::Arc::new(bytes),
+            Some(Err(message)) => return Err(Error::Image(message)),
+            None => match self.files.get(src) {
+                Some(data) => data.clone(),
+                None => {
+                    let names: Vec<&str> = self.files.names().take(2000).collect();
+                    let hint = crate::decode::suggest(src, &names)
+                        .map_or(String::new(), |h| format!("; {h}"));
+                    return Err(Error::Image(format!(
+                        "there is no file named \"{shown}\"{hint}; a picture is a file handed over by name or a data: address"
+                    )));
+                }
+            },
+        };
+        let (format, width, height, dpi) =
+            crate::image::probe(&data).map_err(|e| Error::Image(format!("\"{shown}\": {e}")))?;
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > self.limits.max_image_pixels {
+            return Err(Error::Limit(format!(
+                "the picture \"{shown}\" has {width} x {height} pixels; the limit is {} pixels",
+                self.limits.max_image_pixels
+            )));
+        }
+        self.picture_pixels = self.picture_pixels.saturating_add(pixels);
+        if self.picture_pixels > self.limits.max_total_image_pixels {
+            return Err(Error::Limit(format!(
+                "the pictures of the document have more than {} pixels together",
+                self.limits.max_total_image_pixels
+            )));
+        }
+        let picture = std::sync::Arc::new(crate::image::Picture {
+            data,
+            format,
+            width,
+            height,
+            dpi,
+        });
+        self.pictures.insert(src.to_owned(), picture.clone());
+        Ok(picture)
     }
 
     /// The glyph and width of a hyphen in a font at a size.

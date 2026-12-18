@@ -208,10 +208,25 @@ pub enum Item {
     Shape(Shape),
     /// A nested frame, optionally transformed and clipped.
     Group(Group),
+    /// A picture drawn into an area of this size.
+    Image(ImageItem),
     /// An area that links somewhere.
     Link(Destination, Size),
     /// A place that can be linked to and that knows its position.
     Anchor(Arc<str>),
+}
+
+/// A placed picture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageItem {
+    /// The picture.
+    pub picture: Arc<crate::image::Picture>,
+    /// The size it is drawn at.
+    pub size: Size,
+    /// Whether it is smoothed when enlarged.
+    pub smooth: bool,
+    /// A description for those who cannot see it.
+    pub alt: Option<String>,
 }
 
 /// A nested frame.

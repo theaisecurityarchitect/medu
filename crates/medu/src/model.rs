@@ -1209,6 +1209,41 @@ object! {
     }
 }
 
+keyword! {
+    /// How a picture fills the size it is given.
+    pub enum ImageFit { Cover = "cover", Contain = "contain", Stretch = "stretch" }
+}
+
+keyword! {
+    /// How a picture is drawn when it is enlarged.
+    pub enum ImageScaling { Smooth = "smooth", Pixelated = "pixelated" }
+}
+
+object! {
+    /// A picture: PNG, JPEG, GIF or WebP.
+    pub struct Image {
+        /// The name of a file handed over by the caller, or a `data:` address with base64 content. Medu opens no files and no web addresses on its own.
+        pub src: String,
+        /// The width. By default the picture's own, at most the width available.
+        pub width: Sizing,
+        /// The height. By default it follows from the width.
+        pub height: Sizing,
+        /// What happens when width and height do not match the picture's shape: `cover` fills the area and cuts off the rest, `contain` shows all of it, `stretch` distorts.
+        pub fit: Option<ImageFit>,
+        /// How the picture is drawn when it is enlarged.
+        pub scaling: Option<ImageScaling>,
+        /// A description for those who cannot see the picture.
+        pub alt: Option<String>,
+        /// Where the picture stands if it is narrower than the space.
+        pub align: Option<Align>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    required(src)
+}
+
 object! {
     /// A rectangle, optionally with content.
     pub struct Rect {
@@ -1308,6 +1343,7 @@ pub enum Node {
     Line(Line),
     Rect(Rect),
     Ellipse(Ellipse),
+    Image(Image),
     PageNumber(PageNumber),
     PageCount(PageCount),
     Pad(Pad),
@@ -1350,6 +1386,7 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("rect", "A rectangle."),
     ("ellipse", "An ellipse."),
     ("circle", "A circle."),
+    ("image", "A picture."),
     ("page_number", "The number of the current page."),
     ("page_count", "The number of pages."),
     ("pad", "Space around content."),
@@ -1377,6 +1414,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("ordered_list", "enum"),
     ("bullet_list", "list"),
     ("rectangle", "rect"),
+    ("img", "image"),
+    ("picture", "image"),
+    ("figure-image", "image"),
     ("hr", "divider"),
     ("rule", "divider"),
     ("h1", "heading"),
@@ -1541,6 +1581,7 @@ impl Node {
             "line" => Self::Line(decode_map(m, cx)),
             "divider" => Self::Line(decode_map(m, cx)),
             "rect" => Self::Rect(decode_map(m, cx)),
+            "image" => Self::Image(decode_map(m, cx)),
             "ellipse" | "circle" => {
                 let mut e: Ellipse = decode_map(m, cx);
                 e.circle = tag == "circle";
@@ -1640,6 +1681,7 @@ impl Decode for Node {
             el!("rect", Rect);
             el!("ellipse", Ellipse);
             el!("circle", Ellipse);
+            el!("image", Image);
             el!("page_number", PageNumber);
             el!("page_count", PageCount);
             el!("pad", Pad);

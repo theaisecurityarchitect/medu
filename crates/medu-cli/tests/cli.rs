@@ -156,3 +156,24 @@ fn data_fills_a_template() {
     ]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn files_are_handed_over_by_name() {
+    let logo = format!("{}/../medu/tests/data/logo.png", env!("CARGO_MANIFEST_DIR"));
+    let input = write(
+        "picture.json",
+        r#"{"medu":1,"content":[{"type":"image","src":"logo.png"},{"type":"image","src":"brand"}]}"#,
+    );
+    let output = scratch("picture.pdf");
+    let output = output.to_string_lossy();
+    let named = format!("brand={logo}");
+    let out = medu(&[
+        "render", &input, "-o", &output, "--file", &logo, "--file", &named,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    // Without the files the document cannot be set, and says which is missing.
+    let out = medu(&["render", &input, "-o", &output]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("logo.png"));
+}

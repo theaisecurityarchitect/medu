@@ -18,6 +18,7 @@ pub mod font;
 pub mod format;
 pub mod frame;
 pub mod geom;
+pub mod image;
 pub mod layout;
 pub mod model;
 pub mod numbering;
@@ -30,6 +31,7 @@ use std::time::Duration;
 
 pub use decode::Problem;
 pub use font::FontBook;
+pub use image::Files;
 pub use model::Document;
 
 /// Bounds on what a document may cost. Reaching one is an error, never a
@@ -50,6 +52,10 @@ pub struct Limits {
     pub max_time: Option<Duration>,
     /// What filling data into a template may cost.
     pub template: template::TemplateLimits,
+    /// The most pixels one picture may have.
+    pub max_image_pixels: u64,
+    /// The most pixels all different pictures of a document may have together.
+    pub max_total_image_pixels: u64,
 }
 
 impl Default for Limits {
@@ -62,6 +68,8 @@ impl Default for Limits {
             max_rounds: 5,
             max_time: Some(Duration::from_secs(30)),
             template: template::TemplateLimits::default(),
+            max_image_pixels: 40_000_000,
+            max_total_image_pixels: 250_000_000,
         }
     }
 }
@@ -272,13 +280,52 @@ pub struct Rendered {
     pub warnings: Vec<String>,
 }
 
-/// Lays out a checked document.
+/// Lays out a checked document that uses no files.
 pub fn layout(
     doc: &Document,
     fonts: &FontBook,
     limits: &Limits,
 ) -> Result<layout::pages::Layout, Error> {
-    layout::pages::layout_document(doc, fonts, limits).map_err(Error::Layout)
+    layout_with_files(doc, fonts, &Files::new(), limits)
+}
+
+/// Lays out a checked document; `files` are the pictures it may name.
+pub fn layout_with_files(
+    doc: &Document,
+    fonts: &FontBook,
+    files: &Files,
+    limits: &Limits,
+) -> Result<layout::pages::Layout, Error> {
+    layout::pages::layout_document(doc, fonts, files, limits).map_err(Error::Layout)
+}
+
+/// Everything a document is set from.
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    /// The document as JSON text.
+    pub json: &'a str,
+    /// Data for the placeholders of a template, laid over the document's own.
+    pub data: Option<&'a serde_json::Value>,
+    /// The fonts.
+    pub fonts: &'a FontBook,
+    /// The files the document may name, such as pictures.
+    pub files: &'a Files,
+    /// The limits.
+    pub limits: &'a Limits,
+}
+
+/// Sets a document as PDF from everything it needs.
+pub fn render(input: &Input) -> Result<Rendered, Error> {
+    let doc = parse_with_data(input.json, input.data, input.limits)?;
+    let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
+    let lang = doc.style.lang.as_deref().unwrap_or("en");
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang)
+        .map_err(|e| Error::Output(e.to_string()))?;
+    Ok(Rendered {
+        pdf,
+        pages: layout.pages.len(),
+        warnings: layout.warnings,
+    })
 }
 
 /// Sets a document as PDF.

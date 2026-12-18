@@ -7,7 +7,8 @@ const USAGE: &str = "\
 medu - typeset documents from JSON
 
 Usage:
-  medu render <input.json> -o <output.pdf> [--data <data.json>] [--font <file>]... [--json]
+  medu render <input.json> -o <output.pdf> [--data <data.json>] [--file [name=]<file>]...
+              [--font <file>]... [--json]
   medu check  <input.json> [--data <data.json>] [--json]
   medu expand <input.json> [--data <data.json>]
   medu schema
@@ -16,6 +17,8 @@ Usage:
 <input.json> may be - to read standard input; -o - writes to standard output.
 --data fills the values of a JSON file into the placeholders of a template.
 expand prints the document with its data filled in, without setting it.
+--file hands over a picture the document may name, under its file name or under
+the name in front of \"=\". Medu reads no other files and never uses the network.
 --font adds a font file (TTF, OTF, TTC); it may be given several times.
 --json prints problems as JSON for programs that correct their own documents.
 
@@ -49,6 +52,7 @@ struct Args {
     output: Option<String>,
     fonts: Vec<String>,
     data: Option<String>,
+    files: Vec<String>,
     json: bool,
 }
 
@@ -61,6 +65,7 @@ fn parse_args() -> Result<Args, String> {
         output: None,
         fonts: Vec::new(),
         data: None,
+        files: Vec::new(),
         json: false,
     };
     while let Some(arg) = args.next() {
@@ -70,6 +75,9 @@ fn parse_args() -> Result<Args, String> {
                 .fonts
                 .push(args.next().ok_or("--font needs a file name")?),
             "--data" => out.data = Some(args.next().ok_or("--data needs a file name")?),
+            "--file" => out
+                .files
+                .push(args.next().ok_or("--file needs a file name")?),
             "--json" => out.json = true,
             "-" => out.input = Some(arg),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
@@ -89,6 +97,29 @@ fn load_fonts(paths: &[String]) -> Result<medu::FontBook, String> {
         }
     }
     Ok(book)
+}
+
+/// Reads the files a document may name. `logo=path/to/file.png` gives the
+/// name; a bare path is known by its file name.
+fn load_files(specs: &[String]) -> Result<medu::Files, String> {
+    let mut files = medu::Files::new();
+    for spec in specs {
+        let (name, path) = match spec.split_once('=') {
+            Some((name, path)) if !name.is_empty() => (name.to_owned(), path),
+            _ => {
+                let name = std::path::Path::new(spec)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| format!("{spec} has no file name"))?;
+                (name.to_owned(), spec.as_str())
+            }
+        };
+        let data = read_input(path)?;
+        if !files.insert(name, data) {
+            return Err(format!("{path} is too large, or there are too many files"));
+        }
+    }
+    Ok(files)
 }
 
 fn report(err: &medu::Error, json: bool) {
@@ -163,7 +194,15 @@ fn run() -> Result<ExitCode, String> {
                 .as_deref()
                 .ok_or("render needs -o <output.pdf>")?;
             let fonts = load_fonts(&args.fonts)?;
-            match medu::render_pdf_with_data(&text, data.as_ref(), &fonts, &limits) {
+            let files = load_files(&args.files)?;
+            let input = medu::Input {
+                json: &text,
+                data: data.as_ref(),
+                fonts: &fonts,
+                files: &files,
+                limits: &limits,
+            };
+            match medu::render(&input) {
                 Ok(out) => {
                     if output == "-" {
                         std::io::stdout()

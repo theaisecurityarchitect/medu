@@ -165,6 +165,7 @@ Margins may be given as `inside` and `outside` for double-sided documents.
 | `space` | Vertical space: `amount`, `weak` |
 | `pagebreak`, `colbreak` | A new page (`to`: `odd` or `even`) or column; `weak` |
 | `line`, `divider` | A line: `length`, `angle`, `start`, `end`, `stroke` |
+| `image` | A picture, see below |
 | `rect`, `ellipse`, `circle` | A shape, optionally with `content` inside |
 
 ```json
@@ -180,6 +181,38 @@ Margins may be given as `inside` and `outside` for double-sided documents.
   ]
 }
 ```
+
+## Pictures
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "image", "width": "2cm", "height": "1cm", "fit": "stretch", "alt": "A grey pixel",
+      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==" },
+    ["Text with a picture ", { "type": "image", "height": "1em",
+      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==" },
+     " in the line."]
+  ]
+}
+```
+
+`src` is the name of a file that the caller handed over (`--file logo.png` or
+`--file logo=path/to/file.png` on the command line, `Files` in the library),
+or a `data:` address with base64 content. Medu opens no files and no web
+addresses by itself; a name that was not handed over is an error. PNG, JPEG,
+GIF (first frame) and WebP are read; the kind is told from the content, not
+from the name.
+
+Without a size a picture has its own, by the resolution the file states (72
+dpi if it states none), and is made smaller if it does not fit. With `width`
+or `height` the other follows. With both, `fit` decides: `cover` (the
+default) fills the area and cuts off what is too much, `contain` shows
+everything, `stretch` distorts. `align` places a picture that is narrower
+than the space; `alt` describes it for those who cannot see it.
+
+A picture may have 40 million pixels, all pictures of a document together
+250 million (`Limits::max_image_pixels`, `max_total_image_pixels`).
 
 ## Lists
 

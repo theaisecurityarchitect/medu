@@ -100,6 +100,7 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             | Node::Pagebreak(_)
             | Node::Colbreak(_)
             | Node::Line(_)
+            | Node::Image(_)
             | Node::PageNumber(_)
             | Node::PageCount(_) => {}
         }
@@ -310,7 +311,12 @@ pub struct Layout {
 }
 
 /// Lays out a document.
-pub fn layout_document(doc: &Document, fonts: &FontBook, limits: &Limits) -> Result<Layout> {
+pub fn layout_document(
+    doc: &Document,
+    fonts: &FontBook,
+    files: &crate::image::Files,
+    limits: &Limits,
+) -> Result<Layout> {
     if fonts.fonts().is_empty() {
         return Err(Error::Font("no fonts are available".into()));
     }
@@ -319,7 +325,7 @@ pub fn layout_document(doc: &Document, fonts: &FontBook, limits: &Limits) -> Res
     let mut rounds = 0;
     loop {
         rounds += 1;
-        let mut engine = Engine::new(fonts, limits, &info);
+        let mut engine = Engine::new(fonts, files, limits, &info);
         engine.page.total = total;
         engine.page.numbering = doc.page.numbering.clone();
         let pages = layout_pages(&mut engine, doc)?;

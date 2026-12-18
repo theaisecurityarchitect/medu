@@ -519,6 +519,26 @@ impl Flow<'_, '_> {
                 let below = spacing_of(l.below, style);
                 self.single(frame, style, above, below, false, idx);
             }
+            Node::Image(img) => {
+                let regions = self.child_regions();
+                let height = if regions.full.is_finite() {
+                    regions.full
+                } else {
+                    regions.height
+                };
+                let frame =
+                    layout_image(self.engine, img, style, Size::new(regions.width, height))?;
+                let st = match img.align {
+                    Some(align) => style.apply(&model::StyleProps {
+                        align: Some(align),
+                        ..Default::default()
+                    }),
+                    None => style.clone(),
+                };
+                let above = spacing_of(img.above, style);
+                let below = spacing_of(img.below, style);
+                self.single(frame, &st, above, below, false, idx);
+            }
             Node::Rect(_) | Node::Ellipse(_) => {
                 let regions = self.child_regions();
                 let frame = self
@@ -540,6 +560,71 @@ fn spacing_of(given: Option<Length>, style: &Style) -> (Abs, u8) {
         Some(l) => (style.abs(l), BLOCK),
         None => (style.abs(Length::em(1.2)), PAR),
     }
+}
+
+/// A picture in the space of `region`, sized as Typst sizes pictures.
+fn layout_image(
+    engine: &mut Engine,
+    img: &model::Image,
+    style: &Style,
+    region: Size,
+) -> Result<Frame> {
+    use model::ImageFit;
+    const MAX: Abs = 1.0e6;
+    let picture = engine.picture(&img.src)?;
+    let (pw, ph) = (f64::from(picture.width), f64::from(picture.height));
+    let ratio = pw / ph;
+    let fs = style.size;
+    let base = |v: Abs| if v.is_finite() { v } else { 0.0 };
+    let given_w = match img.width {
+        Sizing::Rel(r) => Some(r.resolve(fs, base(region.w)).clamp(0.0, MAX)),
+        _ => None,
+    };
+    let given_h = match img.height {
+        Sizing::Rel(r) => Some(r.resolve(fs, base(region.h)).clamp(0.0, MAX)),
+        _ => None,
+    };
+    let target = match (given_w, given_h) {
+        (Some(w), Some(h)) => Size::new(w, h),
+        (Some(w), None) => Size::new(w, (w / ratio).min(region.h)),
+        (None, Some(h)) => Size::new((h * ratio).min(region.w), h),
+        (None, None) => {
+            // Its own size, made smaller until it fits.
+            let natural = Size::new(pw * 72.0 / picture.dpi, ph * 72.0 / picture.dpi);
+            let scale = (region.w / natural.w).min(region.h / natural.h).min(1.0);
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            Size::new(natural.w * scale, natural.h * scale)
+        }
+    };
+    let target = Size::new(target.w.clamp(0.0, MAX), target.h.clamp(0.0, MAX));
+    let mut frame = Frame::new(target);
+    if target.w <= 0.0 || target.h <= 0.0 {
+        return Ok(frame);
+    }
+    let fit = img.fit.unwrap_or(ImageFit::Cover);
+    let wide = ratio > target.w / target.h;
+    let fitted = match fit {
+        ImageFit::Stretch => target,
+        _ if wide == (fit == ImageFit::Contain) => Size::new(target.w, target.w / ratio),
+        _ => Size::new(target.h * ratio, target.h),
+    };
+    frame.push(
+        Point::new((target.w - fitted.w) / 2.0, (target.h - fitted.h) / 2.0),
+        Item::Image(crate::frame::ImageItem {
+            picture,
+            size: fitted,
+            smooth: img.scaling != Some(model::ImageScaling::Pixelated),
+            alt: img.alt.clone(),
+        }),
+    );
+    if fit == ImageFit::Cover && (fitted.w > target.w + 1e-6 || fitted.h > target.h + 1e-6) {
+        frame.clip(crate::geom::Corners::splat(0.0));
+    }
+    Ok(frame)
 }
 
 /// The style and the spacing above and below a heading.
