@@ -1299,6 +1299,373 @@ keyword! {
     pub enum BarcodeLevel { Medium = "medium", Low = "low", Quartile = "quartile", High = "high" }
 }
 
+keyword! {
+    /// The form of a chart.
+    pub enum ChartKind { Column = "column", Bar = "bar", Line = "line", Area = "area", Pie = "pie", Donut = "donut", Scatter = "scatter" }
+}
+
+impl ChartKind {
+    /// Whether it shows the parts of a whole in a circle.
+    pub fn round(self) -> bool {
+        matches!(self, Self::Pie | Self::Donut)
+    }
+}
+
+keyword! {
+    /// Where the names of the series stand.
+    pub enum LegendPlace { Auto = "auto", None = "none", Top = "top", Bottom = "bottom", Right = "right" }
+}
+
+/// How the numbers of a chart are written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ValueFormat {
+    /// As they are, with the signs of the language.
+    #[default]
+    Auto,
+    /// With a fixed number of decimal places.
+    Number(u32),
+    /// As a share of a hundred.
+    Percent(u32),
+    /// As money in this currency.
+    Currency(String, Option<u32>),
+}
+
+impl Decode for ValueFormat {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        const FORMS: &str = "a format: \"number:2\", \"percent:1\" or \"currency:EUR\"";
+        let Value::String(s) = v else {
+            cx.expected(FORMS, v);
+            return None;
+        };
+        let mut parts = s.split(':').map(str::trim);
+        let name = parts.next().unwrap_or("");
+        let (first, second) = (parts.next(), parts.next());
+        let places = |p: Option<&str>| match p {
+            None => Some(None),
+            Some(p) => p.parse::<u32>().ok().filter(|n| *n <= 12).map(Some),
+        };
+        let format = match (name, parts.next()) {
+            ("number", None) if second.is_none() => {
+                places(first).map(|p| p.map_or(Self::Auto, Self::Number))
+            }
+            ("percent", None) if second.is_none() => {
+                places(first).map(|p| Self::Percent(p.unwrap_or(0)))
+            }
+            ("currency", None) => first
+                .filter(|c| !c.is_empty() && c.len() <= 8 && c.chars().all(char::is_alphanumeric))
+                .and_then(|c| places(second).map(|p| Self::Currency(c.to_owned(), p))),
+            _ => None,
+        };
+        if format.is_none() {
+            cx.expected(FORMS, v);
+        }
+        format
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "type": "string",
+            "description": "How numbers are written: \"number:2\", \"percent:1\" or \"currency:EUR\"."
+        })
+    }
+}
+
+object! {
+    /// The numbers that belong together in a chart.
+    pub struct ChartSeries {
+        /// What they are called in the legend.
+        pub name: String,
+        /// One number for each of the labels; null where there is none.
+        pub values: Vec<Option<f64>>,
+        /// For "scatter": the dots, each as [x, y].
+        pub points: Vec<Vec<f64>>,
+        /// The colour. By default one that is easy to tell from its neighbours.
+        pub color: Option<Paint>,
+    }
+}
+
+object! {
+    /// One axis of a chart.
+    pub struct ChartAxis {
+        /// What it shows, with the unit.
+        pub title: Option<String>,
+        /// Where it begins. By default at a round number; columns, bars and areas always begin at zero.
+        pub min: Option<f64>,
+        /// Where it ends.
+        pub max: Option<f64>,
+        /// The distance between the numbers along it.
+        pub step: Option<f64>,
+        /// Whether there are fine lines across the chart.
+        pub grid: Option<bool>,
+        /// How its numbers are written: "number:1", "percent", "currency:EUR". By default as the chart says.
+        pub format: Option<ValueFormat>,
+    }
+}
+
+object! {
+    /// A chart of numbers.
+    pub struct Chart {
+        /// The form: "column", "bar", "line", "area", "pie", "donut" or "scatter".
+        pub kind: ChartKind,
+        /// What the numbers belong to: months, products, parts. All series share them.
+        pub labels: Vec<String>,
+        /// The numbers.
+        pub series: Vec<ChartSeries>,
+        /// Whether columns, bars or areas of several series stand on each other.
+        pub stacked: bool,
+        /// The axis of the numbers.
+        pub value_axis: ChartAxis,
+        /// The axis of the labels; for "scatter" that of the first number of each dot.
+        pub label_axis: ChartAxis,
+        /// Where the names of the series stand. By default there is a legend as soon as there is more than one.
+        pub legend: LegendPlace,
+        /// Whether the numbers stand at their marks, as far as there is room.
+        pub show_values: bool,
+        /// How numbers are written: "number:1", "percent", "currency:EUR".
+        pub format: ValueFormat,
+        /// Colours for the series or slices, in their order.
+        pub colors: Vec<Paint>,
+        /// The width.
+        pub width: Rel = Rel::ratio(1.0),
+        /// The height with everything around the plot, 6 cm by default. A percentage means the width there is.
+        pub height: Rel = Rel::pt(6.0 * 72.0 / 2.54),
+        /// A description for those who cannot see it. By default all its numbers.
+        pub alt: Option<String>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    flatten(style: StyleProps)
+}
+
+impl Chart {
+    /// What is wrong with the numbers: the property and why.
+    fn check(&self) -> Result<(), (&'static str, String)> {
+        /// Larger numbers are no longer exact.
+        const LARGEST: f64 = 1e15;
+        let scatter = self.kind == ChartKind::Scatter;
+        if self.series.is_empty() {
+            return Err((
+                "series",
+                "a chart needs at least one series of numbers".into(),
+            ));
+        }
+        if self.labels.is_empty() && !scatter {
+            return Err(("labels", "a chart needs labels, one for each value".into()));
+        }
+        let marks: usize = self
+            .series
+            .iter()
+            .map(|s| s.values.len().max(s.points.len()))
+            .sum();
+        if marks > 20_000 || self.labels.len() > 5000 || self.series.len() > 50 {
+            return Err((
+                "series",
+                "a chart holds at most 50 series, 5000 labels and 20000 values".into(),
+            ));
+        }
+        for s in &self.series {
+            let name = s.name.chars().take(40).collect::<String>();
+            if scatter {
+                if !s.values.is_empty() || s.points.iter().any(|p| p.len() != 2) {
+                    return Err((
+                        "series",
+                        format!("\"{name}\": a scatter chart takes \"points\", each as [x, y]"),
+                    ));
+                }
+            } else if !s.points.is_empty() {
+                return Err((
+                    "series",
+                    format!(
+                        "\"{name}\": \"points\" are for scatter charts; this one takes \"values\""
+                    ),
+                ));
+            } else if s.values.len() != self.labels.len() {
+                return Err((
+                    "series",
+                    format!(
+                        "\"{name}\" has {} values for {} labels; write null where there is none",
+                        s.values.len(),
+                        self.labels.len()
+                    ),
+                ));
+            }
+            let mut all = s.values.iter().flatten().chain(s.points.iter().flatten());
+            if all.any(|v| v.abs() > LARGEST) {
+                return Err((
+                    "series",
+                    format!(
+                        "\"{name}\" has a number that is too large for a chart; use thousands or millions"
+                    ),
+                ));
+            }
+        }
+        if scatter && !self.labels.is_empty() {
+            return Err((
+                "labels",
+                "a scatter chart has no labels; its points say where they are".into(),
+            ));
+        }
+        if self.kind.round() {
+            let [only] = &self.series[..] else {
+                return Err(("series", "a pie shows the parts of one series".into()));
+            };
+            if only.values.iter().flatten().any(|v| *v < 0.0) {
+                return Err(("series", "a part of a whole cannot be negative".into()));
+            }
+            if only.values.iter().flatten().sum::<f64>() <= 0.0 {
+                return Err(("series", "the parts add up to nothing".into()));
+            }
+        }
+        // More colours than this cannot be told apart.
+        let told_apart = if self.kind.round() {
+            self.labels.len()
+        } else {
+            self.series.len()
+        };
+        let coloured = |i: usize| {
+            i < self.colors.len() || (!self.kind.round() && self.series[i].color.is_some())
+        };
+        if (8..told_apart).any(|i| !coloured(i)) {
+            let what = if self.kind.round() {
+                "labels"
+            } else {
+                "series"
+            };
+            return Err((
+                what,
+                "at most 8 colours can be told apart; combine the small ones, or give \"colors\""
+                    .into(),
+            ));
+        }
+        if self.stacked
+            && !matches!(
+                self.kind,
+                ChartKind::Column | ChartKind::Bar | ChartKind::Area
+            )
+        {
+            return Err((
+                "stacked",
+                "only columns, bars and areas can be stacked".into(),
+            ));
+        }
+        if self.stacked
+            && self.kind == ChartKind::Area
+            && self
+                .series
+                .iter()
+                .flat_map(|s| &s.values)
+                .flatten()
+                .any(|v| *v < 0.0)
+        {
+            return Err((
+                "series",
+                "stacked areas cannot show negative numbers; use columns".into(),
+            ));
+        }
+        for (key, axis, numbers) in [
+            ("value_axis", &self.value_axis, true),
+            ("label_axis", &self.label_axis, scatter),
+        ] {
+            let (min, max) = (axis.min, axis.max);
+            if [min, max, axis.step]
+                .iter()
+                .flatten()
+                .any(|v| v.abs() > LARGEST)
+            {
+                return Err((key, "the numbers of the axis are too large".into()));
+            }
+            if !numbers
+                && (min.is_some() || max.is_some() || axis.step.is_some() || axis.format.is_some())
+            {
+                return Err((
+                    key,
+                    "the axis of the labels has no numbers; use \"value_axis\"".into(),
+                ));
+            }
+            if let (Some(min), Some(max)) = (min, max)
+                && min >= max
+            {
+                return Err((key, "\"min\" has to be smaller than \"max\"".into()));
+            }
+            if let Some(step) = axis.step {
+                let marks = self.series.iter().flat_map(|s| {
+                    let points = s
+                        .points
+                        .iter()
+                        .filter_map(move |p| p.get(usize::from(key == "value_axis")).copied());
+                    s.values.iter().flatten().copied().chain(points)
+                });
+                let reach = if self.stacked {
+                    self.series.len() as f64
+                } else {
+                    1.0
+                };
+                let (low, high) = marks.fold((0.0_f64, 0.0_f64), |(l, h), v| (l.min(v), h.max(v)));
+                let span = max.unwrap_or(high * reach) - min.unwrap_or(low * reach);
+                if step <= 0.0 || span / step > 100.0 {
+                    return Err((
+                        key,
+                        "\"step\" has to be more than 0 and give at most 100 steps".into(),
+                    ));
+                }
+            }
+        }
+        // A bar that does not begin at zero shows a wrong proportion.
+        let grows = matches!(
+            self.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Area
+        );
+        if grows
+            && (self.value_axis.min.is_some_and(|m| m > 0.0)
+                || self.value_axis.max.is_some_and(|m| m < 0.0))
+        {
+            return Err((
+                "value_axis",
+                "columns, bars and areas begin at zero, or their sizes would mislead; use a line"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// All its numbers in words, as far as they fit into a description.
+    pub fn words(&self) -> String {
+        const LONGEST: usize = 1500;
+        let mut out = String::new();
+        'all: for s in &self.series {
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            if !s.name.is_empty() {
+                out.push_str(&s.name);
+                out.push_str(": ");
+            }
+            let values = self
+                .labels
+                .iter()
+                .zip(&s.values)
+                .filter_map(|(l, v)| v.map(|v| format!("{l} {v}")));
+            let points = s.points.iter().filter_map(|p| match p[..] {
+                [x, y] => Some(format!("{x} / {y}")),
+                _ => None,
+            });
+            for (i, part) in values.chain(points).enumerate() {
+                if out.len() > LONGEST {
+                    out.push_str(" \u{2026}");
+                    break 'all;
+                }
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.extend(part.chars().take(200));
+            }
+        }
+        out
+    }
+}
+
 object! {
     /// A QR code or bar code.
     pub struct Barcode {
@@ -1774,6 +2141,7 @@ pub enum Node {
     Curve(Curve),
     Image(Image),
     Barcode(Barcode, std::sync::Arc<crate::barcode::Symbol>),
+    Chart(Box<Chart>),
     Repeat(Repeat),
     Figure(Figure),
     Ref(Ref),
@@ -1844,6 +2212,7 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("polygon", "A shape with straight sides."),
     ("curve", "A free shape of lines and curves."),
     ("image", "A picture."),
+    ("chart", "A chart of numbers."),
     ("barcode", "A QR code or bar code."),
     ("repeat", "Content repeated across the rest of a line."),
     ("figure", "A figure with a number and a caption."),
@@ -2056,6 +2425,9 @@ pub const NOT_FOR_STYLES: &[&str] = &[
     "path",
     "points",
     "value",
+    "values",
+    "series",
+    "labels",
     "to",
     "label",
     "caption",
@@ -2126,6 +2498,14 @@ impl Node {
             "divider" => Self::Line(decode_map(m, cx)),
             "rect" => Self::Rect(decode_map(m, cx)),
             "image" => Self::Image(decode_map(m, cx)),
+            "chart" => {
+                let chart: Chart = decode_map(m, cx);
+                if let Err((key, message)) = chart.check() {
+                    cx.key(key, |cx| cx.error(message, None));
+                    return None;
+                }
+                Self::Chart(Box::new(chart))
+            }
             "barcode" => {
                 let b: Barcode = decode_map(m, cx);
                 // A value that is missing or no text was reported already.
@@ -2355,6 +2735,7 @@ impl Decode for Node {
             el!("title", Title);
             el!("code", Code);
             el!("barcode", Barcode);
+            el!("chart", Chart);
             el!("repeat", Repeat);
             el!("figure", Figure);
             el!("ref", Ref);

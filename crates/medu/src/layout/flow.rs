@@ -1708,6 +1708,14 @@ impl Flow<'_, '_, '_> {
                 let below = spacing_of(img.below, style);
                 self.single(frame, &st, above, below, false, idx)?;
             }
+            Node::Chart(chart) => {
+                let width = self.child_regions().width;
+                let frame = super::chart::layout_chart(self.engine, chart, style, width)?;
+                let st = style.apply(&chart.style);
+                let above = spacing_of(chart.above, style);
+                let below = spacing_of(chart.below, style);
+                self.single(frame, &st, above, below, false, idx)?;
+            }
             Node::Barcode(b, symbol) => {
                 let width = self.child_regions().width;
                 let frame = layout_barcode(self.engine, b, symbol, style, width)?;
@@ -2268,6 +2276,7 @@ enum Drawing {
 fn describe(nodes: &[Node]) -> Drawing {
     let (mut drawn, mut decoration, mut table) = (false, false, false);
     let mut words: Vec<&str> = Vec::new();
+    let mut charts: Vec<String> = Vec::new();
     let mut picture = |alt: Option<&'_ str>| match alt.map(str::trim) {
         Some("") => decoration = true,
         _ => drawn = true,
@@ -2282,12 +2291,19 @@ fn describe(nodes: &[Node]) -> Drawing {
             picture(Some(alt));
             words.extend(Some(alt.trim()).filter(|w| !w.is_empty()));
         }
+        Node::Chart(chart) => {
+            let own = chart.words();
+            let alt = chart.alt.as_deref().unwrap_or(&own).trim();
+            picture(Some(alt));
+            charts.extend(Some(alt.to_owned()).filter(|w| !w.is_empty()));
+        }
         Node::Line(_) | Node::Rect(_) | Node::Ellipse(_) | Node::Polygon(_) | Node::Curve(_) => {
             picture(None);
         }
         Node::Table(t) if !t.grid => table = true,
         _ => {}
     });
+    words.extend(charts.iter().map(String::as_str));
     match (table, drawn, decoration) {
         (false, true, _) => Drawing::Shown((!words.is_empty()).then(|| words.join("; "))),
         (false, false, true) => Drawing::Decoration,

@@ -57,7 +57,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB
 - [x] Gradients: linear, radial, conic
 - [ ] Tilings: stripes, grid, dots and checks work; tiles with content of their own are missing
-- [ ] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
+- [x] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
 - [ ] Diagrams of nodes and connections
 - [x] QR codes; bar codes Code 128, EAN-13 and EAN-8
 - [ ] Data Matrix, Aztec, PDF417, Code 39, ITF and GS1-128; digits under the bars

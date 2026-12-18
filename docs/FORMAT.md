@@ -389,6 +389,55 @@ parts of the same gradient. PDF/A does not allow conic gradients.
 }
 ```
 
+## Charts
+
+A `chart` draws numbers. `labels` says what they belong to, and every one of
+the `series` gives one number for each label, or `null` where there is none.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    {
+      "type": "figure",
+      "caption": "Revenue by quarter.",
+      "content": [{
+        "type": "chart",
+        "kind": "column",
+        "labels": ["Q1", "Q2", "Q3", "Q4"],
+        "series": [
+          { "name": "2025", "values": [120000, 135000, 128000, 160000] },
+          { "name": "2026", "values": [140000, 151000, null, 182000] }
+        ],
+        "format": "currency:EUR",
+        "value-axis": { "title": "Revenue" },
+        "height": "5cm"
+      }]
+    }
+  ]
+}
+```
+
+- `kind`: `column`, `bar` (lying, good for long names), `line`, `area`, `pie`,
+  `donut` or `scatter`. A scatter chart has no labels; its series hold
+  `points`, each as `[x, y]`. A pie takes one series.
+- `stacked` puts columns, bars or areas on each other.
+- `value-axis` and `label-axis` take a `title`, `grid`, and where there are
+  numbers `min`, `max`, `step` and a `format` of their own. Columns, bars and
+  areas always begin at zero. There is never a second scale: use two charts.
+- `format` writes the numbers in the language of the document: `"number:1"`,
+  `"percent"`, `"currency:EUR"`. `show-values` puts them at their marks where
+  there is room.
+- Names under columns that are too long are broken, then turned, then shortened.
+  Bars have more room for them.
+- `legend` is `top`, `bottom`, `right` or `none`; by default there is one when
+  there is something to tell apart. A pie names its shares there.
+- `colors`, or the `color` of a series, replace the colours. The built-in ones
+  are eight, in an order that people who do not see all colours can follow;
+  with more series or slices, combine the small ones.
+- `alt` describes the chart for those who cannot see it. Without one, all its
+  numbers are the description.
+
 ## Pictures
 
 ```json

@@ -266,6 +266,7 @@ macro_rules! inside {
             | Node::Curve(_)
             | Node::Image(_)
             | Node::Barcode(..)
+            | Node::Chart(_)
             | Node::Code(_)
             | Node::Pieces(_)
             | Node::Ref(_)

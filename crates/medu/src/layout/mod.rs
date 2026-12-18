@@ -1,5 +1,6 @@
 //! Layout: from the document model to frames.
 
+pub mod chart;
 pub mod flow;
 pub mod grid;
 pub mod inline;
