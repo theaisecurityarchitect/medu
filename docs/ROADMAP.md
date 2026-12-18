@@ -1,0 +1,89 @@
+# Roadmap
+
+The goal: everything the typesetting system Typst can put on a page, at the
+same quality, described in JSON instead of a programming language; plus what
+business documents need beyond that. An item is ticked when it works, has been
+compared page by page with Typst's output where Typst has it, and is documented.
+
+## 1. Foundation
+- [ ] JSON format with a version, a JSON Schema generated from the Rust types, and errors with the path, the reason and a suggestion
+- [ ] Library API and command line program: `render`, `check`, `schema`
+- [ ] Limits for input size, depth, pages, images, layout rounds and time; hostile input tests and fuzzing
+- [ ] The same input gives the same bytes
+- [ ] Lengths (absolute, em, percent, fractions), angles, alignment, directions
+- [ ] Styles: defaults by element type, named styles, inheritance, themes
+- [ ] Comparison tool: the same document set by Medu and by Typst, as pictures and as numbers (development only)
+
+## 2. Text
+- [ ] Font discovery from given files and bundled fonts, fallback per character, weights, widths, styles, variable fonts
+- [ ] Shaping with ligatures, kerning, OpenType features, stylistic sets, number styles, small capitals
+- [ ] Paragraphs with optimised line breaking, justification, hyphenation by language, widow, orphan and runt costs
+- [ ] First line indent, hanging indent, leading, spacing, tracking, character-level justification
+- [ ] Right-to-left and mixed text; Chinese, Japanese and Korean text with their spacing rules; complex scripts
+- [ ] Smart quotes by language, dashes, non-breaking and soft characters, explicit line breaks
+- [ ] Emphasis, strong, underline, overline, strike, highlight, sub- and superscript, upper and lower case
+- [ ] Fill and stroke of text, gradients on text, baseline shift, colour emoji
+- [ ] Raw text and code blocks with line numbers and syntax highlighting
+- [ ] Paragraph line numbers
+
+## 3. Page and layout
+- [ ] Paper sizes, orientation, margins (also inside and outside), binding, background and foreground, fill, automatic height
+- [ ] Headers, footers, page numbers and their patterns; changes of the page setup within a document
+- [ ] Page breaks (also to odd or even), column breaks, weak spacing
+- [ ] Blocks and boxes: size, inset, outset, radius, stroke, fill, clipping, keeping together, sticky
+- [ ] Columns, also within blocks, and balancing
+- [ ] Stack, grid, alignment, padding, horizontal and vertical space, repeat
+- [ ] Placement and floating elements, page-wide floats in columns
+- [ ] Move, rotate, scale, skew, hide
+- [ ] Sizes that depend on the available space
+
+## 4. Document elements
+- [ ] Title, headings with numbering and outline control
+- [ ] Bulleted, numbered and term lists: nesting, markers, patterns, tight and wide
+- [ ] Tables: automatic, fixed and fractional columns, row and column spans, strokes per edge, striping, repeated header and footer, headers of several levels, breaking rows over pages
+- [ ] Figures with captions, kinds, supplements, placement
+- [ ] Footnotes, also across pages, columns and in tables
+- [ ] Table of contents, lists of figures and tables
+- [ ] Labels, references, links inside and outside the document
+- [ ] Quotes, dividers
+- [ ] Counters, numbering patterns in all number systems, document state such as the running chapter in the header
+- [ ] Metadata and document information
+- [ ] Bibliography and citations: BibTeX and JSON sources, CSL styles
+
+## 5. Drawing and pictures
+- [ ] PNG, JPEG, GIF, WebP, SVG and PDF pages as pictures; fit, scaling, alternative text, colour profiles
+- [ ] Line, rectangle, square, circle, ellipse, polygon, curves
+- [ ] Strokes: dashes, caps, joins
+- [ ] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB
+- [ ] Gradients: linear, radial, conic; tilings
+- [ ] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
+- [ ] Diagrams of nodes and connections
+- [ ] QR codes and bar codes
+
+## 6. Mathematics
+- [ ] A formula notation in a string, and formulas as structured JSON
+- [ ] Inline and block equations, numbering, alignment over lines, breaking over pages
+- [ ] OpenType math fonts: attachments, limits, fractions, roots, primes, accents, stretched brackets
+- [ ] Matrices, vectors, cases, binomials, cancel, under- and overbraces
+- [ ] Styles and alphabets, operators, spacing classes, symbols by name
+
+## 7. Templates and data
+- [ ] Reusable components with parameters
+- [ ] Bounded repetition and conditions over supplied data; no general programming language
+- [ ] Data from CSV and JSON handed over by the caller; formats for numbers, dates and currencies by language
+- [ ] Calculated totals
+- [ ] Company templates: logo, colours, fonts, letterhead; a set of good ones for invoice, offer, contract, report, letter, minutes, CV and slides
+
+## 8. Output
+- [ ] PDF 1.4 to 2.0 with subset fonts, bookmarks, named destinations, page labels
+- [ ] PDF/A-1 to PDF/A-4 in all levels
+- [ ] PDF/UA-1 and tagged PDF: structure, table headers, alternative text, artifacts, language
+- [ ] File attachments; electronic invoices (ZUGFeRD, Factur-X)
+- [ ] PNG and SVG pages
+- [ ] HTML
+
+## 9. Beyond typesetting
+- [ ] Form fields to fill in
+- [ ] Digital signatures
+- [ ] Encryption with passwords and permissions
+- [ ] Watermarks, redaction before output
