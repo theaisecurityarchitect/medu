@@ -23,6 +23,7 @@ pub mod model;
 pub mod numbering;
 pub mod quotes;
 pub mod style;
+pub mod template;
 mod values;
 
 use std::time::Duration;
@@ -47,6 +48,8 @@ pub struct Limits {
     pub max_rounds: usize,
     /// The longest time layout may take. `None` for no limit.
     pub max_time: Option<Duration>,
+    /// What filling data into a template may cost.
+    pub template: template::TemplateLimits,
 }
 
 impl Default for Limits {
@@ -58,6 +61,7 @@ impl Default for Limits {
             max_paragraph_bytes: 256 * 1024,
             max_rounds: 5,
             max_time: Some(Duration::from_secs(30)),
+            template: template::TemplateLimits::default(),
         }
     }
 }
@@ -133,7 +137,55 @@ impl Error {
 
 /// Reads and checks a document.
 pub fn parse(json: &str, limits: &Limits) -> Result<Document, Error> {
+    parse_with_data(json, None, limits)
+}
+
+/// Reads a document, fills `data` into its placeholders (over the
+/// document's own `data`), and checks the result.
+pub fn parse_with_data(
+    json: &str,
+    data: Option<&serde_json::Value>,
+    limits: &Limits,
+) -> Result<Document, Error> {
     use decode::{Cx, Decode};
+    let value = expand(json, data, limits)?;
+    let serde_json::Value::Object(map) = &value else {
+        return Err(Error::Invalid(Vec::new()));
+    };
+    let mut cx = Cx::new(limits.max_depth);
+    if let Some(styles) = map.get("styles") {
+        match styles {
+            serde_json::Value::Object(styles) => {
+                for (name, style) in styles {
+                    if !style.is_object() {
+                        cx.key("styles", |cx| {
+                            cx.key(name, |cx| cx.expected("an object of properties", style));
+                        });
+                    }
+                }
+                cx.styles = Some(styles);
+            }
+            other => cx.key("styles", |cx| cx.expected("an object of styles", other)),
+        }
+    }
+    let doc = Document::decode(&value, &mut cx);
+    let problems = cx.finish();
+    match doc {
+        Some(doc) if problems.is_empty() => Ok(doc),
+        _ => Err(Error::Invalid(problems)),
+    }
+}
+
+/// Reads a document and fills in its data, without checking the result:
+/// repetition, conditions and components are resolved, and `data` and
+/// `components` are gone. A document that uses none of this comes back as
+/// it is. The paths in the problems of a filled document refer to what this
+/// returns.
+pub fn expand(
+    json: &str,
+    data: Option<&serde_json::Value>,
+    limits: &Limits,
+) -> Result<serde_json::Value, Error> {
     let invalid = |message: String, hint: Option<String>| {
         Error::Invalid(vec![Problem {
             path: String::new(),
@@ -202,28 +254,11 @@ pub fn parse(json: &str, limits: &Limits) -> Result<Document, Error> {
             }
         },
     }
-    let mut cx = Cx::new(limits.max_depth);
-    if let Some(styles) = map.get("styles") {
-        match styles {
-            serde_json::Value::Object(styles) => {
-                for (name, style) in styles {
-                    if !style.is_object() {
-                        cx.key("styles", |cx| {
-                            cx.key(name, |cx| cx.expected("an object of properties", style));
-                        });
-                    }
-                }
-                cx.styles = Some(styles);
-            }
-            other => cx.key("styles", |cx| cx.expected("an object of styles", other)),
-        }
+    if template::is_template(map) || data.is_some() {
+        let filled = template::expand(map, data, &limits.template).map_err(Error::Invalid)?;
+        return Ok(serde_json::Value::Object(filled));
     }
-    let doc = Document::decode(&value, &mut cx);
-    let problems = cx.finish();
-    match doc {
-        Some(doc) if problems.is_empty() => Ok(doc),
-        _ => Err(Error::Invalid(problems)),
-    }
+    Ok(value)
 }
 
 /// A finished PDF.
@@ -252,6 +287,17 @@ pub fn render_pdf(json: &str, fonts: &FontBook, limits: &Limits) -> Result<Rende
     render_document_pdf(&doc, fonts, limits)
 }
 
+/// Fills data into a document and sets it as PDF.
+pub fn render_pdf_with_data(
+    json: &str,
+    data: Option<&serde_json::Value>,
+    fonts: &FontBook,
+    limits: &Limits,
+) -> Result<Rendered, Error> {
+    let doc = parse_with_data(json, data, limits)?;
+    render_document_pdf(&doc, fonts, limits)
+}
+
 /// Sets a checked document as PDF.
 pub fn render_document_pdf(
     doc: &Document,
@@ -274,10 +320,39 @@ pub fn schema() -> serde_json::Value {
     use decode::{Decode, Defs};
     let mut defs = Defs::default();
     let root = Document::schema(&mut defs);
+    let mut defs = defs.into_map();
+    if let Some(props) = defs
+        .get_mut("Document")
+        .and_then(|d| d.get_mut("properties"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        props.insert(
+            "data".into(),
+            serde_json::json!({
+                "type": "object",
+                "description": "Named values for placeholders. A string may hold {{ name }}, {{ order.total | currency:EUR }}, {{ sum(items.*.price) }}. Anywhere in a list, {\"type\":\"each\",\"in\":\"items\",\"as\":\"item\",\"content\":[...]} repeats its content, {\"type\":\"if\",\"test\":\"total > 0\",\"content\":[...],\"else\":[...]} chooses, and {\"type\":\"use\",\"component\":\"name\",\"with\":{...}} inserts a component."
+            }),
+        );
+        props.insert(
+            "components".into(),
+            serde_json::json!({
+                "type": "object",
+                "description": "Reusable pieces by name.",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "params": { "type": "object", "description": "Parameters with their default values." },
+                        "content": { "description": "The content; it may use the parameters as {{ name }}." }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+        );
+    }
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Medu document",
         "allOf": [root],
-        "$defs": defs.into_map(),
+        "$defs": defs,
     })
 }

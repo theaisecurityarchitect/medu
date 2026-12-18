@@ -420,6 +420,36 @@ keyword! {
     }
 }
 
+/// Whether straight quotes are replaced by typographic ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmartQuotes {
+    /// Quotes stay as they are written.
+    Off,
+    /// The usual quotes of the language.
+    #[default]
+    On,
+    /// The second convention of the language, where it has one.
+    Alternative,
+}
+
+impl Decode for SmartQuotes {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) => Some(Self::On),
+            Value::Bool(false) => Some(Self::Off),
+            Value::String(s) if s == "alternative" => Some(Self::Alternative),
+            _ => {
+                cx.expected("true, false or \"alternative\"", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        serde_json::json!({ "anyOf": [{ "type": "boolean" }, { "const": "alternative" }] })
+    }
+}
+
 keyword! {
     /// Where the bottom of a line of text is measured to.
     pub enum BottomEdge { Baseline = "baseline", Descender = "descender" }
@@ -495,6 +525,8 @@ object! {
         pub bottom_edge: Option<BottomEdge>,
         /// Whether punctuation at the end of a line hangs into the margin.
         pub overhang: Option<bool>,
+        /// Whether straight quotes become the quotes of the language. `"alternative"` chooses the second convention of a language, such as guillemets in German.
+        pub smart_quotes: Option<SmartQuotes>,
     }
 }
 

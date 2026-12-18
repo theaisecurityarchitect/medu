@@ -236,6 +236,126 @@ an object draws every line with it.
 `fill` is one colour or an object with `header`, `footer`, `odd`, `even`,
 `all`. A `grid` is a table without lines and padding, for arranging things.
 
+## Data and templates
+
+A document may carry `data`, and its strings may hold placeholders. This
+turns a document into a template: the layout is written once, the data
+changes. A document without `data`, `let` or `components` is never searched
+for placeholders.
+
+```json
+{
+  "medu": 1,
+  "lang": "en",
+  "data": {
+    "customer": "Example Ltd",
+    "date": "2026-12-18",
+    "rate": 0.2,
+    "items": [
+      { "text": "Consulting", "hours": 6.5, "price": 96 },
+      { "text": "Travel", "hours": 1, "price": 120, "note": "Flat fee" }
+    ]
+  },
+  "let": {
+    "net": "sum(round(items.*.hours * items.*.price, 2))",
+    "tax": "round(net * rate, 2)",
+    "total": "net + tax"
+  },
+  "content": [
+    "Invoice for {{customer}}, {{ date | date:long }}",
+    { "type": "table", "columns": ["1fr", "auto", "auto"], "column-align": ["left", "right"],
+      "header": [["Item", "Hours", "Amount"]],
+      "rows": [
+        { "type": "each", "in": "items", "as": "it",
+          "let": { "amount": "it.hours * it.price" },
+          "content": [[
+            [["{{it.text}}", { "type": "if", "test": "it.note", "content": [" ({{it.note}})"] }]],
+            "{{it.hours | number:1}}",
+            "{{amount | currency:USD}}"
+          ]] }
+      ],
+      "footer": [
+        ["Net", "", "{{net | currency:USD}}"],
+        ["Tax {{rate | percent}}", "", "{{tax | currency:USD}}"],
+        ["Total", "", "{{total | currency:USD}}"]
+      ] },
+    { "type": "if", "test": "total > 500", "content": ["Payable within 14 days."],
+      "else": ["Payable on receipt."] }
+  ]
+}
+```
+
+**Placeholders.** `{{ name }}` is replaced by a value of the data; a path
+such as `order.customer.name` or `items.0.price` leads into objects and
+lists. A string that is nothing but one placeholder keeps the kind of the
+value: `"columns": "{{cols}}"` may give a list, `"colspan": "{{n}}"` a
+number. Write `\\{{` for two braces that are meant as text. A value that
+does not exist is an error, unless a default stands in: `{{ note |
+default:'' }}`. What the data contains is never read as a placeholder.
+
+**Calculating.** `+ - * /`, brackets, comparisons (`== != < <= > >=`), `and`,
+`or`, `not`. Numbers are decimal: `0.1 + 0.2` is `0.3`, and rounding is
+commercial. `items.*.price` is the list of all prices; lists can be
+calculated with entry by entry (`items.*.qty * items.*.price`). Functions:
+`sum`, `avg`, `min`, `max`, `count`, `round(value, places)`, `abs`,
+`join(list, ', ')`.
+
+**Formats**, by the language of the document (`lang`, `region`):
+
+| Format | `en` | `de` |
+|---|---|---|
+| `{{ 1234.5 \| number:2 }}` | 1,234.50 | 1.234,50 |
+| `{{ 1234.5 \| currency:EUR }}` | €1,234.50 | 1.234,50 € |
+| `{{ 0.19 \| percent }}` | 19% | 19 % |
+| `{{ d \| date }}` (also `date:short`, `medium`, `full`, `iso`, `date:'DD.MM.YYYY'`) | December 18, 2026 | 18. Dezember 2026 |
+| `upper`, `lower`, `default:value` | | |
+
+**`let`** names values that are calculated once, at the top of the document
+or for every round of an `each`. They may build on each other in any order.
+
+**`each`** repeats its `content` for every entry of the list `in`. The entry
+is called `item`, or what `as` says; `index` names a counter that starts at
+1. `empty` is used when the list has no entries. In a table's `rows`, the
+content of an `each` is a list of rows.
+
+**`if`** keeps `content` when `test` is true, and `else` otherwise. A value
+that does not exist, an empty text, an empty list and zero count as false.
+
+**Components** are pieces that are written once and used many times:
+
+```json
+{
+  "medu": 1,
+  "components": {
+    "note": {
+      "params": { "title": "Note", "color": "#1f3a5f" },
+      "content": [
+        { "type": "block", "inset": "8pt", "fill": "#f4f6f8",
+          "stroke": { "left": "2pt + {{color}}" },
+          "content": [{ "type": "paragraph", "weight": "bold", "text": "{{title}}" }, "{{body}}"] }
+      ]
+    }
+  },
+  "data": { "body": "Shared text from the data." },
+  "content": [
+    { "type": "use", "component": "note" },
+    { "type": "use", "component": "note", "with": { "title": "Warning", "color": "#a00000" } }
+  ]
+}
+```
+
+A component sees its parameters and the data, not the loop variables of the
+place it is used in; hand those over with `with`.
+
+Data can also come from outside: `medu render template.json --data
+data.json`, or `render_pdf_with_data` in the library. It is laid over the
+document's own `data`. `medu expand` prints the filled document; the places
+named in problems of a filled document refer to that.
+
+A template cannot run away: there is no loop without a list and no
+recursion, and the filled document, its text and the calculation are
+limited (`Limits::template`).
+
 ## Errors
 
 A document that is not valid is not rendered. Every problem is reported at

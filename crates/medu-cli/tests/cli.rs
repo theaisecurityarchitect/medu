@@ -120,3 +120,39 @@ fn a_file_that_is_not_text_is_refused() {
     assert_ne!(out.status.code(), Some(0));
     assert_ne!(out.status.code(), None, "must not crash");
 }
+
+#[test]
+fn data_fills_a_template() {
+    let input = write(
+        "template.json",
+        r#"{"medu":1,"data":{"name":"nobody"},"content":["Hello {{name}}, {{n | number:2}}"]}"#,
+    );
+    let data = write("data.json", r#"{"name":"Ada","n":1234.5}"#);
+    let out = medu(&["expand", &input, "--data", &data]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let filled: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(filled["content"][0], "Hello Ada, 1,234.50");
+    assert!(filled.get("data").is_none());
+
+    let output = scratch("template.pdf");
+    let out = medu(&[
+        "render",
+        &input,
+        "--data",
+        &data,
+        "-o",
+        &output.to_string_lossy(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let bad = write("bad-data.json", "[1, 2");
+    let out = medu(&[
+        "render",
+        &input,
+        "--data",
+        &bad,
+        "-o",
+        &output.to_string_lossy(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}

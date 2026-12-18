@@ -7,12 +7,15 @@ const USAGE: &str = "\
 medu - typeset documents from JSON
 
 Usage:
-  medu render <input.json> -o <output.pdf> [--font <file>]... [--json]
-  medu check  <input.json> [--json]
+  medu render <input.json> -o <output.pdf> [--data <data.json>] [--font <file>]... [--json]
+  medu check  <input.json> [--data <data.json>] [--json]
+  medu expand <input.json> [--data <data.json>]
   medu schema
   medu fonts  [--font <file>]...
 
 <input.json> may be - to read standard input; -o - writes to standard output.
+--data fills the values of a JSON file into the placeholders of a template.
+expand prints the document with its data filled in, without setting it.
 --font adds a font file (TTF, OTF, TTC); it may be given several times.
 --json prints problems as JSON for programs that correct their own documents.
 
@@ -45,6 +48,7 @@ struct Args {
     input: Option<String>,
     output: Option<String>,
     fonts: Vec<String>,
+    data: Option<String>,
     json: bool,
 }
 
@@ -56,6 +60,7 @@ fn parse_args() -> Result<Args, String> {
         input: None,
         output: None,
         fonts: Vec::new(),
+        data: None,
         json: false,
     };
     while let Some(arg) = args.next() {
@@ -64,6 +69,7 @@ fn parse_args() -> Result<Args, String> {
             "--font" => out
                 .fonts
                 .push(args.next().ok_or("--font needs a file name")?),
+            "--data" => out.data = Some(args.next().ok_or("--data needs a file name")?),
             "--json" => out.json = true,
             "-" => out.input = Some(arg),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
@@ -108,14 +114,38 @@ fn run() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        "check" | "render" => {
+        "check" | "render" | "expand" => {
             let input = args.input.as_deref().ok_or("no input file given")?;
             let bytes = read_input(input)?;
             let text =
                 String::from_utf8(bytes).map_err(|_| format!("{input} is not UTF-8 text"))?;
             let limits = medu::Limits::default();
+            let data: Option<serde_json::Value> = match args.data.as_deref() {
+                None => None,
+                Some(path) => {
+                    let bytes = read_input(path)?;
+                    Some(
+                        serde_json::from_slice(&bytes)
+                            .map_err(|e| format!("{path} is not valid JSON: {e}"))?,
+                    )
+                }
+            };
+            if args.command == "expand" {
+                return Ok(match medu::expand(&text, data.as_ref(), &limits) {
+                    Ok(filled) => {
+                        let text =
+                            serde_json::to_string_pretty(&filled).map_err(|e| e.to_string())?;
+                        println!("{text}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        report(&e, args.json);
+                        ExitCode::from(1)
+                    }
+                });
+            }
             if args.command == "check" {
-                return Ok(match medu::parse(&text, &limits) {
+                return Ok(match medu::parse_with_data(&text, data.as_ref(), &limits) {
                     Ok(_) => {
                         if args.json {
                             println!("{}", serde_json::json!({ "ok": true }));
@@ -133,7 +163,7 @@ fn run() -> Result<ExitCode, String> {
                 .as_deref()
                 .ok_or("render needs -o <output.pdf>")?;
             let fonts = load_fonts(&args.fonts)?;
-            match medu::render_pdf(&text, &fonts, &limits) {
+            match medu::render_pdf_with_data(&text, data.as_ref(), &fonts, &limits) {
                 Ok(out) => {
                     if output == "-" {
                         std::io::stdout()

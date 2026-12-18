@@ -11,7 +11,9 @@ use super::{Engine, Result};
 use crate::font::Font;
 use crate::frame::{Frame, Glyph, Item, Shape, TextRun};
 use crate::geom::{Abs, Color, Point, Size, Stroke};
-use crate::model::{BottomEdge, Case, Linebreaks, Node, NumberType, NumberWidth, TopEdge};
+use crate::model::{
+    BottomEdge, Case, Linebreaks, Node, NumberType, NumberWidth, SmartQuotes, TopEdge,
+};
 use crate::style::{Script, Style};
 
 const OBJ: char = '\u{FFFC}';
@@ -90,12 +92,28 @@ impl PItem {
 struct Collector {
     text: String,
     segs: Vec<(Range<usize>, Seg)>,
+    /// Which quotations are open in this paragraph.
+    quoter: crate::quotes::Quoter,
 }
 
 impl Collector {
     fn push_text(&mut self, s: &str, style: &Rc<Style>) {
         if s.is_empty() {
             return;
+        }
+        let quoted;
+        let mut s = s;
+        if style.smart_quotes != SmartQuotes::Off && s.contains(['"', '\'']) {
+            let marks = crate::quotes::Quotes::of(
+                &style.lang,
+                style.region.as_deref(),
+                style.smart_quotes == SmartQuotes::Alternative,
+            );
+            let before = self.text.chars().next_back();
+            let mut out = String::with_capacity(s.len() + 8);
+            self.quoter.apply(s, before, &marks, &mut out);
+            quoted = out;
+            s = &quoted;
         }
         let start = self.text.len();
         match style.case {
@@ -1358,6 +1376,7 @@ pub fn layout_par(
     let mut col = Collector {
         text: String::new(),
         segs: Vec::new(),
+        quoter: crate::quotes::Quoter::new(),
     };
     let hang = style.abs(style.hanging_indent).max(0.0);
     if indent_first {

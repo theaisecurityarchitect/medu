@@ -613,3 +613,55 @@ fn docs_examples_render() {
     }
     assert!(count >= 8, "found only {count} examples");
 }
+
+// ---- templates ----
+
+/// The invoice built from a template and a data file says the same as the
+/// invoice that was written out by hand.
+#[test]
+fn template_invoice_equals_the_written_one() {
+    let limits = Limits::default();
+    let fonts = FontBook::new();
+    let data: serde_json::Value = serde_json::from_str(&example("invoice-data")).expect("data");
+    let doc = medu::parse_with_data(&example("invoice-template"), Some(&data), &limits)
+        .expect("template");
+    let filled = medu::layout(&doc, &fonts, &limits).expect("layout");
+    let written = page_texts(&example("invoice"));
+    assert_eq!(filled.pages.len(), 1);
+    let mut text = String::new();
+    text_of(&filled.pages[0].frame, &mut text);
+    // Money and percentages are set with a no-break space.
+    assert_eq!(
+        text.replace('\u{a0}', " "),
+        written[0].replace('\u{a0}', " ")
+    );
+}
+
+#[test]
+fn template_problems_have_paths() {
+    let json = r#"{"medu":1,"data":{"total":5},"content":["ok","{{totl | currency:EUR}}"]}"#;
+    match medu::parse(json, &Limits::default()) {
+        Err(Error::Invalid(p)) => {
+            assert_eq!(p[0].path, "/content/1");
+            assert!(p[0].hint.as_deref().is_some_and(|h| h.contains("total")));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn plain_documents_keep_their_braces() {
+    let pages = page_texts(r#"{"medu":1,"content":["Write {{name}} here."]}"#);
+    assert!(pages[0].contains("{{name}}"));
+}
+
+#[test]
+fn template_limits_apply() {
+    let mut limits = Limits::default();
+    limits.template.max_nodes = 1000;
+    let json = r#"{"medu":1,"data":{"l":[1,2,3,4,5,6,7,8,9,10]},"content":[
+        {"type":"each","in":"l","content":[{"type":"each","in":"l","content":[
+        {"type":"each","in":"l","content":[{"type":"each","in":"l","content":["x"]}]}]}]}]}"#;
+    let err = medu::parse(json, &limits).expect_err("too large");
+    assert!(err.to_string().contains("more than 1000 values"), "{err}");
+}

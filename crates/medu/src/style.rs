@@ -89,6 +89,8 @@ pub struct Style {
     pub bottom_edge: BottomEdge,
     /// Hanging punctuation.
     pub overhang: bool,
+    /// Whether straight quotes become typographic ones, and which kind.
+    pub smart_quotes: crate::model::SmartQuotes,
     /// Where the text links to.
     pub link: Option<Destination>,
     /// Raised or lowered text.
@@ -132,6 +134,7 @@ impl Default for Style {
             top_edge: TopEdge::CapHeight,
             bottom_edge: BottomEdge::Baseline,
             overhang: true,
+            smart_quotes: crate::model::SmartQuotes::On,
             link: None,
             script: None,
         }
@@ -269,6 +272,9 @@ impl Style {
         }
         if let Some(o) = p.overhang {
             s.overhang = o;
+        }
+        if let Some(q) = p.smart_quotes {
+            s.smart_quotes = q;
         }
         Rc::new(s)
     }
