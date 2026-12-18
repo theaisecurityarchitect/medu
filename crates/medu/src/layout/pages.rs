@@ -121,6 +121,8 @@ pub struct DocInfo {
     pub figures: HashMap<usize, FigureInfo>,
     /// The language of the document.
     pub lang: String,
+    /// What was odd about the labels, for the warnings.
+    pub notes: Vec<String>,
 }
 
 /// Calls `f` for every element in the content, in document order.
@@ -205,6 +207,26 @@ pub fn plain_text(nodes: &[Node]) -> String {
 }
 
 /// The address of a node, used as its identity during one layout.
+/// Takes a label for one element. A label that is taken already, or that
+/// could be mistaken for an anchor Medu makes itself, is not given out.
+fn claim(info: &mut DocInfo, label: &Option<String>) -> Option<String> {
+    let label = label.as_ref()?;
+    let shown: String = label.chars().take(40).collect();
+    if label.chars().any(char::is_control) {
+        info.notes
+            .push(format!("the label \"{}\" holds control characters and is ignored", shown.escape_default()));
+        return None;
+    }
+    if !info.labels.insert(label.clone()) {
+        info.notes.push(format!(
+            "the label \"{shown}\" is used more than once; links lead to the first"
+        ));
+        return None;
+    }
+    Some(label.clone())
+}
+
+/// What a heading or figure is known by during layout: where it lives.
 pub fn node_id<T>(node: &T) -> usize {
     std::ptr::from_ref(node) as usize
 }
@@ -234,11 +256,9 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 }
                 n.apply(&counters)
             });
-            let anchor: Arc<str> = match &h.label {
-                Some(l) => {
-                    info.labels.insert(l.clone());
-                    Arc::from(l.as_str())
-                }
+            let label = claim(&mut info, &h.label);
+            let anchor: Arc<str> = match &label {
+                Some(l) => Arc::from(l.as_str()),
                 None => Arc::from(format!("\u{1}heading-{index}")),
             };
             index += 1;
@@ -247,7 +267,7 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 Some(n) => format!("{n} {text}"),
                 None => text.clone(),
             };
-            if let Some(label) = &h.label {
+            if let Some(label) = &label {
                 info.targets.insert(
                     label.clone(),
                     Target {
@@ -273,9 +293,7 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 .insert(node_id(h), HeadingInfo { number, anchor });
         }
         Node::Table(t) => {
-            if let Some(l) = &t.label {
-                info.labels.insert(l.clone());
-            }
+            claim(&mut info, &t.label);
         }
         Node::Figure(fig) => {
             // A figure that holds a table counts with the tables.
@@ -311,11 +329,9 @@ pub fn analyze(doc: &Document) -> DocInfo {
                         }
                     }
                 });
-            let anchor: Arc<str> = match &fig.label {
-                Some(l) => {
-                    info.labels.insert(l.clone());
-                    Arc::from(l.as_str())
-                }
+            let label = claim(&mut info, &fig.label);
+            let anchor: Arc<str> = match &label {
+                Some(l) => Arc::from(l.as_str()),
                 None => Arc::from(format!("\u{1}figure-{index}")),
             };
             index += 1;
@@ -331,7 +347,7 @@ pub fn analyze(doc: &Document) -> DocInfo {
                     format!("{supplement}\u{a0}{n}")
                 }
             });
-            if let Some(label) = &fig.label {
+            if let Some(label) = &label {
                 info.targets.insert(
                     label.clone(),
                     Target {
@@ -461,13 +477,13 @@ fn resolve_page(setup: &PageSetup, style: &Style, engine: &mut Engine) -> Resolv
         bottom: side(m.bottom, size.h),
     };
     // Margins that leave no room are a mistake; keep a little.
-    if margin.horizontal() > size.w - 10.0 {
+    if margin.horizontal() > 0.0 && margin.horizontal() > size.w - 10.0 {
         let scale = (size.w - 10.0).max(0.0) / margin.horizontal();
         margin.left *= scale;
         margin.right *= scale;
         engine.warn("the left and right margins leave no room; they were reduced".into());
     }
-    if !auto_height && margin.vertical() > size.h - 10.0 {
+    if !auto_height && margin.vertical() > 0.0 && margin.vertical() > size.h - 10.0 {
         let scale = (size.h - 10.0).max(0.0) / margin.vertical();
         margin.top *= scale;
         margin.bottom *= scale;
@@ -500,7 +516,8 @@ pub struct Layout {
     pub rounds: usize,
 }
 
-/// Lays out a document.
+/// Lays out a document. Deeply nested documents need a deep stack; the
+/// functions of the crate root provide one.
 pub fn layout_document(
     doc: &Document,
     fonts: &FontBook,
@@ -514,10 +531,13 @@ pub fn layout_document(
     let mut total = 1usize;
     let mut rounds = 0;
     let mut positions = Positions::default();
+    // The time limit holds for all rounds together.
+    let started = std::time::Instant::now();
     loop {
         rounds += 1;
         let mut engine = Engine::new(fonts, files, limits, &info);
         engine.positions = Some(&positions);
+        engine.started = started;
         engine.page.total = total;
         engine.page.numbering = doc.page.numbering.clone();
         let pages = layout_pages(&mut engine, doc)?;
@@ -539,7 +559,12 @@ pub fn layout_document(
                     "the number of pages did not settle; page counts may be off by one".into(),
                 );
             }
-            let warnings = std::mem::take(&mut engine.warnings);
+            let mut warnings = std::mem::take(&mut engine.warnings);
+            for note in info.notes.iter().take(20) {
+                if !warnings.contains(note) {
+                    warnings.push(note.clone());
+                }
+            }
             return Ok(Layout {
                 pages,
                 outline: info.outline,

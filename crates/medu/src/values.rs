@@ -43,7 +43,8 @@ fn parse_term(s: &str) -> Result<Term, String> {
         "px" => Term::Abs(n * 0.75),
         "em" => Term::Em(n),
         "%" => Term::Ratio(n / 100.0),
-        "fr" => Term::Fr(n),
+        "fr" if n < 0.0 => return Err("a fraction (fr) cannot be negative".into()),
+        "fr" => Term::Fr(n.abs()),
         other => {
             return Err(format!(
                 "\"{other}\" is not a unit; use pt, mm, cm, in, px, em, % or fr"
@@ -65,19 +66,13 @@ fn split_terms(s: &str) -> Vec<(f64, &str)> {
         // An operator is a + or - with a space before it, so that "-1cm" and
         // "1e-3pt" stay whole.
         if (c == b'+' || c == b'-') && i > 0 && bytes[i - 1] == b' ' {
-            let part = s[start..i].trim();
-            if !part.is_empty() {
-                out.push((sign, part));
-            }
+            out.push((sign, s[start..i].trim()));
             sign = if c == b'+' { 1.0 } else { -1.0 };
             start = i + 1;
         }
         i += 1;
     }
-    let part = s[start..].trim();
-    if !part.is_empty() {
-        out.push((sign, part));
-    }
+    out.push((sign, s[start..].trim()));
     out
 }
 
@@ -85,7 +80,7 @@ fn split_terms(s: &str) -> Vec<(f64, &str)> {
 /// `"100% - 2cm"`. `Ok(Err(fr))` is returned for a fraction such as `"1fr"`.
 fn parse_rel_or_fr(s: &str) -> Result<Result<Rel, f64>, String> {
     let terms = split_terms(s);
-    if terms.is_empty() {
+    if s.trim().is_empty() {
         return Err("the length is empty".into());
     }
     let mut rel = Rel::ZERO;
@@ -342,7 +337,7 @@ fn hsv_to_rgb(h: f64, s: f64, v: f64, alpha: f32) -> Color {
 pub fn parse_color(input: &str) -> Result<Color, String> {
     let s = input.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        if !hex.is_ascii() {
+        if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("\"{s}\" is not a hexadecimal colour"));
         }
         let digit = |i: usize| u8::from_str_radix(&hex[i..=i], 16).ok();
@@ -642,8 +637,13 @@ impl<T: Decode + Clone + Default> Decode for Sides<T> {
         let Value::Object(map) = v else {
             return T::decode(v, cx).map(Sides::splat);
         };
-        let mut out = Sides::<T>::default();
         const KEYS: &[&str] = &["rest", "x", "y", "left", "top", "right", "bottom"];
+        // An object that names no side is one value written as an object,
+        // such as a stroke with thickness and paint.
+        if !map.is_empty() && !map.keys().any(|k| KEYS.contains(&k.as_str())) {
+            return T::decode(v, cx).map(Sides::splat);
+        }
+        let mut out = Sides::<T>::default();
         // Apply the general keys before the specific ones.
         for key in KEYS {
             let Some(fv) = map.get(*key) else { continue };

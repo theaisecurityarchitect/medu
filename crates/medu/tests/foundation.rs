@@ -933,3 +933,53 @@ fn quotes_in_the_line_and_as_blocks() {
     assert!(text.contains("Ich weiß."), "{text}");
     assert!(text.contains("\u{2014} Sokrates"), "{text}");
 }
+
+// ---- findings of the review ----
+
+fn wrapped(depth: usize, open: &str, close: &str) -> String {
+    let mut s = String::from(r#"{"medu":1,"content":["#);
+    for _ in 0..depth {
+        s.push_str(open);
+    }
+    s.push_str("\"x\"");
+    for _ in 0..depth {
+        s.push_str(close);
+    }
+    s.push_str("]}");
+    s
+}
+
+/// The nesting limit means elements, whatever their kind, and checking and
+/// rendering agree on it.
+#[test]
+fn nesting_counts_elements_once() {
+    let fonts = FontBook::new();
+    let limits = Limits::default();
+    let kinds = [
+        (r#"{"type":"block","content":["#, "]}"),
+        (r#"{"type":"list","items":[["#, "]]}"),
+        (r#"{"type":"enum","items":[["#, "]]}"),
+        (r#"{"type":"table","rows":[[["#, "]]]}"),
+        (r#"{"type":"emph","text":["#, "]}"),
+        (r#"{"type":"box","content":["#, "]}"),
+        (r#"{"type":"quote","block":true,"content":["#, "]}"),
+        (r#"{"type":"figure","content":["#, "]}"),
+        (r#"{"type":"terms","items":[{"term":"t","description":["#, "]}]}"),
+    ];
+    for (open, close) in kinds {
+        for depth in [limits.max_depth / 2, limits.max_depth - 2] {
+            let json = wrapped(depth, open, close);
+            if let Err(e) = medu::parse(&json, &limits) {
+                // JSON itself may not nest deeply enough for some kinds;
+                // then both steps have to refuse.
+                assert!(medu::render_pdf(&json, &fonts, &limits).is_err(), "{open}: {e}");
+                assert!(depth > 30, "{open} at {depth}: {e}");
+                continue;
+            }
+            medu::render_pdf(&json, &fonts, &limits)
+                .unwrap_or_else(|e| panic!("{open} at {depth}: {e}"));
+        }
+        let json = wrapped(limits.max_depth + 1, open, close);
+        assert!(medu::parse(&json, &limits).is_err(), "{open}");
+    }
+}

@@ -82,7 +82,8 @@ fn stroke_of(s: &Stroke) -> KStroke {
         dash: s.dash.as_ref().and_then(|(array, offset)| {
             // A pattern without any length draws nothing sensible.
             let sum: f64 = array.iter().sum();
-            (sum > 0.0).then(|| StrokeDash {
+            let sound = array.iter().all(|v| v.is_finite() && *v >= 0.0) && offset.is_finite();
+            (sound && sum > 0.0).then(|| StrokeDash {
                 array: array.iter().map(|v| *v as f32).collect(),
                 offset: *offset as f32,
             })
@@ -281,13 +282,41 @@ impl Exporter {
     }
 }
 
+/// Whether a date can be written into the PDF.
+pub fn date_is_valid(s: &str) -> bool {
+    parse_date(s).is_some()
+}
+
+/// Text for the metadata: what XML cannot hold is left out.
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' | '\n' | '\r' => Some(' '),
+            c if c.is_control() => None,
+            '\u{fffe}' | '\u{ffff}' => None,
+            c if (0xfdd0..=0xfdef).contains(&(c as u32)) => None,
+            c if (c as u32) & 0xfffe == 0xfffe => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
 fn parse_date(s: &str) -> Option<DateTime> {
     // "2026-01-31" or "2026-01-31T12:00:00" with an optional "Z".
     let b = s.as_bytes();
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<u16>().ok();
+    if !matches!(b.len(), 10 | 19 | 20) || (b.len() == 20 && b[19] != b'Z') {
+        return None;
+    }
+    // Digits only: `parse` alone would take a sign.
+    let num = |r: std::ops::Range<usize>| {
+        let part = s.get(r)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse::<u16>().ok())?
+    };
     let year = num(0..4)?;
     let month = u8::try_from(num(5..7)?)
         .ok()
@@ -296,7 +325,10 @@ fn parse_date(s: &str) -> Option<DateTime> {
         .ok()
         .filter(|d| (1..=31).contains(d))?;
     let mut dt = DateTime::new(year).month(month).day(day);
-    if b.len() >= 19 && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
+    if b.len() >= 19 {
+        if b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+            return None;
+        }
         let h = u8::try_from(num(11..13)?).ok().filter(|v| *v < 24)?;
         let m = u8::try_from(num(14..16)?).ok().filter(|v| *v < 60)?;
         let sec = u8::try_from(num(17..19)?).ok().filter(|v| *v < 60)?;
@@ -402,18 +434,18 @@ pub fn export_pdf(layout: &Layout, info: &Info, lang: &str) -> Result<Vec<u8>, P
 
     let mut meta = Metadata::new()
         .creator("Medu".to_owned())
-        .language(lang.to_owned());
+        .language(clean(lang));
     if let Some(title) = &info.title {
-        meta = meta.title(title.clone());
+        meta = meta.title(clean(title));
     }
     if !info.author.0.is_empty() {
-        meta = meta.authors(info.author.0.clone());
+        meta = meta.authors(info.author.0.iter().map(|s| clean(s)).collect());
     }
     if let Some(subject) = &info.subject {
-        meta = meta.description(subject.clone());
+        meta = meta.description(clean(subject));
     }
     if !info.keywords.0.is_empty() {
-        meta = meta.keywords(info.keywords.0.clone());
+        meta = meta.keywords(info.keywords.0.iter().map(|s| clean(s)).collect());
     }
     if let Some(date) = info.date.as_deref().and_then(parse_date) {
         meta = meta.creation_date(date);

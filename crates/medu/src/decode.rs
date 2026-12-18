@@ -57,6 +57,10 @@ pub struct Cx<'a> {
     /// The deepest nesting of elements allowed.
     pub max_depth: usize,
     depth: usize,
+    /// How much more the styles may add to the elements, in bytes and
+    /// values. Without it a small document with a large style on many
+    /// elements would grow without bound.
+    pub style_room: usize,
 }
 
 impl<'a> Cx<'a> {
@@ -69,6 +73,7 @@ impl<'a> Cx<'a> {
             styles: None,
             max_depth,
             depth: 0,
+            style_room: 64 << 20,
         }
     }
 
@@ -143,6 +148,12 @@ impl<'a> Cx<'a> {
         let out = f(self);
         self.depth -= 1;
         out
+    }
+
+    /// Whether no further problem will be kept, so that the work of
+    /// describing one can be saved.
+    pub fn is_full(&self) -> bool {
+        self.problems.len() >= MAX_PROBLEMS
     }
 
     /// Whether nothing went wrong so far.
@@ -307,11 +318,17 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
         };
         let known = cx.key(key, |cx| out.set_field(k, fv, cx));
         if !known {
+            if cx.is_full() {
+                cx.error("", None);
+                continue;
+            }
             let mut names = Vec::new();
             T::field_names(&mut names);
-            let hint = suggest(k, &names);
-            cx.key(key, |cx| {
-                cx.error(format!("unknown property \"{key}\" in {}", T::NAME), hint);
+            // A name far longer than any property is no misspelling.
+            let hint = if k.len() <= 64 { suggest(k, &names) } else { None };
+            let shown: String = key.chars().take(64).collect();
+            cx.key(&shown, |cx| {
+                cx.error(format!("unknown property \"{shown}\" in {}", T::NAME), hint);
             });
         }
     }

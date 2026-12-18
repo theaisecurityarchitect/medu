@@ -203,6 +203,10 @@ impl Decode for Dash {
                     cx.error("a dash pattern has at most 16 entries", None);
                     return None;
                 }
+                if array.iter().any(|l| l.abs < 0.0 || l.em < 0.0) {
+                    cx.error("the lengths of a dash pattern cannot be negative", None);
+                    return None;
+                }
                 Some(Self {
                     array,
                     phase: Length::ZERO,
@@ -578,10 +582,8 @@ fn decode_inline_into(v: &Value, cx: &mut Cx, out: &mut Vec<Node>) {
 impl Decode for Inline {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
         let mut out = Vec::new();
-        cx.nested(|cx| {
-            decode_inline_into(v, cx, &mut out);
-            Some(())
-        })?;
+        // Levels are counted where elements are decoded, once each.
+        decode_inline_into(v, cx, &mut out);
         Some(Self(out))
     }
 
@@ -624,14 +626,11 @@ impl Decode for Content {
             Value::Null => Some(Self(Vec::new())),
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
-                cx.nested(|cx| {
-                    for (i, item) in items.iter().enumerate() {
-                        if let Some(n) = cx.index(i, |cx| decode_block(item, cx)) {
-                            out.push(n);
-                        }
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(n) = cx.index(i, |cx| decode_block(item, cx)) {
+                        out.push(n);
                     }
-                    Some(())
-                })?;
+                }
                 Some(Self(out))
             }
             _ => decode_block(v, cx).map(|n| Self(vec![n])),
@@ -939,7 +938,7 @@ impl Decode for CellSpec {
         {
             let merged = merge_styles("cell", m, cx);
             let m = merged.as_ref().unwrap_or(m);
-            let cell = cx.nested(|cx| Some(decode_map::<Cell>(m, cx)))?;
+            let cell = decode_map::<Cell>(m, cx);
             if cell.colspan == 0 || cell.rowspan == 0 {
                 cx.error("colspan and rowspan must be at least 1", None);
                 return None;
@@ -1046,10 +1045,11 @@ pub struct TableStroke {
 
 impl Decode for TableStroke {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        const PLACES: &[&str] = &[
+            "outer", "rows", "columns", "header", "footer", "top", "bottom",
+        ];
         if let Value::Object(m) = v
-            && !m.contains_key("paint")
-            && !m.contains_key("thickness")
-            && !m.contains_key("dash")
+            && (m.is_empty() || m.keys().any(|k| PLACES.contains(&k.as_str())))
         {
             return TableLines::decode(v, cx).map(|lines| Self {
                 all: StrokeSpec::Unset,
@@ -1066,7 +1066,7 @@ impl Decode for TableStroke {
         let stroke = StrokeSpec::schema(defs);
         let lines = TableLines::schema(defs);
         json!({
-            "description": "One stroke for every line of the table, or an object naming the lines: outer, rows, columns, header, footer, top, bottom. Lines not named are not drawn.",
+            "description": "One stroke for every line of the table, or an object naming the lines: outer, rows, columns, header, footer, top, bottom. Lines not named keep their default.",
             "anyOf": [stroke, lines]
         })
     }
@@ -1649,18 +1649,79 @@ fn merge_styles(tag: &str, map: &Map<String, Value>, cx: &mut Cx) -> Option<Map<
     if layers.is_empty() {
         return None;
     }
+    // What the styles add is paid for, so that a large style on many
+    // elements cannot multiply a small document.
+    let cost: usize = layers.iter().map(|layer| map_weight(layer)).sum();
+    if cost > cx.style_room {
+        if cx.style_room > 0 {
+            cx.style_room = 0;
+            cx.error(
+                "the styles add too much to the elements of this document",
+                Some("keep styles to a few properties".into()),
+            );
+        }
+        return None;
+    }
+    cx.style_room -= cost;
+    // A later layer replaces a property however it is spelled: "par-spacing"
+    // on the element beats "par_spacing" in a style.
     let mut merged = Map::new();
+    let mut spelled: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut put = |merged: &mut Map<String, Value>, k: &String, v: &Value| {
+        if k.contains(['-', '_']) {
+            let norm = k.replace('-', "_");
+            if let Some(old) = spelled.insert(norm, k.clone())
+                && old != *k
+            {
+                merged.remove(&old);
+            }
+        }
+        merged.insert(k.clone(), v.clone());
+    };
     for layer in layers {
         for (k, v) in layer {
-            if k != "extends" {
-                merged.insert(k.clone(), v.clone());
+            // Content in a style was reported where the style is defined.
+            if k != "extends" && !NOT_FOR_STYLES.contains(&k.replace('-', "_").as_str()) {
+                put(&mut merged, k, v);
             }
         }
     }
     for (k, v) in map {
-        merged.insert(k.clone(), v.clone());
+        put(&mut merged, k, v);
     }
     Some(merged)
+}
+
+/// Properties a style cannot set: they are the content of an element, not
+/// its look.
+pub const NOT_FOR_STYLES: &[&str] = &[
+    "type",
+    "style",
+    "content",
+    "text",
+    "rows",
+    "items",
+    "src",
+    "to",
+    "label",
+    "caption",
+    "attribution",
+    "title",
+    "term",
+    "description",
+];
+
+fn value_weight(v: &Value) -> usize {
+    match v {
+        Value::String(s) => 1 + s.len(),
+        Value::Array(a) => 1 + a.iter().map(value_weight).sum::<usize>(),
+        Value::Object(m) => 1 + map_weight(m),
+        _ => 1,
+    }
+}
+
+fn map_weight(m: &Map<String, Value>) -> usize {
+    m.iter().map(|(k, v)| k.len() + value_weight(v)).sum()
 }
 
 impl Node {

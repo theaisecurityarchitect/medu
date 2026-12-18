@@ -5,6 +5,7 @@
 //! kind the larger; weak spacing vanishes at the start and end of a region.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::grid::{Body, GCell, GridInput, GridLines, layout_grid};
 use super::inline::{halign_factor, layout_par};
@@ -483,7 +484,8 @@ impl Flow<'_, '_> {
             Node::Pad(p) => {
                 let st = style.apply(&p.style);
                 let sp = (st.abs(Length::em(1.2)), PAR);
-                self.pad(p, &st, sp, sp, idx)?;
+                let nodes: Vec<&Node> = p.content.0.iter().collect();
+                self.pad(&nodes, p.padding, &st, sp, sp, idx)?;
             }
             Node::Table(t) => {
                 let st = style.apply(&t.style);
@@ -495,7 +497,14 @@ impl Flow<'_, '_> {
                     regions.can_break = false;
                     regions.height = f64::INFINITY;
                 }
-                let frames = self.engine.nested(|e| layout_table(e, t, &st, regions))?;
+                let mut frames = self.engine.nested(|e| layout_table(e, t, &st, regions))?;
+                // Links to the label of the table lead to where it starts.
+                if let Some(label) = &t.label
+                    && self.engine.info.labels.contains(label)
+                    && let Some(first) = frames.iter_mut().find(|f| !f.is_empty())
+                {
+                    first.prepend(Point::ZERO, Item::Anchor(Arc::from(label.as_str())));
+                }
                 if t.breakable {
                     self.multi(frames, &st, below, false, idx);
                 } else if let Some(frame) = frames.into_iter().next() {
@@ -557,27 +566,38 @@ impl Flow<'_, '_> {
             Node::Outline(o) => self.outline(o, style, idx)?,
             Node::Quote(q) => {
                 // Quotes in a line were taken as text above.
-                let mut content = q.content.0.clone();
-                if q.quotes == Some(true) {
-                    if let Some(Node::Par(p)) = content.first_mut() {
-                        p.text.0.insert(0, Node::Text("\"".into()));
+                let st = style.apply(&q.style);
+                let mark = || Node::Text("\"".into());
+                // Only the paragraphs that get a mark are copied.
+                let mut first: Option<Node> = None;
+                let mut last: Option<Node> = None;
+                let count = q.content.0.len();
+                if q.quotes == Some(true) && count > 0 {
+                    if let Node::Par(p) = &q.content.0[0] {
+                        let mut p = p.clone();
+                        p.text.0.insert(0, mark());
+                        if count == 1 {
+                            p.text.0.push(mark());
+                        }
+                        first = Some(Node::Par(p));
                     }
-                    if let Some(Node::Par(p)) = content.last_mut() {
-                        p.text.0.push(Node::Text("\"".into()));
+                    if count > 1
+                        && let Node::Par(p) = &q.content.0[count - 1]
+                    {
+                        let mut p = p.clone();
+                        p.text.0.push(mark());
+                        last = Some(Node::Par(p));
                     }
                 }
-                let mut inner = vec![Node::Block(model::Block {
-                    content: model::Content(content),
-                    ..Default::default()
-                })];
+                let mut tail: Vec<Node> = Vec::new();
                 if let Some(attribution) = &q.attribution {
-                    inner.push(Node::Space(model::Space {
+                    tail.push(Node::Space(model::Space {
                         amount: Spacing::Rel(crate::geom::Rel::em(0.9)),
                         weak: true,
                     }));
                     let mut text = vec![Node::Text("\u{2014} ".into())];
                     text.extend(attribution.0.iter().cloned());
-                    inner.push(Node::Block(model::Block {
+                    tail.push(Node::Block(model::Block {
                         content: model::Content(vec![Node::Par(model::Par {
                             text: model::Inline(text),
                             ..Default::default()
@@ -592,20 +612,23 @@ impl Flow<'_, '_> {
                         ..Default::default()
                     }));
                 }
-                let pad = model::Pad {
-                    content: model::Content(inner),
-                    padding: Sides {
-                        left: crate::geom::Rel::em(1.0),
-                        right: crate::geom::Rel::em(1.0),
-                        top: crate::geom::Rel::ZERO,
-                        bottom: crate::geom::Rel::ZERO,
-                    },
-                    style: model::StyleProps::default(),
+                let mut nodes: Vec<&Node> = q.content.0.iter().collect();
+                if let Some(first) = &first {
+                    nodes[0] = first;
+                }
+                if let Some(last) = &last {
+                    nodes[count - 1] = last;
+                }
+                nodes.extend(tail.iter());
+                let padding = Sides {
+                    left: crate::geom::Rel::em(1.0),
+                    right: crate::geom::Rel::em(1.0),
+                    top: crate::geom::Rel::ZERO,
+                    bottom: crate::geom::Rel::ZERO,
                 };
-                let st = style.apply(&q.style);
                 let above = (st.abs(Length::em(2.4)), BLOCK);
                 let below = (st.abs(Length::em(1.8)), BLOCK);
-                self.pad(&pad, &st, above, below, idx)?;
+                self.pad(&nodes, padding, &st, above, below, idx)?;
             }
             Node::Rect(_) | Node::Ellipse(_) => {
                 let regions = self.child_regions();
@@ -625,7 +648,8 @@ impl Flow<'_, '_> {
     /// Content with space around it; `st` is the style inside.
     fn pad(
         &mut self,
-        p: &model::Pad,
+        nodes: &[&Node],
+        padding: Sides<crate::geom::Rel>,
         st: &Rc<Style>,
         above: (Abs, u8),
         below: (Abs, u8),
@@ -633,12 +657,10 @@ impl Flow<'_, '_> {
     ) -> Result<()> {
         self.space(above.0, above.1);
         let regions = self.child_regions();
-        let pad = p
-            .padding
-            .resolve(st.size, Size::new(regions.width, regions.full));
+        let pad = padding.resolve(st.size, Size::new(regions.width, regions.full));
         let frames = self.engine.nested(|e| {
             let inner = shrink_regions(regions, pad);
-            let frames = layout_flow(e, &p.content.0, st, inner)?;
+            let frames = layout_flow_refs(e, nodes, st, inner, false)?;
             Ok(frames.into_iter().map(|f| pad_frame(f, pad)).collect())
         })?;
         self.multi(frames, st, below, false, idx);
@@ -660,7 +682,8 @@ impl Flow<'_, '_> {
             st
         };
         let known = self.engine.info.figures.get(&super::pages::node_id(fig));
-        let mut nodes: Vec<Node> = fig.content.0.clone();
+        let mut nodes: Vec<&Node> = fig.content.0.iter().collect();
+        let caption_nodes: Vec<Node>;
         if let Some(caption) = &fig.caption {
             let mut text: Vec<Node> = Vec::new();
             if let Some(prefix) = known.and_then(|k| k.prefix.as_ref()) {
@@ -684,11 +707,11 @@ impl Flow<'_, '_> {
                 weak: true,
             });
             if fig.caption_position == Some(model::CaptionPosition::Top) {
-                nodes.insert(0, gap);
-                nodes.insert(0, par);
+                caption_nodes = vec![par, gap];
+                nodes.splice(0..0, caption_nodes.iter());
             } else {
-                nodes.push(gap);
-                nodes.push(par);
+                caption_nodes = vec![gap, par];
+                nodes.extend(caption_nodes.iter());
             }
         }
         let above = spacing_of(fig.above, style);
@@ -700,7 +723,7 @@ impl Flow<'_, '_> {
         let anchor = known.map(|k| k.anchor.clone());
         let frames = self
             .engine
-            .nested(|e| layout_flow(e, &nodes, &st, regions))?;
+            .nested(|e| layout_flow_refs(e, &nodes, &st, regions, false))?;
         if let Some(mut frame) = frames.into_iter().next() {
             if let Some(anchor) = anchor {
                 frame.prepend(Point::ZERO, Item::Anchor(anchor));
@@ -987,6 +1010,19 @@ fn layout_flow_with(
     regions: Regions,
     attach: bool,
 ) -> Result<Vec<Frame>> {
+    let refs: Vec<&Node> = nodes.iter().collect();
+    layout_flow_refs(engine, &refs, style, regions, attach)
+}
+
+/// Lays out blocks that live in different places. Headings and figures
+/// are known by where they are in the document, so they are never copied.
+pub fn layout_flow_refs(
+    engine: &mut Engine,
+    nodes: &[&Node],
+    style: &Rc<Style>,
+    regions: Regions,
+    attach: bool,
+) -> Result<Vec<Frame>> {
     let mut flow = Flow {
         attach,
         engine,
@@ -1004,7 +1040,7 @@ fn layout_flow_with(
     let mut rollbacks = 0usize;
     while i < nodes.len() {
         flow.engine.tick()?;
-        flow.node(&nodes[i], style, i)?;
+        flow.node(nodes[i], style, i)?;
         if let Some(j) = flow.rollback.take() {
             rollbacks += 1;
             if rollbacks > nodes.len() * 2 + 8 {
@@ -1222,7 +1258,10 @@ pub fn layout_table(
             .iter()
             .chain(&t.rows)
             .chain(&t.footer)
-            .map(|r| r.iter().map(|c| c.0.colspan).sum::<usize>())
+            .map(|r| {
+                r.iter()
+                    .fold(0usize, |n, c| n.saturating_add(c.0.colspan))
+            })
             .max()
             .unwrap_or(1)
             .clamp(1, model::MAX_TRACKS);
@@ -1386,6 +1425,7 @@ pub fn layout_table(
         lines,
         width,
         font_size: fs,
+        stable: true,
     };
     layout_grid(engine, &input, regions)
 }
@@ -1463,7 +1503,7 @@ fn layout_list_inner(
             let mut cells = Vec::with_capacity(l.items.len() * 2);
             for (y, item) in l.items.iter().enumerate() {
                 cells.push(cell(1, y, Body::Inline(&marker), &marker_style));
-                cells.push(cell(3, y, Body::Item(&item.0), style));
+                cells.push(cell(3, y, Body::Item(&item.0, None), style));
             }
             let input = GridInput {
                 cols: vec![
@@ -1483,20 +1523,26 @@ fn layout_list_inner(
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
+                stable: false,
             };
             layout_grid(engine, &input, regions)
         }
         Node::Enum(l) => {
             let numbering = Numbering::parse(&l.numbering).or_else(|| Numbering::parse("1."));
             let count = l.items.len() as i64;
-            let markers: Vec<Vec<Node>> = (0..count)
+            let numbers: Vec<u64> = (0..count)
                 .map(|i| {
                     let n = if l.reversed {
                         l.start.saturating_add(count - 1 - i)
                     } else {
                         l.start.saturating_add(i)
                     };
-                    let n = u64::try_from(n).unwrap_or(0);
+                    u64::try_from(n).unwrap_or(0)
+                })
+                .collect();
+            let markers: Vec<Vec<Node>> = numbers
+                .iter()
+                .map(|&n| {
                     let text = match &numbering {
                         Some(p) if l.full => {
                             let mut numbers = engine.enum_parents.clone();
@@ -1519,7 +1565,7 @@ fn layout_list_inner(
             let mut cells = Vec::with_capacity(l.items.len() * 2);
             for (y, item) in l.items.iter().enumerate() {
                 cells.push(cell(1, y, Body::Inline(&markers[y]), &marker_style));
-                cells.push(cell(3, y, Body::Item(&item.0), style));
+                cells.push(cell(3, y, Body::Item(&item.0, Some(numbers[y])), style));
             }
             let input = GridInput {
                 cols: vec![
@@ -1539,6 +1585,7 @@ fn layout_list_inner(
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
+                stable: false,
             };
             out.extend(layout_grid(engine, &input, regions)?);
             Ok(out)
@@ -1547,7 +1594,8 @@ fn layout_list_inner(
             // Each entry is a paragraph: the term in bold, then the
             // description, with a hanging indent.
             let item_style = style.with(|s| s.hanging_indent = l.hanging_indent);
-            let mut bodies: Vec<Vec<Node>> = Vec::with_capacity(l.items.len());
+            let mut leads: Vec<Node> = Vec::with_capacity(l.items.len());
+            let mut rests: Vec<&[Node]> = Vec::with_capacity(l.items.len());
             for item in &l.items {
                 let mut inline = vec![
                     Node::Span(model::Span {
@@ -1557,23 +1605,24 @@ fn layout_list_inner(
                     }),
                     Node::Text(l.separator.clone()),
                 ];
-                let mut rest = Vec::new();
-                for (i, n) in item.description.0.iter().enumerate() {
-                    match n {
-                        Node::Par(p) if i == 0 => inline.extend(p.text.0.iter().cloned()),
-                        other => rest.push(other.clone()),
+                // The first paragraph of the description joins the term; the
+                // blocks after it stay where they are in the document.
+                let rest: &[Node] = match item.description.0.first() {
+                    Some(Node::Par(p)) => {
+                        inline.extend(p.text.0.iter().cloned());
+                        &item.description.0[1..]
                     }
-                }
-                let mut body = vec![Node::Par(model::Par {
+                    _ => &item.description.0,
+                };
+                leads.push(Node::Par(model::Par {
                     text: model::Inline(inline),
                     style: model::StyleProps::default(),
-                })];
-                body.extend(rest);
-                bodies.push(body);
+                }));
+                rests.push(rest);
             }
-            let mut cells = Vec::with_capacity(bodies.len());
-            for (y, body) in bodies.iter().enumerate() {
-                cells.push(cell(1, y, Body::Flow(body), &item_style));
+            let mut cells = Vec::with_capacity(leads.len());
+            for (y, lead) in leads.iter().enumerate() {
+                cells.push(cell(1, y, Body::Lead(lead, rests[y]), &item_style));
             }
             let input = GridInput {
                 cols: vec![
@@ -1581,7 +1630,7 @@ fn layout_list_inner(
                     Sizing::Fr(1.0),
                 ],
                 row_sizes: Vec::new(),
-                rows: bodies.len(),
+                rows: leads.len(),
                 col_gutter: 0.0,
                 row_gutter: gutter(l.spacing, l.tight),
                 cells,
@@ -1591,6 +1640,7 @@ fn layout_list_inner(
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
+                stable: false,
             };
             layout_grid(engine, &input, regions)
         }
@@ -1688,7 +1738,11 @@ fn layout_stack(
     for p in pieces {
         match p {
             Piece::Abs(a) => pos += a,
-            Piece::Fr(f) => pos += fr_space * f / fr_total,
+            Piece::Fr(f) => {
+                if fr_total > 0.0 {
+                    pos += fr_space * f / fr_total;
+                }
+            }
             Piece::Frame(f) => {
                 let len = if horizontal { f.size.w } else { f.size.h };
                 let at = if positive { pos } else { total - pos - len };

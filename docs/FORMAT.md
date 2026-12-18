@@ -483,5 +483,9 @@ tell, the fix:
 ## Limits
 
 Input is treated as hostile. The limits, all adjustable through `Limits` in
-the library: 16 MB of input, 48 levels of nesting, 2000 pages, 256 KB per
-paragraph, 5 layout rounds, 30 seconds. Reaching one is an error.
+the library: 16 MB of input, 48 elements inside one another, 2000 pages,
+256 KB per paragraph, and 30 seconds for the layout of the whole document.
+Reaching one is an error. Page numbers that refer to each other are settled
+in at most 5 layout rounds; if they still move then, the document is written
+as it stands and a warning says so. Reading the JSON and writing the PDF are
+not timed; their work grows with the size of the input and of the pages.

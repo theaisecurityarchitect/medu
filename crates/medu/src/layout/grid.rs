@@ -13,8 +13,10 @@ use crate::style::Style;
 pub enum Body<'a> {
     /// Blocks.
     Flow(&'a [Node]),
-    /// The blocks of a list item.
-    Item(&'a [Node]),
+    /// The blocks of a list item, with its number if the list is numbered.
+    Item(&'a [Node], Option<u64>),
+    /// One block made here, then blocks of the document.
+    Lead(&'a Node, &'a [Node]),
     /// Text.
     Inline(&'a [Node]),
     /// A finished frame.
@@ -94,6 +96,9 @@ pub struct GridInput<'a> {
     pub width: Option<Abs>,
     /// The font size, for relative sizes.
     pub font_size: Abs,
+    /// Whether the cells hold content of the document itself, which stays
+    /// where it is, so that what was measured once can be remembered.
+    pub stable: bool,
 }
 
 /// The most cells a grid may have.
@@ -152,15 +157,32 @@ impl<'a, 'g> Layouter<'a, 'g> {
             expand: width.is_finite(),
             ..regions
         };
-        engine.nested(|engine| match &cell.body {
+        // The table or list around the cell counted the level already.
+        match &cell.body {
             Body::Flow(nodes) => layout_flow(engine, nodes, &cell.style, regions),
-            Body::Item(nodes) => super::flow::layout_item_flow(engine, nodes, &cell.style, regions),
+            Body::Item(nodes, number) => {
+                // Numbered lists inside can show the numbers of their parents.
+                if let Some(n) = number {
+                    engine.enum_parents.push(*n);
+                }
+                let out = super::flow::layout_item_flow(engine, nodes, &cell.style, regions);
+                if number.is_some() {
+                    engine.enum_parents.pop();
+                }
+                out
+            }
+            Body::Lead(lead, rest) => {
+                let mut nodes: Vec<&Node> = Vec::with_capacity(rest.len() + 1);
+                nodes.push(lead);
+                nodes.extend(rest.iter());
+                super::flow::layout_flow_refs(engine, &nodes, &cell.style, regions, false)
+            }
             Body::Inline(nodes) => {
                 layout_inline_block(engine, nodes, &cell.style, regions).map(|f| vec![f])
             }
             Body::Frame(f) => Ok(vec![f.clone()]),
             Body::Empty => Ok(vec![Frame::new(Size::ZERO)]),
-        })
+        }
     }
 
     /// Resolves the column widths.
@@ -199,9 +221,32 @@ impl<'a, 'g> Layouter<'a, 'g> {
                     continue;
                 }
                 engine.tick()?;
-                let frames = self.layout_cell(engine, cell, f64::INFINITY, None)?;
-                let w =
-                    frames.iter().map(|f| f.size.w).fold(0.0, f64::max) + cell.inset.horizontal();
+                // The natural width of a cell is the same every time it is
+                // asked for. Remembering it keeps tables inside tables from
+                // doubling the work with every level.
+                let key = match &cell.body {
+                    Body::Flow(nodes) if g.stable && !nodes.is_empty() => Some(engine.measure_key(
+                        nodes.as_ptr() as usize,
+                        nodes.len(),
+                        cell.style.size,
+                    )),
+                    _ => None,
+                };
+                let known = key.as_ref().and_then(|k| engine.measured.get(k).copied());
+                let natural = match known {
+                    Some(w) => w,
+                    None => {
+                        let frames = self.layout_cell(engine, cell, f64::INFINITY, None)?;
+                        let w = frames.iter().map(|f| f.size.w).fold(0.0, f64::max);
+                        if let Some(key) = key
+                            && engine.measured.len() < super::MAX_MEASURED
+                        {
+                            engine.measured.insert(key, w);
+                        }
+                        w
+                    }
+                };
+                let w = natural + cell.inset.horizontal();
                 if cell.colspan == 1 {
                     widths[cell.x] = widths[cell.x].max(w);
                 } else {

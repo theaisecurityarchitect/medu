@@ -143,6 +143,44 @@ impl Error {
     }
 }
 
+/// The stack the work runs on. Elements inside one another are handled by
+/// functions that call one another; the nesting limit bounds how deep, and
+/// this is room for that depth whatever stack the caller happens to have.
+const STACK: usize = 64 << 20;
+
+thread_local! {
+    static ROOMY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` on a thread with a deep stack, unless this already is one.
+fn roomy<T: Send>(f: impl FnOnce() -> Result<T, Error> + Send) -> Result<T, Error> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if ROOMY.with(std::cell::Cell::get) {
+            return f();
+        }
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .name("medu".into())
+                .stack_size(STACK)
+                .spawn_scoped(scope, || {
+                    ROOMY.with(|r| r.set(true));
+                    f()
+                });
+            match worker {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Output("the work stopped unexpectedly".into()))),
+                Err(e) => Err(Error::Output(format!("no thread could be started: {e}"))),
+            }
+        })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        f()
+    }
+}
+
 /// Reads and checks a document.
 pub fn parse(json: &str, limits: &Limits) -> Result<Document, Error> {
     parse_with_data(json, None, limits)
@@ -151,6 +189,14 @@ pub fn parse(json: &str, limits: &Limits) -> Result<Document, Error> {
 /// Reads a document, fills `data` into its placeholders (over the
 /// document's own `data`), and checks the result.
 pub fn parse_with_data(
+    json: &str,
+    data: Option<&serde_json::Value>,
+    limits: &Limits,
+) -> Result<Document, Error> {
+    roomy(|| parse_here(json, data, limits))
+}
+
+fn parse_here(
     json: &str,
     data: Option<&serde_json::Value>,
     limits: &Limits,
@@ -165,11 +211,24 @@ pub fn parse_with_data(
         match styles {
             serde_json::Value::Object(styles) => {
                 for (name, style) in styles {
-                    if !style.is_object() {
-                        cx.key("styles", |cx| {
-                            cx.key(name, |cx| cx.expected("an object of properties", style));
+                    cx.key("styles", |cx| {
+                        cx.key(name, |cx| match style {
+                            serde_json::Value::Object(props) => {
+                                for key in props.keys() {
+                                    let norm = key.replace('-', "_");
+                                    if model::NOT_FOR_STYLES.contains(&norm.as_str()) {
+                                        cx.key(key, |cx| {
+                                            cx.error(
+                                                format!("a style cannot set \"{key}\""),
+                                                Some("styles hold properties such as font, size, fill or spacing; content belongs to the element".into()),
+                                            );
+                                        });
+                                    }
+                                }
+                            }
+                            other => cx.expected("an object of properties", other),
                         });
-                    }
+                    });
                 }
                 cx.styles = Some(styles);
             }
@@ -177,6 +236,18 @@ pub fn parse_with_data(
         }
     }
     let doc = Document::decode(&value, &mut cx);
+    if let Some(date) = doc.as_ref().and_then(|d| d.info.date.as_deref())
+        && !export::pdf::date_is_valid(date)
+    {
+        cx.key("info", |cx| {
+            cx.key("date", |cx| {
+                cx.error(
+                    format!("\"{}\" is not a date", date.chars().take(40).collect::<String>()),
+                    Some("write 2026-01-31 or 2026-01-31T12:00:00Z".into()),
+                );
+            });
+        });
+    }
     let problems = cx.finish();
     match doc {
         Some(doc) if problems.is_empty() => Ok(doc),
@@ -296,7 +367,7 @@ pub fn layout_with_files(
     files: &Files,
     limits: &Limits,
 ) -> Result<layout::pages::Layout, Error> {
-    layout::pages::layout_document(doc, fonts, files, limits).map_err(Error::Layout)
+    roomy(|| layout::pages::layout_document(doc, fonts, files, limits).map_err(Error::Layout))
 }
 
 /// Everything a document is set from.
@@ -316,6 +387,10 @@ pub struct Input<'a> {
 
 /// Sets a document as PDF from everything it needs.
 pub fn render(input: &Input) -> Result<Rendered, Error> {
+    roomy(|| render_here(input))
+}
+
+fn render_here(input: &Input) -> Result<Rendered, Error> {
     let doc = parse_with_data(input.json, input.data, input.limits)?;
     let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
     let lang = doc.style.lang.as_deref().unwrap_or("en");
@@ -347,6 +422,14 @@ pub fn render_pdf_with_data(
 
 /// Sets a checked document as PDF.
 pub fn render_document_pdf(
+    doc: &Document,
+    fonts: &FontBook,
+    limits: &Limits,
+) -> Result<Rendered, Error> {
+    roomy(|| render_document_here(doc, fonts, limits))
+}
+
+fn render_document_here(
     doc: &Document,
     fonts: &FontBook,
     limits: &Limits,

@@ -142,7 +142,16 @@ pub struct Engine<'a> {
     missing: BTreeSet<char>,
     /// How deep block layout is nested right now.
     pub depth: usize,
+    /// Natural widths of table cells that were measured already.
+    pub measured: HashMap<MeasureKey, Abs>,
 }
+
+/// What the natural width of a cell depends on: where its content lives,
+/// and what numbers the text inside may show.
+pub type MeasureKey = (usize, usize, u64, usize, usize, usize, Vec<u64>);
+
+/// How many natural widths are remembered.
+pub const MAX_MEASURED: usize = 400_000;
 
 impl<'a> Engine<'a> {
     /// A new engine.
@@ -171,7 +180,21 @@ impl<'a> Engine<'a> {
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
             depth: 0,
+            measured: HashMap::new(),
         }
+    }
+
+    /// The key under which the natural width of content is remembered.
+    pub fn measure_key(&self, at: usize, len: usize, size: Abs) -> MeasureKey {
+        (
+            at,
+            len,
+            size.to_bits(),
+            self.page.number,
+            self.page.total,
+            self.list_depth,
+            self.enum_parents.clone(),
+        )
     }
 
     /// Counts a unit of work and stops layout once the time is used up.
