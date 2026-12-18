@@ -50,6 +50,7 @@ written with `-` or `_`: `par-spacing` and `par_spacing` are the same.
 | Colour | `"#1a2b3c"`, `"#abc"`, a name such as `"navy"`, `"rgb(20, 40, 60)"`, `"luma(40%)"`, `"cmyk(0%, 50%, 100%, 0%)"`, `"oklab(...)"`, `"oklch(60% 0.15 250)"`, `"hsl(...)"`, `"hsv(...)"`, `"linear-rgb(...)"` |
 | Alignment | `"left"`, `"center"`, `"right"`, `"start"`, `"end"`, `"top"`, `"horizon"`, `"bottom"`, or one of each: `"right bottom"` |
 | Stroke | `"0.5pt + #999"`, a length, a colour, `"none"`, or an object with `thickness`, `paint`, `dash`, `cap`, `join` |
+| Fill, text colour | a colour, a gradient or a pattern: see [Shapes, gradients, patterns](#shapes-gradients-patterns) |
 | Sides | one value for all, or an object with `left`, `right`, `top`, `bottom`, `x`, `y`, `rest` |
 
 `em` is the current font size.
@@ -60,6 +61,7 @@ These may be set on the document, on any element that holds text, and in a
 style. They are inherited by everything inside.
 
 `font`, `size`, `weight` (100 to 900, or `"bold"`), `italic`, `color`,
+`text-stroke` (an outline around the letters),
 `tracking`, `word-spacing`, `lang`, `region`, `hyphenate`, `justify`, `align`,
 `leading`, `par-spacing`, `first-line-indent`, `hanging-indent`, `linebreaks`
 (`auto`, `simple`, `optimized`), `kerning`, `ligatures`, `features`,
@@ -230,6 +232,83 @@ Turned, scaled and slanted content keeps the room it had before; with
     { "type": "rotate", "angle": 90, "reflow": true, "content": ["Set upright"] },
     { "type": "scale", "x": "150%", "reflow": true, "content": ["Larger"] },
     ["A word ", { "type": "box", "content": [{ "type": "skew", "ax": "-12deg", "content": ["slanted"] }] }, " in a line."]
+  ]
+}
+```
+
+## Shapes, gradients, patterns
+
+`line`, `rect`, `ellipse` and `circle` draw what their names say; `rect`,
+`ellipse` and `circle` may hold content. A shape without a fill gets a thin
+outline unless `stroke` says otherwise.
+
+- `polygon` takes `points`, each as `[x, y]`, or a number of equal `sides`
+  and the `size` of the circle around it.
+- `curve` takes a `path`: either steps, or a string in the notation of SVG
+  paths with numbers in points. The steps are `move`, `line`, `quad` (with
+  `control`), `cubic` (with `from` and `to`) and `close` (`true`, or
+  `"smooth"` for a curve back to the start). `"auto"` as `control` or `from`
+  continues the last curve without a corner, and `"relative": true` counts
+  points from where the last step ended. `width` and `height` stretch the
+  outline; `view` names the size of the area it was drawn in, such as
+  `[24, 24]` for an icon.
+- Where an outline crosses itself, `fill-rule` decides what is inside:
+  `"non-zero"` or `"even-odd"`.
+
+Percentages in points refer to the room there is. Like a line, a polygon or
+curve takes the room from its origin to its furthest points.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "polygon", "points": [["20%", 0], ["60%", 0], ["80%", "2cm"], [0, "2cm"]], "fill": "teal" },
+    { "type": "polygon", "sides": 6, "size": "2cm", "stroke": "2pt + navy" },
+    { "type": "curve", "stroke": "1.5pt", "path": [
+      { "move": [0, 30] }, { "quad": [50, 30], "control": [25, 0] },
+      { "quad": [50, 0], "control": "auto", "relative": true } ] },
+    { "type": "curve", "width": "1cm", "view": [24, 24], "fill": "#c2185b",
+      "path": "M12 2l3.1 6.3L22 9.3l-5 4.9 1.2 6.9L12 17.8l-6.2 3.2L7 14.1 2 9.3l6.9-1z" }
+  ]
+}
+```
+
+Wherever a fill, a text colour or the `paint` of a stroke is asked for, an
+object may stand instead of a colour.
+
+A **gradient** has a `gradient` (`"linear"`, `"radial"`, `"conic"`) and 2 to
+32 `stops`: colours, or objects with `color` and the place `at` which it
+stands.
+
+- `angle` is the direction of a linear gradient and the start of a conic one:
+  0 runs to the right, 90 downwards.
+- `center`, `radius`, `focus` and `focus-radius` shape a radial gradient, as
+  shares of the width and height; a conic one knows `center`.
+- `space` is where colours are mixed: `oklab` (the default, even to the eye),
+  `oklch`, `rgb`, `linear-rgb`, `hsl` or `cmyk`. CMYK colours stay CMYK.
+- `steps` cuts the gradient into even bands, `repeat` repeats it, and
+  `mirror` turns every other repetition around.
+
+A **pattern** has a `pattern` (`"stripes"`, `"grid"`, `"dots"`, `"checks"`),
+a `color`, a `background`, the `gap` from one line to the next, the
+`thickness` of lines or dots, and an `angle`.
+
+Both are fitted to the shape, or on text to the whole paragraph. With
+`"relative": "page"` they are fitted to the page, so that several shapes show
+parts of the same gradient. PDF/A does not allow conic gradients.
+
+```json
+{
+  "medu": 1,
+  "page": { "fill": { "gradient": "linear", "stops": ["white", "#eef3fa"], "angle": 90 } },
+  "content": [
+    { "type": "heading", "text": "From blue to red",
+      "color": { "gradient": "linear", "stops": ["#0b3d91", "#c2185b"] } },
+    { "type": "circle", "radius": "1cm", "stroke": "none",
+      "fill": { "gradient": "radial", "stops": ["white", { "color": "#225588", "at": "90%" }], "focus": ["35%", "35%"] } },
+    { "type": "rect", "width": "100%", "height": "1cm",
+      "fill": { "pattern": "stripes", "color": "#0b3d91", "angle": 45 } },
+    { "type": "line", "stroke": { "thickness": "3pt", "paint": { "gradient": "linear", "stops": ["navy", "teal"], "steps": 5 } } }
   ]
 }
 ```

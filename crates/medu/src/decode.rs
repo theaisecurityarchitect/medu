@@ -61,6 +61,9 @@ pub struct Cx<'a> {
     /// values. Without it a small document with a large style on many
     /// elements would grow without bound.
     pub style_room: usize,
+    /// How many more colours the gradients may be made of. A gradient takes
+    /// far more room in a PDF than in the document.
+    pub gradient_room: usize,
     serial: u32,
 }
 
@@ -75,6 +78,7 @@ impl<'a> Cx<'a> {
             max_depth,
             depth: 0,
             style_room: 64 << 20,
+            gradient_room: 1 << 20,
             serial: 0,
         }
     }

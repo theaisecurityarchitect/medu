@@ -288,7 +288,7 @@ fn hue(s: &str) -> Option<f64> {
     v.is_finite().then(|| v.rem_euclid(360.0))
 }
 
-fn linear_to_srgb(c: f64) -> f32 {
+pub(crate) fn linear_to_srgb(c: f64) -> f32 {
     let c = c.clamp(0.0, 1.0);
     let v = if c <= 0.003_130_8 {
         12.92 * c
@@ -298,7 +298,7 @@ fn linear_to_srgb(c: f64) -> f32 {
     v as f32
 }
 
-fn oklab_to_rgb(l: f64, a: f64, b: f64, alpha: f32) -> Color {
+pub(crate) fn oklab_to_rgb(l: f64, a: f64, b: f64, alpha: f32) -> Color {
     let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
     let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
     let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
@@ -328,6 +328,21 @@ fn hsv_to_rgb(h: f64, s: f64, v: f64, alpha: f32) -> Color {
     };
     let m = v - c;
     Color::Rgb((r + m) as f32, (g + m) as f32, (b + m) as f32, alpha)
+}
+
+pub(crate) fn hsl_to_rgb(h: f64, s: f64, l: f64, alpha: f32) -> Color {
+    let v = l + s * l.min(1.0 - l);
+    let sv = if v == 0.0 { 0.0 } else { 2.0 * (1.0 - l / v) };
+    hsv_to_rgb(h, sv, v, alpha)
+}
+
+pub(crate) fn srgb_to_linear(c: f64) -> f64 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// Parses a colour: `#rgb`, `#rrggbb`, `#rrggbbaa`, a name, or a function
@@ -433,9 +448,7 @@ pub fn parse_color(input: &str) -> Result<Color, String> {
                 let h = hue(args[0])?;
                 let s = f64::from(component(args[1], 1.0)?);
                 let l = f64::from(component(args[2], 1.0)?);
-                let v = l + s * l.min(1.0 - l);
-                let sv = if v == 0.0 { 0.0 } else { 2.0 * (1.0 - l / v) };
-                Some(hsv_to_rgb(h, sv, v, alpha(3)?))
+                Some(hsl_to_rgb(h, s, l, alpha(3)?))
             })(),
             _ => {
                 return Err(format!(

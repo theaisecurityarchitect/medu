@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use crate::font::Font;
-use crate::geom::{Abs, Color, Corners, Point, Sides, Size, Stroke, Transform};
-use crate::model::Paint;
+use crate::geom::{Abs, Corners, Point, Sides, Size, Stroke, Transform};
+use crate::paint::Paint;
 
 /// A positioned glyph of a text run.
 #[derive(Debug, Clone, PartialEq)]
@@ -414,8 +414,8 @@ impl Frame {
 pub struct Page {
     /// The content; the frame's size is the page size.
     pub frame: Frame,
-    /// The paper colour.
-    pub fill: Option<Color>,
+    /// What the paper is painted with.
+    pub fill: Option<Paint>,
     /// The page number as shown, for page labels.
     pub label: Option<String>,
 }

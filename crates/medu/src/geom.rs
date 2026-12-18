@@ -4,6 +4,8 @@
 
 use std::ops::{Add, Mul, Neg, Sub};
 
+use crate::paint::Paint;
+
 /// An absolute length in points.
 pub type Abs = f64;
 
@@ -541,6 +543,23 @@ impl Transform {
         )
     }
 
+    /// The transformation that undoes this one, if there is one.
+    pub fn invert(self) -> Option<Self> {
+        let det = self.sx * self.sy - self.kx * self.ky;
+        if !det.is_finite() || det.abs() < 1.0e-12 {
+            return None;
+        }
+        let (a, b, c, d) = (self.sy / det, -self.ky / det, -self.kx / det, self.sx / det);
+        Some(Self {
+            sx: a,
+            ky: b,
+            kx: c,
+            sy: d,
+            tx: -(a * self.tx + c * self.ty),
+            ty: -(b * self.tx + d * self.ty),
+        })
+    }
+
     /// Whether content under this transformation can be drawn: no part is
     /// out of all proportion, and the content keeps an area.
     pub fn is_drawable(self) -> bool {
@@ -670,8 +689,8 @@ pub enum LineJoin {
 /// A stroke with all values known.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stroke {
-    /// The colour.
-    pub paint: Color,
+    /// What it is drawn with.
+    pub paint: Paint,
     /// The line width in points.
     pub thickness: Abs,
     /// The line ends.
@@ -687,7 +706,7 @@ pub struct Stroke {
 impl Default for Stroke {
     fn default() -> Self {
         Self {
-            paint: Color::BLACK,
+            paint: Paint::default(),
             thickness: 1.0,
             cap: LineCap::Butt,
             join: LineJoin::Miter,
@@ -699,9 +718,9 @@ impl Default for Stroke {
 
 impl Stroke {
     /// A solid stroke.
-    pub fn new(paint: Color, thickness: Abs) -> Self {
+    pub fn new(paint: impl Into<Paint>, thickness: Abs) -> Self {
         Self {
-            paint,
+            paint: paint.into(),
             thickness,
             ..Self::default()
         }

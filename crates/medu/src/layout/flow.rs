@@ -852,6 +852,18 @@ impl Flow<'_, '_> {
                 let below = spacing_of(l.below, style);
                 self.single(frame, style, above, below, false, idx);
             }
+            Node::Polygon(_) | Node::Curve(_) => {
+                let regions = self.child_regions();
+                let (above, below) = match node {
+                    Node::Polygon(p) => (p.above, p.below),
+                    Node::Curve(c) => (c.above, c.below),
+                    _ => (None, None),
+                };
+                let frame = layout_outline(node, style, Size::new(regions.width, regions.full));
+                let above = spacing_of(above, style);
+                let below = spacing_of(below, style);
+                self.single(frame, style, above, below, false, idx);
+            }
             Node::Image(img) => {
                 let regions = self.child_regions();
                 let height = if regions.full.is_finite() {
@@ -2387,6 +2399,69 @@ fn layout_line(l: &model::Line, style: &Rc<Style>, width: Abs) -> Frame {
     );
     let mut frame = Frame::new(size);
     frame.push(start, Item::Shape(Shape::line(delta, stroke)));
+    frame
+}
+
+/// Lays out a polygon or a curve. Like a line, it takes the room from its
+/// origin to its furthest points.
+fn layout_outline(node: &Node, style: &Rc<Style>, base: Size) -> Frame {
+    use crate::curve;
+    let fs = style.size;
+    let (path, fill, rule, stroke, size) = match node {
+        Node::Polygon(p) => {
+            let path = match (&p.points, p.sides) {
+                (Some(points), _) => curve::closed(
+                    points
+                        .iter()
+                        .map(|q| Point::new(q.0.resolve(fs, base.w), q.1.resolve(fs, base.h))),
+                ),
+                (None, Some(n)) => curve::regular_polygon(n, style.abs(p.size).max(0.0)),
+                (None, None) => Vec::new(),
+            };
+            (path, &p.fill, p.fill_rule, &p.stroke, None)
+        }
+        Node::Curve(c) => {
+            let mut path = c.path.build(fs, base);
+            let own = match c.view.as_deref() {
+                Some([w, h]) => Size::new(w.abs, h.abs),
+                _ => curve::bounds(&path)
+                    .map_or(Size::ZERO, |(_, b)| Size::new(b.x.max(0.0), b.y.max(0.0))),
+            };
+            let to = |want: Option<crate::geom::Rel>, base: Abs, own: Abs| {
+                want.filter(|_| own > 0.0)
+                    .map(|w| w.resolve(fs, base).max(0.0) / own)
+            };
+            let (x, y) = (to(c.width, base.w, own.w), to(c.height, base.h, own.h));
+            let (sx, sy) = match (x, y) {
+                (Some(x), Some(y)) => (x, y),
+                (Some(f), None) | (None, Some(f)) => (f, f),
+                (None, None) => (1.0, 1.0),
+            };
+            curve::stretch(&mut path, sx, sy);
+            let size = (c.view.is_some() || x.is_some() || y.is_some())
+                .then(|| Size::new(own.w * sx, own.h * sy));
+            (path, &c.fill, c.fill_rule, &c.stroke, size)
+        }
+        _ => return Frame::new(Size::ZERO),
+    };
+    let size = size.unwrap_or_else(|| {
+        curve::bounds(&path).map_or(Size::ZERO, |(_, b)| Size::new(b.x.max(0.0), b.y.max(0.0)))
+    });
+    let mut frame = Frame::new(size);
+    let fill = fill.resolve(None);
+    let default = fill.is_none().then(Stroke::default);
+    let stroke = stroke.resolve(fs, default);
+    if !path.is_empty() {
+        frame.push(
+            Point::ZERO,
+            Item::Shape(Shape {
+                path,
+                fill,
+                even_odd: rule == model::FillRule::EvenOdd,
+                stroke,
+            }),
+        );
+    }
     frame
 }
 

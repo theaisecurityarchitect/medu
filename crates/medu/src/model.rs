@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
+use crate::curve::{CurvePath, RelPoint};
 use crate::decode::{Cx, Decode, Defs, Object, OneOrMany, decode_map, suggest};
 use crate::geom::{
     Align, Angle, Color, Corners, Dir, Length, LineCap, LineJoin, Rel, Sides, Sizing, Spacing,
 };
+use crate::paint::Paint;
 use crate::{keyword, object};
 
 /// The version of the document format this build reads.
@@ -75,44 +77,6 @@ impl Decode for Weight {
             "description": "A font weight: a number from 100 to 900, or thin, extralight, light, regular, medium, semibold, bold, extrabold, black.",
             "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 1000 }, { "type": "string" }]
         })
-    }
-}
-
-/// What a shape or a text is painted with.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Paint {
-    /// One colour.
-    Solid(Color),
-}
-
-impl Default for Paint {
-    fn default() -> Self {
-        Self::Solid(Color::BLACK)
-    }
-}
-
-impl Paint {
-    /// A representative colour, used where a gradient cannot be.
-    pub fn color(&self) -> Color {
-        match self {
-            Self::Solid(c) => *c,
-        }
-    }
-}
-
-impl From<Color> for Paint {
-    fn from(c: Color) -> Self {
-        Self::Solid(c)
-    }
-}
-
-impl Decode for Paint {
-    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
-        Color::decode(v, cx).map(Self::Solid)
-    }
-
-    fn schema(defs: &mut Defs) -> Value {
-        Color::schema(defs)
     }
 }
 
@@ -230,8 +194,8 @@ impl Decode for Dash {
 object! {
     /// The parts of a stroke. Parts left out keep their default.
     pub struct StrokeParts {
-        /// The colour of the line.
-        pub paint: Option<Color>,
+        /// The colour, gradient or pattern of the line.
+        pub paint: Option<Paint>,
         /// The width of the line.
         pub thickness: Option<Length>,
         /// The dash pattern.
@@ -288,7 +252,7 @@ impl StrokeSpec {
                     _ => base.cap,
                 };
                 Some(crate::geom::Stroke {
-                    paint: p.paint.unwrap_or(base.paint),
+                    paint: p.paint.clone().unwrap_or(base.paint),
                     thickness,
                     cap,
                     join: p.join.unwrap_or(base.join),
@@ -340,7 +304,8 @@ impl Decode for StrokeSpec {
                     {
                         parts.dash = Dash::decode(&Value::String((*d).to_owned()), cx);
                     } else {
-                        parts.paint = Some(Color::decode(&Value::String(word.to_owned()), cx)?);
+                        parts.paint =
+                            Some(Color::decode(&Value::String(word.to_owned()), cx)?.into());
                     }
                 }
                 Some(Self::Line(parts))
@@ -473,6 +438,8 @@ object! {
         pub italic: Option<bool>,
         /// The text colour.
         pub color: Option<Paint>,
+        /// An outline around the letters.
+        pub text_stroke: Option<StrokeSpec>,
         /// Extra space between characters.
         pub tracking: Option<Length>,
         /// The width of the space between words, relative to the font's own.
@@ -1290,6 +1257,58 @@ object! {
     flatten(style: StyleProps)
 }
 
+keyword! {
+    /// Which parts of an outline that crosses itself are filled.
+    pub enum FillRule { NonZero = "non-zero", EvenOdd = "even-odd" }
+}
+
+object! {
+    /// A shape with straight sides: through given points, or with equal sides.
+    pub struct Polygon {
+        /// The corners, each as [x, y].
+        pub points: Option<Vec<RelPoint>>,
+        /// The number of equal sides, instead of points.
+        pub sides: Option<u32>,
+        /// The diameter of the circle around a polygon with equal sides.
+        pub size: Length = Length::em(1.0),
+        /// The fill.
+        pub fill: Fill,
+        /// Which parts are filled where the outline crosses itself.
+        pub fill_rule: FillRule,
+        /// The outline.
+        pub stroke: StrokeSpec,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+}
+
+object! {
+    /// A free shape of lines and curves.
+    pub struct Curve {
+        /// The outline.
+        pub path: CurvePath,
+        /// The width to stretch or shrink the outline to. Height follows unless given.
+        pub width: Option<Rel>,
+        /// The height to stretch or shrink the outline to.
+        pub height: Option<Rel>,
+        /// The size of the area the outline is drawn in as [width, height], when it is more than the outline covers.
+        pub view: Option<Vec<Length>>,
+        /// The fill.
+        pub fill: Fill,
+        /// Which parts are filled where the outline crosses itself.
+        pub fill_rule: FillRule,
+        /// The outline.
+        pub stroke: StrokeSpec,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    required(path)
+}
+
 object! {
     /// Content repeated across the room a line has left: the dots between a title and its page number.
     pub struct Repeat {
@@ -1579,6 +1598,8 @@ pub enum Node {
     Line(Line),
     Rect(Rect),
     Ellipse(Ellipse),
+    Polygon(Polygon),
+    Curve(Curve),
     Image(Image),
     Repeat(Repeat),
     Figure(Figure),
@@ -1640,6 +1661,8 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("rect", "A rectangle."),
     ("ellipse", "An ellipse."),
     ("circle", "A circle."),
+    ("polygon", "A shape with straight sides."),
+    ("curve", "A free shape of lines and curves."),
     ("image", "A picture."),
     ("repeat", "Content repeated across the rest of a line."),
     ("figure", "A figure with a number and a caption."),
@@ -1932,6 +1955,45 @@ impl Node {
                 e.circle = tag == "circle";
                 Self::Ellipse(e)
             }
+            "polygon" => {
+                let p: Polygon = decode_map(m, cx);
+                match (&p.points, p.sides) {
+                    (Some(points), None) if points.len() >= 2 => {}
+                    (Some(_), None) => {
+                        cx.key("points", |cx| {
+                            cx.error("a polygon has at least two points", None);
+                        });
+                        return None;
+                    }
+                    (None, Some(3..=1000)) => {}
+                    (None, Some(_)) => {
+                        cx.key("sides", |cx| {
+                            cx.error("a polygon has 3 to 1000 equal sides", None);
+                        });
+                        return None;
+                    }
+                    _ => {
+                        // A value that could not be read was reported already.
+                        if m.contains_key("points") == m.contains_key("sides") {
+                            cx.error("a polygon needs either \"points\" or \"sides\"", None);
+                        }
+                        return None;
+                    }
+                }
+                Self::Polygon(p)
+            }
+            "curve" => {
+                let c: Curve = decode_map(m, cx);
+                if let Some(view) = &c.view
+                    && !(view.len() == 2 && view.iter().all(|l| l.abs > 0.0 && l.em == 0.0))
+                {
+                    cx.key("view", |cx| {
+                        cx.error("the view is a width and a height above zero", None);
+                    });
+                    return None;
+                }
+                Self::Curve(c)
+            }
             "page_number" => Self::PageNumber(decode_map(m, cx)),
             "page_count" => Self::PageCount(decode_map(m, cx)),
             "pad" => Self::Pad(decode_map(m, cx)),
@@ -2047,6 +2109,8 @@ impl Decode for Node {
             el!("rect", Rect);
             el!("ellipse", Ellipse);
             el!("circle", Ellipse);
+            el!("polygon", Polygon);
+            el!("curve", Curve);
             el!("image", Image);
             el!("repeat", Repeat);
             el!("figure", Figure);

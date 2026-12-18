@@ -6,7 +6,8 @@ use super::flow::{layout_flow, layout_inline_block};
 use super::{Engine, Error, Regions, Result};
 use crate::frame::{Frame, Item, Shape};
 use crate::geom::{Abs, Point, Sides, Size, Sizing, Stroke};
-use crate::model::{Node, Paint};
+use crate::model::Node;
+use crate::paint::Paint;
 use crate::style::Style;
 
 /// What a cell holds.

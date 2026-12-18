@@ -228,6 +228,8 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             | Node::Pagebreak(_)
             | Node::Colbreak(_)
             | Node::Line(_)
+            | Node::Polygon(_)
+            | Node::Curve(_)
             | Node::Image(_)
             | Node::Ref(_)
             | Node::Outline(_)
@@ -798,7 +800,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         pages.push(Page {
             frame,
             fill: match &setup.fill {
-                model::Fill::Paint(p) => Some(p.color()),
+                model::Fill::Paint(p) => Some(p.clone()),
                 _ => None,
             },
             label,

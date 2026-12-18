@@ -1564,3 +1564,181 @@ fn hidden_content_is_not_written() {
         place_of(&places(hidden, 0), "Two")
     );
 }
+
+/// All shapes of a document with the gradients and patterns on them.
+fn areas(json: &str) -> Vec<(medu::geom::Point, medu::geom::Size)> {
+    use medu::paint::Paint;
+    fn walk(
+        frame: &Frame,
+        at: medu::geom::Point,
+        out: &mut Vec<(medu::geom::Point, medu::geom::Size)>,
+    ) {
+        for (pos, item) in &frame.items {
+            let at = at + *pos;
+            match item {
+                Item::Group(g) => walk(&g.frame, at, out),
+                Item::Text(run) => {
+                    if let Paint::Gradient(_, Some((p, size))) = &run.fill {
+                        out.push((at + *p, *size));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).expect("valid document");
+    let layout = medu::layout(&doc, &FontBook::new(), &limits).expect("layout");
+    let mut out = Vec::new();
+    walk(&layout.pages[0].frame, medu::geom::Point::ZERO, &mut out);
+    out
+}
+
+/// Every word of a paragraph sees the same gradient.
+#[test]
+fn a_gradient_on_text_spans_the_paragraph() {
+    let words = "Several words in lines. ".repeat(12);
+    let found = areas(&format!(
+        r#"{{"medu":1,"content":[{{"type":"paragraph",
+            "color":{{"gradient":"linear","stops":["red","blue"]}},
+            "text":["{words}",{{"type":"strong","text":"bold"}}," and on"]}}]}}"#
+    ));
+    assert!(found.len() > 4, "{found:?}");
+    let (at, size) = found[0];
+    for (p, s) in &found {
+        assert!(
+            (p.x - at.x).abs() < 1e-6 && (p.y - at.y).abs() < 1e-6,
+            "{found:?}"
+        );
+        assert_eq!(*s, size);
+    }
+    assert!(size.w > 300.0 && size.h > 30.0, "{size:?}");
+}
+
+/// Shapes without any extent, huge ones and transformed ones are written
+/// without trouble, whatever they are painted with.
+#[test]
+fn odd_shapes_can_be_painted() {
+    let paints = [
+        r#"{"gradient":"linear","stops":["red","blue"],"angle":33}"#,
+        r#"{"gradient":"linear","stops":["red","blue"],"relative":"page"}"#,
+        r##"{"gradient":"radial","stops":["red","#0000ff00"],"repeat":32,"mirror":true}"##,
+        r#"{"gradient":"conic","stops":["red","blue","red"],"steps":40,"center":["-100%","9000%"]}"#,
+        r#"{"gradient":"linear","stops":["cmyk(0%,50%,100%,0%)","cmyk(100%,0%,0%,0%)"]}"#,
+        r#"{"gradient":"conic","stops":["red",{"color":"blue","at":0},{"color":"lime","at":0}]}"#,
+        r#"{"pattern":"dots","gap":1,"thickness":1,"angle":77,"relative":"page"}"#,
+        r##"{"pattern":"checks","gap":"700pt","background":"#ff000080"}"##,
+    ];
+    let shapes = [
+        r#"{"type":"line","stroke":{"paint":P,"thickness":0}}"#,
+        r#"{"type":"line","length":0,"stroke":{"paint":P}}"#,
+        r#"{"type":"rect","width":0,"height":0,"fill":P}"#,
+        r#"{"type":"rect","width":"3000000pt","height":"1pt","fill":P,"stroke":{"paint":P}}"#,
+        r#"{"type":"curve","path":"M0 0L0 0Z","fill":P}"#,
+        r#"{"type":"curve","path":"M-99999 5C99999 9 5 99999 0 0","fill":P,"width":"0.001pt"}"#,
+        r#"{"type":"curve","path":[],"fill":P}"#,
+        r#"{"type":"polygon","points":[[0,0],[0,0]],"fill":P,"stroke":{"paint":P}}"#,
+        r#"{"type":"polygon","sides":1000,"size":"1cm","fill":P}"#,
+        r#"{"type":"scale","x":"0.01%","y":"10000%","content":[{"type":"rect","fill":P}]}"#,
+        r#"{"type":"skew","ax":"89.9deg","content":[{"type":"rect","fill":P}]}"#,
+        r#"{"type":"paragraph","text":["a",{"type":"linebreak"},"b"],"size":0.001,"color":P,"text-stroke":{"paint":P}}"#,
+        r#"{"type":"paragraph","text":" ","color":P,"underline":true}"#,
+    ];
+    for paint in paints {
+        for shape in shapes {
+            let shape = shape.replace('P', paint);
+            let json = format!(r#"{{"medu":1,"page":{{"fill":{paint}}},"content":[{shape}]}}"#);
+            let out = medu::render_pdf(&json, &FontBook::new(), &Limits::default());
+            assert!(out.is_ok(), "{json}: {:?}", out.err());
+        }
+    }
+}
+
+#[test]
+fn wrong_shapes_say_what_is_wrong() {
+    for (element, path, part) in [
+        (r#"{"type":"polygon"}"#, "/content/0", "either"),
+        (
+            r#"{"type":"polygon","sides":2}"#,
+            "/content/0/sides",
+            "3 to 1000",
+        ),
+        (
+            r#"{"type":"polygon","sides":3,"points":[[0,0],[1,1]]}"#,
+            "/content/0",
+            "either",
+        ),
+        (
+            r#"{"type":"polygon","points":[[0]]}"#,
+            "/content/0/points/0",
+            "[x, y]",
+        ),
+        (r#"{"type":"curve"}"#, "/content/0", "path"),
+        (
+            r#"{"type":"curve","path":"M 0 0 K"}"#,
+            "/content/0/path",
+            "\"K\"",
+        ),
+        (
+            r#"{"type":"curve","path":[{"line":[0,0],"move":[0,0]}]}"#,
+            "/content/0/path/0",
+            "exactly one",
+        ),
+        (
+            r#"{"type":"curve","path":[{"line":[0,0],"from":[0,0]}]}"#,
+            "/content/0/path/0",
+            "from",
+        ),
+        (
+            r#"{"type":"curve","view":[0,1],"path":[]}"#,
+            "/content/0/view",
+            "above zero",
+        ),
+        (
+            r#"{"type":"rect","fill":{"gradient":"linear"}}"#,
+            "/content/0/fill",
+            "stops",
+        ),
+        (
+            r#"{"type":"rect","fill":{"gradient":"linear","stops":["red"]}}"#,
+            "/content/0/fill/stops",
+            "2 to 32",
+        ),
+        (
+            r#"{"type":"rect","fill":{"pattern":"dots","gap":"0.1pt"}}"#,
+            "/content/0/fill/gap",
+            "1pt",
+        ),
+        (
+            r#"{"type":"rect","fill":{"pattern":"dots","gap":"1em"}}"#,
+            "/content/0/fill/gap",
+            "em",
+        ),
+    ] {
+        let found = problems(&format!(r#"{{"medu":1,"content":[{element}]}}"#));
+        assert!(
+            found.iter().any(|(p, m, _)| p == path && m.contains(part)),
+            "{element}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn archives_refuse_conic_gradients_and_take_the_others() {
+    let render = |kind: &str| {
+        medu::render_pdf(
+            &format!(
+                r#"{{"medu":1,"info":{{"date":"2026-01-31"}},"pdf":{{"standard":"a-2b"}},"content":[
+                {{"type":"rect","fill":{{"gradient":"{kind}","stops":["red","blue"]}}}},
+                {{"type":"rect","fill":{{"pattern":"grid"}}}}]}}"#
+            ),
+            &FontBook::new(),
+            &Limits::default(),
+        )
+    };
+    for kind in ["linear", "radial"] {
+        assert!(render(kind).is_ok(), "{kind}: {:?}", render(kind).err());
+    }
+    let err = render("conic").expect_err("refused").to_string();
+    assert!(err.contains("conic"), "{err}");
+}

@@ -52,10 +52,11 @@ compared page by page with Typst's output where Typst has it, and is documented.
 
 ## 5. Drawing and pictures
 - [ ] PNG, JPEG, GIF, WebP, SVG and PDF pages as pictures; fit, scaling, alternative text, colour profiles
-- [ ] Line, rectangle, square, circle, ellipse, polygon, curves
+- [x] Line, rectangle, square, circle, ellipse, polygon, curves
 - [ ] Strokes: dashes, caps, joins
 - [ ] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB
-- [ ] Gradients: linear, radial, conic; tilings
+- [x] Gradients: linear, radial, conic
+- [ ] Tilings: stripes, grid, dots and checks work; tiles with content of their own are missing
 - [ ] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
 - [ ] Diagrams of nodes and connections
 - [ ] QR codes and bar codes

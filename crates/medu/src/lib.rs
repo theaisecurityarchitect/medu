@@ -12,6 +12,7 @@
 
 #![warn(missing_docs)]
 
+pub mod curve;
 pub mod decode;
 pub mod export;
 pub mod font;
@@ -22,6 +23,7 @@ pub mod image;
 pub mod layout;
 pub mod model;
 pub mod numbering;
+pub mod paint;
 pub mod quotes;
 pub mod style;
 pub mod template;

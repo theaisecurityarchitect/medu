@@ -1504,7 +1504,7 @@ impl Prepared {
                                     font: font.clone(),
                                     size: style.size,
                                     fill: style.color.clone(),
-                                    stroke: None,
+                                    stroke: style.text_stroke.clone(),
                                     lang: style.lang.clone(),
                                     text,
                                     glyphs,
@@ -1570,7 +1570,7 @@ impl Prepared {
                     Point::new(align_offset + dx, top - shift - pos * style.size),
                     Item::Shape(Shape::line(
                         Point::new(w, 0.0),
-                        Stroke::new(style.color.color(), thickness * style.size),
+                        Stroke::new(style.color.clone(), thickness * style.size),
                     )),
                 );
             };
@@ -1808,7 +1808,56 @@ pub fn layout_par(
     for (i, line) in lines.iter().enumerate() {
         frames.push(p.commit(engine, line, final_width, i == 0)?);
     }
+    fit_paints(&mut frames, style.abs(style.leading));
     Ok(frames)
+}
+
+/// Fits gradients and patterns on text to the paragraph as a whole, so that
+/// they run over all of its lines instead of starting anew with every word.
+fn fit_paints(lines: &mut [Frame], leading: Abs) {
+    fn paints(item: &mut Item) -> [Option<&mut crate::paint::Paint>; 2] {
+        match item {
+            Item::Text(run) => [
+                Some(&mut run.fill),
+                run.stroke.as_mut().map(|s| &mut s.paint),
+            ],
+            Item::Shape(s) => [s.fill.as_mut(), s.stroke.as_mut().map(|s| &mut s.paint)],
+            _ => [None, None],
+        }
+    }
+    let any = lines
+        .iter_mut()
+        .flat_map(|l| &mut l.items)
+        .any(|(_, item)| paints(item).into_iter().flatten().any(|p| p.varies()));
+    if !any {
+        return;
+    }
+    let (mut left, mut right, mut height) = (f64::INFINITY, f64::NEG_INFINITY, -leading);
+    for line in lines.iter() {
+        height += line.size.h + leading;
+        for (pos, item) in &line.items {
+            if let Item::Text(run) = item {
+                left = left.min(pos.x);
+                right = right.max(pos.x + run.width());
+            }
+        }
+    }
+    if left >= right {
+        return;
+    }
+    let mut top = 0.0;
+    for line in lines {
+        for (pos, item) in &mut line.items {
+            let area = (
+                Point::new(left - pos.x, -top - pos.y),
+                Size::new(right - left, height),
+            );
+            for paint in paints(item).into_iter().flatten() {
+                paint.fit(area);
+            }
+        }
+        top += line.size.h + leading;
+    }
 }
 
 /// The horizontal alignment that applies to a block in this style.

@@ -12,7 +12,8 @@ use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::{PageLabel, PageSettings};
 use krilla::paint::{
-    Fill, FillRule, LineCap as KCap, LineJoin as KJoin, Stroke as KStroke, StrokeDash,
+    Fill, FillRule, LineCap as KCap, LineJoin as KJoin, LinearGradient, RadialGradient,
+    SpreadMethod, Stop, Stroke as KStroke, StrokeDash, SweepGradient,
 };
 use krilla::surface::Surface;
 use krilla::text::{GlyphId, KrillaGlyph};
@@ -20,7 +21,8 @@ use krilla::text::{GlyphId, KrillaGlyph};
 use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun};
 use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::layout::pages::{Layout, anchor_positions};
-use crate::model::{Info, Paint};
+use crate::model::Info;
+use crate::paint::{Area, Gradient, GradientShape, Paint, PaintBase, Pattern, PatternKind};
 
 /// Why a PDF could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,21 +38,224 @@ fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn paint_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
+fn solid_of(color: Color) -> (krilla::color::Color, NormalizedF32) {
     let opacity = NormalizedF32::new(color.alpha().clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE);
-    let paint = match color {
+    let color = match color {
         Color::Rgb(r, g, b, _) => krilla::color::rgb::Color::new(byte(r), byte(g), byte(b)).into(),
         Color::Luma(l, _) => krilla::color::luma::Color::new(byte(l)).into(),
         Color::Cmyk(c, m, y, k) => {
             krilla::color::cmyk::Color::new(byte(c), byte(m), byte(y), byte(k)).into()
         }
     };
-    (paint, opacity)
+    (color, opacity)
 }
 
-fn fill_of(paint: &Paint, even_odd: bool) -> Fill {
-    let Paint::Solid(color) = paint;
-    let (paint, opacity) = paint_of(*color);
+fn color_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
+    let (color, opacity) = solid_of(color);
+    (color.into(), opacity)
+}
+
+/// Where something is painted: what is needed to fit a gradient or pattern.
+struct Canvas {
+    /// The way from the coordinates the surface is in to the page.
+    to_page: Transform,
+    /// The size of the page.
+    page: Size,
+    /// The item's origin in the coordinates the surface is in.
+    origin: Point,
+    /// The area of the item itself.
+    own: Area,
+}
+
+impl Canvas {
+    /// The painted area and the way from its top-left corner to the surface.
+    fn fit(&self, base: PaintBase, area: Option<Area>) -> Option<(Transform, Size)> {
+        let (ts, size) = match base {
+            PaintBase::Page => (self.to_page.invert()?, self.page),
+            PaintBase::Own => {
+                let (at, size) = area.unwrap_or(self.own);
+                let p = self.origin + at;
+                (Transform::translate(p.x, p.y), size)
+            }
+        };
+        // Something flat has no room for a change of colour.
+        (ts.is_drawable()
+            && size.w.is_finite()
+            && size.h.is_finite()
+            && size.w > 0.01
+            && size.h > 0.01)
+            .then_some((ts, size))
+    }
+
+    /// The area of an outline; `around` is added on all sides.
+    fn of_path(path: &[PathItem], around: f64) -> Area {
+        crate::curve::bounds(path).map_or((Point::ZERO, Size::ZERO), |(a, b)| {
+            (
+                a - Point::new(around, around),
+                Size::new(b.x - a.x + 2.0 * around, b.y - a.y + 2.0 * around),
+            )
+        })
+    }
+}
+
+fn paint_of(
+    surface: &mut Surface,
+    paint: &Paint,
+    canvas: &Canvas,
+) -> (krilla::paint::Paint, NormalizedF32) {
+    let varied = match paint {
+        Paint::Solid(_) => None,
+        Paint::Gradient(g, area) => canvas
+            .fit(g.base, *area)
+            .map(|(ts, size)| gradient_of(g, ts, size)),
+        Paint::Pattern(p, area) => canvas
+            .fit(p.base, *area)
+            .map(|(ts, _)| pattern_of(surface, p, ts)),
+    };
+    varied.map_or_else(|| color_of(paint.color()), |p| (p, NormalizedF32::ONE))
+}
+
+fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint {
+    let stops = g
+        .stops
+        .iter()
+        .map(|(at, color)| {
+            let (color, opacity) = solid_of(*color);
+            Stop {
+                offset: NormalizedF32::new(*at as f32).unwrap_or(NormalizedF32::ZERO),
+                color,
+                opacity,
+            }
+        })
+        .collect();
+    let spread_method = SpreadMethod::Pad;
+    let (w, h) = (size.w, size.h);
+    match &g.shape {
+        GradientShape::Linear(angle) => {
+            // Long enough that the first and the last colour each touch a
+            // corner, whatever the direction.
+            let (sin, cos) = angle.rad().sin_cos();
+            let half = ((w * cos).abs() + (h * sin).abs()) / 2.0;
+            let (cx, cy) = (w / 2.0, h / 2.0);
+            LinearGradient {
+                x1: (cx - cos * half) as f32,
+                y1: (cy - sin * half) as f32,
+                x2: (cx + cos * half) as f32,
+                y2: (cy + sin * half) as f32,
+                transform: ktransform(ts),
+                spread_method,
+                stops,
+                anti_alias: true,
+            }
+            .into()
+        }
+        GradientShape::Radial {
+            center,
+            radius,
+            focus,
+            focus_radius,
+        } => RadialGradient {
+            fx: focus.0 as f32,
+            fy: focus.1 as f32,
+            fr: *focus_radius as f32,
+            cx: center.0 as f32,
+            cy: center.1 as f32,
+            cr: *radius as f32,
+            // Circles in a square stretched to the area.
+            transform: ktransform(ts.pre_concat(Transform::scale(w, h))),
+            spread_method,
+            stops,
+            anti_alias: true,
+        }
+        .into(),
+        GradientShape::Conic { center, angle } => {
+            let (cx, cy) = (center.0 * w, center.1 * h);
+            let turn = ts
+                .pre_concat(Transform::translate(cx, cy))
+                .pre_concat(Transform::rotate(*angle));
+            SweepGradient {
+                cx: 0.0,
+                cy: 0.0,
+                start_angle: 0.0,
+                end_angle: 360.0,
+                transform: ktransform(turn),
+                spread_method,
+                stops,
+                anti_alias: true,
+            }
+            .into()
+        }
+    }
+}
+
+fn pattern_of(surface: &mut Surface, p: &Pattern, ts: Transform) -> krilla::paint::Paint {
+    let side = if p.kind == PatternKind::Checks {
+        2.0 * p.gap
+    } else {
+        p.gap
+    };
+    let mut builder = surface.stream_builder();
+    let mut tile = builder.surface();
+    let mut draw = |path: &[PathItem], color: Color| {
+        if let Some(path) = path_of(path) {
+            let (paint, opacity) = color_of(color);
+            tile.set_fill(Some(Fill {
+                paint,
+                opacity,
+                rule: FillRule::NonZero,
+            }));
+            tile.set_stroke(None);
+            tile.draw_path(&path);
+        }
+    };
+    let rect = |x: f64, y: f64, w: f64, h: f64| {
+        crate::curve::closed(
+            [
+                Point::new(x, y),
+                Point::new(x + w, y),
+                Point::new(x + w, y + h),
+                Point::new(x, y + h),
+            ]
+            .into_iter(),
+        )
+    };
+    if let Some(color) = p.background {
+        draw(&rect(0.0, 0.0, side, side), color);
+    }
+    let edge = (side - p.thickness) / 2.0;
+    match p.kind {
+        PatternKind::Stripes => draw(&rect(0.0, edge, side, p.thickness), p.color),
+        PatternKind::Grid => {
+            // One outline, so that a see-through colour is not doubled where
+            // the lines cross.
+            let mut cross = rect(0.0, edge, side, p.thickness);
+            cross.extend(rect(edge, 0.0, p.thickness, side));
+            draw(&cross, p.color);
+        }
+        PatternKind::Dots => {
+            let mut dot = crate::frame::ellipse_path(Size::new(p.thickness, p.thickness));
+            crate::curve::shift(&mut dot, Point::new(edge, edge));
+            draw(&dot, p.color);
+        }
+        PatternKind::Checks => {
+            let mut squares = rect(0.0, 0.0, p.gap, p.gap);
+            squares.extend(rect(p.gap, p.gap, p.gap, p.gap));
+            draw(&squares, p.color);
+        }
+    }
+    tile.finish();
+    let stream = builder.finish();
+    krilla::paint::Pattern {
+        stream,
+        transform: ktransform(ts.pre_concat(Transform::rotate(p.angle))),
+        width: side as f32,
+        height: side as f32,
+    }
+    .into()
+}
+
+fn fill_of(surface: &mut Surface, paint: &Paint, even_odd: bool, canvas: &Canvas) -> Fill {
+    let (paint, opacity) = paint_of(surface, paint, canvas);
     Fill {
         paint,
         opacity,
@@ -62,8 +267,8 @@ fn fill_of(paint: &Paint, even_odd: bool) -> Fill {
     }
 }
 
-fn stroke_of(s: &Stroke) -> KStroke {
-    let (paint, opacity) = paint_of(s.paint);
+fn stroke_of(surface: &mut Surface, s: &Stroke, canvas: &Canvas) -> KStroke {
+    let (paint, opacity) = paint_of(surface, &s.paint, canvas);
     KStroke {
         paint,
         width: s.thickness as f32,
@@ -124,6 +329,8 @@ struct Exporter {
     anchors: HashMap<Arc<str>, (usize, Point)>,
     /// Links found on the current page: area corners in page coordinates.
     links: Vec<([Point; 4], Destination)>,
+    /// The size of the current page.
+    page: Size,
 }
 
 impl Exporter {
@@ -142,7 +349,13 @@ impl Exporter {
         Ok(kf)
     }
 
-    fn text(&mut self, surface: &mut Surface, pos: Point, run: &TextRun) -> Result<(), PdfError> {
+    fn text(
+        &mut self,
+        surface: &mut Surface,
+        pos: Point,
+        run: &TextRun,
+        ts: Transform,
+    ) -> Result<(), PdfError> {
         let font = self.font(&run.font)?;
         let size = run.size;
         let glyphs: Vec<KrillaGlyph> = run
@@ -160,8 +373,16 @@ impl Exporter {
                 )
             })
             .collect();
-        surface.set_fill(Some(fill_of(&run.fill, false)));
-        surface.set_stroke(run.stroke.as_ref().map(stroke_of));
+        let canvas = Canvas {
+            to_page: ts,
+            page: self.page,
+            origin: pos,
+            own: (Point::new(0.0, -size), Size::new(run.width(), size)),
+        };
+        let fill = fill_of(surface, &run.fill, false, &canvas);
+        let stroke = run.stroke.as_ref().map(|s| stroke_of(surface, s, &canvas));
+        surface.set_fill(Some(fill));
+        surface.set_stroke(stroke);
         surface.draw_glyphs(
             KPoint::from_xy(pos.x as f32, pos.y as f32),
             &glyphs,
@@ -173,7 +394,7 @@ impl Exporter {
         Ok(())
     }
 
-    fn shape(&mut self, surface: &mut Surface, pos: Point, shape: &Shape) {
+    fn shape(&mut self, surface: &mut Surface, pos: Point, shape: &Shape, ts: Transform) {
         let Some(path) = path_of(&shape.path) else {
             return;
         };
@@ -181,8 +402,22 @@ impl Exporter {
         if translate {
             surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
         }
-        surface.set_fill(shape.fill.as_ref().map(|p| fill_of(p, shape.even_odd)));
-        surface.set_stroke(shape.stroke.as_ref().map(stroke_of));
+        let canvas = |around: f64| Canvas {
+            to_page: ts.pre_concat(Transform::translate(pos.x, pos.y)),
+            page: self.page,
+            origin: Point::ZERO,
+            own: Canvas::of_path(&shape.path, around),
+        };
+        let fill = shape
+            .fill
+            .as_ref()
+            .map(|p| fill_of(surface, p, shape.even_odd, &canvas(0.0)));
+        let stroke = shape
+            .stroke
+            .as_ref()
+            .map(|s| stroke_of(surface, s, &canvas(s.thickness / 2.0)));
+        surface.set_fill(fill);
+        surface.set_stroke(stroke);
         if shape.fill.is_some() || shape.stroke.is_some() {
             surface.draw_path(&path);
         }
@@ -239,8 +474,8 @@ impl Exporter {
         for (pos, item) in &frame.items {
             let p = origin + *pos;
             match item {
-                Item::Text(run) => self.text(surface, p, run)?,
-                Item::Shape(shape) => self.shape(surface, p, shape),
+                Item::Text(run) => self.text(surface, p, run, ts)?,
+                Item::Shape(shape) => self.shape(surface, p, shape, ts),
                 Item::Image(image) => self.image(surface, p, image)?,
                 Item::Group(g) => {
                     if g.transform.is_identity() && g.clip.is_none() {
@@ -388,6 +623,7 @@ pub fn export_pdf(
         images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),
         links: Vec::new(),
+        page: Size::ZERO,
     };
     for page in &layout.pages {
         let Size { w, h } = page.frame.size;
@@ -398,11 +634,13 @@ pub fn export_pdf(
         }
         let mut kpage = document.start_page_with(settings);
         let mut surface = kpage.surface();
-        if let Some(fill) = page.fill {
+        ex.page = page.frame.size;
+        if let Some(fill) = &page.fill {
             ex.shape(
                 &mut surface,
                 Point::ZERO,
-                &Shape::rect(page.frame.size, fill.into()),
+                &Shape::rect(page.frame.size, fill.clone()),
+                Transform::IDENTITY,
             );
         }
         ex.links.clear();
@@ -511,6 +749,9 @@ pub fn export_pdf(
                     }
                     E::TooLongString | E::TooLongName | E::TooLongArray | E::TooLongDictionary => {
                         "a text or list in it is longer than the standard allows"
+                    }
+                    E::ContainsPostScript(_) => {
+                        "it has a conic gradient, which the standard does not allow"
                     }
                     E::MissingTagging => "the standard needs a tagged document",
                     _ => "it breaks a rule of the standard",

@@ -4,10 +4,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::frame::Destination;
-use crate::geom::{Abs, Dir, HAlign, Length, Rel, VAlign};
+use crate::geom::{Abs, Dir, HAlign, Length, Rel, Stroke, VAlign};
 use crate::model::{
-    BottomEdge, Case, Fill, Linebreaks, NumberType, NumberWidth, Paint, StyleProps, TopEdge,
+    BottomEdge, Case, Fill, Linebreaks, NumberType, NumberWidth, StyleProps, TopEdge,
 };
+use crate::paint::Paint;
 
 /// A raised or lowered run of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct Style {
     pub italic: bool,
     /// Text colour.
     pub color: Paint,
+    /// Outline around the letters.
+    pub text_stroke: Option<Stroke>,
     /// Extra space between characters.
     pub tracking: Length,
     /// Width of the word space relative to the font's own.
@@ -105,6 +108,7 @@ impl Default for Style {
             weight: 400,
             italic: false,
             color: Paint::default(),
+            text_stroke: None,
             tracking: Length::ZERO,
             word_spacing: Rel::FULL,
             lang: Arc::from("en"),
@@ -250,6 +254,9 @@ impl Style {
         }
         if let Some(u) = p.overline {
             s.overline = u;
+        }
+        if let Some(t) = &p.text_stroke {
+            s.text_stroke = t.resolve(s.size, s.text_stroke.take());
         }
         if let Some(h) = &p.highlight {
             s.highlight = match h {
