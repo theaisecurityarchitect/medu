@@ -284,7 +284,7 @@ impl Flow<'_, '_> {
         self.space(below.0, below.1);
     }
 
-    fn par(&mut self, nodes: &[Node], style: &Rc<Style>, idx: usize) -> Result<()> {
+    fn par(&mut self, nodes: &[Node], style: &Rc<Style>, outer_size: Abs, idx: usize) -> Result<()> {
         let indent = self.after_par && !style.first_line_indent.is_zero();
         let lines = layout_par(
             self.engine,
@@ -294,6 +294,7 @@ impl Flow<'_, '_> {
             self.regions.expand,
             indent,
         )?;
+        let _ = outer_size;
         let spacing = style.abs(style.par_spacing);
         let leading = style.abs(style.leading);
         self.space(spacing, PAR);
@@ -334,12 +335,12 @@ impl Flow<'_, '_> {
             Node::Par(p) => {
                 self.after_par = was_par;
                 let st = style.apply(&p.style);
-                self.par(&p.text.0, &st, idx)?;
+                self.par(&p.text.0, &st, style.size, idx)?;
                 self.after_par = true;
             }
             n if n.is_inline() => {
                 self.after_par = was_par;
-                self.par(std::slice::from_ref(n), style, idx)?;
+                self.par(std::slice::from_ref(n), style, style.size, idx)?;
                 self.after_par = true;
             }
             Node::Heading(h) => {
@@ -446,12 +447,8 @@ impl Flow<'_, '_> {
                     Node::Terms(l) => (style.apply(&l.style), l.tight),
                     _ => (style.clone(), true),
                 };
-                if tight && was_par {
-                    // A tight list attaches to the paragraph before it.
-                    self.space(st.abs(st.leading), WEAK);
-                } else {
-                    self.space(st.abs(Length::em(1.2)), PAR);
-                }
+                let _ = tight;
+                self.space(st.abs(Length::em(1.2)), PAR);
                 let regions = self.child_regions();
                 let frames = self.engine.nested(|e| layout_list(e, node, &st, regions))?;
                 self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx);
@@ -514,11 +511,13 @@ pub fn heading_style(h: &model::Heading, style: &Rc<Style>) -> (Rc<Style>, Abs, 
     });
     let above = match h.above {
         Some(l) => l.at(style.size),
-        None => style.size * if h.level == 1 { 1.8 } else { 1.44 },
+        // Measured in the heading's own size, scaled back so that a heading
+        // of default size has the spacing in the surrounding size.
+        None => st.size / scale * if h.level == 1 { 1.8 } else { 1.44 },
     };
     let below = match h.below {
         Some(l) => l.at(style.size),
-        None => style.size * 0.75,
+        None => st.size / scale * 0.75,
     };
     (st, above, below)
 }
