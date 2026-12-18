@@ -42,7 +42,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Bulleted, numbered and term lists: nesting, markers, patterns, tight and wide
 - [ ] Tables: automatic, fixed and fractional columns, row and column spans, strokes per edge, striping, repeated header and footer, headers of several levels, breaking rows over pages
 - [ ] Figures with captions, kinds, supplements, placement
-- [ ] Footnotes, also across pages, columns and in tables
+- [x] Footnotes, also across pages, columns and in tables
 - [x] Table of contents, lists of figures and tables
 - [x] Labels, references, links inside and outside the document
 - [ ] Quotes, dividers

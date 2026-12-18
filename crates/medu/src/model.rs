@@ -689,7 +689,7 @@ object! {
         /// The space below the heading.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: StyleProps, serial: Serial)
 }
 
 /// The kinds of styled runs that have their own element name.
@@ -1158,7 +1158,7 @@ object! {
         /// Set by the element name: a grid has no lines and no padding by default.
         pub grid: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: StyleProps, serial: Serial)
 }
 
 object! {
@@ -1489,7 +1489,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: StyleProps, serial: Serial)
 }
 
 keyword! {
@@ -2020,6 +2020,9 @@ pub const NOT_FOR_STYLES: &[&str] = &[
     "rows",
     "items",
     "src",
+    "path",
+    "points",
+    "value",
     "to",
     "label",
     "caption",
@@ -2052,7 +2055,8 @@ impl Node {
         Some(match tag {
             "paragraph" => Self::Par(decode_map(m, cx)),
             "heading" => {
-                let h: Heading = decode_map(m, cx);
+                let mut h: Heading = decode_map(m, cx);
+                h.serial = Serial(cx.serial());
                 if !(1..=6).contains(&h.level) {
                     cx.key("level", |cx| {
                         cx.error("the level of a heading is from 1 to 6", None);
@@ -2078,6 +2082,7 @@ impl Node {
             "table" | "grid" => {
                 let mut t: Table = decode_map(m, cx);
                 t.grid = tag == "grid";
+                t.serial = Serial(cx.serial());
                 Self::Table(t)
             }
             "list" => Self::List(decode_map(m, cx)),
@@ -2132,7 +2137,11 @@ impl Node {
                 Self::Code(c)
             }
             "repeat" => Self::Repeat(decode_map(m, cx)),
-            "figure" => Self::Figure(decode_map(m, cx)),
+            "figure" => {
+                let mut f: Figure = decode_map(m, cx);
+                f.serial = Serial(cx.serial());
+                Self::Figure(f)
+            }
             "ref" => Self::Ref(decode_map(m, cx)),
             "outline" => Self::Outline(decode_map(m, cx)),
             "running_heading" => Self::RunningHeading(decode_map(m, cx)),
@@ -2343,12 +2352,35 @@ impl Decode for Node {
 /// The margins of a page: `auto`, one length, or lengths per side. Beside
 /// `left` and `right` the sides `inside` and `outside` are understood for
 /// documents that are bound.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Copy)]
 pub struct Margin {
     /// Left, top, right and bottom; `None` is the automatic margin.
     pub sides: Sides<Option<Rel>>,
     /// Whether left and right were given as inside and outside.
     pub two_sided: bool,
+    /// Which sides were given.
+    pub given: Sides<bool>,
+}
+
+impl Margin {
+    /// These margins with those sides changed that `by` gives.
+    pub fn changed(self, by: &Self) -> Self {
+        let pick = |given: bool, new, old| if given { new } else { old };
+        Self {
+            sides: Sides {
+                left: pick(by.given.left, by.sides.left, self.sides.left),
+                top: pick(by.given.top, by.sides.top, self.sides.top),
+                right: pick(by.given.right, by.sides.right, self.sides.right),
+                bottom: pick(by.given.bottom, by.sides.bottom, self.sides.bottom),
+            },
+            two_sided: if by.given.left || by.given.right {
+                by.two_sided
+            } else {
+                self.two_sided
+            },
+            given: Sides::splat(true),
+        }
+    }
 }
 
 impl Decode for Margin {
@@ -2364,6 +2396,7 @@ impl Decode for Margin {
             return one(v, cx).map(|m| Self {
                 sides: Sides::splat(m),
                 two_sided: false,
+                given: Sides::splat(true),
             });
         };
         let mut out = Self::default();
@@ -2376,25 +2409,44 @@ impl Decode for Margin {
                 continue;
             };
             match *key {
-                "rest" => out.sides = Sides::splat(x),
+                "rest" => {
+                    out.sides = Sides::splat(x);
+                    out.given = Sides::splat(true);
+                }
                 "x" => {
+                    (out.given.left, out.given.right) = (true, true);
                     out.sides.left = x;
                     out.sides.right = x;
                 }
                 "y" => {
+                    (out.given.top, out.given.bottom) = (true, true);
                     out.sides.top = x;
                     out.sides.bottom = x;
                 }
-                "left" => out.sides.left = x,
-                "top" => out.sides.top = x,
-                "right" => out.sides.right = x,
-                "bottom" => out.sides.bottom = x,
+                "left" => {
+                    out.sides.left = x;
+                    out.given.left = true;
+                }
+                "top" => {
+                    out.sides.top = x;
+                    out.given.top = true;
+                }
+                "right" => {
+                    out.sides.right = x;
+                    out.given.right = true;
+                }
+                "bottom" => {
+                    out.sides.bottom = x;
+                    out.given.bottom = true;
+                }
                 "inside" => {
                     out.sides.left = x;
+                    out.given.left = true;
                     out.two_sided = true;
                 }
                 _ => {
                     out.sides.right = x;
+                    out.given.right = true;
                     out.two_sided = true;
                 }
             }
@@ -2532,7 +2584,7 @@ object! {
         pub tagged: bool = true,
         /// The version of PDF, "1.4" to "2.0". By default 1.7, or what the standard asks for.
         pub version: Option<PdfVersion>,
-        /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a" and "a-4f" allow them.
+        /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a", "a-4f" and "a-4e" allow them.
         pub attachments: OneOrMany<Attachment>,
         /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML. The profile is read from the XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The XML has to say the same as the pages; Medu does not check that.
         pub e_invoice: Option<String>,

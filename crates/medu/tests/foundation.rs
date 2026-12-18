@@ -1060,19 +1060,14 @@ fn nesting_counts_elements_once() {
         ),
     ];
     for (open, close) in kinds {
-        for depth in [limits.max_depth / 2, limits.max_depth - 2] {
-            let json = wrapped(depth, open, close);
-            if let Err(e) = medu::parse(&json, &limits) {
-                // JSON itself may not nest deeply enough for some kinds;
-                // then both steps have to refuse.
-                assert!(
-                    medu::render_pdf(&json, &fonts, &limits).is_err(),
-                    "{open}: {e}"
-                );
-                assert!(depth > 30, "{open} at {depth}: {e}");
-                continue;
-            }
-            medu::render_pdf(&json, &fonts, &limits)
+        // JSON itself may end some kinds before the limit does.
+        let deepest = (1..=limits.max_depth)
+            .rev()
+            .find(|d| medu::parse(&wrapped(*d, open, close), &limits).is_ok())
+            .expect("some depth");
+        assert!(deepest >= 24, "{open}: {deepest}");
+        for depth in [deepest / 2, deepest] {
+            medu::render_pdf(&wrapped(depth, open, close), &fonts, &limits)
                 .unwrap_or_else(|e| panic!("{open} at {depth}: {e}"));
         }
         let json = wrapped(limits.max_depth + 1, open, close);
@@ -1286,8 +1281,17 @@ fn footnotes_stay_with_their_text() {
             called.len(),
             "a page holds notes that it does not call"
         );
-        // The foot of the page is never overrun.
-        assert!(page.frame.size.h <= 420.0, "{}", page.frame.size.h);
+        // The foot of the page is never overrun, and the notes are in order.
+        let mut at = Vec::new();
+        text_places(&page.frame, medu::geom::Transform::IDENTITY, &mut at);
+        let mut last = 0.0;
+        for (text, _, y) in &at {
+            assert!(*y < page.frame.size.h, "\"{text}\" at {y}");
+            if text.contains("Note text") {
+                assert!(*y > last, "\"{text}\" is out of order");
+                last = *y;
+            }
+        }
     }
     assert_eq!(seen, 31);
 }

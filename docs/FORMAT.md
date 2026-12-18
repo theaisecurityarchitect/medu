@@ -151,7 +151,8 @@ itself wins.
 Margins may be given as `inside` and `outside` for double-sided documents.
 
 A page break can change the page setup from there on: `page` names what is to
-be different, the rest stays, and `null` takes a header or footer away. With
+be different, the rest stays (also the margins of the sides not named), and
+`null` takes a header or footer away. With
 `number` counting starts anew. References and the table of contents show the
 numbers as the pages do.
 
@@ -212,7 +213,9 @@ over pages it shows the number of the first one.
 `gutter` between them. The first column is filled before the second, and
 content that does not fit goes on over the page; `colbreak` moves to the next
 column. With `"balance": true` the columns end at the same height, as long as
-the content ends on the page it begins on or on the next one. To set whole
+the content ends on the page it begins on or on the next one. Where the height
+is open, as in a table cell or on a page of automatic height, columns are
+always balanced. To set whole
 pages in columns use `columns` in `page`.
 
 ```json
@@ -277,7 +280,8 @@ outline unless `stroke` says otherwise.
 - Where an outline crosses itself, `fill-rule` decides what is inside:
   `"non-zero"` or `"even-odd"`.
 
-Percentages in points refer to the room there is. Like a line, a polygon or
+Percentages in points refer to the room there is; where the height is open, as
+in a table cell or a box, a share of it is zero. Like a line, a polygon or
 curve takes the room from its origin to its furthest points.
 
 ```json
@@ -336,7 +340,8 @@ A **pattern** has a `pattern` (`"stripes"`, `"grid"`, `"dots"`, `"checks"`),
 a `color`, a `background`, the `gap` from one line to the next, the
 `thickness` of lines or dots, and an `angle`.
 
-Both are fitted to the shape, or on text to the whole paragraph. With
+Both are fitted to the shape, or on text to the whole paragraph; a box in a
+line has paragraphs of its own. With
 `"relative": "page"` they are fitted to the page, so that several shapes show
 parts of the same gradient. PDF/A does not allow conic gradients.
 
@@ -450,8 +455,10 @@ language of the document.
 
 A `footnote` stands in the text where its number should appear. The note is
 set at the foot of the page its number is on; a line never parts from the
-notes it calls. A note that is called from inside a table or another block
-and finds no room on that page opens the notes of the next one.
+first line of the notes it calls. A note that does not fit continues at the
+foot of the next page. A note that is called from inside a table or another
+block and finds no room on that page opens the notes of the next one. Headers
+and footers have no place for notes; a footnote there gives a warning.
 
 ```json
 {
@@ -760,8 +767,8 @@ file name without a folder. `media_type` is told from the name unless given.
 `relation` says what the file is to the document: `"source"`, `"data"`,
 `"alternative"`, `"supplement"` or `"unspecified"`; it is written where the
 version or the standard knows it (PDF 2.0 and PDF/A-3). `date` is the date of
-the file, by default the one in `info`. Of the archive formats only PDF/A-3
-and `"a-4f"` allow attachments. All together may have 128 MB.
+the file, by default the one in `info`. Of the archive formats only PDF/A-3,
+`"a-4f"` and `"a-4e"` allow attachments. All together may have 128 MB.
 
 ### Electronic invoices
 
@@ -803,5 +810,6 @@ the library: 16 MB of input, 48 elements inside one another, 2000 pages,
 256 KB per paragraph, and 30 seconds for the layout of the whole document.
 Reaching one is an error. Page numbers that refer to each other are settled
 in at most 5 layout rounds; if they still move then, the document is written
-as it stands and a warning says so. Reading the JSON and writing the PDF are
-not timed; their work grows with the size of the input and of the pages.
+as it stands and a warning says so. Writing the PDF may take another 30
+seconds. Reading the JSON is not timed; its work grows with the size of the
+input.

@@ -260,7 +260,11 @@ fn parse_here(
         });
     }
     if let Some(doc) = &doc {
-        cx.key("pdf", |cx| export::pdf::check_attachments(&doc.pdf, cx));
+        let listed = map
+            .get("pdf")
+            .and_then(|pdf| pdf.get("attachments"))
+            .is_some_and(serde_json::Value::is_array);
+        export::pdf::check(doc, listed, &mut cx);
     }
     let problems = cx.finish();
     match doc {
@@ -443,7 +447,7 @@ fn render_document_here(
 ) -> Result<Rendered, Error> {
     let layout = layout_with_files(doc, fonts, files, limits)?;
     let lang = doc.style.lang.as_deref().unwrap_or("en");
-    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf, files)
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf, files, limits.max_time)
         .map_err(|e| Error::Output(e.to_string()))?;
     Ok(Rendered {
         pdf,

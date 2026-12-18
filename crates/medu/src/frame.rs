@@ -391,8 +391,8 @@ impl Frame {
         ));
     }
 
-    /// Takes out everything that is drawn. Places that can be linked to and
-    /// the calls of footnotes stay.
+    /// Takes out everything that is drawn, and the calls of footnotes. Places
+    /// that can be linked to stay.
     pub fn hide(&mut self) {
         self.items.retain_mut(|(_, item)| match item {
             Item::Group(group) => {
@@ -400,7 +400,7 @@ impl Frame {
                 group.clip = None;
                 !group.frame.items.is_empty()
             }
-            Item::Anchor(_) | Item::Note(_) => true,
+            Item::Anchor(_) => true,
             _ => false,
         });
     }

@@ -373,6 +373,9 @@ struct Exporter {
     /// Whether pictures may ask to be smoothed when enlarged. Standards for
     /// archives do not allow it, and viewers may do as they like anyway.
     may_smooth: bool,
+    /// When writing has to be done, and how many items were written.
+    deadline: Option<std::time::Instant>,
+    written: u32,
 }
 
 impl Exporter {
@@ -530,6 +533,12 @@ impl Exporter {
             return Err(PdfError("frames are nested too deeply".into()));
         }
         for (pos, item) in &frame.items {
+            self.written = self.written.wrapping_add(1);
+            if self.written.is_multiple_of(256)
+                && self.deadline.is_some_and(|d| std::time::Instant::now() > d)
+            {
+                return Err(PdfError("writing it took too long".into()));
+            }
             let p = origin + *pos;
             match item {
                 Item::Text(run) => self.text(surface, p, run, ts, place)?,
@@ -555,19 +564,22 @@ impl Exporter {
                         if let Some(path) = &clipped {
                             surface.push_clip_path(path, &FillRule::NonZero);
                         }
-                        self.frame(
+                        // The surface wants everything closed, also when
+                        // something went wrong.
+                        let written = self.frame(
                             surface,
                             &g.frame,
                             Point::ZERO,
                             ts.pre_concat(local),
                             place,
                             depth + 1,
-                        )?;
+                        );
                         self.structure.finish(surface);
                         if clipped.is_some() {
                             surface.pop();
                         }
                         surface.pop();
+                        written?;
                     }
                 }
                 Item::Link(dest, size, id) => {
@@ -599,18 +611,39 @@ const MAX_ATTACHED_BYTES: usize = 128 * 1024 * 1024;
 /// Whether a name may be given to an attachment. Programs save the file under
 /// it, so it must not lead to another folder or look like something else.
 fn name_is_safe(name: &str) -> bool {
+    // Names that Windows takes for devices, whatever their ending.
+    let stem = name.split('.').next().unwrap_or("").trim();
+    let device = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d))
+        || (stem.chars().count() == 4
+            && ["com", "lpt"]
+                .iter()
+                .any(|d| stem.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(d)))
+            && stem.ends_with(|c: char| c.is_ascii_digit() || "¹²³".contains(c)));
     !name.is_empty()
         && name.len() <= 255
         && name.trim() == name
+        && !device
         && !name.starts_with('.')
         && !name.ends_with('.')
+        // Many spaces push the true ending out of sight.
+        && !name.contains("  ")
         && !name.chars().any(|c| {
             c.is_control()
                 || "/\\:*?\"<>|".contains(c)
-                // Marks that turn or hide parts of the name.
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{061c}')
+                || (c.is_whitespace() && c != ' ')
+                || is_unseen(c)
         })
+}
+
+/// Characters that show nothing, or that turn what stands around them.
+fn is_unseen(c: char) -> bool {
+    matches!(c as u32,
+        0xad | 0x34f | 0x61c | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f
+        | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0x2800 | 0x3164
+        | 0xe000..=0xf8ff | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 | 0xfff0..=0xffff
+        | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0x10ffff)
 }
 
 /// The name an attachment has in the file.
@@ -623,8 +656,69 @@ fn attached_name(a: &crate::model::Attachment) -> &str {
     }
 }
 
-/// Checks what can be told about the attachments without their files.
-pub fn check_attachments(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) {
+/// Checks what can be told about the PDF file without setting the document
+/// and without the files handed over. `listed` says whether the attachments
+/// stand in a list.
+pub fn check(doc: &crate::model::Document, listed: bool, cx: &mut crate::decode::Cx) {
+    cx.key("pdf", |cx| {
+        check_standard(&doc.pdf, cx);
+        check_attachments(&doc.pdf, listed, cx);
+    });
+    let standards = &doc.pdf.standard.0;
+    let ua = crate::model::PdfStandard::Ua1;
+    if doc.info.date.is_none()
+        && (doc.pdf.e_invoice.is_some() || standards.iter().any(|s| *s != ua))
+    {
+        cx.key("info", |cx| {
+            cx.error("a file for archives needs a date; set info.date", None);
+        });
+    }
+    let title = doc.info.title.as_deref().map(str::trim).unwrap_or("");
+    if title.is_empty() && standards.contains(&ua) {
+        cx.key("info", |cx| {
+            cx.error("an accessible document needs a title; set info.title", None);
+        });
+    }
+}
+
+fn check_standard(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) {
+    use crate::model::PdfStandard as S;
+    let mut archival = None;
+    let mut problem = None;
+    for s in setup.standard.0.iter().filter(|s| **s != S::Ua1) {
+        if archival.replace(*s).is_some_and(|a| a != *s) {
+            problem = Some("a file can meet only one of the PDF/A standards");
+        }
+    }
+    let third = matches!(archival, None | Some(S::A3b | S::A3u | S::A3a));
+    if problem.is_some() {
+    } else if setup.e_invoice.is_some() && !third {
+        problem = Some("an electronic invoice has to be PDF/A-3: \"a-3b\", \"a-3u\" or \"a-3a\"");
+    } else if archival == Some(S::A4f) && setup.attachments.0.is_empty() {
+        problem = Some(
+            "\"a-4f\" is for files with attachments, and there are none; \"a-4\" is the standard without",
+        );
+    } else if !setup.attachments.0.is_empty()
+        && !third
+        && !matches!(archival, Some(S::A4f | S::A4e))
+    {
+        problem = Some(
+            "this standard allows no attachments; \"a-3b\", \"a-3u\", \"a-3a\", \"a-4f\" and \"a-4e\" do",
+        );
+    }
+    if let Some(problem) = problem {
+        cx.key("standard", |cx| cx.error(problem, None));
+    }
+    // An invoice written into the document can be read right away.
+    if let Some(source) = &setup.e_invoice
+        && let Some(xml) = crate::image::data_uri(source)
+        && let Err(message) = xml.and_then(|xml| einvoice::profile_of(&xml))
+    {
+        cx.key("e_invoice", |cx| cx.error(message, None));
+    }
+}
+
+fn check_attachments(setup: &crate::model::PdfSetup, listed: bool, cx: &mut crate::decode::Cx) {
     let mut seen = std::collections::HashSet::new();
     let shown = |s: &str| s.chars().take(60).collect::<String>();
     for (i, a) in setup.attachments.0.iter().enumerate() {
@@ -657,7 +751,11 @@ pub fn check_attachments(setup: &crate::model::PdfSetup, cx: &mut crate::decode:
         };
         if let Some(problem) = problem {
             cx.key("attachments", |cx| {
-                cx.index(i, |cx| cx.error(problem, None))
+                if listed {
+                    cx.index(i, |cx| cx.error(problem, None));
+                } else {
+                    cx.error(problem, None);
+                }
             });
         }
     }
@@ -796,9 +894,15 @@ fn parse_date(s: &str) -> Option<DateTime> {
     let month = u8::try_from(num(5..7)?)
         .ok()
         .filter(|m| (1..=12).contains(m))?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        2 => 28 + u8::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
     let day = u8::try_from(num(8..10)?)
         .ok()
-        .filter(|d| (1..=31).contains(d))?;
+        .filter(|d| (1..=days).contains(d))?;
     let mut dt = DateTime::new(year).month(month).day(day);
     if b.len() >= 19 {
         if b[10] != b'T' || b[13] != b':' || b[16] != b':' {
@@ -824,6 +928,7 @@ pub fn export_pdf(
     lang: &str,
     setup: &crate::model::PdfSetup,
     files: &crate::image::Files,
+    max_time: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, PdfError> {
     use crate::model::{PdfStandard, PdfVersion as V};
     use krilla::configure::{Accessibility, Archival, ConfigurationBuilder, PdfVersion};
@@ -905,6 +1010,8 @@ pub fn export_pdf(
         structure: Structure::new(&clean(lang)),
         page: Size::ZERO,
         may_smooth: archival.is_none(),
+        deadline: max_time.and_then(|t| std::time::Instant::now().checked_add(t)),
+        written: 0,
     };
     for page in &layout.pages {
         let Size { w, h } = page.frame.size;
@@ -916,6 +1023,7 @@ pub fn export_pdf(
         let mut kpage = document.start_page_with(settings);
         let mut surface = kpage.surface();
         ex.page = page.frame.size;
+        ex.structure.next_page();
         if let Some(fill) = &page.fill {
             ex.shape(
                 &mut surface,
@@ -926,16 +1034,17 @@ pub fn export_pdf(
             );
         }
         ex.links.clear();
-        ex.frame(
+        let written = ex.frame(
             &mut surface,
             &page.frame,
             Point::ZERO,
             Transform::IDENTITY,
             Structure::root(),
             0,
-        )?;
+        );
         ex.structure.finish(&mut surface);
         surface.finish();
+        written?;
         for (area, dest, node) in join_links(std::mem::take(&mut ex.links)) {
             let Some(rect) = Rect::from_ltrb(
                 area[0] as f32,
@@ -1000,6 +1109,20 @@ pub fn export_pdf(
     }
     close(&mut stack, &mut outline, 0);
     document.set_outline(outline);
+    if setup.standard.0.contains(&PdfStandard::Ua1)
+        && let Some((text, level, before)) = ex.structure.skipped_level()
+    {
+        let shown: String = text.chars().take(60).collect();
+        return Err(PdfError(if before == 0 {
+            format!(
+                "an accessible document begins with a heading of level 1, but \"{shown}\" has level {level}"
+            )
+        } else {
+            format!(
+                "an accessible document leaves out no level of headings, but \"{shown}\" has level {level} and follows one of level {before}"
+            )
+        }));
+    }
     if tagged {
         document.set_tag_tree(std::mem::replace(&mut ex.structure, Structure::new("")).into_tree());
     }
@@ -1055,7 +1178,7 @@ pub fn export_pdf(
                     }
                     E::MissingHeadingTitle => "a heading is empty",
                     E::EmbeddedFile(EmbedError::Existence, _) => {
-                        "it has attachments, which only \"a-3b\", \"a-3u\", \"a-3a\" and \"a-4f\" allow"
+                        "it has attachments, which only \"a-3b\", \"a-3u\", \"a-3a\", \"a-4f\" and \"a-4e\" allow"
                     }
                     E::EmbeddedFile(EmbedError::MissingDate, _) => {
                         "an attachment has no date; set info.date or the date of the attachment"

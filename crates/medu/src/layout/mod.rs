@@ -57,6 +57,10 @@ pub struct Regions {
     pub again: usize,
     /// The height of those regions.
     pub again_height: Abs,
+    /// How many regions of height `later_height` come after those.
+    pub later: usize,
+    /// The height of those regions.
+    pub later_height: Abs,
     /// Whether regions of height `rest` follow after them.
     pub more: bool,
     /// The height of every further region.
@@ -80,6 +84,8 @@ impl Regions {
             full: f64::INFINITY,
             again: 0,
             again_height: 0.0,
+            later: 0,
+            later_height: 0.0,
             more: false,
             rest: f64::INFINITY,
             can_break: false,
@@ -96,6 +102,8 @@ impl Regions {
             full: height,
             again: 0,
             again_height: 0.0,
+            later: 0,
+            later_height: 0.0,
             more: false,
             rest: height,
             can_break: false,
@@ -108,6 +116,8 @@ impl Regions {
     pub fn next_height(&self) -> Abs {
         if self.again > 0 {
             self.again_height
+        } else if self.later > 0 {
+            self.later_height
         } else {
             self.rest
         }
@@ -117,11 +127,13 @@ impl Regions {
     pub fn next(&self) -> Self {
         let height = self.next_height();
         let again = self.again.saturating_sub(1);
+        let later = self.later.saturating_sub(usize::from(self.again == 0));
         Self {
             height,
             full: height,
             again,
-            can_break: self.can_break && (again > 0 || self.more),
+            later,
+            can_break: self.can_break && (again + later > 0 || self.more),
             fresh: true,
             ..*self
         }
@@ -183,10 +195,13 @@ pub struct Engine<'a> {
     missing: BTreeSet<char>,
     /// How deep block layout is nested right now.
     pub depth: usize,
-    /// The lists of font families that were checked already. The styles
-    /// that hold them live as long as the layout, so their place tells
-    /// them apart.
-    font_lists: std::collections::HashSet<usize>,
+    /// The lists of font families that were checked already, by their place.
+    /// They are held on to, so that no other list can come to that place.
+    font_lists: HashMap<usize, Arc<[String]>>,
+    /// How many more bytes may be spent on outlines and repeated content.
+    drawing_room: usize,
+    /// Whether hidden content is being laid out.
+    pub hidden: bool,
     /// The footnotes that have their place at the foot of a page.
     pub notes_placed: std::collections::HashSet<u32>,
     /// Whether the heights of columns are being balanced right now.
@@ -201,9 +216,15 @@ pub struct Engine<'a> {
     pub measured: HashMap<MeasureKey, Abs>,
 }
 
-/// What the natural width of a cell depends on: where its content lives,
+/// What the natural width of a cell depends on: its table and place in it,
 /// and what numbers the text inside may show.
-pub type MeasureKey = (usize, usize, u64, usize, usize, usize, Vec<u64>);
+pub type MeasureKey = (u32, usize, u64, usize, usize, usize, Vec<u64>);
+
+/// How many bytes one round of layout may spend on outlines and on copies
+/// of repeated content, which a few words of a document can ask for.
+const DRAWING_ROOM: usize = 1 << 30;
+/// The most notes for the author.
+const MAX_WARNINGS: usize = 50;
 
 /// How many natural widths are remembered.
 pub const MAX_MEASURED: usize = 400_000;
@@ -241,15 +262,17 @@ impl<'a> Engine<'a> {
             elements: 0,
             measured: HashMap::new(),
             notes_placed: std::collections::HashSet::new(),
-            font_lists: std::collections::HashSet::new(),
+            font_lists: HashMap::new(),
+            drawing_room: DRAWING_ROOM,
+            hidden: false,
         }
     }
 
     /// The key under which the natural width of content is remembered.
-    pub fn measure_key(&self, at: usize, len: usize, size: Abs) -> MeasureKey {
+    pub fn measure_key(&self, table: u32, cell: usize, size: Abs) -> MeasureKey {
         (
-            at,
-            len,
+            table,
+            cell,
             size.to_bits(),
             self.page.place,
             self.page.total,
@@ -271,6 +294,19 @@ impl<'a> Engine<'a> {
             )));
         }
         Ok(())
+    }
+
+    /// Takes `bytes` from the room for outlines and repeated content.
+    pub fn spend(&mut self, bytes: usize) -> Result<()> {
+        match self.drawing_room.checked_sub(bytes) {
+            Some(left) => {
+                self.drawing_room = left;
+                Ok(())
+            }
+            None => Err(Error::Limit(
+                "the shapes, codes and repeated content of the document take too much room".into(),
+            )),
+        }
     }
 
     /// The time spent so far.
@@ -308,7 +344,7 @@ impl<'a> Engine<'a> {
 
     /// Records a warning, once, and not endlessly many.
     pub fn warn(&mut self, message: String) {
-        if self.warnings.len() < 50 && !self.warnings.contains(&message) {
+        if self.warnings.len() < MAX_WARNINGS && !self.warnings.contains(&message) {
             self.warnings.push(message);
         }
     }
@@ -317,7 +353,10 @@ impl<'a> Engine<'a> {
     pub fn font(&mut self, style: &Style) -> Result<Font> {
         // Each list of families is checked once, not for every piece of text.
         let list = style.fonts.as_ptr() as usize;
-        let fresh = self.font_lists.len() < 4096 && self.font_lists.insert(list);
+        let fresh = self.font_lists.len() < 4096 && !self.font_lists.contains_key(&list);
+        if fresh {
+            self.font_lists.insert(list, style.fonts.clone());
+        }
         for family in style.fonts.iter().filter(|_| fresh) {
             if !self.fonts.has_family(family) {
                 let known = self.fonts.families();
@@ -465,13 +504,22 @@ impl<'a> Engine<'a> {
     /// What a reference shows and where it leads.
     pub fn reference(&mut self, r: &crate::model::Ref) -> (String, Option<Destination>) {
         let Some(target) = self.info.targets.get(&r.to).cloned() else {
-            let names: Vec<&str> = self.info.targets.keys().map(String::as_str).collect();
-            let hint =
-                crate::decode::suggest(&r.to, &names).map_or(String::new(), |h| format!("; {h}"));
-            self.warn(format!(
-                "a reference points to \"{}\", but no heading or figure has that label{hint}",
-                r.to
-            ));
+            if self.warnings.len() < MAX_WARNINGS {
+                let mut names: Vec<&str> = self
+                    .info
+                    .targets
+                    .keys()
+                    .map(String::as_str)
+                    .take(2000)
+                    .collect();
+                names.sort_unstable();
+                let hint = crate::decode::suggest(&r.to, &names)
+                    .map_or(String::new(), |h| format!("; {h}"));
+                let shown: String = r.to.chars().take(80).collect();
+                self.warn(format!(
+                    "a reference points to \"{shown}\", but no heading, figure or table has that label{hint}"
+                ));
+            }
             return ("??".into(), None);
         };
         let dest = Some(Destination::Label(target.anchor.clone()));
@@ -508,7 +556,7 @@ impl<'a> Engine<'a> {
         let page = self.page.place.saturating_sub(1);
         let mut current: Option<&pages::OutlineEntry> = None;
         for entry in &self.info.outline {
-            if entry.kind != "heading" || entry.level != level {
+            if entry.figure || entry.level != level {
                 continue;
             }
             match positions.page.get(&entry.anchor) {
@@ -538,17 +586,19 @@ impl<'a> Engine<'a> {
 
     /// The number of a heading, if headings are numbered.
     pub fn heading_number(&self, h: &crate::model::Heading) -> Option<String> {
-        self.info.headings.get(&pages::node_id(h))?.number.clone()
+        self.info.headings.get(&h.serial.0)?.number.clone()
     }
 
     /// The anchor to place at a heading.
     pub fn heading_anchor(&self, h: &crate::model::Heading) -> Option<Arc<str>> {
-        Some(self.info.headings.get(&pages::node_id(h))?.anchor.clone())
+        Some(self.info.headings.get(&h.serial.0)?.anchor.clone())
     }
 
     /// Runs `f` one block level deeper.
     pub fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.depth >= self.limits.max_depth {
+        // An element in a line of text counts twice here; how deep a document
+        // may nest was checked when it was read.
+        if self.depth > self.limits.max_depth * 2 + 2 {
             return Err(Error::Limit(format!(
                 "blocks are nested deeper than {} levels",
                 self.limits.max_depth

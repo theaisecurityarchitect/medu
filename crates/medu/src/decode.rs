@@ -256,7 +256,19 @@ pub fn suggest(word: &str, options: &[&str]) -> Option<String> {
     if options.is_empty() {
         return None;
     }
-    let list = options.join(", ");
+    // A document may define thousands of names.
+    const SHOWN: usize = 100;
+    let mut list = String::new();
+    for (i, option) in options.iter().enumerate() {
+        if i == SHOWN || list.len() + option.len() > 4000 {
+            list.push_str(", …");
+            break;
+        }
+        if i > 0 {
+            list.push_str(", ");
+        }
+        list.push_str(option);
+    }
     Some(match closest(word, options.iter().copied()) {
         Some(c) => format!("did you mean \"{c}\"? allowed: {list}"),
         None => format!("allowed: {list}"),

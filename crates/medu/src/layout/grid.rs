@@ -112,9 +112,9 @@ pub struct GridInput<'a> {
     pub font_size: Abs,
     /// What the cells are.
     pub role: GridRole,
-    /// Whether the cells hold content of the document itself, which stays
-    /// where it is, so that what was measured once can be remembered.
-    pub stable: bool,
+    /// The number of the table in the document, under which the widths of its
+    /// cells are remembered; 0 for grids made during layout.
+    pub serial: u32,
 }
 
 /// The most cells a grid may have.
@@ -247,11 +247,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 // asked for. Remembering it keeps tables inside tables from
                 // doubling the work with every level.
                 let key = match &cell.body {
-                    Body::Flow(nodes) if g.stable && !nodes.is_empty() => Some(engine.measure_key(
-                        nodes.as_ptr() as usize,
-                        nodes.len(),
-                        cell.style.size,
-                    )),
+                    Body::Flow(nodes) if g.serial != 0 && !nodes.is_empty() => {
+                        Some(engine.measure_key(g.serial, ci, cell.style.size))
+                    }
                     _ => None,
                 };
                 let known = key.as_ref().and_then(|k| engine.measured.get(k).copied());
@@ -614,6 +612,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         let taken = if g.repeat { header_block } else { 0.0 } + reserve_footer(g.repeat);
         let rest_h = (cur.rest - taken).max(1.0);
         let again_h = (cur.again_height - taken).max(1.0);
+        let later_h = (cur.later_height - taken).max(1.0);
         let mut cell_parts: Vec<(usize, Vec<Frame>)> = Vec::new();
         let mut seen = Vec::new();
         for x in 0..ncols {
@@ -631,6 +630,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                 full: (first_h - inset_v).max(0.0),
                 again: cur.again,
                 again_height: (again_h - inset_v).max(1.0),
+                later: cur.later,
+                later_height: (later_h - inset_v).max(1.0),
                 more: cur.more,
                 rest: (rest_h - inset_v).max(1.0),
                 can_break: true,

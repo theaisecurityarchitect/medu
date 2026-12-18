@@ -92,14 +92,33 @@ struct NoteArea {
     clearance: Abs,
     /// The space above each note.
     gap: Abs,
-    /// The notes of this region: the item that called each, and its frame.
-    placed: Vec<(usize, u32, Frame)>,
-    /// Notes that found no room and go to the next region.
-    pending: Vec<u32>,
+    /// The notes of this region, as far as they stand in it.
+    placed: Vec<Placed>,
+    /// Notes, or what is left of them, that go to the next region.
+    pending: Vec<Pending>,
     /// The height the notes take with the space and line above them.
     height: Abs,
-    /// Notes that were laid out already.
-    ready: std::collections::HashMap<u32, Frame>,
+    /// Room that notes leave for lines that must stay with the one that
+    /// calls them.
+    hold: Abs,
+    /// The lines of notes that were laid out already.
+    ready: std::collections::HashMap<u32, Rc<Vec<Frame>>>,
+}
+
+/// A note, or a part of one, at the foot of a region.
+struct Placed {
+    /// The item that called it.
+    item: usize,
+    id: u32,
+    frame: Frame,
+}
+
+/// A note that goes on in the next region.
+struct Pending {
+    item: usize,
+    id: u32,
+    /// The first line that has no place yet.
+    from: usize,
 }
 
 /// The marks in a frame that call footnotes.
@@ -129,18 +148,18 @@ impl Flow<'_, '_> {
         self.regions.height - self.used - self.notes.as_ref().map_or(0.0, |n| n.height)
     }
 
-    /// Lays out a footnote: indent, number, text.
-    fn note_frame(&mut self, id: u32) -> Result<Frame> {
+    /// The lines of a footnote: indent, number, text.
+    fn note_lines(&mut self, id: u32) -> Result<Rc<Vec<Frame>>> {
         let Some(area) = &self.notes else {
-            return Ok(Frame::new(Size::ZERO));
+            return Ok(Rc::default());
         };
-        if let Some(frame) = area.ready.get(&id) {
-            return Ok(frame.clone());
+        if let Some(lines) = area.ready.get(&id) {
+            return Ok(lines.clone());
         }
         let style = area.style.clone();
         let info = self.engine.info;
         let Some(note) = info.footnotes.get(id as usize) else {
-            return Ok(Frame::new(Size::ZERO));
+            return Ok(Rc::default());
         };
         let mut nodes = vec![
             Node::Space(model::Space {
@@ -157,45 +176,68 @@ impl Flow<'_, '_> {
                 weak: true,
             }),
         ];
-        // A note inside a note would have nowhere to go.
-        nodes.extend(super::pages::without_notes(&note.body));
-        let regions = Regions {
-            expand: true,
-            ..Regions::unbounded(self.regions.width)
-        };
-        let mut frame = self
+        nodes.extend(note.body.iter().cloned());
+        let width = self.regions.width;
+        let mut lines = self
             .engine
-            .nested(|e| layout_inline_block(e, &nodes, &style, regions))?;
-        frame.size.w = frame.size.w.max(self.regions.width.min(1.0e7));
-        frame.prepend(Point::ZERO, Item::Anchor(note.anchor.clone()));
+            .nested(|e| layout_par(e, &nodes, &style, width, true, false))?;
+        if let Some(first) = lines.first_mut() {
+            first.prepend(Point::ZERO, Item::Anchor(note.anchor.clone()));
+        }
         let tags = self.engine.tag(Role::Note);
-        frame.tag(tags);
+        tag_all(&mut lines, &tags);
+        let lines = Rc::new(lines);
         if let Some(area) = &mut self.notes
             && area.ready.len() < 100_000
         {
-            area.ready.insert(id, frame.clone());
+            area.ready.insert(id, lines.clone());
         }
-        Ok(frame)
+        Ok(lines)
     }
 
-    /// The height the notes called from `frame` will need in this region.
+    /// The height of some lines of a note.
+    fn note_height(&self, lines: &[Frame]) -> Abs {
+        let leading = self
+            .notes
+            .as_ref()
+            .map_or(0.0, |n| n.style.abs(n.style.leading));
+        lines.iter().map(|l| l.size.h).sum::<Abs>() + leading * lines.len().saturating_sub(1) as f64
+    }
+
+    /// The height the notes called from `frame` need in this region so that
+    /// each begins in it; a long one may go on in the next.
     fn note_need(&mut self, frame: &Frame) -> Result<Abs> {
-        if self.notes.is_none() {
+        let Some(area) = &self.notes else {
             return Ok(0.0);
-        }
+        };
+        let mut first = area.placed.is_empty();
         let mut ids = Vec::new();
         note_marks(frame, &mut ids, 0);
+        ids.sort_unstable();
+        ids.dedup();
+        let room = self.remaining() - frame.size.h - area.hold;
         let mut need = 0.0;
-        let mut first = self.notes.as_ref().is_some_and(|n| n.placed.is_empty());
         for id in ids {
             if self.engine.notes_placed.contains(&id) {
                 continue;
             }
-            let h = self.note_frame(id)?.size.h;
-            need += self.note_cost(h, first);
+            let lines = self.note_lines(id)?;
+            let around = self.note_cost(0.0, first);
             first = false;
+            let whole = around + self.note_height(&lines);
+            if need + whole > room {
+                return Ok(need + around + self.note_height(&lines[..lines.len().min(2)]));
+            }
+            need += whole;
         }
         Ok(need)
+    }
+
+    /// Sets the room that notes leave for lines that follow.
+    fn hold(&mut self, h: Abs) {
+        if let Some(area) = &mut self.notes {
+            area.hold = h.max(0.0);
+        }
     }
 
     /// What a note of height `h` adds to the area: the gap above it, and
@@ -206,72 +248,202 @@ impl Flow<'_, '_> {
     }
 
     /// Gives the notes called from the frame just pushed their place.
-    fn take_notes(&mut self, ids: Vec<u32>, item_idx: usize) {
+    fn take_notes(&mut self, ids: Vec<u32>, item: usize) -> Result<()> {
         for id in ids {
-            if !self.engine.notes_placed.insert(id) {
-                continue;
-            }
-            let Ok(frame) = self.note_frame(id) else {
-                continue;
-            };
-            let first = self.notes.as_ref().is_some_and(|n| n.placed.is_empty());
-            let cost = self.note_cost(frame.size.h, first);
-            let fits = self.fits(cost) || !self.regions.can_break;
-            let Some(area) = &mut self.notes else { return };
-            if fits && area.pending.is_empty() {
-                area.height += cost;
-                area.placed.push((item_idx, id, frame));
-            } else {
-                area.pending.push(id);
+            if self.engine.notes_placed.insert(id) {
+                self.place_note(Pending { item, id, from: 0 })?;
             }
         }
+        Ok(())
+    }
+
+    /// Places as many lines of a note as there is room for. The rest, and all
+    /// notes after it, go to the next region.
+    fn place_note(&mut self, note: Pending) -> Result<()> {
+        let lines = self.note_lines(note.id)?;
+        let rest = &lines[note.from.min(lines.len())..];
+        let Some(area) = &self.notes else {
+            return Ok(());
+        };
+        let first = area.placed.is_empty();
+        let around = self.note_cost(0.0, first);
+        let mut count = rest.len();
+        if self.regions.can_break {
+            if area.pending.is_empty() {
+                let room = self.remaining() - around - area.hold + 1e-6;
+                while count > 0 && self.note_height(&rest[..count]) > room {
+                    count -= 1;
+                }
+                // No single line is left alone if it can be helped.
+                if count + 1 == rest.len() && count > 2 {
+                    count -= 1;
+                }
+                if count == 1 && rest.len() > 1 {
+                    count = 0;
+                }
+                // In an empty region there is never more room than this.
+                if first && self.used <= 0.0 {
+                    count = count.max(1).min(rest.len());
+                }
+            } else {
+                count = 0;
+            }
+        }
+        let cost = around + self.note_height(&rest[..count]);
+        let leading = area.style.abs(area.style.leading);
+        let mut marks = Vec::new();
+        if count > 0 {
+            let frame = stack_lines(rest[..count].to_vec(), leading);
+            note_marks(&frame, &mut marks, 0);
+            if let Some(area) = &mut self.notes {
+                area.height += cost;
+                area.placed.push(Placed {
+                    item: note.item,
+                    id: note.id,
+                    frame,
+                });
+            }
+        }
+        if count < rest.len()
+            && let Some(area) = &mut self.notes
+        {
+            area.pending.push(Pending {
+                from: note.from + count,
+                ..note
+            });
+        }
+        // Notes called from this note come after it.
+        self.take_notes(marks, note.item)
     }
 
     /// Notes that found no room before open the area of the new region.
-    fn carry_notes(&mut self) {
+    fn carry_notes(&mut self) -> Result<()> {
         let pending = match &mut self.notes {
             Some(area) => std::mem::take(&mut area.pending),
-            None => return,
+            None => return Ok(()),
         };
-        for id in pending {
-            let Ok(frame) = self.note_frame(id) else {
-                continue;
-            };
-            let first = self.notes.as_ref().is_some_and(|n| n.placed.is_empty());
-            let cost = self.note_cost(frame.size.h, first);
-            if let Some(area) = &mut self.notes {
-                area.height += cost;
-                area.placed.push((0, id, frame));
-            }
+        for note in pending {
+            self.place_note(Pending { item: 0, ..note })?;
         }
+        Ok(())
     }
 
     /// Takes back the notes of items that are removed from the region.
     fn drop_notes(&mut self, from_item: usize) {
-        let Some(mut area) = self.notes.take() else {
+        let Some(area) = &mut self.notes else {
             return;
         };
-        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut area.placed)
-            .into_iter()
-            .partition(|(item, _, _)| *item < from_item);
-        for (_, id, _) in &gone {
-            self.engine.notes_placed.remove(id);
-        }
-        area.placed = keep;
-        area.height = 0.0;
-        self.notes = Some(area);
-        let heights: Vec<Abs> = self
-            .notes
+        let gone = area
+            .placed
             .iter()
-            .flat_map(|a| a.placed.iter().map(|(_, _, f)| f.size.h))
-            .collect();
-        let mut total = 0.0;
-        for (i, h) in heights.into_iter().enumerate() {
-            total += self.note_cost(h, i == 0);
+            .map(|n| (n.item, n.id))
+            .chain(area.pending.iter().map(|n| (n.item, n.id)))
+            .filter(|(item, _)| *item >= from_item);
+        for (_, id) in gone {
+            self.engine.notes_placed.remove(&id);
         }
+        area.placed.retain(|n| n.item < from_item);
+        area.pending.retain(|n| n.item < from_item);
+        let heights: Vec<Abs> = area.placed.iter().map(|n| n.frame.size.h).collect();
+        let total = heights
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| self.note_cost(h, i == 0))
+            .sum();
         if let Some(area) = &mut self.notes {
             area.height = total;
         }
+    }
+
+    /// Opens further regions as long as notes carried over leave no room for
+    /// a frame that would fit into an empty one.
+    fn pass_notes(&mut self, h: Abs) -> Result<()> {
+        while self.used <= 0.0
+            && self.notes.as_ref().is_some_and(|n| !n.placed.is_empty())
+            && !self.fits(h)
+            && h <= self.regions.height + 1e-6
+            && self.regions.can_break
+        {
+            self.engine.tick()?;
+            self.finish_region()?;
+        }
+        Ok(())
+    }
+
+    /// By how much the frames of a block and the notes they call are too high
+    /// for their regions.
+    fn notes_over(&mut self, frames: &[Frame]) -> Result<Abs> {
+        let mut seen = std::collections::HashSet::new();
+        let mut over: Abs = 0.0;
+        let mut regions = self.child_regions();
+        for (k, frame) in frames.iter().enumerate() {
+            let mut first = k > 0 || self.notes.as_ref().is_some_and(|n| n.placed.is_empty());
+            let mut ids = Vec::new();
+            note_marks(frame, &mut ids, 0);
+            let mut need = 0.0;
+            for id in ids {
+                if self.engine.notes_placed.contains(&id) || !seen.insert(id) {
+                    continue;
+                }
+                let lines = self.note_lines(id)?;
+                need += self.note_cost(self.note_height(&lines), first);
+                first = false;
+            }
+            if need > 0.0 {
+                // A long note can go on in the next region.
+                let need = need.min(regions.height * 0.5);
+                over = over.max(frame.size.h + need - regions.height);
+            }
+            regions = regions.next();
+        }
+        Ok(over)
+    }
+
+    /// Lays out a block that may go on in further regions. If it calls notes,
+    /// it is made to leave room for them.
+    fn broken(
+        &mut self,
+        lay: &dyn Fn(&mut Engine, Regions) -> Result<Vec<Frame>>,
+    ) -> Result<Vec<Frame>> {
+        let regions = self.child_regions();
+        let mut frames = self.engine.nested(|e| lay(e, regions))?;
+        if self.notes.is_none() || !regions.can_break {
+            return Ok(frames);
+        }
+        let over = self.notes_over(&frames)?;
+        if over <= 1e-6 {
+            return Ok(frames);
+        }
+        let lower = |by: Abs| {
+            let less = |h: Abs| (h - by).max(h * 0.1);
+            Regions {
+                height: less(regions.height),
+                again_height: less(regions.again_height),
+                later_height: less(regions.later_height),
+                rest: less(regions.rest),
+                ..regions
+            }
+        };
+        // The least that has to be kept free lies between these two.
+        let (mut low, mut high) = (0.0, over);
+        for step in 0..7 {
+            let by = if step == 0 { high } else { (low + high) / 2.0 };
+            let tried = self.engine.nested(|e| lay(e, lower(by)))?;
+            if self.notes_over(&tried)? <= 1e-6 {
+                high = by;
+                frames = tried;
+            } else if step == 0 {
+                // Rows do not shrink evenly; what is left over is carried on.
+                frames = tried;
+                break;
+            } else {
+                low = by;
+            }
+            if high - low < 2.0 {
+                break;
+            }
+        }
+        Ok(frames)
     }
 
     fn fits(&self, h: Abs) -> bool {
@@ -336,13 +508,13 @@ impl Flow<'_, '_> {
     }
 
     /// Ends the current region and opens the next.
-    fn finish_region(&mut self) {
+    fn finish_region(&mut self) -> Result<()> {
         let frame = self.build_region();
         self.out.push(frame);
         self.regions = self.regions.next();
         self.used = 0.0;
         self.sticky = None;
-        self.carry_notes();
+        self.carry_notes()
     }
 
     fn build_region(&mut self) -> Frame {
@@ -442,7 +614,7 @@ impl Flow<'_, '_> {
                 ..Default::default()
             };
             frame.push_frame(Point::new(0.0, y), layout_line(&rule, st, width));
-            for (_, _, note) in notes {
+            for Placed { frame: note, .. } in notes {
                 y += area.gap;
                 let h = note.size.h;
                 frame.push_frame(Point::new(0.0, y), note);
@@ -456,19 +628,23 @@ impl Flow<'_, '_> {
     /// region if that helps. `need` is the height that has to fit so that
     /// what follows the frame is not torn from it. Returns `false` if the
     /// flow rolled back to an earlier block, which must then be laid out again.
-    fn make_room(&mut self, h: Abs, need: Abs) -> bool {
+    fn make_room(&mut self, h: Abs, need: Abs) -> Result<bool> {
         let fits = self.fits(h);
         let next_fits_need = self.regions.can_break && need <= self.regions.next_height() + 1e-6;
         let ok = fits && (self.fits(need) || !next_fits_need || self.fresh());
         if ok || !self.may_progress() {
-            return true;
+            return Ok(true);
         }
-        self.break_region()
+        if !self.break_region()? {
+            return Ok(false);
+        }
+        self.pass_notes(h)?;
+        Ok(true)
     }
 
     /// Ends the region because something did not fit. A sticky block at the
     /// end of the region moves along; then `false` is returned.
-    fn break_region(&mut self) -> bool {
+    fn break_region(&mut self) -> Result<bool> {
         if let Some(st) = self.sticky.take()
             && !self.no_migrate
             && self.items[..st.item_idx.min(self.items.len())]
@@ -483,16 +659,23 @@ impl Flow<'_, '_> {
                 .filter(|i| matches!(i, FItem::Frame { .. }))
                 .count();
             self.used = st.used;
-            self.finish_region();
+            self.finish_region()?;
             self.no_migrate = true;
             self.rollback = Some(st.node_idx);
-            return false;
+            return Ok(false);
         }
-        self.finish_region();
-        true
+        self.finish_region()?;
+        Ok(true)
     }
 
-    fn push_frame(&mut self, frame: Frame, x: f64, valign: VAlign, sticky: bool, node_idx: usize) {
+    fn push_frame(
+        &mut self,
+        frame: Frame,
+        x: f64,
+        valign: VAlign,
+        sticky: bool,
+        node_idx: usize,
+    ) -> Result<()> {
         if sticky {
             if self.sticky.is_none() {
                 self.sticky = Some(Sticky {
@@ -513,9 +696,7 @@ impl Flow<'_, '_> {
         }
         self.items.push(FItem::Frame { frame, x, valign });
         self.frames += 1;
-        if !marks.is_empty() {
-            self.take_notes(marks, self.items.len() - 1);
-        }
+        self.take_notes(marks, self.items.len() - 1)
     }
 
     fn child_regions(&self) -> Regions {
@@ -536,14 +717,15 @@ impl Flow<'_, '_> {
         below: (Abs, u8),
         sticky: bool,
         idx: usize,
-    ) {
+    ) -> Result<()> {
         self.space(above.0, above.1);
         let h = frame.size.h;
-        if !self.make_room(h, h) {
-            return;
+        if !self.make_room(h, h)? {
+            return Ok(());
         }
-        self.push_frame(frame, halign_factor(style), style.valign, sticky, idx);
+        self.push_frame(frame, halign_factor(style), style.valign, sticky, idx)?;
         self.space(below.0, below.1);
+        Ok(())
     }
 
     /// Places a block that was laid out into several regions.
@@ -554,32 +736,34 @@ impl Flow<'_, '_> {
         below: (Abs, u8),
         sticky: bool,
         idx: usize,
-    ) {
+    ) -> Result<()> {
         let count = frames.len();
         let mut skip_finish = false;
         for (k, frame) in frames.into_iter().enumerate() {
             if k == 0 && count > 1 && frame.is_empty() && frame.size.h == 0.0 {
                 // Nothing fitted here: the block starts in the next region.
-                if !self.break_region() {
-                    return;
+                if !self.break_region()? {
+                    return Ok(());
                 }
                 skip_finish = true;
                 continue;
             }
             if k > 0 && !std::mem::take(&mut skip_finish) {
-                self.finish_region();
+                self.finish_region()?;
             }
             if k == 0
                 && count == 1
                 && !self.fits(frame.size.h)
                 && self.may_progress()
-                && !self.break_region()
+                && !self.break_region()?
             {
-                return;
+                return Ok(());
             }
-            self.push_frame(frame, halign_factor(style), style.valign, sticky, idx);
+            self.pass_notes(frame.size.h)?;
+            self.push_frame(frame, halign_factor(style), style.valign, sticky, idx)?;
         }
         self.space(below.0, below.1);
+        Ok(())
     }
 
     fn par(
@@ -641,11 +825,16 @@ impl Flow<'_, '_> {
                 self.space(leading, LEADING);
             }
             // A line and the notes it calls stay on one page.
+            let follow = needs[i] - line.size.h;
+            self.hold(follow);
             let notes = self.note_need(&line)?;
-            if !self.make_room(line.size.h + notes, needs[i] + notes) {
+            self.hold(0.0);
+            if !self.make_room(line.size.h + notes, needs[i] + notes)? {
                 return Ok(());
             }
-            self.push_frame(line, halign_factor(style), style.valign, false, idx);
+            self.hold(follow);
+            self.push_frame(line, halign_factor(style), style.valign, false, idx)?;
+            self.hold(0.0);
         }
         self.space(below.0, below.1);
         Ok(())
@@ -659,21 +848,34 @@ impl Flow<'_, '_> {
         above: Abs,
         below: Abs,
         idx: usize,
-    ) {
+    ) -> Result<()> {
         let leading = st.abs(st.leading);
         self.space(above, BLOCK);
         let total: Abs = lines.iter().map(|l| l.size.h).sum::<Abs>()
             + leading * lines.len().saturating_sub(1) as f64;
-        if !self.make_room(total, total) {
-            return;
+        // The notes of a title begin on its page.
+        let mut notes = 0.0;
+        for line in &lines {
+            self.hold(total - line.size.h);
+            notes += self.note_need(line)?;
         }
+        self.hold(0.0);
+        if !self.make_room(total + notes, total + notes)? {
+            return Ok(());
+        }
+        let mut follow = total;
         for (i, line) in lines.into_iter().enumerate() {
             if i > 0 {
                 self.space(leading, LEADING);
+                follow -= leading;
             }
-            self.push_frame(line, halign_factor(st), st.valign, true, idx);
+            follow -= line.size.h;
+            self.hold(follow);
+            self.push_frame(line, halign_factor(st), st.valign, true, idx)?;
         }
+        self.hold(0.0);
         self.space(below, BLOCK);
+        Ok(())
     }
 
     /// A block of code, line by line.
@@ -835,7 +1037,7 @@ impl Flow<'_, '_> {
                     .engine
                     .tag(Role::Heading(h.level.clamp(1, 6), title.into()));
                 tag_all(&mut lines, &tags);
-                self.heading_lines(lines, &st, above, below, idx);
+                self.heading_lines(lines, &st, above, below, idx)?;
             }
             Node::Title(t) => {
                 let st = style.apply(&t.style).with(|s| {
@@ -861,7 +1063,7 @@ impl Flow<'_, '_> {
                     l.map_or(default * st.size, |l| l.at(style.size))
                 };
                 let (above, below) = (space(t.above, 1.125), space(t.below, 0.75));
-                self.heading_lines(lines, &st, above, below, idx);
+                self.heading_lines(lines, &st, above, below, idx)?;
             }
             Node::Code(c) => self.code(c, style, idx)?,
             Node::Space(s) => match s.amount {
@@ -883,7 +1085,7 @@ impl Flow<'_, '_> {
             }
             Node::Colbreak(c) => {
                 if self.regions.can_break && !(c.weak && !self.has_frames()) {
-                    self.finish_region();
+                    self.finish_region()?;
                 }
             }
             Node::Block(b) => {
@@ -895,9 +1097,8 @@ impl Flow<'_, '_> {
                 let above = spacing_of(b.above, style);
                 let below = spacing_of(b.below, style);
                 self.space(above.0, above.1);
-                let regions = self.child_regions();
-                let frames = self.engine.nested(|e| layout_block(e, b, &st, regions))?;
-                self.multi(frames, &st, below, b.sticky, idx);
+                let frames = self.broken(&|e, regions| layout_block(e, b, &st, regions))?;
+                self.multi(frames, &st, below, b.sticky, idx)?;
             }
             Node::Pad(p) => {
                 let st = style.apply(&p.style);
@@ -910,9 +1111,8 @@ impl Flow<'_, '_> {
                 let above = spacing_of(c.above, style);
                 let below = spacing_of(c.below, style);
                 self.space(above.0, above.1);
-                let regions = self.child_regions();
-                let frames = self.engine.nested(|e| layout_columns(e, c, &st, regions))?;
-                self.multi(frames, &st, below, false, idx);
+                let frames = self.broken(&|e, regions| layout_columns(e, c, &st, regions))?;
+                self.multi(frames, &st, below, false, idx)?;
             }
             Node::Place(p) => {
                 // The paragraph before and after are neighbours as before.
@@ -941,9 +1141,7 @@ impl Flow<'_, '_> {
                     dy: p.dy,
                     size: st.size,
                 });
-                if !marks.is_empty() {
-                    self.take_notes(marks, self.items.len() - 1);
-                }
+                self.take_notes(marks, self.items.len() - 1)?;
             }
             Node::Move(_) | Node::Rotate(_) | Node::Scale(_) | Node::Skew(_) | Node::Hide(_) => {
                 let regions = self.child_regions();
@@ -951,19 +1149,23 @@ impl Flow<'_, '_> {
                     .engine
                     .nested(|e| layout_transformed(e, node, style, regions))?;
                 let sp = (st.abs(Length::em(1.2)), PAR);
-                self.single(frame, &st, sp, sp, false, idx);
+                self.single(frame, &st, sp, sp, false, idx)?;
             }
             Node::Table(t) => {
                 let st = style.apply(&t.style);
                 let above = spacing_of(t.above, style);
                 let below = spacing_of(t.below, style);
                 self.space(above.0, above.1);
-                let mut regions = self.child_regions();
-                if !t.breakable {
-                    regions.can_break = false;
-                    regions.height = f64::INFINITY;
-                }
-                let mut frames = self.engine.nested(|e| layout_table(e, t, &st, regions))?;
+                let mut frames = if t.breakable {
+                    self.broken(&|e, regions| layout_table(e, t, &st, regions))?
+                } else {
+                    let regions = Regions {
+                        can_break: false,
+                        height: f64::INFINITY,
+                        ..self.child_regions()
+                    };
+                    self.engine.nested(|e| layout_table(e, t, &st, regions))?
+                };
                 if !t.grid {
                     let tags = self.engine.tag(Role::Table);
                     tag_all(&mut frames, &tags);
@@ -976,9 +1178,9 @@ impl Flow<'_, '_> {
                     first.prepend(Point::ZERO, Item::Anchor(Arc::from(label.as_str())));
                 }
                 if t.breakable {
-                    self.multi(frames, &st, below, false, idx);
+                    self.multi(frames, &st, below, false, idx)?;
                 } else if let Some(frame) = frames.into_iter().next() {
-                    self.single(frame, &st, above, below, false, idx);
+                    self.single(frame, &st, above, below, false, idx)?;
                 }
             }
             Node::List(_) | Node::Enum(_) | Node::Terms(_) => {
@@ -995,26 +1197,25 @@ impl Flow<'_, '_> {
                 } else {
                     self.space(st.abs(Length::em(1.2)), PAR);
                 }
-                let regions = self.child_regions();
-                let mut frames = self.engine.nested(|e| layout_list(e, node, &st, regions))?;
+                let mut frames = self.broken(&|e, regions| layout_list(e, node, &st, regions))?;
                 let tags = self.engine.tag(Role::List {
                     numbered: matches!(node, Node::Enum(_)),
                 });
                 tag_all(&mut frames, &tags);
-                self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx);
+                self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx)?;
             }
             Node::Stack(s) => {
                 let st = style.apply(&s.style);
                 let regions = self.child_regions();
                 let frame = self.engine.nested(|e| layout_stack(e, s, &st, regions))?;
                 let sp = (st.abs(Length::em(1.2)), PAR);
-                self.single(frame, &st, sp, sp, false, idx);
+                self.single(frame, &st, sp, sp, false, idx)?;
             }
             Node::Line(l) => {
                 let frame = layout_line(l, style, self.regions.width);
                 let above = spacing_of(l.above, style);
                 let below = spacing_of(l.below, style);
-                self.single(frame, style, above, below, false, idx);
+                self.single(frame, style, above, below, false, idx)?;
             }
             Node::Polygon(_) | Node::Curve(_) => {
                 let regions = self.child_regions();
@@ -1023,10 +1224,15 @@ impl Flow<'_, '_> {
                     Node::Curve(c) => (c.above, c.below),
                     _ => (None, None),
                 };
-                let frame = layout_outline(node, style, Size::new(regions.width, regions.full));
+                let frame = layout_outline(
+                    self.engine,
+                    node,
+                    style,
+                    Size::new(regions.width, regions.full),
+                )?;
                 let above = spacing_of(above, style);
                 let below = spacing_of(below, style);
-                self.single(frame, style, above, below, false, idx);
+                self.single(frame, style, above, below, false, idx)?;
             }
             Node::Image(img) => {
                 let regions = self.child_regions();
@@ -1046,11 +1252,11 @@ impl Flow<'_, '_> {
                 };
                 let above = spacing_of(img.above, style);
                 let below = spacing_of(img.below, style);
-                self.single(frame, &st, above, below, false, idx);
+                self.single(frame, &st, above, below, false, idx)?;
             }
             Node::Barcode(b, symbol) => {
                 let width = self.child_regions().width;
-                let frame = layout_barcode(self.engine, b, symbol, style, width);
+                let frame = layout_barcode(self.engine, b, symbol, style, width)?;
                 let st = match b.align {
                     Some(align) => style.apply(&model::StyleProps {
                         align: Some(align),
@@ -1060,7 +1266,7 @@ impl Flow<'_, '_> {
                 };
                 let above = spacing_of(b.above, style);
                 let below = spacing_of(b.below, style);
-                self.single(frame, &st, above, below, false, idx);
+                self.single(frame, &st, above, below, false, idx)?;
             }
             Node::Figure(fig) => self.figure(fig, style, idx)?,
             Node::Outline(o) => self.outline(o, style, idx)?,
@@ -1136,7 +1342,7 @@ impl Flow<'_, '_> {
                     .engine
                     .nested(|e| layout_shape(e, node, style, regions))?;
                 let sp = (style.abs(Length::em(1.2)), PAR);
-                self.single(frame, style, sp, sp, false, idx);
+                self.single(frame, style, sp, sp, false, idx)?;
             }
             _ => {}
         }
@@ -1156,9 +1362,8 @@ impl Flow<'_, '_> {
         idx: usize,
     ) -> Result<()> {
         self.space(above.0, above.1);
-        let regions = self.child_regions();
-        let pad = padding.resolve(st.size, Size::new(regions.width, regions.full));
-        let mut frames: Vec<Frame> = self.engine.nested(|e| {
+        let mut frames: Vec<Frame> = self.broken(&|e, regions| {
+            let pad = padding.resolve(st.size, Size::new(regions.width, regions.full));
             let inner = shrink_regions(regions, pad);
             let frames = layout_flow_refs(e, nodes, st, inner, false)?;
             Ok(frames.into_iter().map(|f| pad_frame(f, pad)).collect())
@@ -1167,7 +1372,7 @@ impl Flow<'_, '_> {
             let tags = self.engine.tag(role);
             tag_all(&mut frames, &tags);
         }
-        self.multi(frames, st, below, false, idx);
+        self.multi(frames, st, below, false, idx)?;
         Ok(())
     }
 
@@ -1185,7 +1390,7 @@ impl Flow<'_, '_> {
         } else {
             st
         };
-        let known = self.engine.info.figures.get(&super::pages::node_id(fig));
+        let known = self.engine.info.figures.get(&fig.serial.0);
         let mut nodes: Vec<&Node> = fig.content.0.iter().collect();
         let caption_nodes: Vec<Node>;
         if let Some(caption) = &fig.caption {
@@ -1227,10 +1432,20 @@ impl Flow<'_, '_> {
         let anchor = known.map(|k| k.anchor.clone());
         // A drawing is described as a whole; a table or text speaks for
         // itself and is only kept together with its caption.
-        let (drawn, alt) = describe(&fig.content.0);
+        let caption = fig
+            .caption
+            .as_ref()
+            .map(|c| super::pages::plain_text(&c.0))
+            .filter(|c| !c.trim().is_empty());
+        let (drawn, alt) = match describe(&fig.content.0) {
+            // Pictures that are all decoration, and no word about them.
+            Drawing::Decoration if caption.is_none() => (false, None),
+            Drawing::Decoration => (true, None),
+            Drawing::Shown(alt) => (true, alt),
+            Drawing::No => (false, None),
+        };
         let role = if drawn {
-            let caption = fig.caption.as_ref().map(|c| super::pages::plain_text(&c.0));
-            Role::Figure(alt.or(caption).filter(|t| !t.is_empty()).map(Into::into))
+            Role::Figure(alt.or(caption).map(Into::into))
         } else {
             Role::Part
         };
@@ -1255,7 +1470,7 @@ impl Flow<'_, '_> {
             if let Some(anchor) = anchor {
                 frame.prepend(Point::ZERO, Item::Anchor(anchor));
             }
-            self.single(frame, &st, above, below, false, idx);
+            self.single(frame, &st, above, below, false, idx)?;
         }
         Ok(())
     }
@@ -1286,7 +1501,13 @@ impl Flow<'_, '_> {
         let entries: Vec<&super::pages::OutlineEntry> = info
             .outline
             .iter()
-            .filter(|e| e.outlined && e.kind == target && e.level <= depth)
+            .filter(|e| {
+                e.outlined
+                    && e.kind == target
+                    && e.level <= depth
+                    // A kind of figure may be called "heading" as well.
+                    && e.figure == (target != "heading")
+            })
             .collect();
         let gap = st.abs(Length::em(0.5));
         let unbounded = Regions {
@@ -1373,6 +1594,9 @@ impl Flow<'_, '_> {
                 .page_of(&entry.anchor)
                 .unwrap_or_else(|| "0".into());
             let mut nodes = entry.body.clone();
+            super::pages::set_page_numbers(&mut nodes, &mut |pattern| {
+                self.engine.page_number_at(&entry.anchor, pattern)
+            });
             nodes.extend(fill.iter().cloned());
             nodes.push(Node::Text(format!("\u{2060}{page}")));
             let to = self
@@ -1404,10 +1628,10 @@ impl Flow<'_, '_> {
                 }
                 row.push_frame(Point::new(inset, 0.0), line);
                 row.tag(tags.clone());
-                if !self.make_room(row.size.h, row.size.h) {
+                if !self.make_room(row.size.h, row.size.h)? {
                     return Ok(());
                 }
-                self.push_frame(row, 0.0, plain.valign, false, idx);
+                self.push_frame(row, 0.0, plain.valign, false, idx)?;
             }
             self.space(leading, BLOCK);
         }
@@ -1511,7 +1735,7 @@ fn layout_barcode(
     symbol: &crate::barcode::Symbol,
     style: &Style,
     region: Abs,
-) -> Frame {
+) -> Result<Frame> {
     const MAX: Abs = 1.0e5;
     // Sizes usual for reading from close by: 0.42 mm for the squares of a QR
     // code, 0.33 mm for the thinnest bar.
@@ -1537,11 +1761,13 @@ fn layout_barcode(
             frame.push(Point::ZERO, Item::Shape(back));
         }
         let at = Point::new(left as f64 * module, above as f64 * module);
+        let path = symbol.path(at, module, height);
+        engine.spend(std::mem::size_of_val(path.as_slice()))?;
         let black = crate::paint::Paint::Solid(crate::geom::Color::BLACK);
         frame.push(
             Point::ZERO,
             Item::Shape(Shape {
-                path: symbol.path(at, module, height),
+                path,
                 fill: Some(b.color.clone().unwrap_or(black)),
                 even_odd: false,
                 stroke: None,
@@ -1555,31 +1781,47 @@ fn layout_barcode(
         });
         frame.tag(tags);
     }
-    frame
+    Ok(frame)
 }
 
-/// Whether the content of a figure is a drawing, and how its pictures are
-/// described.
-fn describe(nodes: &[Node]) -> (bool, Option<String>) {
-    let (mut drawn, mut table) = (false, false);
+/// What the content of a figure is for those who cannot see it.
+enum Drawing {
+    /// Text or a table, which speak for themselves.
+    No,
+    /// Pictures that are all marked as decoration.
+    Decoration,
+    /// Something drawn, and how its pictures are described.
+    Shown(Option<String>),
+}
+
+fn describe(nodes: &[Node]) -> Drawing {
+    let (mut drawn, mut decoration, mut table) = (false, false, false);
     let mut words: Vec<&str> = Vec::new();
+    let mut picture = |alt: Option<&'_ str>| match alt.map(str::trim) {
+        Some("") => decoration = true,
+        _ => drawn = true,
+    };
     super::pages::walk(nodes, &mut |n| match n {
         Node::Image(i) => {
-            drawn = true;
-            words.extend(i.alt.as_deref());
+            picture(i.alt.as_deref());
+            words.extend(i.alt.as_deref().map(str::trim).filter(|w| !w.is_empty()));
         }
         Node::Barcode(b, symbol) => {
-            drawn = true;
-            words.push(b.alt.as_deref().unwrap_or(&symbol.words));
+            let alt = b.alt.as_deref().unwrap_or(&symbol.words);
+            picture(Some(alt));
+            words.extend(Some(alt.trim()).filter(|w| !w.is_empty()));
         }
         Node::Line(_) | Node::Rect(_) | Node::Ellipse(_) | Node::Polygon(_) | Node::Curve(_) => {
-            drawn = true;
+            picture(None);
         }
         Node::Table(t) if !t.grid => table = true,
         _ => {}
     });
-    let alt = (!words.is_empty()).then(|| words.join("; "));
-    (drawn && !table, alt)
+    match (table, drawn, decoration) {
+        (false, true, _) => Drawing::Shown((!words.is_empty()).then(|| words.join("; "))),
+        (false, false, true) => Drawing::Decoration,
+        _ => Drawing::No,
+    }
 }
 
 /// The style and the spacing above and below a heading.
@@ -1671,6 +1913,7 @@ pub fn layout_body_flow(
         placed: Vec::new(),
         pending: Vec::new(),
         height: 0.0,
+        hold: 0.0,
         ready: std::collections::HashMap::new(),
     });
     run_flow(engine, &refs, style, regions, false, true, notes)
@@ -1734,9 +1977,13 @@ fn run_flow(
         }
         i += 1;
     }
-    // Notes that found no room on the last page get one more.
-    if flow.notes.as_ref().is_some_and(|n| !n.pending.is_empty()) {
-        flow.finish_region();
+    // Notes that found no room on the last page get further ones.
+    while flow.notes.as_ref().is_some_and(|n| !n.pending.is_empty()) {
+        flow.engine.tick()?;
+        if flow.out.len() > flow.engine.limits.max_pages * 16 + 64 {
+            return Err(Error::Limit("the footnotes need too many pages".into()));
+        }
+        flow.finish_region()?;
     }
     let frame = flow.build_region();
     flow.out.push(frame);
@@ -1780,6 +2027,7 @@ fn shrink_regions(r: Regions, inset: Sides<Abs>) -> Regions {
         height: (r.height - inset.vertical()).max(0.0),
         full: (r.full - inset.vertical()).max(0.0),
         again_height: (r.again_height - inset.vertical()).max(1.0),
+        later_height: (r.later_height - inset.vertical()).max(1.0),
         rest: (r.rest - inset.vertical()).max(1.0),
         ..r
     }
@@ -1813,6 +2061,8 @@ fn layout_columns(
         full: height,
         again: count - 1,
         again_height: height,
+        later: 0,
+        later_height: 0.0,
         more: regions.can_break,
         rest,
         can_break: count > 1 || regions.can_break,
@@ -1821,23 +2071,61 @@ fn layout_columns(
     };
     let finite = regions.height.is_finite();
     let rest = regions.next_height();
-    let mut frames = if finite {
-        layout_flow(engine, &c.content.0, style, columns(regions.height, rest))?
+    let mut chosen = if finite {
+        Regions {
+            later: regions.again * count,
+            later_height: regions.again_height,
+            rest: if regions.again > 0 {
+                regions.rest
+            } else {
+                rest
+            },
+            ..columns(regions.height, rest)
+        }
     } else {
-        let one = Regions {
+        Regions {
             fresh: regions.fresh,
             ..Regions::unbounded(width)
-        };
-        layout_flow(engine, &c.content.0, style, one)?
+        }
+    };
+    // Without a height to fill, the columns can only be made equally high.
+    let balance = (c.balance || !finite) && count > 1 && !engine.balancing;
+    // Columns in these columns are balanced once it is known how high these
+    // are; balancing them in every trial would multiply the work.
+    let nested = balance && {
+        let mut found = false;
+        super::pages::walk(&c.content.0, &mut |n| {
+            found |= matches!(n, Node::Columns(_));
+        });
+        found
+    };
+    let trial = |engine: &mut Engine, r: Regions| {
+        let before = std::mem::replace(&mut engine.balancing, true);
+        let out = layout_flow(engine, &c.content.0, style, r);
+        engine.balancing = before;
+        out
+    };
+    let mut frames = if nested {
+        trial(engine, chosen)?
+    } else {
+        layout_flow(engine, &c.content.0, style, chosen)?
     };
 
     // Look for the smallest height at which the content still fits into
     // the same sets of columns.
     let sets = frames.len().div_ceil(count);
-    if c.balance && count > 1 && sets <= 2 && !engine.balancing {
+    let fits = |tried: &[Frame], middle: Abs| {
+        tried.len() <= sets * count
+            && tried
+                .iter()
+                .skip((sets - 1) * count)
+                .all(|f| f.size.h <= middle + 0.01)
+    };
+    let mut high = f64::INFINITY;
+    if balance && sets <= 2 {
         let last = &frames[(sets - 1) * count..];
         let total: Abs = last.iter().map(|f| f.size.h).sum();
-        let mut high = if !finite {
+        high = if !finite {
             total
         } else if sets == 1 {
             regions.height
@@ -1845,42 +2133,40 @@ fn layout_columns(
             rest
         };
         let mut low = (total / count as f64 * 0.9).min(high);
-        engine.balancing = true;
-        let outcome = (|| {
-            for _ in 0..12 {
-                if high - low < 0.5 {
-                    break;
-                }
-                let middle = (low + high) / 2.0;
-                // The regions after the columns are no use here: what does
-                // not fit must show as one frame too many.
-                let r = if sets == 1 {
-                    columns(middle, middle)
-                } else {
-                    columns(regions.height, middle)
-                };
-                let r = Regions {
-                    more: true,
-                    can_break: true,
-                    ..r
-                };
-                let tried = layout_flow(engine, &c.content.0, style, r)?;
-                let fits = tried.len() <= sets * count
-                    && tried[(sets - 1) * count..]
-                        .iter()
-                        .all(|f| f.size.h <= middle + 0.01);
-                if fits {
-                    frames = tried;
-                    high = middle;
-                } else {
-                    low = middle;
-                }
+        for _ in 0..12 {
+            if high - low < 0.5 {
+                break;
             }
-            Ok(())
-        })();
-        engine.balancing = false;
-        outcome?;
+            let middle = (low + high) / 2.0;
+            // The regions after the columns are no use here: what does
+            // not fit must show as one frame too many.
+            let r = if sets == 1 {
+                columns(middle, middle)
+            } else {
+                columns(regions.height, middle)
+            };
+            let r = Regions {
+                more: true,
+                can_break: true,
+                ..r
+            };
+            let tried = trial(engine, r)?;
+            if fits(&tried, middle) {
+                frames = tried;
+                chosen = r;
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
     }
+    if nested {
+        let last = layout_flow(engine, &c.content.0, style, chosen)?;
+        if sets > 2 || fits(&last, high) {
+            frames = last;
+        }
+    }
+    let sets = frames.len().div_ceil(count);
 
     let rtl = style.rtl();
     let mut out = Vec::with_capacity(sets);
@@ -1932,8 +2218,10 @@ fn layout_transformed(
         _ => return Ok((Frame::new(Size::ZERO), style.clone())),
     };
     let st = style.apply(props);
+    // Heights given as a share refer to the room around.
     let room = |width: Abs| Regions {
         expand: false,
+        full: regions.full,
         ..Regions::unbounded(width)
     };
     let lay = |engine: &mut Engine, width: Abs| -> Result<Frame> {
@@ -1942,9 +2230,14 @@ fn layout_transformed(
             .next()
             .unwrap_or_default())
     };
+    // Content that was set to find out its size.
+    let mut natural: Option<Frame> = None;
     let (transform, origin, reflow) = match node {
         Node::Hide(_) => {
-            let mut frame = lay(engine, regions.width)?;
+            let before = std::mem::replace(&mut engine.hidden, true);
+            let frame = lay(engine, regions.width);
+            engine.hidden = before;
+            let mut frame = frame?;
             frame.hide();
             return Ok((frame, st));
         }
@@ -1964,13 +2257,19 @@ fn layout_transformed(
         ),
         Node::Skew(s) => (Transform::skew(s.ax, s.ay), s.origin, s.reflow),
         Node::Scale(s) => {
-            let natural = lay(engine, regions.width)?.size;
+            // A size to reach needs the natural size, and then holds for the
+            // content as it was set for that.
+            let reaches = |r: Option<crate::geom::Rel>| r.is_some_and(|r| !r.length.is_zero());
+            if reaches(s.x) || reaches(s.y) {
+                natural = Some(lay(engine, regions.width)?);
+            }
+            let size = natural.as_ref().map_or(Size::ZERO, |f| f.size);
             let factor = |amount: crate::geom::Rel, size: Abs| {
                 let length = st.abs(amount.length);
                 amount.ratio + if size > 1e-6 { length / size } else { 0.0 }
             };
-            let x = s.x.map(|x| factor(x, natural.w));
-            let y = s.y.map(|y| factor(y, natural.h));
+            let x = s.x.map(|x| factor(x, size.w));
+            let y = s.y.map(|y| factor(y, size.h));
             let sx = x.or(y).unwrap_or(1.0);
             let sy = y.or(x).unwrap_or(1.0);
             (Transform::scale(sx, sy), s.origin, s.reflow)
@@ -1992,18 +2291,23 @@ fn layout_transformed(
     } else if matches!(node, Node::Scale(_)) {
         (regions.width / transform.sx).abs()
     } else {
-        let height = if regions.full.is_finite() {
-            regions.full
-        } else {
-            0.0
-        };
         let back = match node {
             Node::Rotate(r) => Transform::rotate(crate::geom::Angle(-r.angle.0.rem_euclid(360.0))),
             _ => transform,
         };
-        bounds(Size::new(regions.width, height), back).1.w
+        if regions.full.is_finite() {
+            bounds(Size::new(regions.width, regions.full), back).1.w
+        } else if matches!(node, Node::Rotate(_)) && back.ky.abs() > 1e-6 {
+            // What stands upright may be as long as it likes.
+            f64::INFINITY
+        } else {
+            regions.width
+        }
     };
-    let mut frame = lay(engine, width)?;
+    let mut frame = match natural {
+        Some(frame) => frame,
+        None => lay(engine, width)?,
+    };
     let origin = origin.unwrap_or_default();
     let x = origin.h.unwrap_or(HAlign::Center).factor(st.rtl()) * frame.size.w;
     let y = origin.v.unwrap_or(VAlign::Horizon).factor() * frame.size.h;
@@ -2088,6 +2392,8 @@ pub fn layout_block(
             full: h,
             again: 0,
             again_height: 0.0,
+            later: 0,
+            later_height: 0.0,
             more: false,
             rest: h,
             can_break: false,
@@ -2349,7 +2655,7 @@ pub fn layout_table(
         lines,
         width,
         font_size: fs,
-        stable: true,
+        serial: t.serial.0,
         role: if t.grid {
             super::grid::GridRole::Layout
         } else {
@@ -2452,7 +2758,7 @@ fn layout_list_inner(
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
-                stable: false,
+                serial: 0,
                 role: super::grid::GridRole::List,
             };
             layout_grid(engine, &input, regions)
@@ -2515,7 +2821,7 @@ fn layout_list_inner(
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
-                stable: false,
+                serial: 0,
                 role: super::grid::GridRole::List,
             };
             out.extend(layout_grid(engine, &input, regions)?);
@@ -2571,7 +2877,7 @@ fn layout_list_inner(
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
-                stable: false,
+                serial: 0,
                 role: super::grid::GridRole::Entries,
             };
             layout_grid(engine, &input, regions)
@@ -2725,7 +3031,12 @@ fn layout_line(l: &model::Line, style: &Rc<Style>, width: Abs) -> Frame {
 
 /// Lays out a polygon or a curve. Like a line, it takes the room from its
 /// origin to its furthest points.
-fn layout_outline(node: &Node, style: &Rc<Style>, base: Size) -> Frame {
+fn layout_outline(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    base: Size,
+) -> Result<Frame> {
     use crate::curve;
     let fs = style.size;
     let (path, fill, rule, stroke, size) = match node {
@@ -2763,8 +3074,9 @@ fn layout_outline(node: &Node, style: &Rc<Style>, base: Size) -> Frame {
                 .then(|| Size::new(own.w * sx, own.h * sy));
             (path, &c.fill, c.fill_rule, &c.stroke, size)
         }
-        _ => return Frame::new(Size::ZERO),
+        _ => return Ok(Frame::new(Size::ZERO)),
     };
+    engine.spend(std::mem::size_of_val(path.as_slice()))?;
     let size = size.unwrap_or_else(|| {
         curve::bounds(&path).map_or(Size::ZERO, |(_, b)| Size::new(b.x.max(0.0), b.y.max(0.0)))
     });
@@ -2783,7 +3095,7 @@ fn layout_outline(node: &Node, style: &Rc<Style>, base: Size) -> Frame {
             }),
         );
     }
-    frame
+    Ok(frame)
 }
 
 /// Lays out a rectangle or an ellipse, with its content if it has any.

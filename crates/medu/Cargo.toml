@@ -20,6 +20,7 @@ krilla = { version = "0.8.2", default-features = false, features = ["raster-imag
 harfrust = "0.16.2"
 hypher = "0.1.8"
 unicode-linebreak = "0.1.5"
+roxmltree = { version = "0.21.3", default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 
 [lints]

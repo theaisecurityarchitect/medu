@@ -18,6 +18,8 @@ pub struct Place {
     node: usize,
     /// Set within things that are no part of the text, such as a page header.
     artifact: Option<ArtifactKind>,
+    /// The figure around it, to which everything drawn belongs.
+    figure: Option<usize>,
 }
 
 enum Child {
@@ -43,6 +45,9 @@ pub struct Structure {
     /// found again.
     known: HashMap<(usize, u64), usize>,
     open: Option<Open>,
+    /// Links in headers and the like, by page and number.
+    header_links: HashMap<(usize, u64), usize>,
+    page: usize,
     /// The text of links, which describes them to those who cannot see.
     link_texts: HashMap<usize, String>,
     /// Numbers for elements made here, counted down so that they do not meet
@@ -65,6 +70,8 @@ impl Structure {
             }],
             known: HashMap::new(),
             open: None,
+            header_links: HashMap::new(),
+            page: 0,
             link_texts: HashMap::new(),
             own: u64::MAX,
             lang: lang.to_owned(),
@@ -76,6 +83,7 @@ impl Structure {
         Place {
             node: ROOT,
             artifact: None,
+            figure: None,
         }
     }
 
@@ -101,7 +109,12 @@ impl Structure {
             }
             match tag.role {
                 Role::Artifact(kind) => place.artifact = Some(kind),
-                _ => place.node = self.child(place.node, tag.id, &tag.role),
+                _ => {
+                    place.node = self.child(place.node, tag.id, &tag.role);
+                    if matches!(tag.role, Role::Figure(_)) {
+                        place.figure = Some(place.node);
+                    }
+                }
             }
         }
         place
@@ -147,14 +160,21 @@ impl Structure {
         text: &str,
     ) {
         let place = self.text_place(place, link);
-        if place.artifact.is_some() {
-            return self.artifact(surface, place);
-        }
-        if link.is_some() {
-            let known = self.link_texts.entry(place.node).or_default();
+        // The text of a link in a header is no part of the document, but it
+        // tells where the link leads.
+        let node = match (link, place.artifact) {
+            (None, _) | (_, Some(ArtifactKind::Decoration)) => None,
+            (Some(_), None) => Some(place.node),
+            (Some(id), Some(_)) => Some(self.header_link(id)),
+        };
+        if let Some(node) = node {
+            let known = self.link_texts.entry(node).or_default();
             if known.len() < 500 {
                 known.extend(text.chars().take(500));
             }
+        }
+        if place.artifact.is_some() {
+            return self.artifact(surface, place);
         }
         let other = (lang != self.lang).then(|| lang.to_owned());
         let open = Open {
@@ -171,7 +191,13 @@ impl Structure {
     /// Says that lines, areas or a picture follow. They are decoration unless
     /// they stand in a figure.
     pub fn drawing(&mut self, surface: &mut Surface, place: Place) {
-        if place.artifact.is_none() && matches!(self.elements[place.node].role, Role::Figure(_)) {
+        if place.artifact.is_none()
+            && let Some(node) = place.figure
+        {
+            let place = Place {
+                node,
+                ..Self::root()
+            };
             self.start(surface, Open { place, lang: None }, ContentTag::Other);
         } else {
             self.artifact(surface, place);
@@ -183,6 +209,7 @@ impl Structure {
         let place = Place {
             node: ROOT,
             artifact: Some(kind),
+            figure: None,
         };
         let kind = match kind {
             ArtifactKind::Header => ArtifactType::Header,
@@ -205,6 +232,37 @@ impl Structure {
         }
     }
 
+    /// Says that a new page begins.
+    pub fn next_page(&mut self) {
+        self.page += 1;
+    }
+
+    /// The element of a link in a header: one for each page.
+    fn header_link(&mut self, id: u64) -> usize {
+        let key = (self.page, id);
+        if let Some(node) = self.header_links.get(&key) {
+            return *node;
+        }
+        let node = self.text_place(Self::root(), Some(id)).node;
+        self.header_links.insert(key, node);
+        node
+    }
+
+    /// The first heading that leaves out a level: its text, its level, and
+    /// the level before it.
+    pub fn skipped_level(&self) -> Option<(&str, u8, u8)> {
+        let mut before = 0;
+        for element in &self.elements {
+            if let Role::Heading(level, text) = &element.role {
+                if *level > before + 1 {
+                    return Some((text, *level, before));
+                }
+                before = *level;
+            }
+        }
+        None
+    }
+
     /// The element of a link, and what describes it.
     pub fn link(&mut self, place: Place, id: u64) -> usize {
         let place = match place.artifact {
@@ -214,7 +272,7 @@ impl Structure {
                 ..place
             },
             // A link in a header can be followed and has to be announced.
-            Some(_) => Self::root(),
+            Some(_) => return self.header_link(id),
         };
         self.text_place(place, Some(id)).node
     }

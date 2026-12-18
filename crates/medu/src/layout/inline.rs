@@ -66,6 +66,8 @@ enum Seg {
 struct Leader {
     frame: Frame,
     gap: Abs,
+    /// About how many bytes a copy takes.
+    cost: usize,
 }
 
 /// A piece of the paragraph after shaping.
@@ -169,6 +171,20 @@ impl Collector {
     }
 }
 
+/// About how many bytes a copy of a frame takes.
+fn weight(frame: &Frame, depth: usize) -> usize {
+    if depth > 64 {
+        return 0;
+    }
+    let items = frame.items.iter().map(|(_, item)| match item {
+        Item::Group(g) => weight(&g.frame, depth + 1),
+        Item::Text(run) => std::mem::size_of_val(run.glyphs.as_slice()) + run.text.len(),
+        Item::Shape(s) => std::mem::size_of_val(s.path.as_slice()),
+        _ => 0,
+    });
+    items.sum::<usize>() + (frame.items.len() + 1) * std::mem::size_of::<Item>()
+}
+
 /// The style of a span of the given kind inside `style`.
 pub fn span_style(
     kind: &str,
@@ -266,12 +282,15 @@ fn collect(
     out: &mut Collector,
 ) -> Result<()> {
     for node in nodes {
+        engine.tick()?;
         match node {
             Node::Text(s) => out.push_text(s, style),
             Node::Span(span) => {
                 let applied = style.apply(&span.style);
                 let inner = if matches!(span.kind.as_str(), "sub" | "super")
                     && span.style.size.is_none()
+                    // Text in another font may not have them.
+                    && span.text.0.iter().all(|n| matches!(n, Node::Text(_)))
                     && has_script_glyphs(
                         engine,
                         &applied,
@@ -348,6 +367,11 @@ fn collect(
             }
             Node::Footnote(n) => {
                 let Some(&id) = engine.info.footnote_ids.get(&n.serial.0) else {
+                    if !engine.hidden {
+                        engine.warn(
+                            "a footnote in a header, a footer or a list marker has no place and is left out".into(),
+                        );
+                    }
                     continue;
                 };
                 let note = &engine.info.footnotes[id as usize];
@@ -418,7 +442,8 @@ fn collect(
                 let frame =
                     super::flow::layout_inline_block(engine, &repeat.content.0, &st, unbounded)?;
                 let gap = st.abs(repeat.gap).max(0.0);
-                out.push_fr(1.0, Some(Rc::new(Leader { frame, gap })));
+                let cost = weight(&frame, 0);
+                out.push_fr(1.0, Some(Rc::new(Leader { frame, gap, cost })));
             }
             other => {
                 let frame = super::layout_inline_object(engine, other, style, width)?;
@@ -1464,6 +1489,7 @@ impl Prepared {
                         if cell > 0.0 && step > 0.0 && w >= cell {
                             let count = (((w + leader.gap) / step).floor()).clamp(1.0, 20_000.0);
                             let rest = w + leader.gap - count * step;
+                            engine.spend(count as usize * leader.cost)?;
                             let apart = if count > 1.0 {
                                 rest / (count - 1.0)
                             } else {

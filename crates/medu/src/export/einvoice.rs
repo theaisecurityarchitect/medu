@@ -7,8 +7,12 @@
 
 /// The name space of the root element of the invoice.
 const CII: &str = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100";
-/// The deepest nesting of the XML.
-const MAX_DEPTH: usize = 128;
+/// The name space of the parts every kind of document has.
+const RAM: &str =
+    "urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100";
+/// The largest XML and the most elements, attributes and texts in it.
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NODES: u32 = 1_000_000;
 
 /// How much of an invoice the XML holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,12 +41,23 @@ impl Profile {
             _ => match id.strip_prefix(CORE)? {
                 "#compliant#urn:factur-x.eu:1p0:basic" => Self::Basic,
                 "#conformant#urn:factur-x.eu:1p0:extended" => Self::Extended,
-                rest if rest.starts_with("#compliant#urn:xeinkauf.de:kosit:xrechnung_")
-                    || rest.starts_with("#compliant#urn:xoev-de:kosit:standard:xrechnung_") =>
-                {
+                rest => {
+                    let version = rest
+                        .strip_prefix("#compliant#urn:xeinkauf.de:kosit:xrechnung_")
+                        .or_else(|| {
+                            rest.strip_prefix("#compliant#urn:xoev-de:kosit:standard:xrechnung_")
+                        })?;
+                    // An extension may follow the version.
+                    let version = version.split('#').next()?;
+                    let (major, minor) = version.split_once('.')?;
+                    let digits = |s: &str| {
+                        (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+                    };
+                    if !digits(major) || !digits(minor) {
+                        return None;
+                    }
                     Self::XRechnung
                 }
-                _ => return None,
             },
         })
     }
@@ -73,176 +88,65 @@ impl Profile {
     }
 }
 
-/// The part of a name behind the prefix.
-fn local(name: &str) -> &str {
-    name.rsplit_once(':').map_or(name, |(_, l)| l)
-}
-
-/// The name and the rest of a start tag.
-fn split_name(tag: &str) -> (&str, &str) {
-    let end = tag
-        .find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(tag.len());
-    tag.split_at(end)
-}
-
-/// The attributes of a start tag, or `None` if they are not well formed.
-fn attributes(mut s: &str) -> Option<Vec<(&str, &str)>> {
-    let mut out = Vec::new();
-    loop {
-        let rest = s.trim_start();
-        if rest.is_empty() {
-            return Some(out);
-        }
-        // Something has to stand between two attributes.
-        if rest.len() == s.len() {
-            return None;
-        }
-        let (name, rest) = rest.split_once('=')?;
-        let name = name.trim_end();
-        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || "\"'<".contains(c)) {
-            return None;
-        }
-        let rest = rest.trim_start();
-        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        let (value, rest) = rest[1..].split_once(quote)?;
-        if value.contains('<') {
-            return None;
-        }
-        out.push((name, value));
-        s = rest;
-    }
-}
-
-/// The end of a tag: the first `>` outside quotes.
-fn tag_end(s: &str) -> Option<usize> {
-    let mut quote = None;
-    for (i, b) in s.bytes().enumerate() {
-        match (quote, b) {
-            (None, b'>') => return Some(i),
-            (None, b'"' | b'\'') => quote = Some(b),
-            (Some(q), b) if q == b => quote = None,
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Checks the form of the XML of an invoice and finds its profile.
 pub fn profile_of(xml: &[u8]) -> Result<Profile, String> {
-    const PATH: [&str; 4] = [
-        "CrossIndustryInvoice",
-        "ExchangedDocumentContext",
-        "GuidelineSpecifiedDocumentContextParameter",
-        "ID",
-    ];
     let broken = |what: &str| format!("the XML of the invoice is damaged: {what}");
+    if xml.len() > MAX_BYTES {
+        return Err(format!(
+            "the XML of the invoice is larger than {} MB",
+            MAX_BYTES >> 20
+        ));
+    }
     let text = std::str::from_utf8(xml).map_err(|_| broken("it is not UTF-8"))?;
-    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if let Some(head) = rest.strip_prefix("<?xml") {
-        let end = head.find("?>").ok_or_else(|| broken("its first line"))?;
-        let attrs = attributes(&head[..end]).ok_or_else(|| broken("its first line"))?;
-        if attrs
-            .iter()
-            .any(|(k, v)| *k == "encoding" && !v.eq_ignore_ascii_case("utf-8"))
-        {
-            return Err(broken("it says it is not UTF-8"));
-        }
-        rest = &head[end + 2..];
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // The parser reads text and pays no heed to what the first line says.
+    if let Some(head) = text.strip_prefix("<?xml")
+        && let Some((head, _)) = head.split_once("?>")
+        && let Some((_, encoding)) = head.split_once("encoding")
+        && !encoding.to_ascii_lowercase().contains("utf-8")
+    {
+        return Err(broken("it says it is not UTF-8"));
     }
-    let mut open: Vec<&str> = Vec::new();
-    let mut seen_root = false;
-    let mut guideline: Option<String> = None;
-    loop {
-        let on_path = open.len() == PATH.len()
-            && open
-                .iter()
-                .zip(PATH)
-                .all(|(name, want)| local(name) == want);
-        let Some(at) = rest.find('<') else {
-            if !open.is_empty() || !rest.trim().is_empty() {
-                return Err(broken("it ends too early"));
-            }
-            break;
-        };
-        let words = &rest[..at];
-        if open.is_empty() && !words.trim().is_empty() {
-            return Err(broken("there is text outside of its elements"));
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: MAX_NODES,
+        ..Default::default()
+    };
+    let doc = roxmltree::Document::parse_with_options(text, options).map_err(|e| match e {
+        roxmltree::Error::DtdDetected => {
+            "the XML of the invoice has a document type, which is not allowed".to_owned()
         }
-        if on_path {
-            guideline.get_or_insert_default().push_str(words);
-        }
-        rest = &rest[at..];
-        if let Some(r) = rest.strip_prefix("<!--") {
-            let end = r.find("-->").ok_or_else(|| broken("an open comment"))?;
-            rest = &r[end + 3..];
-        } else if let Some(r) = rest.strip_prefix("<![CDATA[") {
-            let end = r.find("]]>").ok_or_else(|| broken("an open CDATA part"))?;
-            if open.is_empty() {
-                return Err(broken("there is text outside of its elements"));
-            }
-            if on_path {
-                guideline.get_or_insert_default().push_str(&r[..end]);
-            }
-            rest = &r[end + 3..];
-        } else if let Some(r) = rest.strip_prefix("<?") {
-            let end = r.find("?>").ok_or_else(|| broken("an open instruction"))?;
-            rest = &r[end + 2..];
-        } else if rest.starts_with("<!") {
-            return Err("the XML of the invoice has a document type, which is not allowed".into());
-        } else if let Some(r) = rest.strip_prefix("</") {
-            let end = r.find('>').ok_or_else(|| broken("an open tag"))?;
-            if open.pop() != Some(r[..end].trim_end()) {
-                return Err(broken("its tags do not match"));
-            }
-            rest = &r[end + 1..];
-        } else {
-            let r = &rest[1..];
-            let end = tag_end(r).ok_or_else(|| broken("an open tag"))?;
-            let (tag, empty) = match r[..end].strip_suffix('/') {
-                Some(t) => (t, true),
-                None => (&r[..end], false),
-            };
-            let (name, attrs) = split_name(tag);
-            let attrs = attributes(attrs).ok_or_else(|| broken("the attributes of a tag"))?;
-            if name.is_empty() || name.contains(['<', '"', '\'', '=', '&']) {
-                return Err(broken("the name of a tag"));
-            }
-            if open.is_empty() {
-                if seen_root {
-                    return Err(broken("it has more than one root element"));
-                }
-                seen_root = true;
-                let declaration = match name.split_once(':') {
-                    Some((prefix, _)) => format!("xmlns:{prefix}"),
-                    None => "xmlns".into(),
-                };
-                let known = attrs.iter().any(|(k, v)| *k == declaration && *v == CII);
-                if local(name) != PATH[0] || !known {
-                    return Err(
-                        "the XML is not an invoice of the kind Factur-X and ZUGFeRD use (a UN/CEFACT CrossIndustryInvoice)"
-                            .into(),
-                    );
-                }
-            }
-            if !empty {
-                if open.len() >= MAX_DEPTH {
-                    return Err(broken("it is nested too deeply"));
-                }
-                open.push(name);
-            }
-            rest = &r[end + 1..];
-        }
+        roxmltree::Error::NodesLimitReached => "the XML of the invoice is too large".to_owned(),
+        e => broken(&e.to_string().chars().take(200).collect::<String>()),
+    })?;
+    let root = doc.root_element();
+    if !root.has_tag_name((CII, "CrossIndustryInvoice")) {
+        return Err(
+            "the XML is not an invoice of the kind Factur-X and ZUGFeRD use (a UN/CEFACT CrossIndustryInvoice)"
+                .into(),
+        );
     }
-    if !seen_root {
-        return Err(broken("it is empty"));
-    }
-    let Some(id) = guideline else {
+    let mut ids = root
+        .children()
+        .filter(|n| n.has_tag_name((CII, "ExchangedDocumentContext")))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((RAM, "GuidelineSpecifiedDocumentContextParameter")))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((RAM, "ID")));
+    let Some(id) = ids.next() else {
         return Err(
             "the XML of the invoice does not name its profile (GuidelineSpecifiedDocumentContextParameter)"
                 .into(),
         );
     };
+    if ids.next().is_some() {
+        return Err("the XML of the invoice names more than one profile".into());
+    }
+    // Comments may stand between the parts of a text.
+    let id: String = id
+        .children()
+        .filter_map(|n| n.text().filter(|_| n.is_text()))
+        .collect();
     let id = id.trim();
     Profile::of_guideline(id).ok_or_else(|| {
         let shown: String = id.chars().filter(|c| !c.is_control()).take(100).collect();
@@ -374,9 +278,9 @@ mod tests {
 
     fn invoice(id: &str) -> String {
         format!(
-            "<?xml version='1.0' encoding=\"UTF-8\"?>\n<!-- a > b -->\n<rsm:CrossIndustryInvoice xmlns:rsm=\"{CII}\" xmlns:ram='x'>\
+            "<?xml version='1.0' encoding=\"UTF-8\"?>\n<!-- a > b -->\n<rsm:CrossIndustryInvoice xmlns:rsm=\"{CII}\" xmlns:ram='{RAM}'>\
              <rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>\
-             <ram:ID a=\">\">{id}</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter>\
+             <ram:ID a=\"&gt;\">{id}</ram:ID></ram:GuidelineSpecifiedDocumentContextParameter>\
              </rsm:ExchangedDocumentContext><ram:Empty/></rsm:CrossIndustryInvoice>\n"
         )
     }
@@ -392,6 +296,7 @@ mod tests {
             ),
             (" urn:cen.eu:en16931:2017 ", "EN 16931"),
             ("<![CDATA[urn:cen.eu:en16931:2017]]>", "EN 16931"),
+            ("urn&#58;cen.eu:<!-- x -->en16931:2017", "EN 16931"),
             (
                 "urn:cen.eu:en16931:2017#conformant#urn:factur-x.eu:1p0:extended",
                 "EXTENDED",
@@ -421,11 +326,23 @@ mod tests {
             good.replace("<!-- a > b -->", "<!DOCTYPE x [<!ENTITY a \"b\">]>"),
             good.replace(CII, "urn:else"),
             good.replace("UTF-8", "ISO-8859-1"),
-            good.replace("a=\">\"", "a=>"),
+            good.replace("a=\"&gt;\"", "a=>"),
+            good.replace("a=\"&gt;\"", "a=\"1\" a=\"2\""),
+            good.replace("<ram:Empty/>", "a & b"),
+            good.replace("<ram:Empty/>", "&nope;"),
+            good.replace("<ram:Empty/>", "\u{1}"),
+            good.replace("<ram:Empty/>", "<1a/>"),
+            good.replace("<ram:Empty/>", "<no:prefix/>"),
+            good.replace("<ram:ID", "<ram:ID xmlns:ram='evil'"),
+            good.replace("2017</ram:ID>", "2017</ram:ID><ram:ID>#x</ram:ID>"),
+            good.replace(
+                "2017</ram:ID>",
+                "2017#compliant#urn:xeinkauf.de:kosit:xrechnung_x</ram:ID>",
+            ),
             format!("{good}<again/>"),
             format!("{good}text"),
             "<a>".repeat(100_000),
-            good.replace("<ram:Empty/>", &"<a>".repeat(1000)),
+            good.replace("<ram:Empty/>", &"<a>".repeat(100_000)),
             String::new(),
         ] {
             assert!(profile_of(bad.as_bytes()).is_err(), "{:.200}", bad);

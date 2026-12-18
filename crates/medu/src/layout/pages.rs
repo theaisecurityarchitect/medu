@@ -10,7 +10,7 @@ use super::{Engine, Error, PageCx, Regions, Result};
 use crate::Limits;
 use crate::font::FontBook;
 use crate::frame::{ArtifactKind, Frame, Item, Page, Role};
-use crate::geom::{Abs, Align, HAlign, PT_PER_MM, Point, Sides, Size, Sizing, VAlign};
+use crate::geom::{Abs, Align, HAlign, PT_PER_MM, Point, Sides, Size, Sizing, Transform, VAlign};
 use crate::model::{self, Binding, Document, Node, PageSetup, Parity};
 use crate::numbering::Numbering;
 use crate::style::Style;
@@ -36,6 +36,8 @@ pub struct OutlineEntry {
     pub body: Vec<Node>,
     /// "heading", or the kind of a figure.
     pub kind: String,
+    /// Whether it is a figure, whatever its kind is called.
+    pub figure: bool,
 }
 
 /// What a reference needs to know about its target.
@@ -62,26 +64,37 @@ pub struct NoteInfo {
     pub body: Vec<Node>,
 }
 
-/// Inline content without its footnotes, for places that repeat a text:
-/// the note belongs to where the text stands first.
-pub fn without_notes(nodes: &[Node]) -> Vec<Node> {
-    nodes
-        .iter()
-        .filter(|n| !matches!(n, Node::Footnote(_)))
-        .map(|n| match n {
-            Node::Span(s) => {
-                let mut s = s.clone();
-                s.text.0 = without_notes(&s.text.0);
-                Node::Span(s)
+/// A copy of the text of a heading or caption for a table of contents. What
+/// there may be only once stays with the original: footnotes, numbers and
+/// places to link to. A table of contents in it would hold itself.
+fn for_contents(nodes: &[Node]) -> Vec<Node> {
+    let mut copy = nodes.to_vec();
+    change(&mut copy, &mut |nodes| {
+        nodes.retain(|n| !matches!(n, Node::Footnote(_) | Node::Outline(_)));
+        for node in nodes {
+            match node {
+                Node::Heading(h) => h.serial = model::Serial::default(),
+                Node::Figure(f) => f.serial = model::Serial::default(),
+                Node::Table(t) => {
+                    t.serial = model::Serial::default();
+                    t.label = None;
+                }
+                _ => {}
             }
-            Node::Link(l) => {
-                let mut l = l.clone();
-                l.text.0 = without_notes(&l.text.0);
-                Node::Link(l)
+        }
+    });
+    copy
+}
+
+/// Writes page numbers in a copied text as `number` gives them.
+pub fn set_page_numbers(nodes: &mut Vec<Node>, number: &mut impl FnMut(Option<&str>) -> String) {
+    change(nodes, &mut |nodes| {
+        for node in nodes {
+            if let Node::PageNumber(p) = node {
+                *node = Node::Text(number(p.numbering.as_deref()));
             }
-            other => other.clone(),
-        })
-        .collect()
+        }
+    });
 }
 
 /// What is known about a figure before layout.
@@ -146,14 +159,14 @@ pub struct HeadingInfo {
 pub struct DocInfo {
     /// Labels defined by elements.
     pub labels: BTreeSet<String>,
-    /// Headings by the address of their node.
-    pub headings: HashMap<usize, HeadingInfo>,
+    /// Headings by the number they were given when the document was read.
+    pub headings: HashMap<u32, HeadingInfo>,
     /// Headings and figures in document order.
     pub outline: Vec<OutlineEntry>,
     /// What can be referenced, by label.
     pub targets: HashMap<String, Target>,
-    /// Figures by the address of their node.
-    pub figures: HashMap<usize, FigureInfo>,
+    /// Figures by the number they were given when the document was read.
+    pub figures: HashMap<u32, FigureInfo>,
     /// The language of the document.
     pub lang: String,
     /// The footnotes in document order.
@@ -164,65 +177,82 @@ pub struct DocInfo {
     pub notes: Vec<String>,
 }
 
-/// Calls `f` for every element in the content, in document order.
-pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
-    for node in nodes {
-        f(node);
-        match node {
-            Node::Par(p) => walk(&p.text.0, f),
-            Node::Heading(h) => walk(&h.text.0, f),
-            Node::Title(t) => walk(t.text.as_ref().map_or(&[], |t| &t.0), f),
-            Node::Span(s) => walk(&s.text.0, f),
-            Node::Link(l) => walk(&l.text.0, f),
-            Node::Block(b) => walk(&b.content.0, f),
-            Node::InlineBox(b) => walk(&b.content.0, f),
-            Node::Pad(p) => walk(&p.content.0, f),
-            Node::Columns(c) => walk(&c.content.0, f),
-            Node::Place(p) => walk(&p.content.0, f),
-            Node::Move(m) => walk(&m.content.0, f),
-            Node::Rotate(r) => walk(&r.content.0, f),
-            Node::Scale(s) => walk(&s.content.0, f),
-            Node::Skew(s) => walk(&s.content.0, f),
-            Node::Hide(h) => walk(&h.content.0, f),
-            Node::Rect(r) => walk(&r.content.0, f),
-            Node::Figure(fig) => {
-                walk(&fig.content.0, f);
-                if let Some(c) = &fig.caption {
-                    walk(&c.0, f);
+/// Calls `$f` with each list of elements inside an element, in the order in
+/// which they are read. Once for looking and once for changing.
+macro_rules! inside {
+    ($node:expr, $f:expr, $iter:ident $(, $m:tt)?) => {
+        match $node {
+            Node::Par(p) => $f(&$($m)? p.text.0),
+            Node::Heading(h) => $f(&$($m)? h.text.0),
+            Node::Title(t) => {
+                if let Some(t) = &$($m)? t.text {
+                    $f(&$($m)? t.0);
                 }
             }
-            Node::Quote(q) => walk(&q.content.0, f),
-            Node::Footnote(n) => walk(&n.content.0, f),
-            Node::Repeat(r) => walk(&r.content.0, f),
-            Node::Ellipse(e) => walk(&e.content.0, f),
+            Node::Span(s) => $f(&$($m)? s.text.0),
+            Node::Link(l) => $f(&$($m)? l.text.0),
+            Node::Block(b) => $f(&$($m)? b.content.0),
+            Node::InlineBox(b) => $f(&$($m)? b.content.0),
+            Node::Pad(p) => $f(&$($m)? p.content.0),
+            Node::Columns(c) => $f(&$($m)? c.content.0),
+            Node::Place(p) => $f(&$($m)? p.content.0),
+            Node::Move(m) => $f(&$($m)? m.content.0),
+            Node::Rotate(r) => $f(&$($m)? r.content.0),
+            Node::Scale(s) => $f(&$($m)? s.content.0),
+            Node::Skew(s) => $f(&$($m)? s.content.0),
+            Node::Hide(h) => $f(&$($m)? h.content.0),
+            Node::Rect(r) => $f(&$($m)? r.content.0),
+            Node::Ellipse(e) => $f(&$($m)? e.content.0),
+            Node::Footnote(n) => $f(&$($m)? n.content.0),
+            Node::Repeat(r) => $f(&$($m)? r.content.0),
+            Node::Figure(fig) => {
+                let top = fig.caption_position == Some(model::CaptionPosition::Top);
+                if top && let Some(c) = &$($m)? fig.caption {
+                    $f(&$($m)? c.0);
+                }
+                $f(&$($m)? fig.content.0);
+                if !top && let Some(c) = &$($m)? fig.caption {
+                    $f(&$($m)? c.0);
+                }
+            }
+            Node::Quote(q) => {
+                $f(&$($m)? q.content.0);
+                if let Some(a) = &$($m)? q.attribution {
+                    $f(&$($m)? a.0);
+                }
+            }
+            Node::Outline(o) => {
+                if let Some(t) = &$($m)? o.title {
+                    $f(&$($m)? t.0);
+                }
+            }
             Node::Stack(s) => {
-                for item in &s.items {
+                for item in s.items.$iter() {
                     if let model::StackItem::Content(c) = item {
-                        walk(&c.0, f);
+                        $f(&$($m)? c.0);
                     }
                 }
             }
             Node::Table(t) => {
-                for row in t.header.iter().chain(&t.rows).chain(&t.footer) {
-                    for cell in row {
-                        walk(&cell.0.content.0, f);
-                    }
+                let rows = t.header.$iter().chain(t.rows.$iter()).chain(t.footer.$iter());
+                for cell in rows.flatten() {
+                    $f(&$($m)? cell.0.content.0);
                 }
             }
             Node::List(l) => {
-                for item in &l.items {
-                    walk(&item.0, f);
+                for item in l.items.$iter() {
+                    $f(&$($m)? item.0);
                 }
             }
             Node::Enum(l) => {
-                for item in &l.items {
-                    walk(&item.0, f);
+                for item in l.items.$iter() {
+                    $f(&$($m)? item.0);
                 }
             }
             Node::Terms(l) => {
-                for item in &l.items {
-                    walk(&item.term.0, f);
-                    walk(&item.description.0, f);
+                for item in l.items.$iter() {
+                    $f(&$($m)? item.term.0);
+                    $f(&$($m)? item.description.0);
                 }
             }
             Node::Text(_)
@@ -238,11 +268,34 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             | Node::Code(_)
             | Node::Pieces(_)
             | Node::Ref(_)
-            | Node::Outline(_)
             | Node::RunningHeading(_)
             | Node::PageNumber(_)
             | Node::PageCount(_) => {}
         }
+    };
+}
+
+/// Calls `f` for every element in the content, in document order. Hidden
+/// content is left out: nothing of it may show up anywhere.
+pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
+    for node in nodes {
+        f(node);
+        if !matches!(node, Node::Hide(_)) {
+            inside!(node, |nodes: &'a Vec<Node>| walk(nodes, f), iter);
+        }
+    }
+}
+
+/// Changes every list of elements in the content, the outer ones first.
+fn change(nodes: &mut Vec<Node>, f: &mut impl FnMut(&mut Vec<Node>)) {
+    f(nodes);
+    for node in nodes {
+        inside!(
+            node,
+            |nodes: &mut Vec<Node>| change(nodes, f),
+            iter_mut,
+            mut
+        );
     }
 }
 
@@ -280,7 +333,8 @@ fn claim(info: &mut DocInfo, label: &Option<String>) -> Option<String> {
     Some(label.clone())
 }
 
-/// What a heading or figure is known by during layout: where it lives.
+/// What a piece of content is known by while it is laid out: where it lives.
+/// Only for content that stays there meanwhile.
 pub fn node_id<T>(node: &T) -> usize {
     std::ptr::from_ref(node) as usize
 }
@@ -340,14 +394,27 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 outlined: h.outlined,
                 number: number.clone(),
                 text,
-                body: without_notes(&h.text.0),
+                body: for_contents(&h.text.0),
                 kind: "heading".into(),
+                figure: false,
             });
             info.headings
-                .insert(node_id(h), HeadingInfo { number, anchor });
+                .insert(h.serial.0, HeadingInfo { number, anchor });
         }
         Node::Table(t) => {
-            claim(&mut info, &t.label);
+            if let Some(label) = claim(&mut info, &t.label) {
+                // A table alone has no number; one in a figure has.
+                let name = word(&lang, "table").to_owned();
+                info.targets.insert(
+                    label.clone(),
+                    Target {
+                        supplement: name.clone(),
+                        number: None,
+                        title: name,
+                        anchor: Arc::from(label),
+                    },
+                );
+            }
         }
         Node::Footnote(n) => {
             let at = info.footnotes.len();
@@ -444,12 +511,13 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 body: fig
                     .caption
                     .as_ref()
-                    .map(|c| without_notes(&c.0))
+                    .map(|c| for_contents(&c.0))
                     .unwrap_or_default(),
                 kind,
+                figure: true,
             });
             info.figures
-                .insert(node_id(fig), FigureInfo { prefix, anchor });
+                .insert(fig.serial.0, FigureInfo { prefix, anchor });
         }
         _ => {}
     });
@@ -513,11 +581,15 @@ struct ResolvedPage {
 macro_rules! setup_in_force {
     ($($field:ident: $ty:ty),* $(,)?) => {
         #[derive(Clone, Copy)]
-        struct Setup<'a> { $($field: &'a $ty,)* }
+        struct Setup<'a> {
+            /// The margins, side by side from where each was last given.
+            margin: model::Margin,
+            $($field: &'a $ty,)*
+        }
 
         impl<'a> Setup<'a> {
             fn of(s: &'a PageSetup) -> Self {
-                Self { $($field: &s.$field,)* }
+                Self { margin: s.margin, $($field: &s.$field,)* }
             }
 
             /// The setup after a change.
@@ -527,13 +599,16 @@ macro_rules! setup_in_force {
                     self.width = &by.setup.width;
                     self.height = &by.setup.height;
                 }
+                if by.has("margin") {
+                    self.margin = self.margin.changed(&by.setup.margin);
+                }
                 $(if by.has(stringify!($field)) { self.$field = &by.setup.$field; })*
                 self
             }
         }
 
         #[cfg(test)]
-        const SETUP_FIELDS: &[&str] = &[$(stringify!($field)),*];
+        const SETUP_FIELDS: &[&str] = &["margin", $(stringify!($field)),*];
     };
 }
 
@@ -542,7 +617,6 @@ setup_in_force! {
     width: Option<crate::geom::Length>,
     height: Option<Sizing>,
     landscape: bool,
-    margin: model::Margin,
     binding: Binding,
     columns: usize,
     column_gutter: crate::geom::Rel,
@@ -778,6 +852,8 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 full: g.body_h,
                 again: 0,
                 again_height: 0.0,
+                later: 0,
+                later_height: 0.0,
                 more: !g.rp.auto_height,
                 rest: g.body_h,
                 can_break: !g.rp.auto_height,
@@ -1013,34 +1089,31 @@ fn layout_marginal(
 pub fn anchor_positions(pages: &[Page]) -> HashMap<Arc<str>, (usize, Point)> {
     fn visit(
         frame: &Frame,
-        origin: Point,
+        to_page: Transform,
         page: usize,
         out: &mut HashMap<Arc<str>, (usize, Point)>,
         depth: usize,
     ) {
-        if depth > 256 {
+        if depth > 512 {
             return;
         }
         for (pos, item) in &frame.items {
-            let p = origin + *pos;
             match item {
                 Item::Anchor(name) => {
-                    out.entry(name.clone()).or_insert((page, p));
+                    out.entry(name.clone())
+                        .or_insert((page, to_page.apply(*pos)));
                 }
-                Item::Group(g) => visit(
-                    &g.frame,
-                    g.transform.apply(Point::ZERO) + p,
-                    page,
-                    out,
-                    depth + 1,
-                ),
+                Item::Group(g) => {
+                    let local = Transform::translate(pos.x, pos.y).pre_concat(g.transform);
+                    visit(&g.frame, to_page.pre_concat(local), page, out, depth + 1);
+                }
                 _ => {}
             }
         }
     }
     let mut out = HashMap::new();
     for (i, page) in pages.iter().enumerate() {
-        visit(&page.frame, Point::ZERO, i, &mut out, 0);
+        visit(&page.frame, Transform::IDENTITY, i, &mut out, 0);
     }
     out
 }
@@ -1055,6 +1128,9 @@ mod tests {
     fn every_property_of_the_setup_can_change() {
         let mut names = Vec::new();
         PageSetup::field_names(&mut names);
-        assert_eq!(names, SETUP_FIELDS);
+        names.sort_unstable();
+        let mut known = SETUP_FIELDS.to_vec();
+        known.sort_unstable();
+        assert_eq!(names, known);
     }
 }
