@@ -1,0 +1,365 @@
+//! Writes frames as PDF. The file format itself is the work of `krilla`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use krilla::action::{Action, LinkAction};
+use krilla::annotation::{LinkAnnotation, Target};
+use krilla::destination::{Destination as KDest, XyzDestination};
+use krilla::geom::{PathBuilder, Point as KPoint, Rect, Transform as KTransform};
+use krilla::metadata::{DateTime, Metadata};
+use krilla::num::NormalizedF32;
+use krilla::outline::{Outline, OutlineNode};
+use krilla::page::{PageLabel, PageSettings};
+use krilla::paint::{Fill, FillRule, LineCap as KCap, LineJoin as KJoin, Stroke as KStroke, StrokeDash};
+use krilla::surface::Surface;
+use krilla::text::{GlyphId, KrillaGlyph};
+
+use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun};
+use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
+use crate::layout::pages::{Layout, anchor_positions};
+use crate::model::{Info, Paint};
+
+/// Why a PDF could not be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfError(pub String);
+
+impl std::fmt::Display for PdfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the PDF could not be written: {}", self.0)
+    }
+}
+
+fn byte(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn paint_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
+    let opacity = NormalizedF32::new(color.alpha().clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE);
+    let paint = match color {
+        Color::Rgb(r, g, b, _) => krilla::color::rgb::Color::new(byte(r), byte(g), byte(b)).into(),
+        Color::Luma(l, _) => krilla::color::luma::Color::new(byte(l)).into(),
+        Color::Cmyk(c, m, y, k) => {
+            krilla::color::cmyk::Color::new(byte(c), byte(m), byte(y), byte(k)).into()
+        }
+    };
+    (paint, opacity)
+}
+
+fn fill_of(paint: &Paint, even_odd: bool) -> Fill {
+    let Paint::Solid(color) = paint;
+    let (paint, opacity) = paint_of(*color);
+    Fill {
+        paint,
+        opacity,
+        rule: if even_odd {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        },
+    }
+}
+
+fn stroke_of(s: &Stroke) -> KStroke {
+    let (paint, opacity) = paint_of(s.paint);
+    KStroke {
+        paint,
+        width: s.thickness as f32,
+        miter_limit: s.miter_limit as f32,
+        line_cap: match s.cap {
+            LineCap::Butt => KCap::Butt,
+            LineCap::Round => KCap::Round,
+            LineCap::Square => KCap::Square,
+        },
+        line_join: match s.join {
+            LineJoin::Miter => KJoin::Miter,
+            LineJoin::Round => KJoin::Round,
+            LineJoin::Bevel => KJoin::Bevel,
+        },
+        opacity,
+        dash: s.dash.as_ref().and_then(|(array, offset)| {
+            // A pattern without any length draws nothing sensible.
+            let sum: f64 = array.iter().sum();
+            (sum > 0.0).then(|| StrokeDash {
+                array: array.iter().map(|v| *v as f32).collect(),
+                offset: *offset as f32,
+            })
+        }),
+    }
+}
+
+fn path_of(items: &[PathItem]) -> Option<krilla::geom::Path> {
+    let mut pb = PathBuilder::new();
+    for item in items {
+        match item {
+            PathItem::Move(p) => pb.move_to(p.x as f32, p.y as f32),
+            PathItem::Line(p) => pb.line_to(p.x as f32, p.y as f32),
+            PathItem::Cubic(a, b, c) => pb.cubic_to(
+                a.x as f32, a.y as f32, b.x as f32, b.y as f32, c.x as f32, c.y as f32,
+            ),
+            PathItem::Close => pb.close(),
+        }
+    }
+    pb.finish()
+}
+
+fn ktransform(t: Transform) -> KTransform {
+    KTransform::from_row(
+        t.sx as f32,
+        t.ky as f32,
+        t.kx as f32,
+        t.sy as f32,
+        t.tx as f32,
+        t.ty as f32,
+    )
+}
+
+struct Exporter {
+    fonts: HashMap<usize, krilla::text::Font>,
+    anchors: HashMap<Arc<str>, (usize, Point)>,
+    /// Links found on the current page: area corners in page coordinates.
+    links: Vec<([Point; 4], Destination)>,
+}
+
+impl Exporter {
+    fn font(&mut self, font: &crate::font::Font) -> Result<krilla::text::Font, PdfError> {
+        if let Some(f) = self.fonts.get(&font.id()) {
+            return Ok(f.clone());
+        }
+        let data: krilla::Data = font.data().clone().into();
+        let kf = krilla::text::Font::new(data, font.index()).ok_or_else(|| {
+            PdfError(format!(
+                "the font \"{}\" cannot be embedded",
+                font.info().family
+            ))
+        })?;
+        self.fonts.insert(font.id(), kf.clone());
+        Ok(kf)
+    }
+
+    fn text(&mut self, surface: &mut Surface, pos: Point, run: &TextRun) -> Result<(), PdfError> {
+        let font = self.font(&run.font)?;
+        let size = run.size;
+        let glyphs: Vec<KrillaGlyph> = run
+            .glyphs
+            .iter()
+            .map(|g| {
+                KrillaGlyph::new(
+                    GlyphId::new(u32::from(g.id)),
+                    (g.x_advance / size) as f32,
+                    (g.x_offset / size) as f32,
+                    (g.y_offset / size) as f32,
+                    0.0,
+                    g.range.start as usize..g.range.end as usize,
+                    None,
+                )
+            })
+            .collect();
+        surface.set_fill(Some(fill_of(&run.fill, false)));
+        surface.set_stroke(run.stroke.as_ref().map(stroke_of));
+        surface.draw_glyphs(
+            KPoint::from_xy(pos.x as f32, pos.y as f32),
+            &glyphs,
+            font,
+            &run.text,
+            size as f32,
+            false,
+        );
+        Ok(())
+    }
+
+    fn shape(&mut self, surface: &mut Surface, pos: Point, shape: &Shape) {
+        let Some(path) = path_of(&shape.path) else { return };
+        let translate = pos != Point::ZERO;
+        if translate {
+            surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
+        }
+        surface.set_fill(shape.fill.as_ref().map(|p| fill_of(p, shape.even_odd)));
+        surface.set_stroke(shape.stroke.as_ref().map(stroke_of));
+        if shape.fill.is_some() || shape.stroke.is_some() {
+            surface.draw_path(&path);
+        }
+        if translate {
+            surface.pop();
+        }
+    }
+
+    /// Draws a frame. `ts` maps the frame's coordinates to the page; it is
+    /// tracked to place links, which live outside the page content.
+    fn frame(
+        &mut self,
+        surface: &mut Surface,
+        frame: &Frame,
+        origin: Point,
+        ts: Transform,
+        depth: usize,
+    ) -> Result<(), PdfError> {
+        if depth > 512 {
+            return Err(PdfError("frames are nested too deeply".into()));
+        }
+        for (pos, item) in &frame.items {
+            let p = origin + *pos;
+            match item {
+                Item::Text(run) => self.text(surface, p, run)?,
+                Item::Shape(shape) => self.shape(surface, p, shape),
+                Item::Group(g) => {
+                    if g.transform.is_identity() && g.clip.is_none() {
+                        self.frame(surface, &g.frame, p, ts, depth + 1)?;
+                    } else {
+                        let local = Transform::translate(p.x, p.y).pre_concat(g.transform);
+                        surface.push_transform(&ktransform(local));
+                        let clipped = g.clip.as_ref().and_then(|c| path_of(c));
+                        if let Some(path) = &clipped {
+                            surface.push_clip_path(path, &FillRule::NonZero);
+                        }
+                        self.frame(surface, &g.frame, Point::ZERO, ts.pre_concat(local), depth + 1)?;
+                        if clipped.is_some() {
+                            surface.pop();
+                        }
+                        surface.pop();
+                    }
+                }
+                Item::Link(dest, size) => {
+                    let corners = [
+                        Point::new(p.x, p.y),
+                        Point::new(p.x + size.w, p.y),
+                        Point::new(p.x + size.w, p.y + size.h),
+                        Point::new(p.x, p.y + size.h),
+                    ]
+                    .map(|c| ts.apply(c));
+                    self.links.push((corners, dest.clone()));
+                }
+                Item::Anchor(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_date(s: &str) -> Option<DateTime> {
+    // "2026-01-31" or "2026-01-31T12:00:00" with an optional "Z".
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<u16>().ok();
+    let year = num(0..4)?;
+    let month = u8::try_from(num(5..7)?).ok().filter(|m| (1..=12).contains(m))?;
+    let day = u8::try_from(num(8..10)?).ok().filter(|d| (1..=31).contains(d))?;
+    let mut dt = DateTime::new(year).month(month).day(day);
+    if b.len() >= 19 && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
+        let h = u8::try_from(num(11..13)?).ok().filter(|v| *v < 24)?;
+        let m = u8::try_from(num(14..16)?).ok().filter(|v| *v < 60)?;
+        let sec = u8::try_from(num(17..19)?).ok().filter(|v| *v < 60)?;
+        dt = dt.hour(h).minute(m).second(sec).utc_offset_hour(0).utc_offset_minute(0);
+    }
+    Some(dt)
+}
+
+/// Writes the layout as a PDF file.
+pub fn export_pdf(layout: &Layout, info: &Info, lang: &str) -> Result<Vec<u8>, PdfError> {
+    let mut document = krilla::Document::new();
+    let mut ex = Exporter {
+        fonts: HashMap::new(),
+        anchors: anchor_positions(&layout.pages),
+        links: Vec::new(),
+    };
+    for page in &layout.pages {
+        let Size { w, h } = page.frame.size;
+        let mut settings = PageSettings::from_wh(w as f32, h as f32)
+            .ok_or_else(|| PdfError("a page has no size".into()))?;
+        if let Some(label) = &page.label {
+            settings = settings.with_page_label(PageLabel::new(None, Some(label.clone()), None));
+        }
+        let mut kpage = document.start_page_with(settings);
+        let mut surface = kpage.surface();
+        if let Some(fill) = page.fill {
+            ex.shape(
+                &mut surface,
+                Point::ZERO,
+                &Shape::rect(page.frame.size, fill.into()),
+            );
+        }
+        ex.links.clear();
+        ex.frame(&mut surface, &page.frame, Point::ZERO, Transform::IDENTITY, 0)?;
+        surface.finish();
+        for (corners, dest) in std::mem::take(&mut ex.links) {
+            let xs = corners.map(|c| c.x);
+            let ys = corners.map(|c| c.y);
+            let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+            let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            let Some(rect) = Rect::from_ltrb(
+                min(xs) as f32,
+                min(ys) as f32,
+                max(xs) as f32,
+                max(ys) as f32,
+            ) else {
+                continue;
+            };
+            let target = match &dest {
+                Destination::Url(url) => {
+                    Target::Action(Action::Link(LinkAction::new(url.to_string())))
+                }
+                Destination::Label(label) => match ex.anchors.get(label) {
+                    Some((index, pos)) => Target::Destination(KDest::Xyz(XyzDestination::new(
+                        *index,
+                        KPoint::from_xy(pos.x as f32, pos.y as f32),
+                    ))),
+                    None => continue,
+                },
+            };
+            kpage.add_annotation(LinkAnnotation::new(rect, target).into());
+        }
+        kpage.finish();
+    }
+
+    // Bookmarks, nested by heading level.
+    let mut outline = Outline::new();
+    let mut stack: Vec<(u8, OutlineNode)> = Vec::new();
+    fn close(stack: &mut Vec<(u8, OutlineNode)>, outline: &mut Outline, down_to: u8) {
+        while let Some((level, _)) = stack.last() {
+            if *level < down_to {
+                break;
+            }
+            let Some((_, node)) = stack.pop() else { break };
+            match stack.last_mut() {
+                Some((_, parent)) => parent.push_child(node),
+                None => outline.push_child(node),
+            }
+        }
+    }
+    for entry in layout.outline.iter().filter(|e| e.bookmarked) {
+        let Some((index, pos)) = ex.anchors.get(&entry.anchor) else {
+            continue;
+        };
+        close(&mut stack, &mut outline, entry.level);
+        let dest = XyzDestination::new(*index, KPoint::from_xy(0.0, pos.y as f32));
+        stack.push((entry.level, OutlineNode::new(entry.title.clone(), dest)));
+    }
+    close(&mut stack, &mut outline, 0);
+    document.set_outline(outline);
+
+    let mut meta = Metadata::new()
+        .creator("Medu".to_owned())
+        .language(lang.to_owned());
+    if let Some(title) = &info.title {
+        meta = meta.title(title.clone());
+    }
+    if !info.author.0.is_empty() {
+        meta = meta.authors(info.author.0.clone());
+    }
+    if let Some(subject) = &info.subject {
+        meta = meta.description(subject.clone());
+    }
+    if !info.keywords.0.is_empty() {
+        meta = meta.keywords(info.keywords.0.clone());
+    }
+    if let Some(date) = info.date.as_deref().and_then(parse_date) {
+        meta = meta.creation_date(date);
+    }
+    document.set_metadata(meta);
+
+    document
+        .finish()
+        .map_err(|e| PdfError(format!("{e:?}").chars().take(300).collect()))
+}

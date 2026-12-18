@@ -1,0 +1,13 @@
+# Bundled fonts
+
+These files are copied unchanged from the `typst-assets` crate, version 0.15.1.
+Their licences are reproduced in `NOTICE-typst-assets.txt`.
+
+| Files | Licence |
+|---|---|
+| `LibertinusSerif-*.otf` | SIL Open Font License 1.1 |
+| `NewCMMath-Regular.otf` | GUST Font License 1.0 |
+| `DejaVuSansMono*.ttf` | Bitstream Vera licence; DejaVu changes are public domain |
+
+They are compiled into the library by the feature `bundled-fonts`, which is on
+by default and adds about 4.4 MB.

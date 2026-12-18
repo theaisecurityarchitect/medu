@@ -1,0 +1,1450 @@
+//! Paragraphs: shaping text, breaking it into lines and building the lines.
+//!
+//! The cost model and the order of the line breaking steps follow Typst
+//! (`typst-layout`, `inline/linebreak.rs` and `inline/line.rs`, Apache-2.0),
+//! so that both systems break the same text the same way. See `NOTICE`.
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use super::{Engine, Result};
+use crate::font::Font;
+use crate::frame::{Frame, Glyph, Item, Shape, TextRun};
+use crate::geom::{Abs, Color, Point, Size, Stroke};
+use crate::model::{BottomEdge, Case, Linebreaks, Node, NumberType, NumberWidth, TopEdge};
+use crate::style::{Script, Style};
+
+const OBJ: char = '\u{FFFC}';
+const SHY: char = '\u{ad}';
+
+/// A shaped glyph with what line breaking needs to know about it.
+#[derive(Debug, Clone)]
+struct SGlyph {
+    font: Font,
+    id: u16,
+    adv: Abs,
+    x_off: Abs,
+    y_off: Abs,
+    /// Byte range of the cluster in the paragraph text.
+    start: u32,
+    end: u32,
+    /// Breaking before this cluster needs the text to be shaped again.
+    unsafe_break: bool,
+    /// The first character of the cluster.
+    c: char,
+    /// Takes no space and draws nothing (line breaks, soft hyphens).
+    hidden: bool,
+}
+
+impl SGlyph {
+    fn is_space(&self) -> bool {
+        matches!(self.c, ' ' | '\u{a0}' | '\u{3000}')
+    }
+
+    fn stretch(&self) -> Abs {
+        if self.is_space() { self.adv / 2.0 } else { 0.0 }
+    }
+
+    fn shrink(&self) -> Abs {
+        if self.is_space() { self.adv / 3.0 } else { 0.0 }
+    }
+}
+
+/// A piece of the paragraph before shaping.
+enum Seg {
+    Text(Rc<Style>),
+    Object(Frame),
+    Space(Abs),
+}
+
+/// A piece of the paragraph after shaping.
+enum PItem {
+    Text {
+        range: Range<usize>,
+        level: u8,
+        style: Rc<Style>,
+        glyphs: Vec<SGlyph>,
+    },
+    Object {
+        range: Range<usize>,
+        level: u8,
+        frame: Frame,
+    },
+    Space {
+        at: usize,
+        level: u8,
+        width: Abs,
+    },
+}
+
+impl PItem {
+    fn range(&self) -> Range<usize> {
+        match self {
+            Self::Text { range, .. } | Self::Object { range, .. } => range.clone(),
+            Self::Space { at, .. } => *at..*at,
+        }
+    }
+}
+
+/// Collects the text and the objects of a paragraph.
+struct Collector {
+    text: String,
+    segs: Vec<(Range<usize>, Seg)>,
+}
+
+impl Collector {
+    fn push_text(&mut self, s: &str, style: &Rc<Style>) {
+        if s.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        match style.case {
+            Case::None => {
+                for c in s.chars() {
+                    // Tabs and carriage returns have no meaning in a paragraph.
+                    self.text.push(match c {
+                        '\t' => ' ',
+                        '\r' => '\u{200b}',
+                        c => c,
+                    });
+                }
+            }
+            Case::Upper => self.text.push_str(&s.to_uppercase()),
+            Case::Lower => self.text.push_str(&s.to_lowercase()),
+        }
+        let end = self.text.len();
+        if let Some((range, Seg::Text(last))) = self.segs.last_mut()
+            && Rc::ptr_eq(last, style)
+            && range.end == start
+        {
+            range.end = end;
+            return;
+        }
+        self.segs.push((start..end, Seg::Text(style.clone())));
+    }
+
+    fn push_object(&mut self, frame: Frame) {
+        let start = self.text.len();
+        self.text.push(OBJ);
+        self.segs
+            .push((start..self.text.len(), Seg::Object(frame)));
+    }
+
+    fn push_space(&mut self, width: Abs) {
+        let at = self.text.len();
+        self.segs.push((at..at, Seg::Space(width)));
+    }
+}
+
+/// The style of a span of the given kind inside `style`.
+pub fn span_style(kind: &str, outer: &Rc<Style>, style: Rc<Style>, explicit: &crate::model::StyleProps) -> Rc<Style> {
+    match kind {
+        "strong" if explicit.weight.is_none() => {
+            style.with(|s| s.weight = (outer.weight + 300).min(900))
+        }
+        "emph" if explicit.italic.is_none() => style.with(|s| s.italic = !outer.italic),
+        "underline" => style.with(|s| s.underline = true),
+        "strike" => style.with(|s| s.strike = true),
+        "overline" => style.with(|s| s.overline = true),
+        "highlight" if explicit.highlight.is_none() => style.with(|s| {
+            s.highlight = Some(Color::Rgb(1.0, 0.992, 0.067, 0.63).into());
+        }),
+        "sub" | "super" => style.with(|s| {
+            if explicit.size.is_none() {
+                s.size = outer.size * 0.6;
+            }
+            s.script = Some(if kind == "sub" { Script::Sub } else { Script::Super });
+        }),
+        "smallcaps" => style.with(|s| s.smallcaps = true),
+        "upper" => style.with(|s| s.case = Case::Upper),
+        "lower" => style.with(|s| s.case = Case::Lower),
+        _ => style,
+    }
+}
+
+fn collect(
+    engine: &mut Engine,
+    nodes: &[Node],
+    style: &Rc<Style>,
+    width: Abs,
+    out: &mut Collector,
+) -> Result<()> {
+    for node in nodes {
+        match node {
+            Node::Text(s) => out.push_text(s, style),
+            Node::Span(span) => {
+                let inner = span_style(&span.kind, style, style.apply(&span.style), &span.style);
+                collect(engine, &span.text.0, &inner, width, out)?;
+            }
+            Node::Link(link) => {
+                let dest = engine.destination(&link.to);
+                let inner = style.apply(&link.style).with(|s| s.link = Some(dest));
+                collect(engine, &link.text.0, &inner, width, out)?;
+            }
+            Node::Linebreak(_) => out.push_text("\n", style),
+            Node::PageNumber(p) => {
+                let text = engine.page_number_text(p.numbering.as_deref());
+                out.push_text(&text, style);
+            }
+            Node::PageCount(p) => {
+                let text = engine.page_count_text(p.numbering.as_deref());
+                out.push_text(&text, style);
+            }
+            Node::Space(space) => {
+                let width = match space.amount {
+                    crate::geom::Spacing::Rel(rel) => rel.resolve(style.size, 0.0),
+                    crate::geom::Spacing::Fr(_) => 0.0,
+                };
+                out.push_space(width);
+            }
+            other => {
+                let frame = super::layout_inline_object(engine, other, style, width)?;
+                out.push_object(frame);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn features(style: &Style) -> Vec<rustybuzz::Feature> {
+    let mut out = Vec::new();
+    let mut add = |tag: &[u8; 4], value: u32| {
+        out.push(rustybuzz::Feature::new(
+            rustybuzz::ttf_parser::Tag::from_bytes(tag),
+            value,
+            ..,
+        ));
+    };
+    if !style.kerning {
+        add(b"kern", 0);
+    }
+    if !style.ligatures {
+        add(b"liga", 0);
+        add(b"clig", 0);
+    }
+    if style.smallcaps {
+        add(b"smcp", 1);
+    }
+    match style.number_type {
+        NumberType::Auto => {}
+        NumberType::Lining => add(b"lnum", 1),
+        NumberType::OldStyle => add(b"onum", 1),
+    }
+    match style.number_width {
+        NumberWidth::Auto => {}
+        NumberWidth::Proportional => add(b"pnum", 1),
+        NumberWidth::Tabular => add(b"tnum", 1),
+    }
+    for (tag, value) in style.features.iter() {
+        add(tag, *value);
+    }
+    out
+}
+
+/// Whether a character never shows and never needs a glyph.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            SHY | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
+/// Shapes `text[range]` with `font`, sending characters the font lacks to
+/// other fonts. Glyphs are appended in visual order.
+#[allow(clippy::too_many_arguments)]
+fn shape_with(
+    engine: &mut Engine,
+    text: &str,
+    range: Range<usize>,
+    style: &Style,
+    rtl: bool,
+    font: &Font,
+    tried: &mut Vec<usize>,
+    out: &mut Vec<SGlyph>,
+) {
+    let Some(face) = font.face() else { return };
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(&text[range.clone()]);
+    buffer.guess_segment_properties();
+    buffer.set_direction(if rtl {
+        rustybuzz::Direction::RightToLeft
+    } else {
+        rustybuzz::Direction::LeftToRight
+    });
+    if let Ok(lang) = style.lang.parse::<rustybuzz::Language>() {
+        buffer.set_language(lang);
+    }
+    let feats = features(style);
+    let shaped = rustybuzz::shape(&face, &feats, buffer);
+    let infos = shaped.glyph_infos();
+    let positions = shaped.glyph_positions();
+    let upem = font.metrics().units_per_em;
+    let scale = style.size / upem;
+    let tracking = style.abs(style.tracking);
+    let len = range.len() as u32;
+
+    // The end of each glyph's cluster: the start of the next cluster in text order.
+    let n = infos.len();
+    let mut ends = vec![len; n];
+    if rtl {
+        let mut prev_cluster = len;
+        let mut i = 0;
+        while i < n {
+            let c = infos[i].cluster;
+            let mut j = i;
+            while j < n && infos[j].cluster == c {
+                ends[j] = prev_cluster;
+                j += 1;
+            }
+            prev_cluster = c;
+            i = j;
+        }
+    } else {
+        let mut next_cluster = len;
+        let mut i = n;
+        while i > 0 {
+            let c = infos[i - 1].cluster;
+            let mut j = i;
+            while j > 0 && infos[j - 1].cluster == c {
+                ends[j - 1] = next_cluster;
+                j -= 1;
+            }
+            next_cluster = c;
+            i = j;
+        }
+    }
+
+    let base = range.start as u32;
+    let mut i = 0;
+    while i < n {
+        let info = &infos[i];
+        let cstart = info.cluster.min(len);
+        let cend = ends[i].max(cstart);
+        let c = text[range.start + cstart as usize..].chars().next().unwrap_or(' ');
+        if info.glyph_id == 0 && !is_invisible(c) {
+            // A stretch of missing glyphs: find its extent in the text.
+            let mut lo = cstart;
+            let mut hi = cend;
+            let mut j = i + 1;
+            while j < n && infos[j].glyph_id == 0 {
+                lo = lo.min(infos[j].cluster.min(len));
+                hi = hi.max(ends[j]);
+                j += 1;
+            }
+            let sub = range.start + lo as usize..range.start + hi as usize;
+            let first = text[sub.clone()].chars().next().unwrap_or(' ');
+            tried.push(font.id());
+            let fallback = if tried.len() <= 8 {
+                engine
+                    .fonts
+                    .select_fallback(&style.fonts, style.weight, style.italic, first, tried)
+            } else {
+                None
+            };
+            if let Some(fb) = fallback {
+                shape_with(engine, text, sub, style, rtl, &fb, tried, out);
+                tried.pop();
+                i = j;
+                continue;
+            }
+            tried.pop();
+            engine.warn_missing_glyph(first);
+            // Fall through and keep the missing-glyph boxes of this font.
+        }
+        let pos = &positions[i];
+        let hidden = is_invisible(c);
+        let mut adv = f64::from(pos.x_advance) * scale;
+        if hidden {
+            adv = 0.0;
+        } else {
+            if c == ' ' || c == '\u{a0}' {
+                adv = style.word_spacing.resolve(style.size, adv);
+            }
+            // Tracking follows every cluster, once.
+            let last_of_cluster = if rtl {
+                i == 0 || infos[i - 1].cluster != info.cluster
+            } else {
+                i + 1 == n || infos[i + 1].cluster != info.cluster
+            };
+            if last_of_cluster {
+                adv += tracking;
+            }
+        }
+        out.push(SGlyph {
+            font: font.clone(),
+            id: u16::try_from(info.glyph_id).unwrap_or(0),
+            adv,
+            x_off: f64::from(pos.x_offset) * scale,
+            y_off: f64::from(pos.y_offset) * scale,
+            start: base + cstart,
+            end: base + cend,
+            unsafe_break: info.unsafe_to_break(),
+            c,
+            hidden,
+        });
+        i += 1;
+    }
+}
+
+fn shape(
+    engine: &mut Engine,
+    text: &str,
+    range: Range<usize>,
+    style: &Style,
+    rtl: bool,
+) -> Result<Vec<SGlyph>> {
+    let font = engine.font(style)?;
+    let mut out = Vec::with_capacity(range.len());
+    let mut tried = Vec::new();
+    shape_with(engine, text, range, style, rtl, &font, &mut tried, &mut out);
+    Ok(out)
+}
+
+/// What kind of break ends a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Breakpoint {
+    Normal,
+    Mandatory,
+    /// A hyphenation point with the number of letters before and after it.
+    Hyphen(u8, u8),
+}
+
+/// A paragraph ready for line breaking.
+struct Prepared {
+    text: String,
+    items: Vec<PItem>,
+    style: Rc<Style>,
+    justify: bool,
+    hang: Abs,
+    /// Prefix sums over the bytes of the text.
+    widths: Vec<Abs>,
+    stretch: Vec<Abs>,
+    shrink: Vec<Abs>,
+    justifiables: Vec<u32>,
+    /// Cluster starts before which a break needs reshaping.
+    unsafe_at: Vec<bool>,
+    rtl: bool,
+    any_rtl: bool,
+}
+
+fn is_newline(c: char) -> bool {
+    matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+impl Prepared {
+    fn sum<T: Copy + std::ops::Sub<Output = T>>(v: &[T], r: Range<usize>) -> T {
+        v[r.end] - v[r.start]
+    }
+
+    /// Calls `f` for every place a line may end, in order.
+    fn breakpoints(&self, mut f: impl FnMut(usize, Breakpoint)) {
+        let text = self.text.as_str();
+        if text.is_empty() {
+            f(0, Breakpoint::Mandatory);
+            return;
+        }
+        let hyphenate = self.style.hyphenates();
+        let mut last = 0;
+        for (point, kind) in unicode_linebreak::linebreaks(text) {
+            let breakpoint = if point == text.len() {
+                Breakpoint::Mandatory
+            } else {
+                match text[..point].chars().next_back() {
+                    Some(c) if is_newline(c) => Breakpoint::Mandatory,
+                    _ if kind == unicode_linebreak::BreakOpportunity::Mandatory => {
+                        Breakpoint::Mandatory
+                    }
+                    _ => Breakpoint::Normal,
+                }
+            };
+            if hyphenate && last < point {
+                self.hyphenations(last, point, &mut f);
+            }
+            f(point, breakpoint);
+            last = point;
+        }
+    }
+
+    /// Reports the hyphenation points of the words in `text[from..to]`.
+    fn hyphenations(&self, from: usize, to: usize, f: &mut impl FnMut(usize, Breakpoint)) {
+        let segment = &self.text[from..to];
+        let mut word_start = None;
+        let mut iter = segment.char_indices().peekable();
+        while let Some((i, c)) = iter.next() {
+            if c.is_alphabetic() {
+                word_start.get_or_insert(i);
+            }
+            let ends = !c.is_alphabetic() || iter.peek().is_none();
+            if ends && let Some(ws) = word_start.take() {
+                let we = if c.is_alphabetic() { i + c.len_utf8() } else { i };
+                self.hyphenate_word(from + ws, &segment[ws..we], f);
+            }
+        }
+    }
+
+    fn hyphenate_word(&self, mut offset: usize, word: &str, f: &mut impl FnMut(usize, Breakpoint)) {
+        if word.len() > 200 {
+            return;
+        }
+        let Some(style) = self.style_at(offset) else { return };
+        if !style.hyphenates() {
+            return;
+        }
+        let Some(lang) = hyph_lang(&style.lang) else { return };
+        let count = word.chars().count();
+        let end = offset + word.len();
+        let mut chars = 0;
+        for syllable in hypher::hyphenate(word, lang) {
+            offset += syllable.len();
+            chars += syllable.chars().count();
+            if offset == end {
+                continue;
+            }
+            let l = u8::try_from(chars).unwrap_or(u8::MAX);
+            let r = u8::try_from(count - chars).unwrap_or(u8::MAX);
+            f(offset, Breakpoint::Hyphen(l, r));
+        }
+    }
+
+    fn style_at(&self, offset: usize) -> Option<&Rc<Style>> {
+        self.items.iter().find_map(|item| match item {
+            PItem::Text { range, style, .. } if range.contains(&offset) => Some(style),
+            _ => None,
+        })
+    }
+
+    /// The glyph that ends right before `offset`, with its style.
+    fn glyph_before(&self, offset: usize) -> Option<(&SGlyph, &Rc<Style>)> {
+        self.items.iter().find_map(|item| match item {
+            PItem::Text { range, style, glyphs, .. }
+                if range.start < offset && offset <= range.end =>
+            {
+                glyphs
+                    .iter()
+                    .find(|g| (g.start as usize) < offset && offset <= g.end as usize)
+                    .map(|g| (g, style))
+            }
+            _ => None,
+        })
+    }
+}
+
+fn hyph_lang(lang: &str) -> Option<hypher::Lang> {
+    let b = lang.as_bytes();
+    if b.len() < 2 {
+        return None;
+    }
+    hypher::Lang::from_iso([b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()])
+}
+
+/// The metrics of a line that line breaking weighs.
+#[derive(Debug, Clone, Copy, Default)]
+struct Metrics {
+    width: Abs,
+    stretch: Abs,
+    shrink: Abs,
+    justifiables: u32,
+    justify: bool,
+    dash: bool,
+}
+
+/// Where the content of a line ends once trailing space is dropped.
+fn trim_end(text: &str, start: usize, end: usize, bp: Breakpoint) -> usize {
+    let line = &text[start..end];
+    match bp {
+        Breakpoint::Normal => {
+            start
+                + line
+                    .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{200b}')
+                    .len()
+        }
+        Breakpoint::Mandatory => start + line.trim_end_matches(is_newline).len(),
+        Breakpoint::Hyphen(..) => end,
+    }
+}
+
+fn ends_with_dash(text: &str) -> bool {
+    text.ends_with(['-', '\u{2010}', '\u{2013}', '\u{2014}'])
+}
+
+impl Prepared {
+    /// Measures the line `start..end`.
+    fn measure(&self, engine: &mut Engine, start: usize, end: usize, bp: Breakpoint) -> Metrics {
+        let trimmed = trim_end(&self.text, start, end, bp);
+        let safe = |i: usize| !self.unsafe_at.get(i).copied().unwrap_or(false);
+        if safe(start) && safe(trimmed) {
+            let r = start..trimmed.max(start);
+            let mut m = Metrics {
+                width: Self::sum(&self.widths, r.clone()),
+                stretch: Self::sum(&self.stretch, r.clone()),
+                shrink: Self::sum(&self.shrink, r.clone()),
+                justifiables: Self::sum(&self.justifiables, r.clone()),
+                justify: self.justify && bp != Breakpoint::Mandatory,
+                dash: false,
+            };
+            let line = &self.text[r];
+            let soft = matches!(bp, Breakpoint::Hyphen(..)) || line.ends_with(SHY);
+            if soft {
+                m.dash = true;
+                if let Some((g, style)) = self.glyph_before(trimmed) {
+                    m.width += engine.hyphen(&g.font, style.size).map_or(0.0, |h| h.1);
+                }
+            } else if ends_with_dash(line) {
+                m.dash = true;
+            }
+            // A justifiable glyph at the very end of the line is not stretched.
+            if let Some((g, _)) = self.glyph_before(trimmed)
+                && g.is_space()
+                && m.justifiables > 0
+            {
+                m.justifiables -= 1;
+                m.stretch -= g.stretch();
+                m.shrink -= g.shrink();
+            }
+            m
+        } else {
+            match self.line(engine, start, end, bp) {
+                Ok(line) => line.metrics,
+                Err(_) => Metrics::default(),
+            }
+        }
+    }
+}
+
+/// A piece of a built line.
+enum LItem<'a> {
+    Text {
+        level: u8,
+        style: &'a Rc<Style>,
+        glyphs: std::borrow::Cow<'a, [SGlyph]>,
+        range: Range<usize>,
+    },
+    Object {
+        level: u8,
+        frame: &'a Frame,
+    },
+    Space {
+        level: u8,
+        width: Abs,
+    },
+}
+
+impl LItem<'_> {
+    fn level(&self) -> u8 {
+        match self {
+            Self::Text { level, .. } | Self::Object { level, .. } | Self::Space { level, .. } => {
+                *level
+            }
+        }
+    }
+}
+
+struct Line<'a> {
+    items: Vec<LItem<'a>>,
+    metrics: Metrics,
+    /// The line ends the paragraph or is followed by a forced break.
+    end: usize,
+}
+
+impl Prepared {
+    /// Builds the line `start..end`.
+    fn line<'a>(
+        &'a self,
+        engine: &mut Engine,
+        start: usize,
+        end: usize,
+        bp: Breakpoint,
+    ) -> Result<Line<'a>> {
+        let trimmed = trim_end(&self.text, start, end, bp).max(start);
+        let mut items: Vec<LItem<'a>> = Vec::new();
+        let safe = |i: usize| !self.unsafe_at.get(i).copied().unwrap_or(false);
+        for item in &self.items {
+            let ir = item.range();
+            match item {
+                PItem::Space { at, level, width } => {
+                    if *at >= start && (*at < end || (*at == end && end == self.text.len())) {
+                        items.push(LItem::Space {
+                            level: *level,
+                            width: *width,
+                        });
+                    }
+                }
+                PItem::Object { level, frame, .. } => {
+                    if ir.start >= start && ir.end <= trimmed {
+                        items.push(LItem::Object {
+                            level: *level,
+                            frame,
+                        });
+                    }
+                }
+                PItem::Text {
+                    range,
+                    level,
+                    style,
+                    glyphs,
+                } => {
+                    let a = range.start.max(start);
+                    let b = range.end.min(trimmed);
+                    if a >= b {
+                        continue;
+                    }
+                    let whole = a == range.start && b == range.end;
+                    let cut_safe = (a == range.start || safe(a)) && (b == range.end || safe(b));
+                    let glyphs: std::borrow::Cow<'a, [SGlyph]> = if whole {
+                        std::borrow::Cow::Borrowed(glyphs.as_slice())
+                    } else if cut_safe {
+                        // Glyphs are contiguous in either direction.
+                        let first = glyphs
+                            .iter()
+                            .position(|g| (g.start as usize) >= a && (g.start as usize) < b);
+                        let last = glyphs
+                            .iter()
+                            .rposition(|g| (g.start as usize) >= a && (g.start as usize) < b);
+                        match (first, last) {
+                            (Some(f), Some(l)) => std::borrow::Cow::Borrowed(&glyphs[f..=l]),
+                            _ => continue,
+                        }
+                    } else {
+                        std::borrow::Cow::Owned(shape(
+                            engine,
+                            &self.text,
+                            a..b,
+                            style,
+                            level % 2 == 1,
+                        )?)
+                    };
+                    items.push(LItem::Text {
+                        level: *level,
+                        style,
+                        glyphs,
+                        range: a..b,
+                    });
+                }
+            }
+        }
+
+        // The hyphen at a hyphenation point.
+        let line_text = &self.text[start..trimmed];
+        let soft = matches!(bp, Breakpoint::Hyphen(..)) || line_text.ends_with(SHY);
+        let mut dash = soft || ends_with_dash(line_text);
+        if soft {
+            let last_text = items.iter_mut().rev().find_map(|i| match i {
+                LItem::Text {
+                    glyphs,
+                    style,
+                    level,
+                    ..
+                } => Some((glyphs, style, *level)),
+                _ => None,
+            });
+            if let Some((glyphs, style, level)) = last_text {
+                let rtl = level % 2 == 1;
+                let anchor = if rtl { glyphs.first() } else { glyphs.last() };
+                if let Some(anchor) = anchor.cloned()
+                    && let Some((id, adv)) = engine.hyphen(&anchor.font, style.size)
+                {
+                    let g = SGlyph {
+                        font: anchor.font.clone(),
+                        id,
+                        adv,
+                        x_off: 0.0,
+                        y_off: 0.0,
+                        start: trimmed as u32,
+                        end: trimmed as u32,
+                        unsafe_break: false,
+                        c: '-',
+                        hidden: false,
+                    };
+                    let v = glyphs.to_mut();
+                    if rtl {
+                        v.insert(0, g);
+                    } else {
+                        v.push(g);
+                    }
+                } else {
+                    dash = false;
+                }
+            }
+        }
+
+        let mut m = Metrics {
+            justify: self.justify && bp != Breakpoint::Mandatory,
+            dash,
+            ..Default::default()
+        };
+        for item in &items {
+            match item {
+                LItem::Text { glyphs, .. } => {
+                    for g in glyphs.iter() {
+                        m.width += g.adv;
+                        if g.is_space() {
+                            m.stretch += g.stretch();
+                            m.shrink += g.shrink();
+                            m.justifiables += 1;
+                        }
+                    }
+                }
+                LItem::Object { frame, .. } => m.width += frame.size.w,
+                LItem::Space { width, .. } => m.width += *width,
+            }
+        }
+        // A space at the very end (kept by a forced break) is not stretched.
+        if let Some(LItem::Text { glyphs, level, .. }) = items.last() {
+            let g = if level % 2 == 1 { glyphs.first() } else { glyphs.last() };
+            if let Some(g) = g
+                && g.is_space()
+                && m.justifiables > 0
+            {
+                m.justifiables -= 1;
+                m.stretch -= g.stretch();
+                m.shrink -= g.shrink();
+            }
+        }
+        Ok(Line {
+            items,
+            metrics: m,
+            end,
+        })
+    }
+}
+
+type Cost = f64;
+const DEFAULT_HYPH_COST: Cost = 135.0;
+const DEFAULT_RUNT_COST: Cost = 100.0;
+const MIN_RATIO: f64 = -1.0;
+
+fn raw_ratio(font_size: Abs, available: Abs, m: &Metrics) -> f64 {
+    let mut delta = available - m.width;
+    if delta.abs() < 1e-6 {
+        delta = 0.0;
+    }
+    let adjustability = if delta >= 0.0 { m.stretch } else { m.shrink };
+    let mut ratio = delta / adjustability.max(0.0);
+    if ratio.is_nan() {
+        ratio = 0.0;
+    }
+    if ratio > 1.0 {
+        let extra = (delta - adjustability) / f64::from(m.justifiables.max(1));
+        ratio = 1.0 + extra / (font_size / 2.0);
+    }
+    ratio.clamp(MIN_RATIO - 1.0, 10.0)
+}
+
+fn raw_cost(
+    min_ratio: f64,
+    bp: Breakpoint,
+    ratio: f64,
+    justify: bool,
+    unbreakable: bool,
+    consecutive_dash: bool,
+) -> Cost {
+    let badness = if ratio < min_ratio {
+        1_000_000.0
+    } else if bp != Breakpoint::Mandatory || justify || ratio < 0.0 {
+        100.0 * ratio.abs().powi(3)
+    } else {
+        0.0
+    };
+    let mut penalty = 0.0;
+    if unbreakable && bp == Breakpoint::Mandatory {
+        penalty += DEFAULT_RUNT_COST;
+    }
+    if let Breakpoint::Hyphen(l, r) = bp {
+        const LIMIT: u8 = 5;
+        let steps = LIMIT.saturating_sub(l) + LIMIT.saturating_sub(r);
+        let extra = 0.15 * f64::from(steps);
+        penalty += (1.0 + extra) * DEFAULT_HYPH_COST;
+    }
+    if consecutive_dash {
+        penalty += DEFAULT_HYPH_COST;
+    }
+    (1.0 + badness + penalty).powi(2)
+}
+
+/// The most active candidates kept per breakpoint. A paragraph of one
+/// endless unbreakable line cannot make the search quadratic.
+const MAX_ACTIVE: usize = 400;
+
+impl Prepared {
+    /// First fit: every line takes as much as fits.
+    fn break_simple(&self, engine: &mut Engine, width: Abs) -> Vec<(usize, Breakpoint)> {
+        let mut breaks = Vec::new();
+        let mut start = 0;
+        let mut last: Option<(usize, Breakpoint)> = None;
+        let mut points = Vec::new();
+        self.breakpoints(|end, bp| points.push((end, bp)));
+        for (end, bp) in points {
+            let mut fits = self.measure(engine, start, end, bp).width <= width + 1e-6;
+            if !fits && let Some((last_end, last_bp)) = last.take() {
+                breaks.push((last_end, last_bp));
+                start = last_end;
+                fits = self.measure(engine, start, end, bp).width <= width + 1e-6;
+            }
+            if bp == Breakpoint::Mandatory || !fits {
+                breaks.push((end, bp));
+                start = end;
+                last = None;
+            } else {
+                last = Some((end, bp));
+            }
+        }
+        if let Some(l) = last {
+            breaks.push(l);
+        }
+        breaks
+    }
+
+    /// Chooses the breaks with the lowest total cost over the paragraph.
+    fn break_optimized(&self, engine: &mut Engine, width: Abs) -> Vec<(usize, Breakpoint)> {
+        struct Entry {
+            pred: usize,
+            total: Cost,
+            end: usize,
+            bp: Breakpoint,
+            dash: bool,
+        }
+        let min_ratio = if self.justify { MIN_RATIO } else { 0.0 };
+        let mut table = vec![Entry {
+            pred: 0,
+            total: 0.0,
+            end: 0,
+            bp: Breakpoint::Mandatory,
+            dash: false,
+        }];
+        let mut active = 0;
+        let mut prev_end = 0;
+        let mut points = Vec::new();
+        self.breakpoints(|end, bp| points.push((end, bp)));
+        let font_size = self.style.size;
+        for (end, bp) in points {
+            let mut best: Option<Entry> = None;
+            if table.len() - active > MAX_ACTIVE {
+                active = table.len() - MAX_ACTIVE;
+            }
+            for pred_index in active..table.len() {
+                let (start, pred_total, pred_dash) = {
+                    let p = &table[pred_index];
+                    (p.end, p.total, p.dash)
+                };
+                let unbreakable = prev_end == start;
+                let m = self.measure(engine, start, end, bp);
+                let ratio = raw_ratio(font_size, width, &m);
+                let cost = raw_cost(
+                    min_ratio,
+                    bp,
+                    ratio,
+                    m.justify,
+                    unbreakable,
+                    pred_dash && m.dash,
+                );
+                if ratio < min_ratio && active == pred_index {
+                    active += 1;
+                }
+                let total = pred_total + cost;
+                if best.as_ref().is_none_or(|b| b.total >= total) {
+                    best = Some(Entry {
+                        pred: pred_index,
+                        total,
+                        end,
+                        bp,
+                        dash: m.dash,
+                    });
+                }
+            }
+            if bp == Breakpoint::Mandatory {
+                active = table.len();
+            }
+            table.extend(best);
+            prev_end = end;
+        }
+        let mut breaks = Vec::new();
+        let mut idx = table.len() - 1;
+        while idx != 0 {
+            breaks.push((table[idx].end, table[idx].bp));
+            idx = table[idx].pred;
+        }
+        breaks.reverse();
+        breaks
+    }
+}
+
+/// How far a character at the end of a line hangs into the margin, as a
+/// share of its width.
+fn overhang(c: char) -> f64 {
+    match c {
+        '\u{2013}' | '\u{2014}' => 0.2,
+        '-' | SHY => 0.55,
+        '.' | ',' => 0.8,
+        ':' | ';' => 0.3,
+        '\u{60c}' | '\u{6d4}' => 0.4,
+        _ => 0.0,
+    }
+}
+
+fn top_edge(style: &Style, font: &Font) -> Abs {
+    let m = font.metrics();
+    style.size
+        * match style.top_edge {
+            TopEdge::CapHeight => m.cap_height,
+            TopEdge::Ascender => m.ascender,
+            TopEdge::XHeight => m.x_height,
+            TopEdge::Baseline => 0.0,
+        }
+}
+
+fn bottom_edge(style: &Style, font: &Font) -> Abs {
+    let m = font.metrics();
+    style.size
+        * match style.bottom_edge {
+            BottomEdge::Baseline => 0.0,
+            BottomEdge::Descender => -m.descender,
+        }
+}
+
+fn shift_of(style: &Style) -> Abs {
+    let script = match style.script {
+        Some(Script::Super) => 0.5 * style.size,
+        Some(Script::Sub) => -0.2 * style.size,
+        None => 0.0,
+    };
+    script + style.abs(style.baseline_shift)
+}
+
+impl Prepared {
+    /// Turns a line into a frame of the given width.
+    fn commit(&self, engine: &mut Engine, line: &Line, width: Abs, first: bool) -> Result<Frame> {
+        let m = &line.metrics;
+        let hang = if first { 0.0 } else { self.hang };
+        let mut remaining = width - m.width - hang;
+        let mut offset = if self.rtl { 0.0 } else { hang };
+
+        // Reorder by direction: reverse each stretch of items from the
+        // highest level down to the lowest odd one.
+        let mut order: Vec<usize> = (0..line.items.len()).collect();
+        if self.any_rtl {
+            let levels: Vec<u8> = line.items.iter().map(LItem::level).collect();
+            let max = levels.iter().copied().max().unwrap_or(0);
+            let min_odd = levels.iter().copied().filter(|l| l % 2 == 1).min().unwrap_or(max + 1);
+            let mut level = max;
+            while level >= min_odd && level > 0 {
+                let mut i = 0;
+                while i < order.len() {
+                    if levels[order[i]] >= level {
+                        let mut j = i;
+                        while j < order.len() && levels[order[j]] >= level {
+                            j += 1;
+                        }
+                        order[i..j].reverse();
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
+                }
+                level -= 1;
+            }
+        }
+
+        // Hanging punctuation at the end of the line.
+        if let Some(&last) = order.last()
+            && let LItem::Text { glyphs, level, style, .. } = &line.items[last]
+            && style.overhang
+            && level % 2 == 0
+            && let Some(g) = glyphs.last()
+            && (line.items.len() > 1 || glyphs.len() > 1)
+        {
+            remaining += overhang(g.c) * g.adv;
+        }
+        if let Some(&first_item) = order.first()
+            && let LItem::Text { glyphs, level, style, .. } = &line.items[first_item]
+            && style.overhang
+            && level % 2 == 1
+            && let Some(g) = glyphs.first()
+            && (line.items.len() > 1 || glyphs.len() > 1)
+        {
+            let amount = overhang(g.c) * g.adv;
+            offset -= amount;
+            remaining += amount;
+        }
+
+        let mut ratio = 0.0;
+        let mut extra = 0.0;
+        if remaining < 0.0 && m.shrink > 0.0 {
+            ratio = (remaining / m.shrink).max(-1.0);
+            remaining = (remaining + m.shrink).min(0.0);
+        } else if m.justify {
+            if m.stretch > 0.0 {
+                ratio = (remaining / m.stretch).min(1.0);
+                remaining = (remaining - m.stretch).max(0.0);
+            }
+            if m.justifiables > 0 && remaining > 0.0 {
+                extra = remaining / f64::from(m.justifiables);
+                remaining = 0.0;
+            }
+        }
+
+        // Which glyph is the last on the line: it is never stretched.
+        let last_visual = order.last().copied();
+
+        let mut top: Abs = 0.0;
+        let mut bottom: Abs = 0.0;
+        let mut placed: Vec<(Abs, Abs, Item)> = Vec::new(); // x, upward shift, item
+        let mut decos: Vec<(Abs, Abs, &Rc<Style>, Font)> = Vec::new(); // x, width, style, font
+        let mut x = offset;
+        let mut any_text = false;
+        for &idx in &order {
+            match &line.items[idx] {
+                LItem::Space { width, .. } => x += *width,
+                LItem::Object { frame, .. } => {
+                    top = top.max(frame.baseline());
+                    bottom = bottom.max(frame.size.h - frame.baseline());
+                    let mut f = (*frame).clone();
+                    let y = f.baseline();
+                    let w = f.size.w;
+                    f.baseline = None;
+                    placed.push((
+                        x,
+                        y,
+                        Item::Group(crate::frame::Group {
+                            frame: f,
+                            transform: crate::geom::Transform::IDENTITY,
+                            clip: None,
+                        }),
+                    ));
+                    x += w;
+                }
+                LItem::Text {
+                    style,
+                    glyphs,
+                    range,
+                    level,
+                } => {
+                    any_text = true;
+                    let rtl = level % 2 == 1;
+                    let shift = shift_of(style);
+                    let n = glyphs.len();
+                    let mut i = 0;
+                    while i < n {
+                        // One run per font.
+                        let font = glyphs[i].font.clone();
+                        let mut j = i;
+                        while j < n && glyphs[j].font == font {
+                            j += 1;
+                        }
+                        let run_start = x;
+                        let mut out = Vec::with_capacity(j - i);
+                        let mut lo = u32::MAX;
+                        let mut hi = 0u32;
+                        for (k, g) in glyphs[i..j].iter().enumerate() {
+                            if g.hidden {
+                                continue;
+                            }
+                            lo = lo.min(g.start);
+                            hi = hi.max(g.end);
+                            let mut adv = g.adv;
+                            let is_last = Some(idx) == last_visual
+                                && if rtl { i + k == 0 } else { i + k + 1 == n };
+                            if g.is_space() && !is_last {
+                                adv += if ratio >= 0.0 {
+                                    g.stretch() * ratio
+                                } else {
+                                    g.shrink() * ratio
+                                } + extra;
+                            }
+                            out.push((g, adv));
+                            x += adv;
+                        }
+                        top = top.max(top_edge(style, &font) + shift);
+                        bottom = bottom.max(bottom_edge(style, &font) - shift);
+                        if !out.is_empty() {
+                            let lo = (lo as usize).clamp(range.start, range.end);
+                            let hi = (hi as usize).clamp(lo, range.end);
+                            let text = self.text[lo..hi].to_owned();
+                            let tlen = text.len() as u32;
+                            let glyphs = out
+                                .iter()
+                                .map(|(g, adv)| Glyph {
+                                    id: g.id,
+                                    x_advance: *adv,
+                                    x_offset: g.x_off,
+                                    y_offset: g.y_off,
+                                    range: (g.start.saturating_sub(lo as u32)).min(tlen)
+                                        ..(g.end.saturating_sub(lo as u32)).min(tlen),
+                                })
+                                .collect();
+                            placed.push((
+                                run_start,
+                                shift,
+                                Item::Text(TextRun {
+                                    font: font.clone(),
+                                    size: style.size,
+                                    fill: style.color.clone(),
+                                    stroke: None,
+                                    lang: style.lang.clone(),
+                                    text,
+                                    glyphs,
+                                }),
+                            ));
+                        }
+                        if x > run_start
+                            && (style.underline
+                                || style.strike
+                                || style.overline
+                                || style.highlight.is_some()
+                                || style.link.is_some())
+                        {
+                            decos.push((run_start, x - run_start, style, font));
+                        }
+                        i = j;
+                    }
+                }
+            }
+        }
+        if !any_text && placed.is_empty() || (top == 0.0 && bottom == 0.0 && !any_text) {
+            let font = engine.font(&self.style)?;
+            top = top.max(top_edge(&self.style, &font));
+            bottom = bottom.max(bottom_edge(&self.style, &font));
+        }
+
+        let natural = x - offset;
+        let _ = natural;
+        let factor = self.style.align.factor(self.rtl);
+        let frame_width = width;
+        let align_offset =
+            remaining.max(0.0) * factor + if remaining < 0.0 && self.rtl { remaining } else { 0.0 };
+        let mut frame = Frame::new(Size::new(frame_width, top + bottom));
+        frame.baseline = Some(top);
+
+        // Backgrounds first, then text, then lines over it.
+        for (dx, w, style, font) in &decos {
+            if let Some(h) = &style.highlight {
+                let t = top_edge(style, font) + shift_of(style);
+                let b = style.size * -font.metrics().descender - shift_of(style);
+                frame.push(
+                    Point::new(align_offset + dx, top - t),
+                    Item::Shape(Shape::rect(Size::new(*w, t + b), h.clone())),
+                );
+            }
+        }
+        for (dx, shift, item) in placed {
+            let y = match &item {
+                Item::Text(_) => top - shift,
+                _ => top - shift,
+            };
+            frame.push(Point::new(align_offset + dx, y), item);
+        }
+        for (dx, w, style, font) in decos {
+            let fm = font.metrics();
+            let shift = shift_of(style);
+            let mut line_at = |pos: f64, thickness: f64| {
+                frame.push(
+                    Point::new(align_offset + dx, top - shift - pos * style.size),
+                    Item::Shape(Shape::line(
+                        Point::new(w, 0.0),
+                        Stroke::new(style.color.color(), thickness * style.size),
+                    )),
+                );
+            };
+            if style.underline {
+                line_at(fm.underline.0, fm.underline.1);
+            }
+            if style.strike {
+                line_at(fm.strikethrough.0, fm.strikethrough.1);
+            }
+            if style.overline {
+                line_at(fm.overline.0, fm.overline.1);
+            }
+            if let Some(dest) = &style.link {
+                let t = style.size * fm.ascender;
+                let b = style.size * -fm.descender;
+                frame.push(
+                    Point::new(align_offset + dx, top - shift - t),
+                    Item::Link(dest.clone(), Size::new(w, t + b)),
+                );
+            }
+        }
+        let _ = line.end;
+        Ok(frame)
+    }
+}
+
+/// The lines of a paragraph as frames, each as wide as `width` if that is
+/// finite, and as wide as its content otherwise.
+pub fn layout_par(
+    engine: &mut Engine,
+    nodes: &[Node],
+    style: &Rc<Style>,
+    width: Abs,
+    expand: bool,
+    indent_first: bool,
+) -> Result<Vec<Frame>> {
+    engine.tick()?;
+    let mut col = Collector {
+        text: String::new(),
+        segs: Vec::new(),
+    };
+    let hang = style.abs(style.hanging_indent).max(0.0);
+    if indent_first {
+        col.push_space(style.abs(style.first_line_indent));
+    }
+    collect(engine, nodes, style, width, &mut col)?;
+    if col.text.len() > engine.limits.max_paragraph_bytes {
+        return Err(super::Error::Limit(format!(
+            "a paragraph is longer than {} bytes",
+            engine.limits.max_paragraph_bytes
+        )));
+    }
+
+    // Directions.
+    let rtl = style.rtl();
+    let any_rtl = rtl
+        || col.text.chars().any(|c| {
+            matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff | 0x202b | 0x202e | 0x2067)
+        });
+    let levels: Vec<u8> = if any_rtl {
+        let base = if rtl {
+            unicode_bidi::Level::rtl()
+        } else {
+            unicode_bidi::Level::ltr()
+        };
+        let info = unicode_bidi::BidiInfo::new(&col.text, Some(base));
+        info.levels.iter().map(|l| l.number()).collect()
+    } else {
+        Vec::new()
+    };
+    let base_level = u8::from(rtl);
+    let level_at = |i: usize| levels.get(i).copied().unwrap_or(base_level);
+
+    // Shape.
+    let text = col.text;
+    let mut items = Vec::with_capacity(col.segs.len());
+    for (range, seg) in col.segs {
+        match seg {
+            Seg::Space(width) => items.push(PItem::Space {
+                at: range.start,
+                level: if range.start < text.len() { level_at(range.start) } else { base_level },
+                width,
+            }),
+            Seg::Object(frame) => items.push(PItem::Object {
+                level: level_at(range.start),
+                range,
+                frame,
+            }),
+            Seg::Text(st) => {
+                // Split where the direction changes.
+                let mut a = range.start;
+                while a < range.end {
+                    let level = level_at(a);
+                    let mut b = a + 1;
+                    while b < range.end && (level_at(b) == level || !text.is_char_boundary(b)) {
+                        b += 1;
+                    }
+                    let glyphs = shape(engine, &text, a..b, &st, level % 2 == 1)?;
+                    items.push(PItem::Text {
+                        range: a..b,
+                        level,
+                        style: st.clone(),
+                        glyphs,
+                    });
+                    a = b;
+                }
+            }
+        }
+    }
+
+    // Prefix sums.
+    let n = text.len();
+    let mut widths = vec![0.0; n + 1];
+    let mut stretch = vec![0.0; n + 1];
+    let mut shrink = vec![0.0; n + 1];
+    let mut justifiables = vec![0u32; n + 1];
+    let mut unsafe_at = vec![false; n + 1];
+    for item in &items {
+        match item {
+            PItem::Text { glyphs, .. } => {
+                for g in glyphs {
+                    let i = (g.start as usize).min(n.saturating_sub(1)) + 1;
+                    widths[i] += g.adv;
+                    if g.is_space() {
+                        stretch[i] += g.stretch();
+                        shrink[i] += g.shrink();
+                        justifiables[i] += 1;
+                    }
+                    if g.unsafe_break {
+                        unsafe_at[g.start as usize] = true;
+                    }
+                }
+            }
+            PItem::Object { range, frame, .. } => widths[range.start + 1] += frame.size.w,
+            PItem::Space { at, width, .. } => {
+                let i = (*at).min(n.saturating_sub(1)) + 1;
+                if n > 0 {
+                    widths[i] += *width;
+                }
+            }
+        }
+    }
+    for i in 1..=n {
+        widths[i] += widths[i - 1];
+        stretch[i] += stretch[i - 1];
+        shrink[i] += shrink[i - 1];
+        justifiables[i] += justifiables[i - 1];
+    }
+    // Item boundaries are always safe: items are shaped on their own.
+    for item in &items {
+        let r = item.range();
+        unsafe_at[r.start] = false;
+        unsafe_at[r.end] = false;
+    }
+
+    let p = Prepared {
+        text,
+        items,
+        style: style.clone(),
+        justify: style.justify,
+        hang,
+        widths,
+        stretch,
+        shrink,
+        justifiables,
+        unsafe_at,
+        rtl,
+        any_rtl,
+    };
+
+    let break_width = (width - hang).max(0.0);
+    let optimized = match style.linebreaks {
+        Linebreaks::Auto => style.justify,
+        Linebreaks::Simple => false,
+        Linebreaks::Optimized => true,
+    };
+    let breaks = if optimized && width.is_finite() {
+        p.break_optimized(engine, break_width)
+    } else {
+        p.break_simple(engine, break_width)
+    };
+
+    let mut lines = Vec::with_capacity(breaks.len());
+    let mut start = 0;
+    for (end, bp) in breaks {
+        lines.push(p.line(engine, start, end, bp)?);
+        start = end;
+    }
+    // Without a width to fill, the paragraph is as wide as its widest line.
+    let final_width = if !width.is_finite() || !expand {
+        let natural = lines.iter().map(|l| l.metrics.width).fold(0.0, f64::max) + hang;
+        natural.min(width)
+    } else {
+        width
+    };
+    let mut frames = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        frames.push(p.commit(engine, line, final_width, i == 0)?);
+    }
+    Ok(frames)
+}
+
+/// The horizontal alignment that applies to a block in this style.
+pub fn halign_factor(style: &Style) -> f64 {
+    style.align.factor(style.rtl())
+}

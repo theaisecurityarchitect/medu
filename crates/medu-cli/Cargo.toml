@@ -1,0 +1,20 @@
+[package]
+name = "medu-cli"
+description = "Command line program for Medu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "medu"
+path = "src/main.rs"
+
+[dependencies]
+medu = { path = "../medu" }
+serde_json = "1"
+
+[lints]
+workspace = true

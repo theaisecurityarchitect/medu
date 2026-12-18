@@ -1,0 +1,564 @@
+//! Pages: the document's content flowed into pages with margins, header,
+//! footer and page numbers.
+
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use super::flow::layout_flow;
+use super::{Engine, Error, PageCx, Regions, Result};
+use crate::font::FontBook;
+use crate::frame::{Frame, Item, Page};
+use crate::geom::{Abs, Align, HAlign, PT_PER_MM, Point, Sides, Size, Sizing, VAlign};
+use crate::model::{self, Binding, Document, Node, PageSetup, Parity};
+use crate::numbering::Numbering;
+use crate::style::Style;
+use crate::Limits;
+
+/// An entry of the document outline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutlineEntry {
+    /// The heading level.
+    pub level: u8,
+    /// The text, with its number.
+    pub title: String,
+    /// The anchor placed at the heading.
+    pub anchor: Arc<str>,
+    /// Whether the entry belongs in the PDF bookmarks.
+    pub bookmarked: bool,
+    /// Whether the entry belongs in a table of contents.
+    pub outlined: bool,
+}
+
+/// What is known about a heading before layout.
+#[derive(Debug, Clone)]
+pub struct HeadingInfo {
+    /// The formatted number, if headings are numbered.
+    pub number: Option<String>,
+    /// The anchor to place at the heading.
+    pub anchor: Arc<str>,
+}
+
+/// Facts gathered from the document before layout.
+#[derive(Debug, Default)]
+pub struct DocInfo {
+    /// Labels defined by elements.
+    pub labels: BTreeSet<String>,
+    /// Headings by the address of their node.
+    pub headings: HashMap<usize, HeadingInfo>,
+    /// The outline in document order.
+    pub outline: Vec<OutlineEntry>,
+}
+
+/// Calls `f` for every element in the content, in document order.
+pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
+    for node in nodes {
+        f(node);
+        match node {
+            Node::Par(p) => walk(&p.text.0, f),
+            Node::Heading(h) => walk(&h.text.0, f),
+            Node::Span(s) => walk(&s.text.0, f),
+            Node::Link(l) => walk(&l.text.0, f),
+            Node::Block(b) => walk(&b.content.0, f),
+            Node::InlineBox(b) => walk(&b.content.0, f),
+            Node::Pad(p) => walk(&p.content.0, f),
+            Node::Rect(r) => walk(&r.content.0, f),
+            Node::Ellipse(e) => walk(&e.content.0, f),
+            Node::Stack(s) => {
+                for item in &s.items {
+                    if let model::StackItem::Content(c) = item {
+                        walk(&c.0, f);
+                    }
+                }
+            }
+            Node::Table(t) => {
+                for row in t.header.iter().chain(&t.rows).chain(&t.footer) {
+                    for cell in row {
+                        walk(&cell.0.content.0, f);
+                    }
+                }
+            }
+            Node::List(l) => {
+                for item in &l.items {
+                    walk(&item.0, f);
+                }
+            }
+            Node::Enum(l) => {
+                for item in &l.items {
+                    walk(&item.0, f);
+                }
+            }
+            Node::Terms(l) => {
+                for item in &l.items {
+                    walk(&item.term.0, f);
+                    walk(&item.description.0, f);
+                }
+            }
+            Node::Text(_)
+            | Node::Linebreak(_)
+            | Node::Space(_)
+            | Node::Pagebreak(_)
+            | Node::Colbreak(_)
+            | Node::Line(_)
+            | Node::PageNumber(_)
+            | Node::PageCount(_) => {}
+        }
+    }
+}
+
+/// The text of inline content without any styling.
+pub fn plain_text(nodes: &[Node]) -> String {
+    let mut out = String::new();
+    walk(nodes, &mut |n| {
+        if let Node::Text(s) = n
+            && out.len() < 4096
+        {
+            out.push_str(s);
+        }
+    });
+    out
+}
+
+/// The address of a node, used as its identity during one layout.
+pub fn node_id<T>(node: &T) -> usize {
+    std::ptr::from_ref(node) as usize
+}
+
+/// Gathers labels, heading numbers and the outline.
+pub fn analyze(doc: &Document) -> DocInfo {
+    let mut info = DocInfo::default();
+    let mut counters: Vec<u64> = Vec::new();
+    let mut index = 0usize;
+    walk(&doc.content.0, &mut |node| match node {
+        Node::Heading(h) => {
+            let level = usize::from(h.level.clamp(1, 6));
+            let number = h.numbering.as_deref().and_then(Numbering::parse).map(|n| {
+                counters.resize(level.max(counters.len()), 0);
+                counters.truncate(level);
+                counters[level - 1] += 1;
+                for c in &mut counters {
+                    // A skipped level counts as its first heading.
+                    if *c == 0 {
+                        *c = 1;
+                    }
+                }
+                n.apply(&counters)
+            });
+            let anchor: Arc<str> = match &h.label {
+                Some(l) => {
+                    info.labels.insert(l.clone());
+                    Arc::from(l.as_str())
+                }
+                None => Arc::from(format!("\u{1}heading-{index}")),
+            };
+            index += 1;
+            let text = plain_text(&h.text.0);
+            let title = match &number {
+                Some(n) => format!("{n} {text}"),
+                None => text,
+            };
+            info.outline.push(OutlineEntry {
+                level: h.level,
+                title,
+                anchor: anchor.clone(),
+                bookmarked: h.bookmarked,
+                outlined: h.outlined,
+            });
+            info.headings
+                .insert(node_id(h), HeadingInfo { number, anchor });
+        }
+        Node::Table(t) => {
+            if let Some(l) = &t.label {
+                info.labels.insert(l.clone());
+            }
+        }
+        _ => {}
+    });
+    info
+}
+
+/// Paper sizes in millimetres.
+const PAPERS: &[(&str, f64, f64)] = &[
+    ("a0", 841.0, 1189.0),
+    ("a1", 594.0, 841.0),
+    ("a2", 420.0, 594.0),
+    ("a3", 297.0, 420.0),
+    ("a4", 210.0, 297.0),
+    ("a5", 148.0, 210.0),
+    ("a6", 105.0, 148.0),
+    ("a7", 74.0, 105.0),
+    ("a8", 52.0, 74.0),
+    ("b4", 250.0, 353.0),
+    ("b5", 176.0, 250.0),
+    ("b6", 125.0, 176.0),
+    ("c4", 229.0, 324.0),
+    ("c5", 162.0, 229.0),
+    ("c6", 114.0, 162.0),
+    ("dl", 110.0, 220.0),
+    ("us-letter", 215.9, 279.4),
+    ("letter", 215.9, 279.4),
+    ("us-legal", 215.9, 355.6),
+    ("legal", 215.9, 355.6),
+    ("us-tabloid", 279.4, 431.8),
+    ("us-executive", 184.15, 266.7),
+    ("presentation-16-9", 297.0, 167.0625),
+    ("presentation-4-3", 280.0, 210.0),
+];
+
+/// The names of the known paper sizes.
+pub fn paper_names() -> Vec<&'static str> {
+    PAPERS.iter().map(|(n, _, _)| *n).collect()
+}
+
+/// The size of a named paper in points.
+pub fn paper_size(name: &str) -> Option<Size> {
+    let lower = name.to_ascii_lowercase().replace('_', "-");
+    PAPERS
+        .iter()
+        .find(|(n, _, _)| *n == lower)
+        .map(|(_, w, h)| Size::new(w * PT_PER_MM, h * PT_PER_MM))
+}
+
+/// The largest page side, in points (5 metres).
+const MAX_PAGE_SIDE: Abs = 14_173.0;
+
+struct ResolvedPage {
+    size: Size,
+    auto_height: bool,
+    margin: Sides<Abs>,
+    two_sided: bool,
+    binding_right: bool,
+}
+
+fn resolve_page(setup: &PageSetup, style: &Style, engine: &mut Engine) -> ResolvedPage {
+    let mut size = match &setup.paper {
+        Some(name) => paper_size(name).unwrap_or_else(|| {
+            let names = paper_names();
+            let hint = crate::decode::closest(name, names.iter().copied())
+                .map(|c| format!("; did you mean \"{c}\"?"))
+                .unwrap_or_default();
+            engine.warn(format!("the paper \"{name}\" is not known{hint}; a4 is used"));
+            Size::new(210.0 * PT_PER_MM, 297.0 * PT_PER_MM)
+        }),
+        None => Size::new(210.0 * PT_PER_MM, 297.0 * PT_PER_MM),
+    };
+    if let Some(w) = setup.width {
+        size.w = w.at(style.size);
+    }
+    let mut auto_height = false;
+    match setup.height {
+        Some(Sizing::Rel(rel)) => size.h = rel.resolve(style.size, size.h),
+        Some(Sizing::Auto) => auto_height = true,
+        _ => {}
+    }
+    if setup.landscape && size.w < size.h {
+        std::mem::swap(&mut size.w, &mut size.h);
+    }
+    size.w = size.w.clamp(1.0, MAX_PAGE_SIDE);
+    size.h = size.h.clamp(1.0, MAX_PAGE_SIDE);
+    let auto = 2.5 / 21.0 * size.w.min(size.h);
+    let m = &setup.margin.sides;
+    let side = |v: Option<crate::geom::Rel>, base: Abs| {
+        v.map_or(auto, |r| r.resolve(style.size, base)).max(0.0)
+    };
+    let mut margin = Sides {
+        left: side(m.left, size.w),
+        top: side(m.top, size.h),
+        right: side(m.right, size.w),
+        bottom: side(m.bottom, size.h),
+    };
+    // Margins that leave no room are a mistake; keep a little.
+    if margin.horizontal() > size.w - 10.0 {
+        let scale = (size.w - 10.0).max(0.0) / margin.horizontal();
+        margin.left *= scale;
+        margin.right *= scale;
+        engine.warn("the left and right margins leave no room; they were reduced".into());
+    }
+    if !auto_height && margin.vertical() > size.h - 10.0 {
+        let scale = (size.h - 10.0).max(0.0) / margin.vertical();
+        margin.top *= scale;
+        margin.bottom *= scale;
+        engine.warn("the top and bottom margins leave no room; they were reduced".into());
+    }
+    let binding_right = match setup.binding {
+        Binding::Auto => style.rtl(),
+        Binding::Left => false,
+        Binding::Right => true,
+    };
+    ResolvedPage {
+        size,
+        auto_height,
+        margin,
+        two_sided: setup.margin.two_sided,
+        binding_right,
+    }
+}
+
+/// The finished layout of a document.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    /// The pages.
+    pub pages: Vec<Page>,
+    /// The outline.
+    pub outline: Vec<OutlineEntry>,
+    /// Notes for the author.
+    pub warnings: Vec<String>,
+    /// How many times the document was laid out until page numbers settled.
+    pub rounds: usize,
+}
+
+/// Lays out a document.
+pub fn layout_document(doc: &Document, fonts: &FontBook, limits: &Limits) -> Result<Layout> {
+    if fonts.fonts().is_empty() {
+        return Err(Error::Font("no fonts are available".into()));
+    }
+    let info = analyze(doc);
+    let mut total = 1usize;
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let mut engine = Engine::new(fonts, limits, &info);
+        engine.page.total = total;
+        engine.page.numbering = doc.page.numbering.clone();
+        let pages = layout_pages(&mut engine, doc)?;
+        let settled = pages.len() == total || !engine.used_total;
+        if settled || rounds >= limits.max_rounds {
+            if !settled {
+                engine.warn("the number of pages did not settle; page counts may be off by one".into());
+            }
+            let warnings = std::mem::take(&mut engine.warnings);
+            return Ok(Layout {
+                pages,
+                outline: info.outline,
+                warnings,
+                rounds,
+            });
+        }
+        total = pages.len();
+    }
+}
+
+fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
+    let base = Rc::new(Style::default()).apply(&doc.style);
+    let setup = &doc.page;
+    let rp = resolve_page(setup, &base, engine);
+    let columns = setup.columns.clamp(1, 16);
+    let gutter = setup.column_gutter.resolve(base.size, rp.size.w).max(0.0);
+    let body_w = rp.size.w - rp.margin.horizontal();
+    let col_w = ((body_w - gutter * (columns - 1) as f64) / columns as f64).max(1.0);
+    let body_h = if rp.auto_height {
+        f64::INFINITY
+    } else {
+        rp.size.h - rp.margin.vertical()
+    };
+
+    // Split the content at page breaks.
+    let nodes = &doc.content.0;
+    let mut runs: Vec<(&[Node], Option<&model::Pagebreak>)> = Vec::new();
+    let mut start = 0;
+    for (i, node) in nodes.iter().enumerate() {
+        if let Node::Pagebreak(pb) = node {
+            runs.push((&nodes[start..i], Some(pb)));
+            start = i + 1;
+        }
+    }
+    runs.push((&nodes[start..], None));
+
+    // Each page is a list of column frames.
+    let mut page_columns: Vec<Vec<Frame>> = Vec::new();
+    let run_count = runs.len();
+    for (ri, (run, brk)) in runs.into_iter().enumerate() {
+        let is_last = ri + 1 == run_count;
+        let empty = run.is_empty();
+        // The run after the last break and runs ended by a weak break make
+        // no page when they are empty.
+        let skip = empty && (brk.is_some_and(|b| b.weak) || (is_last && !page_columns.is_empty()));
+        if !skip {
+            let regions = Regions {
+                width: col_w,
+                height: body_h,
+                full: body_h,
+                rest: body_h,
+                can_break: !rp.auto_height,
+                fresh: true,
+                expand: true,
+            };
+            let frames = layout_flow(engine, run, &base, regions)?;
+            for chunk in frames.chunks(columns) {
+                page_columns.push(chunk.to_vec());
+                if page_columns.len() > engine.limits.max_pages {
+                    return Err(Error::Limit(format!(
+                        "the document has more than {} pages",
+                        engine.limits.max_pages
+                    )));
+                }
+            }
+        }
+        if let Some(pb) = brk {
+            // The next page is number len + 1.
+            let next_is_odd = (page_columns.len() + 1) % 2 == 1;
+            let need_blank = match pb.to {
+                Parity::Any => false,
+                Parity::Odd => !next_is_odd,
+                Parity::Even => next_is_odd,
+            };
+            if need_blank && !page_columns.is_empty() {
+                page_columns.push(Vec::new());
+            }
+        }
+    }
+    if page_columns.is_empty() {
+        page_columns.push(Vec::new());
+    }
+
+    let count = page_columns.len();
+    let mut pages = Vec::with_capacity(count);
+    for (i, cols) in page_columns.into_iter().enumerate() {
+        engine.tick()?;
+        engine.page = PageCx {
+            number: i + 1,
+            total: engine.page.total,
+            numbering: setup.numbering.clone(),
+        };
+        // Inside and outside margins swap on every other page.
+        let mut margin = rp.margin;
+        if rp.two_sided {
+            let odd = (i + 1) % 2 == 1;
+            let inside_left = odd != rp.binding_right;
+            if !inside_left {
+                std::mem::swap(&mut margin.left, &mut margin.right);
+            }
+        }
+        let content_h = cols.iter().map(|f| f.size.h).fold(0.0, f64::max);
+        let page_h = if rp.auto_height {
+            (content_h + margin.vertical()).clamp(1.0, MAX_PAGE_SIDE)
+        } else {
+            rp.size.h
+        };
+        let size = Size::new(rp.size.w, page_h);
+        let mut frame = Frame::new(size);
+
+        if let Some(bg) = &setup.background {
+            let f = layout_marginal(engine, &bg.0, &base, size, VAlign::Top)?;
+            frame.push_frame(Point::ZERO, f);
+        }
+        for (c, col) in cols.into_iter().enumerate() {
+            let x = if base.rtl() {
+                margin.left + (columns - 1 - c) as f64 * (col_w + gutter)
+            } else {
+                margin.left + c as f64 * (col_w + gutter)
+            };
+            frame.push_frame(Point::new(x, margin.top), col);
+        }
+        if let Some(header) = &setup.header {
+            let ascent = setup.header_ascent.resolve(base.size, margin.top);
+            let area = Size::new(body_w, (margin.top - ascent).max(0.0));
+            let f = layout_marginal(engine, &header.0, &base, area, VAlign::Bottom)?;
+            frame.push_frame(Point::new(margin.left, 0.0), f);
+        }
+        let descent = setup.footer_descent.resolve(base.size, margin.bottom);
+        let footer_area = Size::new(body_w, (margin.bottom - descent).max(0.0));
+        let footer_pos = Point::new(margin.left, page_h - margin.bottom + descent);
+        if let Some(footer) = &setup.footer {
+            let f = layout_marginal(engine, &footer.0, &base, footer_area, VAlign::Top)?;
+            frame.push_frame(footer_pos, f);
+        } else if setup.numbering.is_some() {
+            // A page number where the setup asks for it; centred at the
+            // bottom by default.
+            let Align { h, v } = setup.number_align;
+            let st = base.with(|s| s.align = h.unwrap_or(HAlign::Center));
+            let number = [Node::PageNumber(model::PageNumber { numbering: None })];
+            if v == Some(VAlign::Top) {
+                let ascent = setup.header_ascent.resolve(base.size, margin.top);
+                let area = Size::new(body_w, (margin.top - ascent).max(0.0));
+                let f = layout_marginal(engine, &number, &st, area, VAlign::Bottom)?;
+                frame.push_frame(Point::new(margin.left, 0.0), f);
+            } else {
+                let f = layout_marginal(engine, &number, &st, footer_area, VAlign::Top)?;
+                frame.push_frame(footer_pos, f);
+            }
+        }
+        if let Some(fg) = &setup.foreground {
+            let f = layout_marginal(engine, &fg.0, &base, size, VAlign::Top)?;
+            frame.push_frame(Point::ZERO, f);
+        }
+        let label = setup.numbering.as_ref().map(|_| engine.page_number_text(Some(
+            // The label is the page's own number, without the total.
+            first_symbol(setup.numbering.as_deref().unwrap_or("1")),
+        )));
+        pages.push(Page {
+            frame,
+            fill: match &setup.fill {
+                model::Fill::Paint(p) => Some(p.color()),
+                _ => None,
+            },
+            label,
+        });
+    }
+    Ok(pages)
+}
+
+/// The part of a page numbering pattern up to its first counting symbol:
+/// "1 / 1" labels pages as "1", "i" as "i".
+fn first_symbol(pattern: &str) -> &str {
+    for (i, c) in pattern.char_indices() {
+        if matches!(c, '1' | 'a' | 'A' | 'i' | 'I' | '*') {
+            return &pattern[i..i + c.len_utf8()];
+        }
+    }
+    "1"
+}
+
+/// Lays out a header, footer, background or foreground into its area. The
+/// frame returned has the size of the area.
+fn layout_marginal(
+    engine: &mut Engine,
+    nodes: &[Node],
+    style: &Rc<Style>,
+    area: Size,
+    valign: VAlign,
+) -> Result<Frame> {
+    let regions = Regions {
+        expand: true,
+        ..Regions::unbounded(area.w)
+    };
+    let inner = engine
+        .nested(|e| layout_flow(e, nodes, style, regions))?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let mut frame = Frame::new(area);
+    let y = (area.h - inner.size.h) * valign.factor();
+    frame.push_frame(Point::new(0.0, y), inner);
+    Ok(frame)
+}
+
+/// Finds where every anchor sits: page index and position on the page.
+pub fn anchor_positions(pages: &[Page]) -> HashMap<Arc<str>, (usize, Point)> {
+    fn visit(
+        frame: &Frame,
+        origin: Point,
+        page: usize,
+        out: &mut HashMap<Arc<str>, (usize, Point)>,
+        depth: usize,
+    ) {
+        if depth > 256 {
+            return;
+        }
+        for (pos, item) in &frame.items {
+            let p = origin + *pos;
+            match item {
+                Item::Anchor(name) => {
+                    out.entry(name.clone()).or_insert((page, p));
+                }
+                Item::Group(g) => visit(&g.frame, g.transform.apply(Point::ZERO) + p, page, out, depth + 1),
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for (i, page) in pages.iter().enumerate() {
+        visit(&page.frame, Point::ZERO, i, &mut out, 0);
+    }
+    out
+}

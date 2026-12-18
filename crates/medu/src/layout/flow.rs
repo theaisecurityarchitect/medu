@@ -1,0 +1,1427 @@
+//! The flow: blocks one below the other, broken into regions.
+//!
+//! Spacing between blocks collapses the way it does in Typst: of two
+//! adjacent weak spacings the stronger kind wins, and of two of the same
+//! kind the larger; weak spacing vanishes at the start and end of a region.
+
+use std::rc::Rc;
+
+use super::grid::{Body, GCell, GridInput, GridLines, layout_grid};
+use super::inline::{halign_factor, layout_par};
+use super::{Engine, Error, Regions, Result};
+use crate::frame::{Frame, Item, PathItem, Shape, ellipse_path};
+use crate::geom::{Abs, HAlign, Length, Point, Sides, Size, Sizing, Spacing, Stroke, VAlign};
+use crate::model::{self, Node};
+use crate::numbering::Numbering;
+use crate::style::Style;
+
+/// Strong spacing: never collapses.
+const STRONG: u8 = 0;
+/// Weak spacing given by the document.
+const WEAK: u8 = 1;
+/// Spacing around blocks.
+const BLOCK: u8 = 3;
+/// Spacing between paragraphs.
+const PAR: u8 = 4;
+/// Spacing between the lines of a paragraph.
+const LEADING: u8 = 5;
+
+enum FItem {
+    Space { amount: Abs, weakness: u8 },
+    Fr(f64),
+    Frame { frame: Frame, x: f64, valign: VAlign },
+}
+
+struct Sticky {
+    item_idx: usize,
+    used: Abs,
+    node_idx: usize,
+}
+
+struct Flow<'e, 'a> {
+    engine: &'e mut Engine<'a>,
+    regions: Regions,
+    /// Height taken in the current region.
+    used: Abs,
+    items: Vec<FItem>,
+    out: Vec<Frame>,
+    sticky: Option<Sticky>,
+    no_migrate: bool,
+    rollback: Option<usize>,
+    /// Whether the previous block was a paragraph, for first line indents.
+    after_par: bool,
+    max_width: Abs,
+}
+
+impl Flow<'_, '_> {
+    fn has_frames(&self) -> bool {
+        self.items.iter().any(|i| matches!(i, FItem::Frame { .. }))
+    }
+
+    fn fresh(&self) -> bool {
+        self.regions.fresh && !self.has_frames()
+    }
+
+    fn remaining(&self) -> Abs {
+        self.regions.height - self.used
+    }
+
+    fn fits(&self, h: Abs) -> bool {
+        h <= self.remaining() + 1e-6
+    }
+
+    fn may_progress(&self) -> bool {
+        self.regions.can_break && (!self.fresh() || self.regions.rest > self.regions.height + 1e-6)
+    }
+
+    fn space(&mut self, amount: Abs, weakness: u8) {
+        if weakness > STRONG {
+            // Look back past strong spacing: weak spacing needs a block to
+            // lean on, and merges with weak spacing that is already there.
+            let mut keep = false;
+            for item in self.items.iter_mut().rev() {
+                match item {
+                    FItem::Space {
+                        amount: a,
+                        weakness: w,
+                    } if *w > STRONG => {
+                        if weakness <= *w && (weakness < *w || amount > *a) {
+                            self.used += amount - *a;
+                            *a = amount;
+                            *w = weakness;
+                        }
+                        return;
+                    }
+                    FItem::Space { .. } => {}
+                    FItem::Fr(_) => return,
+                    FItem::Frame { .. } => {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            if !keep {
+                return;
+            }
+        }
+        self.items.push(FItem::Space { amount, weakness });
+        self.used += amount;
+    }
+
+    /// Drops the last weak spacing if no block follows it.
+    fn trim_trailing_weak(&mut self) {
+        for i in (0..self.items.len()).rev() {
+            match &self.items[i] {
+                FItem::Space { amount, weakness } if *weakness > STRONG => {
+                    self.used -= *amount;
+                    self.items.remove(i);
+                    break;
+                }
+                FItem::Space { .. } => {}
+                FItem::Fr(_) | FItem::Frame { .. } => break,
+            }
+        }
+    }
+
+    /// Ends the current region and opens the next.
+    fn finish_region(&mut self) {
+        let frame = self.build_region();
+        self.out.push(frame);
+        self.regions.height = self.regions.rest;
+        self.regions.full = self.regions.rest;
+        self.regions.fresh = true;
+        self.used = 0.0;
+        self.sticky = None;
+    }
+
+    fn build_region(&mut self) -> Frame {
+        self.trim_trailing_weak();
+        let items = std::mem::take(&mut self.items);
+        let fr_total: f64 = items
+            .iter()
+            .map(|i| if let FItem::Fr(f) = i { *f } else { 0.0 })
+            .sum();
+        let aligned = items
+            .iter()
+            .any(|i| matches!(i, FItem::Frame { valign, .. } if *valign != VAlign::Top));
+        let finite = self.regions.height.is_finite();
+        let height = if finite && (fr_total > 0.0 || aligned) {
+            self.regions.height.max(self.used)
+        } else {
+            self.used
+        };
+        let free = (height - self.used).max(0.0);
+        let width = if self.regions.expand && self.regions.width.is_finite() {
+            self.regions.width
+        } else {
+            self.max_width.min(if self.regions.width.is_finite() {
+                self.regions.width.max(self.max_width)
+            } else {
+                f64::INFINITY
+            })
+        };
+        let mut frame = Frame::new(Size::new(width, height));
+        let mut y = 0.0;
+        // Once a block is aligned lower, the blocks after it are too.
+        let mut ruler = VAlign::Top;
+        let fr_free = if fr_total > 0.0 { free } else { 0.0 };
+        let align_free = free - fr_free;
+        for item in items {
+            match item {
+                FItem::Space { amount, .. } => y += amount,
+                FItem::Fr(f) => y += fr_free * f / fr_total,
+                FItem::Frame { frame: f, x, valign } => {
+                    if valign.factor() > ruler.factor() {
+                        ruler = valign;
+                    }
+                    let dx = (width - f.size.w).max(0.0) * x;
+                    let dy = align_free * ruler.factor();
+                    let h = f.size.h;
+                    frame.push_frame(Point::new(dx, y + dy), f);
+                    y += h;
+                }
+            }
+        }
+        frame
+    }
+
+    /// Makes sure a frame of height `h` can be placed, moving to the next
+    /// region if that helps. `need` is the height that has to fit so that
+    /// what follows the frame is not torn from it. Returns `false` if the
+    /// flow rolled back to an earlier block, which must then be laid out again.
+    fn make_room(&mut self, h: Abs, need: Abs) -> bool {
+        let fits = self.fits(h);
+        let next_fits_need = self.regions.can_break && need <= self.regions.rest + 1e-6;
+        let ok = fits && (self.fits(need) || !next_fits_need || self.fresh());
+        if ok || !self.may_progress() {
+            return true;
+        }
+        self.break_region()
+    }
+
+    /// Ends the region because something did not fit. A sticky block at the
+    /// end of the region moves along; then `false` is returned.
+    fn break_region(&mut self) -> bool {
+        if let Some(st) = self.sticky.take()
+            && !self.no_migrate
+            && self.items[..st.item_idx.min(self.items.len())]
+                .iter()
+                .any(|i| matches!(i, FItem::Frame { .. }))
+        {
+            self.items.truncate(st.item_idx);
+            self.used = st.used;
+            self.finish_region();
+            self.no_migrate = true;
+            self.rollback = Some(st.node_idx);
+            return false;
+        }
+        self.finish_region();
+        true
+    }
+
+    fn push_frame(&mut self, frame: Frame, x: f64, valign: VAlign, sticky: bool, node_idx: usize) {
+        if sticky {
+            if self.sticky.is_none() {
+                self.sticky = Some(Sticky {
+                    item_idx: self.items.len(),
+                    used: self.used,
+                    node_idx,
+                });
+            }
+        } else {
+            self.sticky = None;
+            self.no_migrate = false;
+        }
+        self.used += frame.size.h;
+        self.max_width = self.max_width.max(frame.size.w);
+        self.items.push(FItem::Frame { frame, x, valign });
+    }
+
+    fn child_regions(&self) -> Regions {
+        Regions {
+            width: self.regions.width,
+            height: self.remaining().max(0.0),
+            full: self.regions.full,
+            rest: self.regions.rest,
+            can_break: self.regions.can_break,
+            fresh: self.fresh(),
+            expand: self.regions.expand,
+        }
+    }
+
+    /// Places a block that cannot be split.
+    fn single(&mut self, frame: Frame, style: &Style, above: (Abs, u8), below: (Abs, u8), sticky: bool, idx: usize) {
+        self.space(above.0, above.1);
+        let h = frame.size.h;
+        if !self.make_room(h, h) {
+            return;
+        }
+        self.push_frame(frame, halign_factor(style), style.valign, sticky, idx);
+        self.space(below.0, below.1);
+    }
+
+    /// Places a block that was laid out into several regions.
+    fn multi(&mut self, frames: Vec<Frame>, style: &Style, below: (Abs, u8), sticky: bool, idx: usize) {
+        let count = frames.len();
+        let mut skip_finish = false;
+        for (k, frame) in frames.into_iter().enumerate() {
+            if k == 0 && count > 1 && frame.is_empty() && frame.size.h == 0.0 {
+                // Nothing fitted here: the block starts in the next region.
+                if !self.break_region() {
+                    return;
+                }
+                skip_finish = true;
+                continue;
+            }
+            if k > 0 && !std::mem::take(&mut skip_finish) {
+                self.finish_region();
+            }
+            if k == 0 && count == 1 && !self.fits(frame.size.h) && self.may_progress() && !self.break_region() {
+                return;
+            }
+            self.push_frame(frame, halign_factor(style), style.valign, sticky, idx);
+        }
+        self.space(below.0, below.1);
+    }
+
+    fn par(&mut self, nodes: &[Node], style: &Rc<Style>, idx: usize) -> Result<()> {
+        let indent = self.after_par && !style.first_line_indent.is_zero();
+        let lines = layout_par(
+            self.engine,
+            nodes,
+            style,
+            self.regions.width,
+            self.regions.expand,
+            indent,
+        )?;
+        let spacing = style.abs(style.par_spacing);
+        let leading = style.abs(style.leading);
+        self.space(spacing, PAR);
+        let len = lines.len();
+        let h = |i: usize| lines.get(i).map_or(0.0, |f: &Frame| f.size.h);
+        let prevent = len >= 2;
+        let (front_1, front_2, back_2, back_1) = (h(0), h(1), h(len.wrapping_sub(2)), h(len.wrapping_sub(1)));
+        let needs: Vec<Abs> = (0..len)
+            .map(|i| {
+                if prevent && len == 3 && i == 0 {
+                    front_1 + leading + front_2 + leading + back_1
+                } else if prevent && i == 0 {
+                    front_1 + leading + front_2
+                } else if prevent && i >= 2 && i + 2 == len {
+                    back_2 + leading + back_1
+                } else {
+                    h(i)
+                }
+            })
+            .collect();
+        for (i, line) in lines.into_iter().enumerate() {
+            if i > 0 {
+                self.space(leading, LEADING);
+            }
+            if !self.make_room(line.size.h, needs[i]) {
+                return Ok(());
+            }
+            self.push_frame(line, halign_factor(style), style.valign, false, idx);
+        }
+        self.space(spacing, PAR);
+        Ok(())
+    }
+
+    fn node(&mut self, node: &Node, style: &Rc<Style>, idx: usize) -> Result<()> {
+        let was_par = self.after_par;
+        self.after_par = false;
+        match node {
+            Node::Par(p) => {
+                self.after_par = was_par;
+                let st = style.apply(&p.style);
+                self.par(&p.text.0, &st, idx)?;
+                self.after_par = true;
+            }
+            n if n.is_inline() => {
+                self.after_par = was_par;
+                self.par(std::slice::from_ref(n), style, idx)?;
+                self.after_par = true;
+            }
+            Node::Heading(h) => {
+                let (st, above, below) = heading_style(h, style);
+                let mut nodes: Vec<Node> = Vec::new();
+                if let Some(number) = self.engine.heading_number(h) {
+                    nodes.push(Node::Text(number));
+                    nodes.push(Node::Space(model::Space {
+                        amount: Spacing::Rel(crate::geom::Rel::em(0.3)),
+                        weak: true,
+                    }));
+                }
+                nodes.extend(h.text.0.iter().cloned());
+                let mut lines =
+                    layout_par(self.engine, &nodes, &st, self.regions.width, self.regions.expand, false)?;
+                if let Some(first) = lines.first_mut()
+                    && let Some(anchor) = self.engine.heading_anchor(h)
+                {
+                    first.prepend(Point::ZERO, Item::Anchor(anchor));
+                }
+                let leading = st.abs(st.leading);
+                self.space(above, BLOCK);
+                let total: Abs = lines.iter().map(|l| l.size.h).sum::<Abs>()
+                    + leading * lines.len().saturating_sub(1) as f64;
+                if !self.make_room(total, total) {
+                    return Ok(());
+                }
+                for (i, line) in lines.into_iter().enumerate() {
+                    if i > 0 {
+                        self.space(leading, LEADING);
+                    }
+                    self.push_frame(line, halign_factor(&st), st.valign, true, idx);
+                }
+                self.space(below, BLOCK);
+            }
+            Node::Space(s) => match s.amount {
+                Spacing::Rel(rel) => {
+                    let amount = rel.resolve(style.size, self.regions.full);
+                    self.space(amount, if s.weak { WEAK } else { STRONG });
+                }
+                Spacing::Fr(f) => {
+                    if f > 0.0 {
+                        self.trim_trailing_weak();
+                        self.items.push(FItem::Fr(f));
+                    }
+                }
+            },
+            Node::Pagebreak(_) => {
+                self.engine.warn(
+                    "a page break inside another element is ignored; page breaks belong at the top level of the content".into(),
+                );
+            }
+            Node::Colbreak(c) => {
+                if self.regions.can_break && !(c.weak && !self.has_frames()) {
+                    self.finish_region();
+                }
+            }
+            Node::Block(b) => {
+                let st = style.apply(&b.style);
+                let st = match b.spacing {
+                    Some(sp) => st.with(|s| s.par_spacing = sp),
+                    None => st,
+                };
+                let above = spacing_of(b.above, style);
+                let below = spacing_of(b.below, style);
+                self.space(above.0, above.1);
+                let regions = self.child_regions();
+                let frames = self.engine.nested(|e| layout_block(e, b, &st, regions))?;
+                self.multi(frames, &st, below, b.sticky, idx);
+            }
+            Node::Pad(p) => {
+                let st = style.apply(&p.style);
+                self.space(st.abs(Length::em(1.2)), PAR);
+                let regions = self.child_regions();
+                let pad = p.padding.resolve(st.size, Size::new(regions.width, regions.full));
+                let frames = self.engine.nested(|e| {
+                    let inner = shrink_regions(regions, pad);
+                    let frames = layout_flow(e, &p.content.0, &st, inner)?;
+                    Ok(frames.into_iter().map(|f| pad_frame(f, pad)).collect())
+                })?;
+                self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx);
+            }
+            Node::Table(t) => {
+                let st = style.apply(&t.style);
+                let above = spacing_of(t.above, style);
+                let below = spacing_of(t.below, style);
+                self.space(above.0, above.1);
+                let mut regions = self.child_regions();
+                if !t.breakable {
+                    regions.can_break = false;
+                    regions.height = f64::INFINITY;
+                }
+                let frames = self.engine.nested(|e| layout_table(e, t, &st, regions))?;
+                if t.breakable {
+                    self.multi(frames, &st, below, false, idx);
+                } else if let Some(frame) = frames.into_iter().next() {
+                    self.single(frame, &st, above, below, false, idx);
+                }
+            }
+            Node::List(_) | Node::Enum(_) | Node::Terms(_) => {
+                let (st, tight) = match node {
+                    Node::List(l) => (style.apply(&l.style), l.tight),
+                    Node::Enum(l) => (style.apply(&l.style), l.tight),
+                    Node::Terms(l) => (style.apply(&l.style), l.tight),
+                    _ => (style.clone(), true),
+                };
+                if tight && was_par {
+                    // A tight list attaches to the paragraph before it.
+                    self.space(st.abs(st.leading), WEAK);
+                } else {
+                    self.space(st.abs(Length::em(1.2)), PAR);
+                }
+                let regions = self.child_regions();
+                let frames = self.engine.nested(|e| layout_list(e, node, &st, regions))?;
+                self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx);
+            }
+            Node::Stack(s) => {
+                let st = style.apply(&s.style);
+                let regions = self.child_regions();
+                let frame = self.engine.nested(|e| layout_stack(e, s, &st, regions))?;
+                let sp = (st.abs(Length::em(1.2)), PAR);
+                self.single(frame, &st, sp, sp, false, idx);
+            }
+            Node::Line(l) => {
+                let frame = layout_line(l, style, self.regions.width);
+                let above = spacing_of(l.above, style);
+                let below = spacing_of(l.below, style);
+                self.single(frame, style, above, below, false, idx);
+            }
+            Node::Rect(_) | Node::Ellipse(_) => {
+                let regions = self.child_regions();
+                let frame = self.engine.nested(|e| layout_shape(e, node, style, regions))?;
+                let sp = (style.abs(Length::em(1.2)), PAR);
+                self.single(frame, style, sp, sp, false, idx);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The spacing around a block: what the document says, or the default,
+/// which gives way to any spacing that was asked for.
+fn spacing_of(given: Option<Length>, style: &Style) -> (Abs, u8) {
+    match given {
+        Some(l) => (style.abs(l), BLOCK),
+        None => (style.abs(Length::em(1.2)), PAR),
+    }
+}
+
+/// The style and the spacing above and below a heading.
+pub fn heading_style(h: &model::Heading, style: &Rc<Style>) -> (Rc<Style>, Abs, Abs) {
+    let scale = match h.level {
+        1 => 1.4,
+        2 => 1.2,
+        _ => 1.0,
+    };
+    let st = style.apply(&h.style);
+    let st = st.with(|s| {
+        if h.style.size.is_none() {
+            s.size = style.size * scale;
+        }
+        if h.style.weight.is_none() {
+            s.weight = 700;
+        }
+        if h.style.justify.is_none() {
+            s.justify = false;
+        }
+        if h.style.hyphenate.is_none() {
+            s.hyphenate = Some(false);
+        }
+    });
+    let above = match h.above {
+        Some(l) => l.at(style.size),
+        None => style.size * if h.level == 1 { 1.8 } else { 1.44 },
+    };
+    let below = match h.below {
+        Some(l) => l.at(style.size),
+        None => style.size * 0.75,
+    };
+    (st, above, below)
+}
+
+/// Lays out blocks into the regions. At least one frame is returned.
+pub fn layout_flow(
+    engine: &mut Engine,
+    nodes: &[Node],
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Vec<Frame>> {
+    let mut flow = Flow {
+        engine,
+        regions,
+        used: 0.0,
+        items: Vec::new(),
+        out: Vec::new(),
+        sticky: None,
+        no_migrate: false,
+        rollback: None,
+        after_par: false,
+        max_width: 0.0,
+    };
+    let mut i = 0;
+    let mut rollbacks = 0usize;
+    while i < nodes.len() {
+        flow.engine.tick()?;
+        flow.node(&nodes[i], style, i)?;
+        if let Some(j) = flow.rollback.take() {
+            rollbacks += 1;
+            if rollbacks > nodes.len() * 2 + 8 {
+                return Err(Error::Limit("layout does not settle".into()));
+            }
+            i = j;
+            continue;
+        }
+        if flow.out.len() > flow.engine.limits.max_pages * 8 + 64 {
+            return Err(Error::Limit(format!(
+                "the content needs more than {} pages",
+                flow.engine.limits.max_pages
+            )));
+        }
+        i += 1;
+    }
+    let frame = flow.build_region();
+    flow.out.push(frame);
+    Ok(flow.out)
+}
+
+/// Lays out text as one block: its lines stacked with leading.
+pub fn layout_inline_block(
+    engine: &mut Engine,
+    nodes: &[Node],
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Frame> {
+    let lines = layout_par(engine, nodes, style, regions.width, regions.expand, false)?;
+    Ok(stack_lines(lines, style.abs(style.leading)))
+}
+
+fn stack_lines(lines: Vec<Frame>, leading: Abs) -> Frame {
+    let width = lines.iter().map(|l| l.size.w).fold(0.0, f64::max);
+    let mut frame = Frame::new(Size::new(width, 0.0));
+    let mut y = 0.0;
+    let count = lines.len();
+    for (i, line) in lines.into_iter().enumerate() {
+        if i == 0 {
+            frame.baseline = Some(line.baseline());
+        }
+        let h = line.size.h;
+        frame.push_frame(Point::new(0.0, y), line);
+        y += h;
+        if i + 1 < count {
+            y += leading;
+        }
+    }
+    frame.size.h = y;
+    frame
+}
+
+fn shrink_regions(r: Regions, inset: Sides<Abs>) -> Regions {
+    Regions {
+        width: (r.width - inset.horizontal()).max(0.0),
+        height: (r.height - inset.vertical()).max(0.0),
+        full: (r.full - inset.vertical()).max(0.0),
+        rest: (r.rest - inset.vertical()).max(1.0),
+        ..r
+    }
+}
+
+fn pad_frame(mut frame: Frame, inset: Sides<Abs>) -> Frame {
+    frame.translate(Point::new(inset.left, inset.top));
+    frame.size.w += inset.horizontal();
+    frame.size.h += inset.vertical();
+    if let Some(b) = &mut frame.baseline {
+        *b += inset.top;
+    }
+    frame
+}
+
+fn resolve_strokes(
+    strokes: &Sides<model::StrokeSpec>,
+    font_size: Abs,
+    default: Option<Stroke>,
+) -> Sides<Option<Stroke>> {
+    Sides {
+        left: strokes.left.resolve(font_size, default.clone()),
+        top: strokes.top.resolve(font_size, default.clone()),
+        right: strokes.right.resolve(font_size, default.clone()),
+        bottom: strokes.bottom.resolve(font_size, default),
+    }
+}
+
+/// Lays out a block container.
+pub fn layout_block(
+    engine: &mut Engine,
+    b: &model::Block,
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Vec<Frame>> {
+    let base = Size::new(regions.width, regions.full);
+    let inset = b.inset.resolve(style.size, base);
+    let outset = b.outset.resolve(style.size, base);
+    let (width, expand) = match b.width {
+        Sizing::Auto => (regions.width, regions.expand),
+        Sizing::Rel(rel) => (rel.resolve(style.size, regions.width).max(0.0), true),
+        Sizing::Fr(_) => (regions.width, true),
+    };
+    let fixed_height = match b.height {
+        Sizing::Auto => None,
+        Sizing::Rel(rel) => Some(rel.resolve(style.size, regions.full).max(0.0)),
+        Sizing::Fr(_) => regions.height.is_finite().then_some(regions.height),
+    };
+    let breakable = b.breakable && fixed_height.is_none() && regions.can_break;
+    let inner = if breakable {
+        shrink_regions(Regions { width, expand, ..regions }, inset)
+    } else {
+        let h = fixed_height.map_or(f64::INFINITY, |h| (h - inset.vertical()).max(0.0));
+        Regions {
+            width: (width - inset.horizontal()).max(0.0),
+            height: h,
+            full: h,
+            rest: h,
+            can_break: false,
+            fresh: true,
+            expand,
+        }
+    };
+    let frames = layout_flow(engine, &b.content.0, style, inner)?;
+    let stroke = resolve_strokes(&b.stroke, style.size, None);
+    let fill = b.fill.resolve(None);
+    let count = frames.len();
+    let mut out = Vec::with_capacity(count);
+    for (k, f) in frames.into_iter().enumerate() {
+        let mut f = pad_frame(f, inset);
+        if expand && width.is_finite() {
+            f.size.w = width;
+        }
+        if let Some(h) = fixed_height {
+            f.size.h = h;
+        }
+        // An empty first piece stays empty so the block can move on whole.
+        let empty_lead = k == 0 && count > 1 && f.is_empty();
+        if !empty_lead {
+            if b.clip {
+                f.clip(b.radius.map(|r| r.resolve(style.size, f.size.w.min(f.size.h))));
+            }
+            let radius = b.radius.map(|r| r.resolve(style.size, f.size.w.min(f.size.h)));
+            f.fill_and_stroke(fill.clone(), &stroke, outset, radius);
+        } else {
+            f.size.h = 0.0;
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// The cells of a table row placed in the grid, skipping slots taken by
+/// cells that span rows.
+fn place_cells<'a>(
+    engine: &mut Engine,
+    rows: &'a [Vec<model::CellSpec>],
+    ncols: usize,
+    y0: usize,
+    taken: &mut Vec<Vec<bool>>,
+    mut make: impl FnMut(&'a model::Cell, usize, usize) -> GCell<'a>,
+    out: &mut Vec<GCell<'a>>,
+) {
+    for (ry, row) in rows.iter().enumerate() {
+        let y = y0 + ry;
+        let mut x = 0;
+        for spec in row {
+            while x < ncols && taken[y][x] {
+                x += 1;
+            }
+            if x >= ncols {
+                engine.warn(format!(
+                    "row {} of a table has more cells than the table has columns; the extra cells are dropped",
+                    y + 1
+                ));
+                break;
+            }
+            let cell = &spec.0;
+            let colspan = cell.colspan.min(ncols - x);
+            let rowspan = cell.rowspan.min(taken.len() - y);
+            for row in taken.iter_mut().skip(y).take(rowspan) {
+                for slot in row.iter_mut().skip(x).take(colspan) {
+                    *slot = true;
+                }
+            }
+            let mut g = make(cell, x, y);
+            g.colspan = colspan;
+            g.rowspan = rowspan;
+            out.push(g);
+            x += colspan;
+        }
+    }
+}
+
+/// Lays out a table or grid.
+pub fn layout_table(
+    engine: &mut Engine,
+    t: &model::Table,
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Vec<Frame>> {
+    let mut cols = t.columns.0.clone();
+    if cols.is_empty() {
+        let n = t
+            .header
+            .iter()
+            .chain(&t.rows)
+            .chain(&t.footer)
+            .map(|r| r.iter().map(|c| c.0.colspan).sum::<usize>())
+            .max()
+            .unwrap_or(1)
+            .clamp(1, model::MAX_TRACKS);
+        cols = vec![Sizing::Auto; n];
+    }
+    let ncols = cols.len();
+    let nrows = t.header.len() + t.rows.len() + t.footer.len();
+    if nrows == 0 {
+        return Ok(vec![Frame::new(Size::ZERO)]);
+    }
+    if nrows.saturating_mul(ncols) > super::grid::MAX_CELLS {
+        return Err(Error::Limit("a table has too many cells".into()));
+    }
+    let fs = style.size;
+    let base = Size::new(regions.width, regions.full);
+    let default_inset = if t.grid {
+        Sides::splat(0.0)
+    } else {
+        Sides::splat(5.0)
+    };
+    let table_inset = t.inset.map_or(default_inset, |i| i.resolve(fs, base));
+
+    // Lines: a table without a word on lines gets rules at the top, under
+    // the header and at the bottom; a grid gets none.
+    let mut lines = GridLines::default();
+    match &t.stroke {
+        None if t.grid => {}
+        None => {
+            let heavy = Stroke::new(crate::geom::Color::BLACK, 0.8);
+            let light = Stroke::new(crate::geom::Color::BLACK, 0.5);
+            lines.top = Some(heavy.clone());
+            lines.bottom = Some(heavy);
+            lines.header = Some(light.clone());
+            lines.footer = Some(light);
+        }
+        Some(ts) => {
+            let default = Some(Stroke::new(crate::geom::Color::BLACK, 1.0));
+            let all = ts.all.resolve(fs, default.clone());
+            let pick = |spec: &model::StrokeSpec, fallback: &Option<Stroke>| {
+                if spec.is_unset() {
+                    fallback.clone()
+                } else {
+                    spec.resolve(fs, default.clone())
+                }
+            };
+            let outer = pick(&ts.lines.outer, &all);
+            lines.rows = pick(&ts.lines.rows, &all);
+            lines.columns = pick(&ts.lines.columns, &all);
+            lines.top = pick(&ts.lines.top, &outer);
+            lines.bottom = pick(&ts.lines.bottom, &outer);
+            lines.left = outer.clone();
+            lines.right = outer;
+            lines.header = if ts.lines.header.is_unset() {
+                None
+            } else {
+                ts.lines.header.resolve(fs, default.clone())
+            };
+            lines.footer = if ts.lines.footer.is_unset() {
+                None
+            } else {
+                ts.lines.footer.resolve(fs, default)
+            };
+        }
+    }
+
+    let header_rows = t.header.len();
+    let body_rows = t.rows.len();
+    let mut taken = vec![vec![false; ncols]; nrows];
+    let mut cells: Vec<GCell> = Vec::new();
+    let mut make = |section: u8| {
+        let style = style.clone();
+        let fill = t.fill.clone();
+        let column_align = t.column_align.clone();
+        constrain(move |cell: &model::Cell, x: usize, y: usize| -> GCell {
+            let mut st = style.clone();
+            if let Some(a) = column_align.get(x).or(column_align.last()) {
+                st = st.with(|s| {
+                    if let Some(h) = a.h {
+                        s.align = h;
+                    }
+                    if let Some(v) = a.v {
+                        s.valign = v;
+                    }
+                });
+            }
+            if section == 0 && !t.grid {
+                st = st.with(|s| s.weight = s.weight.max(700));
+            }
+            let st = st.apply(&cell.style);
+            let default_fill = match section {
+                0 => fill.header.resolve(fill.all.resolve(None)),
+                2 => fill.footer.resolve(fill.all.resolve(None)),
+                _ => {
+                    let body_row = y - header_rows;
+                    let stripe = if body_row % 2 == 0 { &fill.odd } else { &fill.even };
+                    stripe.resolve(fill.all.resolve(None))
+                }
+            };
+            let stroke = Sides {
+                left: cell_stroke(&cell.stroke.left, st.size),
+                top: cell_stroke(&cell.stroke.top, st.size),
+                right: cell_stroke(&cell.stroke.right, st.size),
+                bottom: cell_stroke(&cell.stroke.bottom, st.size),
+            };
+            GCell {
+                x,
+                y,
+                colspan: cell.colspan,
+                rowspan: cell.rowspan,
+                body: Body::Flow(&cell.content.0),
+                inset: cell.inset.map_or(table_inset, |i| i.resolve(st.size, base)),
+                fill: cell.fill.resolve(default_fill),
+                stroke,
+                breakable: cell.breakable.unwrap_or(true),
+                style: st,
+            }
+        })
+    };
+    place_cells(engine, &t.header, ncols, 0, &mut taken, make(0), &mut cells);
+    place_cells(engine, &t.rows, ncols, header_rows, &mut taken, make(1), &mut cells);
+    place_cells(
+        engine,
+        &t.footer,
+        ncols,
+        header_rows + body_rows,
+        &mut taken,
+        make(2),
+        &mut cells,
+    );
+
+    let width = match t.width {
+        Sizing::Rel(rel) => Some(rel.resolve(fs, regions.width).max(0.0)),
+        _ => None,
+    };
+    let input = GridInput {
+        cols,
+        row_sizes: t.row_heights.0.clone(),
+        rows: nrows,
+        col_gutter: t.column_gutter.resolve(fs, regions.width).max(0.0),
+        row_gutter: t.row_gutter.resolve(fs, regions.full).max(0.0),
+        cells,
+        header_rows,
+        footer_rows: t.footer.len(),
+        repeat: t.repeat,
+        lines,
+        width,
+        font_size: fs,
+    };
+    layout_grid(engine, &input, regions)
+}
+
+/// Ties the lifetime of a cell to the grid cell made from it.
+fn constrain<'a, F: FnMut(&'a model::Cell, usize, usize) -> GCell<'a>>(f: F) -> F {
+    f
+}
+
+fn list_cell<'a>(x: usize, y: usize, body: Body<'a>, st: &Rc<Style>) -> GCell<'a> {
+    GCell {
+        x,
+        y,
+        colspan: 1,
+        rowspan: 1,
+        body,
+        style: st.clone(),
+        inset: Sides::splat(0.0),
+        fill: None,
+        stroke: Sides::splat(None),
+        breakable: true,
+    }
+}
+
+fn cell_stroke(spec: &model::StrokeSpec, font_size: Abs) -> Option<Option<Stroke>> {
+    if spec.is_unset() {
+        None
+    } else {
+        Some(spec.resolve(font_size, None))
+    }
+}
+
+/// Lays out a bulleted, numbered or term list as a grid.
+fn layout_list(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Vec<Frame>> {
+    engine.list_depth += 1;
+    let out = layout_list_inner(engine, node, style, regions);
+    engine.list_depth -= 1;
+    out
+}
+
+fn layout_list_inner(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Vec<Frame>> {
+    let fs = style.size;
+    let cell = list_cell;
+    let gutter = |spacing: Option<Length>, tight: bool| {
+        style.abs(spacing.unwrap_or(if tight { style.leading } else { style.par_spacing }))
+    };
+    let marker_style = style.with(|s| {
+        s.align = HAlign::End;
+        s.valign = VAlign::Top;
+        s.overhang = false;
+    });
+    match node {
+        Node::List(l) => {
+            let depth = engine.list_depth.saturating_sub(1);
+            let default_markers = ["\u{2022}", "\u{2023}", "\u{2013}"];
+            let marker: Vec<Node> = if l.marker.0.is_empty() {
+                vec![Node::Text(default_markers[depth % 3].to_owned())]
+            } else {
+                l.marker.0[depth % l.marker.0.len()].0.clone()
+            };
+            let mut cells = Vec::with_capacity(l.items.len() * 2);
+            for (y, item) in l.items.iter().enumerate() {
+                cells.push(cell(1, y, Body::Inline(&marker), &marker_style));
+                cells.push(cell(3, y, Body::Flow(&item.0), style));
+            }
+            let input = GridInput {
+                cols: vec![
+                    Sizing::Rel(crate::geom::Rel::pt(style.abs(l.indent))),
+                    Sizing::Auto,
+                    Sizing::Rel(crate::geom::Rel::pt(style.abs(l.body_indent))),
+                    Sizing::Fr(1.0),
+                ],
+                row_sizes: Vec::new(),
+                rows: l.items.len(),
+                col_gutter: 0.0,
+                row_gutter: gutter(l.spacing, l.tight),
+                cells,
+                header_rows: 0,
+                footer_rows: 0,
+                repeat: false,
+                lines: GridLines::default(),
+                width: None,
+                font_size: fs,
+            };
+            layout_grid(engine, &input, regions)
+        }
+        Node::Enum(l) => {
+            let numbering = Numbering::parse(&l.numbering).or_else(|| Numbering::parse("1."));
+            let count = l.items.len() as i64;
+            let markers: Vec<Vec<Node>> = (0..count)
+                .map(|i| {
+                    let n = if l.reversed {
+                        l.start.saturating_add(count - 1 - i)
+                    } else {
+                        l.start.saturating_add(i)
+                    };
+                    let n = u64::try_from(n).unwrap_or(0);
+                    let text = match &numbering {
+                        Some(p) if l.full => {
+                            let mut numbers = engine.enum_parents.clone();
+                            numbers.push(n);
+                            p.apply(&numbers)
+                        }
+                        Some(p) => {
+                            let mut numbers = engine.enum_parents.clone();
+                            numbers.push(n);
+                            p.apply_last(&numbers)
+                        }
+                        None => n.to_string(),
+                    };
+                    vec![Node::Text(text)]
+                })
+                .collect();
+            let mut out = Vec::new();
+            // Items are laid out one grid at a time only when numbers of
+            // outer lists are needed inside; otherwise one grid does it.
+            let mut cells = Vec::with_capacity(l.items.len() * 2);
+            for (y, item) in l.items.iter().enumerate() {
+                cells.push(cell(1, y, Body::Inline(&markers[y]), &marker_style));
+                cells.push(cell(3, y, Body::Flow(&item.0), style));
+            }
+            let input = GridInput {
+                cols: vec![
+                    Sizing::Rel(crate::geom::Rel::pt(style.abs(l.indent))),
+                    Sizing::Auto,
+                    Sizing::Rel(crate::geom::Rel::pt(style.abs(l.body_indent))),
+                    Sizing::Fr(1.0),
+                ],
+                row_sizes: Vec::new(),
+                rows: l.items.len(),
+                col_gutter: 0.0,
+                row_gutter: gutter(l.spacing, l.tight),
+                cells,
+                header_rows: 0,
+                footer_rows: 0,
+                repeat: false,
+                lines: GridLines::default(),
+                width: None,
+                font_size: fs,
+            };
+            out.extend(layout_grid(engine, &input, regions)?);
+            Ok(out)
+        }
+        Node::Terms(l) => {
+            // Each entry is a paragraph: the term in bold, then the
+            // description, with a hanging indent.
+            let item_style = style.with(|s| s.hanging_indent = l.hanging_indent);
+            let mut bodies: Vec<Vec<Node>> = Vec::with_capacity(l.items.len());
+            for item in &l.items {
+                let mut inline = vec![
+                    Node::Span(model::Span {
+                        text: item.term.clone(),
+                        kind: "strong".into(),
+                        style: model::StyleProps::default(),
+                    }),
+                    Node::Text(l.separator.clone()),
+                ];
+                let mut rest = Vec::new();
+                for (i, n) in item.description.0.iter().enumerate() {
+                    match n {
+                        Node::Par(p) if i == 0 => inline.extend(p.text.0.iter().cloned()),
+                        other => rest.push(other.clone()),
+                    }
+                }
+                let mut body = vec![Node::Par(model::Par {
+                    text: model::Inline(inline),
+                    style: model::StyleProps::default(),
+                })];
+                body.extend(rest);
+                bodies.push(body);
+            }
+            let mut cells = Vec::with_capacity(bodies.len());
+            for (y, body) in bodies.iter().enumerate() {
+                cells.push(cell(1, y, Body::Flow(body), &item_style));
+            }
+            let input = GridInput {
+                cols: vec![
+                    Sizing::Rel(crate::geom::Rel::pt(style.abs(l.indent))),
+                    Sizing::Fr(1.0),
+                ],
+                row_sizes: Vec::new(),
+                rows: bodies.len(),
+                col_gutter: 0.0,
+                row_gutter: gutter(l.spacing, l.tight),
+                cells,
+                header_rows: 0,
+                footer_rows: 0,
+                repeat: false,
+                lines: GridLines::default(),
+                width: None,
+                font_size: fs,
+            };
+            layout_grid(engine, &input, regions)
+        }
+        _ => Ok(vec![Frame::new(Size::ZERO)]),
+    }
+}
+
+/// Lays out a stack into one frame.
+fn layout_stack(
+    engine: &mut Engine,
+    s: &model::Stack,
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Frame> {
+    let fs = style.size;
+    let horizontal = s.dir.is_horizontal();
+    let main_base = if horizontal { regions.width } else { regions.full };
+    enum Piece {
+        Frame(Frame),
+        Abs(Abs),
+        Fr(f64),
+    }
+    let mut pieces = Vec::new();
+    let mut prev_content = false;
+    for item in &s.items {
+        match item {
+            model::StackItem::Space(Spacing::Rel(rel)) => {
+                pieces.push(Piece::Abs(rel.resolve(fs, main_base)));
+                prev_content = false;
+            }
+            model::StackItem::Space(Spacing::Fr(f)) => {
+                pieces.push(Piece::Fr(*f));
+                prev_content = false;
+            }
+            model::StackItem::Content(c) => {
+                if prev_content && let Some(sp) = s.spacing {
+                    match sp {
+                        Spacing::Rel(rel) => pieces.push(Piece::Abs(rel.resolve(fs, main_base))),
+                        Spacing::Fr(f) => pieces.push(Piece::Fr(f)),
+                    }
+                }
+                let r = Regions {
+                    expand: false,
+                    ..Regions::unbounded(regions.width)
+                };
+                let frames = layout_flow(engine, &c.0, style, r)?;
+                if let Some(f) = frames.into_iter().next() {
+                    pieces.push(Piece::Frame(f));
+                }
+                prev_content = true;
+            }
+        }
+    }
+    let mut main: Abs = 0.0;
+    let mut cross: Abs = 0.0;
+    let mut fr_total = 0.0;
+    for p in &pieces {
+        match p {
+            Piece::Frame(f) => {
+                main += if horizontal { f.size.w } else { f.size.h };
+                cross = cross.max(if horizontal { f.size.h } else { f.size.w });
+            }
+            Piece::Abs(a) => main += a,
+            Piece::Fr(f) => fr_total += f,
+        }
+    }
+    let avail = if horizontal { regions.width } else { regions.height };
+    let fr_space = if fr_total > 0.0 && avail.is_finite() {
+        (avail - main).max(0.0)
+    } else {
+        0.0
+    };
+    let total = main + fr_space;
+    if !horizontal && regions.expand && regions.width.is_finite() && fr_total == 0.0 {
+        // A vertical stack is as wide as its widest item.
+    }
+    let size = if horizontal {
+        Size::new(total, cross)
+    } else {
+        Size::new(cross, total)
+    };
+    let mut frame = Frame::new(size);
+    let mut pos = 0.0;
+    let positive = s.dir.is_positive();
+    let hfactor = halign_factor(style);
+    let vfactor = style.valign.factor();
+    for p in pieces {
+        match p {
+            Piece::Abs(a) => pos += a,
+            Piece::Fr(f) => pos += fr_space * f / fr_total,
+            Piece::Frame(f) => {
+                let len = if horizontal { f.size.w } else { f.size.h };
+                let at = if positive { pos } else { total - pos - len };
+                let point = if horizontal {
+                    Point::new(at, (cross - f.size.h) * vfactor)
+                } else {
+                    Point::new((cross - f.size.w) * hfactor, at)
+                };
+                frame.push_frame(point, f);
+                pos += len;
+            }
+        }
+    }
+    Ok(frame)
+}
+
+/// Lays out a straight line.
+fn layout_line(l: &model::Line, style: &Rc<Style>, width: Abs) -> Frame {
+    let fs = style.size;
+    let pt = |v: &Option<Vec<crate::geom::Rel>>| -> Option<Point> {
+        let v = v.as_ref()?;
+        Some(Point::new(
+            v.first()?.resolve(fs, width),
+            v.get(1)?.resolve(fs, width),
+        ))
+    };
+    let start = pt(&l.start).unwrap_or(Point::ZERO);
+    let delta = match pt(&l.end) {
+        Some(end) => end - start,
+        None => {
+            let len = l.length.resolve(fs, width);
+            let (sin, cos) = l.angle.rad().sin_cos();
+            Point::new(len * cos, len * sin)
+        }
+    };
+    let stroke = l
+        .stroke
+        .resolve(fs, Some(Stroke::default()))
+        .unwrap_or_default();
+    let size = Size::new(
+        (start.x + delta.x).max(start.x).max(0.0),
+        (start.y + delta.y).max(start.y).max(0.0),
+    );
+    let mut frame = Frame::new(size);
+    frame.push(start, Item::Shape(Shape::line(delta, stroke)));
+    frame
+}
+
+/// Lays out a rectangle or an ellipse, with its content if it has any.
+fn layout_shape(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Frame> {
+    let (content, width, height, fill, inset, st, ellipse) = match node {
+        Node::Rect(r) => (&r.content, r.width, r.height, &r.fill, r.inset, style.apply(&r.style), None),
+        Node::Ellipse(e) => {
+            let (w, h) = match e.radius {
+                Some(r) => {
+                    let d = crate::geom::Rel::pt(2.0 * style.abs(r));
+                    (Sizing::Rel(d), Sizing::Rel(d))
+                }
+                None => (e.width, e.height),
+            };
+            (&e.content, w, h, &e.fill, e.inset, style.apply(&e.style), Some(e))
+        }
+        _ => return Ok(Frame::new(Size::ZERO)),
+    };
+    let fs = st.size;
+    let base = Size::new(regions.width, regions.full);
+    let has_content = !content.0.is_empty();
+    let inset = inset
+        .map_or(Sides::splat(if has_content { 5.0 } else { 0.0 }), |i| i.resolve(fs, base));
+    let fixed_w = match width {
+        Sizing::Rel(rel) => Some(rel.resolve(fs, regions.width).max(0.0)),
+        Sizing::Fr(_) => regions.width.is_finite().then_some(regions.width),
+        Sizing::Auto => None,
+    };
+    let fixed_h = match height {
+        Sizing::Rel(rel) => Some(rel.resolve(fs, regions.full).max(0.0)),
+        _ => None,
+    };
+    let mut inner_frame = None;
+    let mut size = Size::new(fixed_w.unwrap_or(45.0), fixed_h.unwrap_or(30.0));
+    if has_content {
+        let avail = fixed_w.unwrap_or(regions.width);
+        let r = Regions {
+            expand: fixed_w.is_some(),
+            ..Regions::unbounded((avail - inset.horizontal()).max(0.0))
+        };
+        let f = layout_flow(engine, &content.0, &st, r)?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let mut w = f.size.w + inset.horizontal();
+        let mut h = f.size.h + inset.vertical();
+        if ellipse.is_some() {
+            // An ellipse around a box is larger by the square root of two.
+            w *= std::f64::consts::SQRT_2;
+            h *= std::f64::consts::SQRT_2;
+        }
+        size = Size::new(fixed_w.unwrap_or(w), fixed_h.unwrap_or(h));
+        inner_frame = Some(f);
+    }
+    if let Some(e) = ellipse
+        && e.circle
+    {
+        let d = match (fixed_w, fixed_h) {
+            (Some(w), Some(h)) => w.min(h),
+            (Some(w), None) => w,
+            (None, Some(h)) => h,
+            (None, None) => {
+                if has_content {
+                    size.w.max(size.h)
+                } else {
+                    30.0
+                }
+            }
+        };
+        size = Size::new(d, d);
+    }
+    let mut frame = Frame::new(size);
+    if let Some(f) = inner_frame {
+        let x = if ellipse.is_some() {
+            (size.w - f.size.w) / 2.0
+        } else {
+            inset.left
+        };
+        let y = if ellipse.is_some() {
+            (size.h - f.size.h) / 2.0
+        } else {
+            inset.top
+        };
+        frame.push_frame(Point::new(x, y), f);
+    }
+    let fill_paint = fill.resolve(None);
+    match node {
+        Node::Rect(r) => {
+            let default = fill_paint.is_none().then(Stroke::default);
+            let stroke = resolve_strokes(&r.stroke, fs, default);
+            let outset = r.outset.resolve(fs, base);
+            let radius = r.radius.map(|x| x.resolve(fs, size.w.min(size.h)));
+            frame.fill_and_stroke(fill_paint, &stroke, outset, radius);
+        }
+        Node::Ellipse(e) => {
+            let default = fill_paint.is_none().then(Stroke::default);
+            let stroke = e.stroke.resolve(fs, default);
+            let path: Vec<PathItem> = ellipse_path(size);
+            frame.prepend(
+                Point::ZERO,
+                Item::Shape(Shape {
+                    path,
+                    fill: fill_paint,
+                    even_odd: false,
+                    stroke,
+                }),
+            );
+        }
+        _ => {}
+    }
+    Ok(frame)
+}
+
+/// Lays out an element that stands in a line of text.
+pub fn layout_inline_object(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    width: Abs,
+) -> Result<Frame> {
+    match node {
+        Node::InlineBox(b) => {
+            let st = style.apply(&b.style);
+            let fs = st.size;
+            let base = Size::new(width, f64::INFINITY);
+            let inset = b.inset.resolve(fs, Size::new(width, 0.0));
+            let outset = b.outset.resolve(fs, Size::new(width, 0.0));
+            let fixed_w = match b.width {
+                Sizing::Rel(rel) => Some(rel.resolve(fs, base.w).max(0.0)),
+                _ => None,
+            };
+            let fixed_h = match b.height {
+                Sizing::Rel(rel) => Some(rel.resolve(fs, 0.0).max(0.0)),
+                _ => None,
+            };
+            let r = Regions {
+                expand: fixed_w.is_some(),
+                ..Regions::unbounded((fixed_w.unwrap_or(width) - inset.horizontal()).max(0.0))
+            };
+            // Text alone keeps its baseline.
+            let only_text = b.content.0.len() == 1
+                && matches!(&b.content.0[0], Node::Par(_));
+            let inner = if only_text && let Node::Par(p) = &b.content.0[0] {
+                let pst = st.apply(&p.style);
+                layout_inline_block(engine, &p.text.0, &pst, r)?
+            } else {
+                layout_flow(engine, &b.content.0, &st, r)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            };
+            let baseline = inner.baseline.map(|bl| bl + inset.top);
+            let mut f = pad_frame(inner, inset);
+            if let Some(w) = fixed_w {
+                f.size.w = w;
+            }
+            if let Some(h) = fixed_h {
+                f.size.h = h;
+            }
+            let radius = b.radius.map(|x| x.resolve(fs, f.size.w.min(f.size.h)));
+            if b.clip {
+                f.clip(radius);
+            }
+            let stroke = resolve_strokes(&b.stroke, fs, None);
+            f.fill_and_stroke(b.fill.resolve(None), &stroke, outset, radius);
+            let shift = b.baseline.resolve(fs, f.size.h);
+            f.baseline = Some(baseline.unwrap_or(f.size.h) + shift);
+            Ok(f)
+        }
+        other => {
+            let r = Regions {
+                expand: false,
+                ..Regions::unbounded(width)
+            };
+            let nodes = std::slice::from_ref(other);
+            let frame = layout_flow(engine, nodes, style, r)?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            Ok(frame)
+        }
+    }
+}

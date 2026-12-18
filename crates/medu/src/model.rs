@@ -1,0 +1,1741 @@
+//! The document model: what a document written in JSON may contain.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::decode::{Cx, Decode, Defs, OneOrMany, decode_map, suggest};
+use crate::geom::{
+    Align, Angle, Color, Corners, Dir, Length, LineCap, LineJoin, Rel, Sides, Sizing, Spacing,
+};
+use crate::{keyword, object};
+
+/// The version of the document format this build reads.
+pub const FORMAT_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// Small value types
+// ---------------------------------------------------------------------------
+
+/// A font weight from 100 (thin) to 900 (black).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Weight(pub u16);
+
+impl Weight {
+    /// Regular.
+    pub const REGULAR: Self = Self(400);
+    /// Bold.
+    pub const BOLD: Self = Self(700);
+}
+
+const WEIGHTS: &[(&str, u16)] = &[
+    ("thin", 100),
+    ("extralight", 200),
+    ("light", 300),
+    ("regular", 400),
+    ("normal", 400),
+    ("medium", 500),
+    ("semibold", 600),
+    ("bold", 700),
+    ("extrabold", 800),
+    ("black", 900),
+];
+
+impl Decode for Weight {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Number(n) => match n.as_u64() {
+                Some(w @ 1..=1000) => Some(Self(w as u16)),
+                _ => {
+                    cx.error("a font weight is a number from 1 to 1000", None);
+                    None
+                }
+            },
+            Value::String(s) => {
+                let lower = s.to_ascii_lowercase().replace(['-', '_', ' '], "");
+                if let Some((_, w)) = WEIGHTS.iter().find(|(n, _)| *n == lower) {
+                    return Some(Self(*w));
+                }
+                let names: Vec<&str> = WEIGHTS.iter().map(|(n, _)| *n).collect();
+                cx.error(
+                    format!("\"{s}\" is not a font weight"),
+                    suggest(&lower, &names),
+                );
+                None
+            }
+            _ => {
+                cx.expected("a font weight", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "A font weight: a number from 100 to 900, or thin, extralight, light, regular, medium, semibold, bold, extrabold, black.",
+            "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 1000 }, { "type": "string" }]
+        })
+    }
+}
+
+/// What a shape or a text is painted with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Paint {
+    /// One colour.
+    Solid(Color),
+}
+
+impl Default for Paint {
+    fn default() -> Self {
+        Self::Solid(Color::BLACK)
+    }
+}
+
+impl Paint {
+    /// A representative colour, used where a gradient cannot be.
+    pub fn color(&self) -> Color {
+        match self {
+            Self::Solid(c) => *c,
+        }
+    }
+}
+
+impl From<Color> for Paint {
+    fn from(c: Color) -> Self {
+        Self::Solid(c)
+    }
+}
+
+impl Decode for Paint {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        Color::decode(v, cx).map(Self::Solid)
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        Color::schema(defs)
+    }
+}
+
+/// A fill that may be set, left alone or switched off.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Fill {
+    /// Not said: the default applies.
+    #[default]
+    Unset,
+    /// No fill.
+    None,
+    /// This paint.
+    Paint(Paint),
+}
+
+impl Fill {
+    /// The paint, if there is one, falling back to `default` when unset.
+    pub fn resolve(&self, default: Option<Paint>) -> Option<Paint> {
+        match self {
+            Self::Unset => default,
+            Self::None => None,
+            Self::Paint(p) => Some(p.clone()),
+        }
+    }
+}
+
+impl Decode for Fill {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Null | Value::Bool(false) => Some(Self::None),
+            Value::String(s) if s == "none" => Some(Self::None),
+            _ => Paint::decode(v, cx).map(Self::Paint),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [Paint::schema(defs), { "type": "null" }, { "const": "none" }] })
+    }
+}
+
+/// A dash pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dash {
+    /// Lengths of dashes and gaps in turn.
+    pub array: Vec<Length>,
+    /// Where in the pattern the line starts.
+    pub phase: Length,
+}
+
+impl Decode for Dash {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        const NAMES: &[&str] = &[
+            "solid",
+            "dotted",
+            "densely-dotted",
+            "loosely-dotted",
+            "dashed",
+            "densely-dashed",
+            "loosely-dashed",
+            "dash-dotted",
+        ];
+        match v {
+            Value::String(s) => {
+                // Lengths in multiples of the line width are stored as em and
+                // resolved against the thickness when the stroke is resolved.
+                let pattern: &[f64] = match s.as_str() {
+                    "solid" => &[],
+                    "dotted" => &[0.0, 2.0],
+                    "densely-dotted" => &[0.0, 1.0],
+                    "loosely-dotted" => &[0.0, 4.0],
+                    "dashed" => &[3.0, 3.0],
+                    "densely-dashed" => &[3.0, 2.0],
+                    "loosely-dashed" => &[3.0, 6.0],
+                    "dash-dotted" => &[3.0, 2.0, 0.0, 2.0],
+                    _ => {
+                        cx.error(format!("\"{s}\" is not a dash pattern"), suggest(s, NAMES));
+                        return None;
+                    }
+                };
+                Some(Self {
+                    array: pattern.iter().map(|m| Length::em(*m)).collect(),
+                    phase: Length::ZERO,
+                })
+            }
+            Value::Array(_) => {
+                let array = Vec::<Length>::decode(v, cx)?;
+                if array.len() > 16 {
+                    cx.error("a dash pattern has at most 16 entries", None);
+                    return None;
+                }
+                Some(Self {
+                    array,
+                    phase: Length::ZERO,
+                })
+            }
+            _ => {
+                cx.expected("a dash pattern", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "A dash pattern: solid, dotted, dashed, dash-dotted, with densely- or loosely- in front, or an array of dash and gap lengths.",
+            "anyOf": [{ "type": "string" }, { "type": "array" }]
+        })
+    }
+}
+
+object! {
+    /// The parts of a stroke. Parts left out keep their default.
+    pub struct StrokeParts {
+        /// The colour of the line.
+        pub paint: Option<Color>,
+        /// The width of the line.
+        pub thickness: Option<Length>,
+        /// The dash pattern.
+        pub dash: Option<Dash>,
+        /// The shape of line ends.
+        pub cap: Option<LineCap>,
+        /// The shape of corners.
+        pub join: Option<LineJoin>,
+        /// The limit for sharp corners.
+        pub miter_limit: Option<f64>,
+    }
+}
+
+/// A stroke that may be set, left alone or switched off.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum StrokeSpec {
+    /// Not said: the default applies.
+    #[default]
+    Unset,
+    /// No line.
+    None,
+    /// A line with these parts.
+    Line(StrokeParts),
+}
+
+impl StrokeSpec {
+    /// The finished stroke at a font size. `default` is used when nothing was
+    /// said; parts left out are taken from a 1pt black line.
+    pub fn resolve(
+        &self,
+        font_size: f64,
+        default: Option<crate::geom::Stroke>,
+    ) -> Option<crate::geom::Stroke> {
+        match self {
+            Self::Unset => default,
+            Self::None => None,
+            Self::Line(p) => {
+                let base = default.unwrap_or_default();
+                let thickness = p.thickness.map_or(base.thickness, |t| t.at(font_size).max(0.0));
+                let dash = match &p.dash {
+                    Some(d) if !d.array.is_empty() => Some((
+                        d.array.iter().map(|l| l.abs + l.em * thickness).collect(),
+                        d.phase.abs + d.phase.em * thickness,
+                    )),
+                    Some(_) => None,
+                    None => base.dash,
+                };
+                let cap = match (&p.dash, p.cap) {
+                    (_, Some(c)) => c,
+                    // Dotted patterns are zero-length dashes and need round caps to show.
+                    (Some(d), None) if d.array.iter().any(|l| l.is_zero()) => LineCap::Round,
+                    _ => base.cap,
+                };
+                Some(crate::geom::Stroke {
+                    paint: p.paint.unwrap_or(base.paint),
+                    thickness,
+                    cap,
+                    join: p.join.unwrap_or(base.join),
+                    dash,
+                    miter_limit: p.miter_limit.unwrap_or(base.miter_limit).clamp(1.0, 100.0),
+                })
+            }
+        }
+    }
+
+    /// Whether nothing was said.
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+}
+
+impl Decode for StrokeSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Null | Value::Bool(false) => Some(Self::None),
+            Value::Bool(true) => Some(Self::Line(StrokeParts::default())),
+            Value::Number(_) => Length::decode(v, cx).map(|t| {
+                Self::Line(StrokeParts {
+                    thickness: Some(t),
+                    ..Default::default()
+                })
+            }),
+            Value::String(s) if s == "none" => Some(Self::None),
+            Value::String(s) => {
+                // "0.5pt", "#ccc", or both joined: "0.5pt + #ccc" / "0.5pt #ccc".
+                let mut parts = StrokeParts::default();
+                for word in split_stroke_words(s) {
+                    let first = word.chars().next().unwrap_or(' ');
+                    if first.is_ascii_digit() || first == '.' {
+                        parts.thickness = Some(Length::decode(&Value::String(word.to_owned()), cx)?);
+                    } else if let Some(d) = [
+                        "solid", "dotted", "dashed", "dash-dotted",
+                        "densely-dotted", "loosely-dotted", "densely-dashed", "loosely-dashed",
+                    ]
+                    .iter()
+                    .find(|d| **d == word)
+                    {
+                        parts.dash = Dash::decode(&Value::String((*d).to_owned()), cx);
+                    } else {
+                        parts.paint = Some(Color::decode(&Value::String(word.to_owned()), cx)?);
+                    }
+                }
+                Some(Self::Line(parts))
+            }
+            Value::Object(_) => StrokeParts::decode(v, cx).map(Self::Line),
+            Value::Array(_) => {
+                cx.expected("a stroke", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({
+            "description": "A line: null or \"none\" for no line, a thickness such as \"0.5pt\", a colour, both as in \"0.5pt + #999\" (optionally with dashed or dotted), or an object with paint, thickness, dash, cap, join.",
+            "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "null" }, { "type": "boolean" }, StrokeParts::schema(defs)]
+        })
+    }
+}
+
+/// Splits a stroke string into words, keeping function calls such as
+/// `rgb(1, 2, 3)` together.
+fn split_stroke_words(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => {
+                depth += 1;
+                start.get_or_insert(i);
+            }
+            ')' => depth = depth.saturating_sub(1),
+            ' ' | '+' if depth == 0 => {
+                if let Some(st) = start.take() {
+                    out.push(&s[st..i]);
+                }
+            }
+            _ => {
+                start.get_or_insert(i);
+            }
+        }
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
+    }
+    out
+}
+
+keyword! {
+    /// How line breaks are chosen.
+    pub enum Linebreaks {
+        Auto = "auto",
+        Simple = "simple",
+        Optimized = "optimized",
+    }
+}
+
+keyword! {
+    /// Which figures a font should use.
+    pub enum NumberType { Auto = "auto", Lining = "lining", OldStyle = "old-style" }
+}
+
+keyword! {
+    /// How wide figures are.
+    pub enum NumberWidth { Auto = "auto", Proportional = "proportional", Tabular = "tabular" }
+}
+
+keyword! {
+    /// A change of letter case.
+    pub enum Case { None = "none", Upper = "upper", Lower = "lower" }
+}
+
+keyword! {
+    /// Where the top of a line of text is measured from.
+    pub enum TopEdge {
+        CapHeight = "cap-height",
+        Ascender = "ascender",
+        XHeight = "x-height",
+        Baseline = "baseline",
+    }
+}
+
+keyword! {
+    /// Where the bottom of a line of text is measured to.
+    pub enum BottomEdge { Baseline = "baseline", Descender = "descender" }
+}
+
+object! {
+    /// Properties of text and paragraphs. They are inherited: set on an
+    /// element they apply to everything inside it.
+    pub struct StyleProps {
+        /// The font family, or a list of families tried in order.
+        pub font: Option<OneOrMany<String>>,
+        /// The font size. An em value is relative to the surrounding size.
+        pub size: Option<Length>,
+        /// The font weight.
+        pub weight: Option<Weight>,
+        /// Whether the text is italic.
+        pub italic: Option<bool>,
+        /// The text colour.
+        pub color: Option<Paint>,
+        /// Extra space between characters.
+        pub tracking: Option<Length>,
+        /// The width of the space between words, relative to the font's own.
+        pub word_spacing: Option<Rel>,
+        /// The language as a code such as "en" or "de". It selects hyphenation and quotes.
+        pub lang: Option<String>,
+        /// The region as a code such as "CH".
+        pub region: Option<String>,
+        /// Whether words may be hyphenated. By default they are in justified text.
+        pub hyphenate: Option<bool>,
+        /// Whether lines are stretched to the full width.
+        pub justify: Option<bool>,
+        /// The alignment of text and of blocks in their container.
+        pub align: Option<Align>,
+        /// The space between lines of a paragraph.
+        pub leading: Option<Length>,
+        /// The space between paragraphs.
+        pub par_spacing: Option<Length>,
+        /// The indent of the first line of a paragraph.
+        pub first_line_indent: Option<Length>,
+        /// The indent of all lines but the first.
+        pub hanging_indent: Option<Length>,
+        /// How line breaks are chosen. By default optimised in justified text.
+        pub linebreaks: Option<Linebreaks>,
+        /// Whether pairs of letters are kerned.
+        pub kerning: Option<bool>,
+        /// Whether standard ligatures are used.
+        pub ligatures: Option<bool>,
+        /// OpenType features by tag, for example {"ss01": 1, "frac": 1}.
+        pub features: Option<BTreeMap<String, u32>>,
+        /// Lining or old-style figures.
+        pub number_type: Option<NumberType>,
+        /// Proportional or tabular figures.
+        pub number_width: Option<NumberWidth>,
+        /// Whether lowercase letters are set as small capitals.
+        pub smallcaps: Option<bool>,
+        /// A change of letter case.
+        pub case: Option<Case>,
+        /// A line under the text.
+        pub underline: Option<bool>,
+        /// A line through the text.
+        pub strike: Option<bool>,
+        /// A line over the text.
+        pub overline: Option<bool>,
+        /// A background colour behind the text.
+        pub highlight: Option<Fill>,
+        /// How far the text is moved up from its baseline.
+        pub baseline_shift: Option<Length>,
+        /// The base direction of text.
+        pub dir: Option<Dir>,
+        /// Where the top of a line is measured from.
+        pub top_edge: Option<TopEdge>,
+        /// Where the bottom of a line is measured to.
+        pub bottom_edge: Option<BottomEdge>,
+        /// Whether punctuation at the end of a line hangs into the margin.
+        pub overhang: Option<bool>,
+    }
+}
+
+impl StyleProps {
+    /// Whether no property is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content
+// ---------------------------------------------------------------------------
+
+/// A sequence of blocks: paragraphs, tables, figures and so on.
+///
+/// In JSON: a string (one paragraph), an element object, or an array. In an
+/// array every entry is one block; a string is a paragraph, and a nested
+/// array is one paragraph made of several runs of text.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Content(pub Vec<Node>);
+
+/// A run of text within a paragraph.
+///
+/// In JSON: a string, an element object such as `{"type": "strong", ...}`, or
+/// an array of these.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Inline(pub Vec<Node>);
+
+fn decode_inline_into(v: &Value, cx: &mut Cx, out: &mut Vec<Node>) {
+    match v {
+        Value::String(s) => out.push(Node::Text(s.clone())),
+        Value::Number(n) => out.push(Node::Text(n.to_string())),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                cx.index(i, |cx| decode_inline_into(item, cx, out));
+            }
+        }
+        Value::Object(_) => {
+            if let Some(n) = Node::decode(v, cx) {
+                out.push(n);
+            }
+        }
+        Value::Null => {}
+        Value::Bool(_) => cx.expected("text", v),
+    }
+}
+
+impl Decode for Inline {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let mut out = Vec::new();
+        cx.nested(|cx| {
+            decode_inline_into(v, cx, &mut out);
+            Some(())
+        })?;
+        Some(Self(out))
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        defs.named("Inline", |defs| {
+            let node = Node::schema(defs);
+            json!({
+                "description": "Text within a paragraph: a string, an element, or an array of these.",
+                "anyOf": [
+                    { "type": "string" },
+                    { "type": "number" },
+                    node,
+                    { "type": "array", "items": { "$ref": "#/$defs/Inline" } }
+                ]
+            })
+        })
+    }
+}
+
+fn decode_block(v: &Value, cx: &mut Cx) -> Option<Node> {
+    match v {
+        Value::String(_) | Value::Number(_) | Value::Array(_) => {
+            let text = Inline::decode(v, cx)?;
+            Some(Node::Par(Par {
+                text,
+                ..Default::default()
+            }))
+        }
+        Value::Object(_) => Node::decode(v, cx),
+        _ => {
+            cx.expected("an element", v);
+            None
+        }
+    }
+}
+
+impl Decode for Content {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Null => Some(Self(Vec::new())),
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                cx.nested(|cx| {
+                    for (i, item) in items.iter().enumerate() {
+                        if let Some(n) = cx.index(i, |cx| decode_block(item, cx)) {
+                            out.push(n);
+                        }
+                    }
+                    Some(())
+                })?;
+                Some(Self(out))
+            }
+            _ => decode_block(v, cx).map(|n| Self(vec![n])),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        defs.named("Content", |defs| {
+            let node = Node::schema(defs);
+            let inline = Inline::schema(defs);
+            json!({
+                "description": "Blocks: a string (one paragraph), an element, or an array in which every entry is one block. Inside the array a string is a paragraph and a nested array is one paragraph made of several runs.",
+                "anyOf": [
+                    { "type": "string" },
+                    node,
+                    { "type": "array", "items": { "anyOf": [{ "type": "string" }, node, inline] } },
+                    { "type": "null" }
+                ]
+            })
+        })
+    }
+}
+
+object! {
+    /// A paragraph of text.
+    pub struct Par {
+        /// The text.
+        pub text: Inline,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// A section heading.
+    pub struct Heading {
+        /// The text of the heading.
+        pub text: Inline,
+        /// The level, 1 for the top.
+        pub level: u8 = 1,
+        /// How headings are numbered, for example "1.1" or "1.a)". No numbers by default.
+        pub numbering: Option<String>,
+        /// Whether the heading appears in the table of contents.
+        pub outlined: bool = true,
+        /// Whether the heading appears in the bookmarks of the PDF.
+        pub bookmarked: bool = true,
+        /// A name by which the heading can be referenced.
+        pub label: Option<String>,
+        /// The space above the heading.
+        pub above: Option<Length>,
+        /// The space below the heading.
+        pub below: Option<Length>,
+    }
+    flatten(style: StyleProps)
+}
+
+/// The kinds of styled runs that have their own element name.
+pub const SPAN_KINDS: &[&str] = &[
+    "span",
+    "strong",
+    "emph",
+    "underline",
+    "strike",
+    "overline",
+    "highlight",
+    "sub",
+    "super",
+    "smallcaps",
+    "upper",
+    "lower",
+];
+
+object! {
+    /// A run of text with its own style. The element names strong, emph,
+    /// underline, strike, overline, highlight, sub, super, smallcaps, upper
+    /// and lower are spans with a preset style.
+    pub struct Span {
+        /// The text.
+        pub text: Inline,
+        /// Set by the element name.
+        pub kind: String,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// A link to a web address or to a labelled element.
+    pub struct Link {
+        /// The target: a URL, or the label of an element in the document.
+        pub to: String,
+        /// The text shown. The target itself by default.
+        pub text: Inline,
+    }
+    flatten(style: StyleProps)
+    required(to)
+}
+
+object! {
+    /// A forced line break.
+    pub struct Linebreak {
+        /// Whether the line before the break is justified.
+        pub justify: bool,
+    }
+}
+
+object! {
+    /// Vertical space between blocks, or horizontal space within a line.
+    pub struct Space {
+        /// The amount. A fraction such as "1fr" takes a share of the space left.
+        pub amount: Spacing,
+        /// Weak space disappears at the start and end of a page and next to larger space.
+        pub weak: bool,
+    }
+}
+
+keyword! {
+    /// Which page a page break continues on.
+    pub enum Parity { Any = "any", Odd = "odd", Even = "even" }
+}
+
+object! {
+    /// A page break.
+    pub struct Pagebreak {
+        /// A weak break does nothing on a page that is still empty.
+        pub weak: bool,
+        /// Continue on an odd or an even page, inserting an empty page if needed.
+        pub to: Parity,
+    }
+}
+
+object! {
+    /// A column break.
+    pub struct Colbreak {
+        /// A weak break does nothing in a column that is still empty.
+        pub weak: bool,
+    }
+}
+
+object! {
+    /// A container for blocks, with an optional size, background, border and padding.
+    pub struct Block {
+        /// What is inside.
+        pub content: Content,
+        /// The width. By default the available width.
+        pub width: Sizing,
+        /// The height. By default as high as the content.
+        pub height: Sizing,
+        /// The background.
+        pub fill: Fill,
+        /// The border: one line, or one per side.
+        pub stroke: Sides<StrokeSpec>,
+        /// How round the corners are.
+        pub radius: Corners<Rel>,
+        /// The space between border and content.
+        pub inset: Sides<Rel>,
+        /// How far background and border reach beyond the block.
+        pub outset: Sides<Rel>,
+        /// Whether the block may continue on the next page.
+        pub breakable: bool = true,
+        /// Whether content is cut off at the block's edge.
+        pub clip: bool,
+        /// Whether the block stays on the same page as what follows.
+        pub sticky: bool,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+        /// The space between the blocks inside.
+        pub spacing: Option<Length>,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// A container within a line of text.
+    pub struct InlineBox {
+        /// What is inside.
+        pub content: Content,
+        /// The width. By default as wide as the content.
+        pub width: Sizing,
+        /// The height. By default as high as the content.
+        pub height: Sizing,
+        /// How far the box is moved up from the baseline.
+        pub baseline: Rel,
+        /// The background.
+        pub fill: Fill,
+        /// The border.
+        pub stroke: Sides<StrokeSpec>,
+        /// How round the corners are.
+        pub radius: Corners<Rel>,
+        /// The space between border and content.
+        pub inset: Sides<Rel>,
+        /// How far background and border reach beyond the box.
+        pub outset: Sides<Rel>,
+        /// Whether content is cut off at the box's edge.
+        pub clip: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// Items one after another, down or across.
+    pub struct Stack {
+        /// The items. A length or fraction between items is extra space.
+        pub items: Vec<StackItem>,
+        /// The direction: ttb (down), btt, ltr or rtl.
+        pub dir: Dir = Dir::Ttb,
+        /// The space between items.
+        pub spacing: Option<Spacing>,
+    }
+    flatten(style: StyleProps)
+}
+
+/// An entry of a stack: content, or space.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StackItem {
+    /// Content.
+    Content(Content),
+    /// Space.
+    Space(Spacing),
+}
+
+impl Decode for StackItem {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        if let Value::Object(m) = v
+            && m.get("type").and_then(Value::as_str) == Some("space")
+        {
+            return Some(Self::Space(decode_map::<Space>(m, cx).amount));
+        }
+        Content::decode(v, cx).map(Self::Content)
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        Content::schema(defs)
+    }
+}
+
+/// The columns of a table or grid: a count, or the size of each column.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tracks(pub Vec<Sizing>);
+
+/// The most columns or rows a single track list may declare.
+pub const MAX_TRACKS: usize = 1000;
+
+impl Decode for Tracks {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Number(_) => {
+                let n = usize::decode(v, cx)?;
+                if n == 0 || n > MAX_TRACKS {
+                    cx.error(format!("the count must be from 1 to {MAX_TRACKS}"), None);
+                    return None;
+                }
+                Some(Self(vec![Sizing::Auto; n]))
+            }
+            Value::Array(items) => {
+                if items.len() > MAX_TRACKS {
+                    cx.error(format!("at most {MAX_TRACKS} tracks are allowed"), None);
+                    return None;
+                }
+                Vec::<Sizing>::decode(v, cx).map(Self)
+            }
+            _ => Sizing::decode(v, cx).map(|s| Self(vec![s])),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let size = Sizing::schema(defs);
+        json!({
+            "description": "Columns or rows: a count, or an array with the size of each: \"auto\", a length, or a share such as \"1fr\".",
+            "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "array", "items": size }, size]
+        })
+    }
+}
+
+object! {
+    /// A cell of a table or grid with its own settings. A cell without
+    /// settings is written as its content alone.
+    pub struct Cell {
+        /// What is inside.
+        pub content: Content,
+        /// How many columns the cell covers.
+        pub colspan: usize = 1,
+        /// How many rows the cell covers.
+        pub rowspan: usize = 1,
+        /// The background.
+        pub fill: Fill,
+        /// The lines around the cell.
+        pub stroke: Sides<StrokeSpec>,
+        /// The space between the cell's edge and its content.
+        pub inset: Option<Sides<Rel>>,
+        /// Whether the cell may continue on the next page.
+        pub breakable: Option<bool>,
+    }
+    flatten(style: StyleProps)
+}
+
+/// A cell: content alone, or `{"type": "cell", ...}` with settings.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CellSpec(pub Cell);
+
+impl Decode for CellSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        if let Value::Object(m) = v
+            && m.get("type").and_then(Value::as_str) == Some("cell")
+        {
+            let merged = merge_styles("cell", m, cx);
+            let m = merged.as_ref().unwrap_or(m);
+            let cell = cx.nested(|cx| Some(decode_map::<Cell>(m, cx)))?;
+            if cell.colspan == 0 || cell.rowspan == 0 {
+                cx.error("colspan and rowspan must be at least 1", None);
+                return None;
+            }
+            return Some(Self(cell));
+        }
+        Content::decode(v, cx).map(|content| {
+            Self(Cell {
+                content,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let content = Content::schema(defs);
+        let cell = Cell::schema(defs);
+        json!({ "anyOf": [content, cell] })
+    }
+}
+
+/// A fill for the cells of a table: one for all, or by position.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CellFill {
+    /// All cells.
+    pub all: Fill,
+    /// Rows 1, 3, 5, ... of the body.
+    pub odd: Fill,
+    /// Rows 2, 4, 6, ... of the body.
+    pub even: Fill,
+    /// Header rows.
+    pub header: Fill,
+    /// Footer rows.
+    pub footer: Fill,
+}
+
+impl Decode for CellFill {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let Value::Object(map) = v else {
+            return Fill::decode(v, cx).map(|all| Self {
+                all,
+                ..Default::default()
+            });
+        };
+        let mut out = Self::default();
+        const KEYS: &[&str] = &["all", "odd", "even", "header", "footer"];
+        for (key, fv) in map {
+            let Some(fill) = cx.key(key, |cx| Fill::decode(fv, cx)) else {
+                continue;
+            };
+            match key.as_str() {
+                "all" => out.all = fill,
+                "odd" => out.odd = fill,
+                "even" => out.even = fill,
+                "header" => out.header = fill,
+                "footer" => out.footer = fill,
+                _ => cx.key(key, |cx| {
+                    cx.error(format!("unknown property \"{key}\""), suggest(key, KEYS));
+                }),
+            }
+        }
+        Some(out)
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let fill = Fill::schema(defs);
+        json!({
+            "description": "A fill for all cells, or an object with all, odd, even (rows of the body), header and footer.",
+            "anyOf": [fill, { "type": "object", "properties": {
+                "all": fill, "odd": fill, "even": fill, "header": fill, "footer": fill
+            }, "additionalProperties": false }]
+        })
+    }
+}
+
+object! {
+    /// The lines of a table.
+    pub struct TableLines {
+        /// The line around the whole table.
+        pub outer: StrokeSpec,
+        /// Horizontal lines between rows.
+        pub rows: StrokeSpec,
+        /// Vertical lines between columns.
+        pub columns: StrokeSpec,
+        /// The line under the header.
+        pub header: StrokeSpec,
+        /// The line above the footer.
+        pub footer: StrokeSpec,
+        /// The line at the top of the table.
+        pub top: StrokeSpec,
+        /// The line at the bottom of the table.
+        pub bottom: StrokeSpec,
+    }
+}
+
+/// The lines of a table: one stroke for every line, or an object naming them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableStroke {
+    /// Every line.
+    pub all: StrokeSpec,
+    /// Lines by place; these override `all`.
+    pub lines: TableLines,
+}
+
+impl Decode for TableStroke {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        if let Value::Object(m) = v
+            && !m.contains_key("paint")
+            && !m.contains_key("thickness")
+            && !m.contains_key("dash")
+        {
+            return TableLines::decode(v, cx).map(|lines| Self {
+                all: StrokeSpec::None,
+                lines,
+            });
+        }
+        StrokeSpec::decode(v, cx).map(|all| Self {
+            all,
+            lines: TableLines::default(),
+        })
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let stroke = StrokeSpec::schema(defs);
+        let lines = TableLines::schema(defs);
+        json!({
+            "description": "One stroke for every line of the table, or an object naming the lines: outer, rows, columns, header, footer, top, bottom. Lines not named are not drawn.",
+            "anyOf": [stroke, lines]
+        })
+    }
+}
+
+object! {
+    /// A table. Also the element for layout grids: a grid is a table
+    /// without lines and padding.
+    pub struct Table {
+        /// The columns: a count, or the size of each column.
+        pub columns: Tracks,
+        /// The height of rows, in order; further rows are as high as their content.
+        pub row_heights: Tracks,
+        /// The rows of the body. Each row is an array of cells.
+        pub rows: Vec<Vec<CellSpec>>,
+        /// Rows repeated at the top of every page the table covers.
+        pub header: Vec<Vec<CellSpec>>,
+        /// Rows repeated at the bottom of every page the table covers.
+        pub footer: Vec<Vec<CellSpec>>,
+        /// Whether header and footer are repeated on every page.
+        pub repeat: bool = true,
+        /// The lines.
+        pub stroke: Option<TableStroke>,
+        /// The background of cells.
+        pub fill: CellFill,
+        /// The space between a cell's edge and its content.
+        pub inset: Option<Sides<Rel>>,
+        /// The alignment of each column, in order. The last one applies to further columns.
+        pub column_align: Vec<Align>,
+        /// The gap between columns.
+        pub column_gutter: Rel,
+        /// The gap between rows.
+        pub row_gutter: Rel,
+        /// The width of the table. With "100%" columns of size auto share the space left.
+        pub width: Sizing,
+        /// Whether the table may continue on the next page.
+        pub breakable: bool = true,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+        /// A name by which the table can be referenced.
+        pub label: Option<String>,
+        /// Set by the element name: a grid has no lines and no padding by default.
+        pub grid: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// A bulleted list.
+    pub struct List {
+        /// The items.
+        pub items: Vec<Content>,
+        /// The markers by nesting level; the list is repeated for deeper levels.
+        pub marker: OneOrMany<Inline>,
+        /// How far the list is indented.
+        pub indent: Length,
+        /// The space between marker and text.
+        pub body_indent: Length = Length::em(0.5),
+        /// The space between items. By default the line spacing if tight, the paragraph spacing otherwise.
+        pub spacing: Option<Length>,
+        /// Whether items sit close together.
+        pub tight: bool = true,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// A numbered list.
+    pub struct Enum {
+        /// The items.
+        pub items: Vec<Content>,
+        /// The numbering pattern, for example "1.", "a)" or "(i)".
+        pub numbering: String = "1.".to_owned(),
+        /// The number of the first item.
+        pub start: i64 = 1,
+        /// Whether numbers of outer lists are repeated, as in 1.1, 1.2.
+        pub full: bool,
+        /// Whether numbers count down.
+        pub reversed: bool,
+        /// How far the list is indented.
+        pub indent: Length,
+        /// The space between number and text.
+        pub body_indent: Length = Length::em(0.5),
+        /// The space between items.
+        pub spacing: Option<Length>,
+        /// Whether items sit close together.
+        pub tight: bool = true,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// An entry of a list of terms.
+    pub struct TermItem {
+        /// The term.
+        pub term: Inline,
+        /// Its description.
+        pub description: Content,
+    }
+}
+
+object! {
+    /// A list of terms with their descriptions.
+    pub struct Terms {
+        /// The entries.
+        pub items: Vec<TermItem>,
+        /// What follows the term.
+        pub separator: String = "\u{2003}".to_owned(),
+        /// How far the list is indented.
+        pub indent: Length,
+        /// How far lines after the first are indented.
+        pub hanging_indent: Length = Length::em(2.0),
+        /// The space between items.
+        pub spacing: Option<Length>,
+        /// Whether items sit close together.
+        pub tight: bool = true,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// A straight line.
+    pub struct Line {
+        /// Where the line starts, as [x, y].
+        pub start: Option<Vec<Rel>>,
+        /// Where the line ends, as [x, y].
+        pub end: Option<Vec<Rel>>,
+        /// The length, if no end is given. The full width by default.
+        pub length: Rel = Rel::FULL,
+        /// The angle, if no end is given.
+        pub angle: Angle,
+        /// The stroke.
+        pub stroke: StrokeSpec,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+}
+
+object! {
+    /// A rectangle, optionally with content.
+    pub struct Rect {
+        /// What is inside.
+        pub content: Content,
+        /// The width.
+        pub width: Sizing,
+        /// The height.
+        pub height: Sizing,
+        /// The fill.
+        pub fill: Fill,
+        /// The border.
+        pub stroke: Sides<StrokeSpec>,
+        /// How round the corners are.
+        pub radius: Corners<Rel>,
+        /// The space between border and content.
+        pub inset: Option<Sides<Rel>>,
+        /// How far the shape reaches beyond its size.
+        pub outset: Sides<Rel>,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// An ellipse or circle, optionally with content.
+    pub struct Ellipse {
+        /// What is inside.
+        pub content: Content,
+        /// The width.
+        pub width: Sizing,
+        /// The height.
+        pub height: Sizing,
+        /// The radius of a circle; sets width and height.
+        pub radius: Option<Length>,
+        /// The fill.
+        pub fill: Fill,
+        /// The outline.
+        pub stroke: StrokeSpec,
+        /// The space between outline and content.
+        pub inset: Option<Sides<Rel>>,
+        /// Set by the element name.
+        pub circle: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// The number of the current page, for headers and footers.
+    pub struct PageNumber {
+        /// The pattern, for example "1", "i" or "1 / 1" (page and page count).
+        pub numbering: Option<String>,
+    }
+}
+
+object! {
+    /// The number of pages in the document.
+    pub struct PageCount {
+        /// The pattern, for example "1" or "i".
+        pub numbering: Option<String>,
+    }
+}
+
+object! {
+    /// Space around content.
+    pub struct Pad {
+        /// What is inside.
+        pub content: Content,
+        /// The space on each side.
+        pub padding: Sides<Rel>,
+    }
+    flatten(style: StyleProps)
+}
+
+/// An element of a document.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)]
+pub enum Node {
+    /// Plain text.
+    Text(String),
+    Par(Par),
+    Heading(Heading),
+    Span(Span),
+    Link(Link),
+    Linebreak(Linebreak),
+    Space(Space),
+    Pagebreak(Pagebreak),
+    Colbreak(Colbreak),
+    Block(Block),
+    InlineBox(InlineBox),
+    Stack(Stack),
+    Table(Table),
+    List(List),
+    Enum(Enum),
+    Terms(Terms),
+    Line(Line),
+    Rect(Rect),
+    Ellipse(Ellipse),
+    PageNumber(PageNumber),
+    PageCount(PageCount),
+    Pad(Pad),
+}
+
+impl Node {
+    /// Whether the element is part of a line of text rather than a block.
+    pub fn is_inline(&self) -> bool {
+        matches!(
+            self,
+            Self::Text(_)
+                | Self::Span(_)
+                | Self::Link(_)
+                | Self::Linebreak(_)
+                | Self::InlineBox(_)
+                | Self::PageNumber(_)
+                | Self::PageCount(_)
+        )
+    }
+}
+
+/// Element names and what they decode to.
+const ELEMENTS: &[(&str, &str)] = &[
+    ("paragraph", "A paragraph of text."),
+    ("heading", "A section heading."),
+    ("link", "A link."),
+    ("linebreak", "A forced line break."),
+    ("space", "Vertical space between blocks."),
+    ("pagebreak", "A page break."),
+    ("colbreak", "A column break."),
+    ("block", "A container for blocks."),
+    ("box", "A container within a line of text."),
+    ("stack", "Items one after another."),
+    ("table", "A table."),
+    ("grid", "A layout grid: a table without lines and padding."),
+    ("list", "A bulleted list."),
+    ("enum", "A numbered list."),
+    ("terms", "A list of terms."),
+    ("line", "A straight line."),
+    ("rect", "A rectangle."),
+    ("ellipse", "An ellipse."),
+    ("circle", "A circle."),
+    ("page_number", "The number of the current page."),
+    ("page_count", "The number of pages."),
+    ("pad", "Space around content."),
+];
+
+/// Other spellings of element names.
+const ALIASES: &[(&str, &str)] = &[
+    ("par", "paragraph"),
+    ("p", "paragraph"),
+    ("text", "span"),
+    ("bold", "strong"),
+    ("b", "strong"),
+    ("italic", "emph"),
+    ("em", "emph"),
+    ("i", "emph"),
+    ("superscript", "super"),
+    ("subscript", "sub"),
+    ("strikethrough", "strike"),
+    ("br", "linebreak"),
+    ("vspace", "space"),
+    ("v", "space"),
+    ("page_break", "pagebreak"),
+    ("column_break", "colbreak"),
+    ("numbered_list", "enum"),
+    ("ordered_list", "enum"),
+    ("bullet_list", "list"),
+    ("rectangle", "rect"),
+    ("hr", "divider"),
+    ("rule", "divider"),
+    ("h1", "heading"),
+    ("pagenumber", "page_number"),
+    ("pagecount", "page_count"),
+    ("padding", "pad"),
+];
+
+/// Follows `extends` and collects the named styles to merge, base first.
+fn collect_styles<'a>(
+    styles: &'a Map<String, Value>,
+    name: &str,
+    out: &mut Vec<&'a Map<String, Value>>,
+    depth: usize,
+    cx: &mut Cx,
+) {
+    if depth > 8 {
+        cx.error(
+            format!("style \"{name}\" extends other styles more than 8 levels deep"),
+            None,
+        );
+        return;
+    }
+    let Some(Value::Object(style)) = styles.get(name) else {
+        let names: Vec<&str> = styles.keys().map(String::as_str).collect();
+        cx.error(
+            format!("there is no style named \"{name}\""),
+            suggest(name, &names),
+        );
+        return;
+    };
+    match style.get("extends") {
+        Some(Value::String(base)) => collect_styles(styles, base, out, depth + 1, cx),
+        Some(Value::Array(bases)) => {
+            for base in bases.iter().filter_map(Value::as_str) {
+                collect_styles(styles, base, out, depth + 1, cx);
+            }
+        }
+        _ => {}
+    }
+    out.push(style);
+}
+
+/// Merges the default style of the element type, the named styles and the
+/// element's own properties. Returns `None` if there is nothing to merge.
+fn merge_styles(tag: &str, map: &Map<String, Value>, cx: &mut Cx) -> Option<Map<String, Value>> {
+    let styles = cx.styles?;
+    let mut layers: Vec<&Map<String, Value>> = Vec::new();
+    if let Some(Value::Object(_)) = styles.get(tag) {
+        collect_styles(styles, tag, &mut layers, 0, cx);
+    }
+    if tag == "heading" {
+        let level = map.get("level").and_then(Value::as_u64).unwrap_or(1);
+        let key = format!("heading{level}");
+        if let Some(Value::Object(_)) = styles.get(&key) {
+            collect_styles(styles, &key, &mut layers, 0, cx);
+        }
+    }
+    match map.get("style") {
+        Some(Value::String(name)) => collect_styles(styles, name, &mut layers, 0, cx),
+        Some(Value::Array(names)) => {
+            for name in names {
+                match name.as_str() {
+                    Some(name) => collect_styles(styles, name, &mut layers, 0, cx),
+                    None => cx.key("style", |cx| cx.expected("the name of a style", name)),
+                }
+            }
+        }
+        Some(other) => cx.key("style", |cx| cx.expected("the name of a style", other)),
+        None => {}
+    }
+    if layers.is_empty() {
+        return None;
+    }
+    let mut merged = Map::new();
+    for layer in layers {
+        for (k, v) in layer {
+            if k != "extends" {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in map {
+        merged.insert(k.clone(), v.clone());
+    }
+    Some(merged)
+}
+
+impl Node {
+    fn decode_tagged(tag: &str, m: &Map<String, Value>, cx: &mut Cx) -> Option<Self> {
+        if SPAN_KINDS.contains(&tag) {
+            let mut span: Span = decode_map(m, cx);
+            span.kind = tag.to_owned();
+            return Some(Self::Span(span));
+        }
+        Some(match tag {
+            "paragraph" => Self::Par(decode_map(m, cx)),
+            "heading" => {
+                let h: Heading = decode_map(m, cx);
+                if !(1..=6).contains(&h.level) {
+                    cx.key("level", |cx| {
+                        cx.error("the level of a heading is from 1 to 6", None);
+                    });
+                    return None;
+                }
+                Self::Heading(h)
+            }
+            "link" => {
+                let mut l: Link = decode_map(m, cx);
+                if l.text.0.is_empty() {
+                    l.text = Inline(vec![Self::Text(l.to.clone())]);
+                }
+                Self::Link(l)
+            }
+            "linebreak" => Self::Linebreak(decode_map(m, cx)),
+            "space" => Self::Space(decode_map(m, cx)),
+            "pagebreak" => Self::Pagebreak(decode_map(m, cx)),
+            "colbreak" => Self::Colbreak(decode_map(m, cx)),
+            "block" => Self::Block(decode_map(m, cx)),
+            "box" => Self::InlineBox(decode_map(m, cx)),
+            "stack" => Self::Stack(decode_map(m, cx)),
+            "table" | "grid" => {
+                let mut t: Table = decode_map(m, cx);
+                t.grid = tag == "grid";
+                Self::Table(t)
+            }
+            "list" => Self::List(decode_map(m, cx)),
+            "enum" => Self::Enum(decode_map(m, cx)),
+            "terms" => Self::Terms(decode_map(m, cx)),
+            "line" => Self::Line(decode_map(m, cx)),
+            "divider" => Self::Line(decode_map(m, cx)),
+            "rect" => Self::Rect(decode_map(m, cx)),
+            "ellipse" | "circle" => {
+                let mut e: Ellipse = decode_map(m, cx);
+                e.circle = tag == "circle";
+                Self::Ellipse(e)
+            }
+            "page_number" => Self::PageNumber(decode_map(m, cx)),
+            "page_count" => Self::PageCount(decode_map(m, cx)),
+            "pad" => Self::Pad(decode_map(m, cx)),
+            _ => {
+                let mut names: Vec<&str> = ELEMENTS.iter().map(|(n, _)| *n).collect();
+                names.extend(SPAN_KINDS);
+                names.push("divider");
+                cx.key("type", |cx| {
+                    cx.error(
+                        format!("\"{tag}\" is not a known element"),
+                        suggest(tag, &names),
+                    );
+                });
+                return None;
+            }
+        })
+    }
+}
+
+impl Decode for Node {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let map = match v {
+            Value::String(s) => return Some(Self::Text(s.clone())),
+            Value::Object(map) => map,
+            _ => {
+                cx.expected("an element (an object with a \"type\")", v);
+                return None;
+            }
+        };
+        let tag = match map.get("type") {
+            Some(Value::String(t)) => t.to_ascii_lowercase().replace('-', "_"),
+            Some(other) => {
+                cx.key("type", |cx| cx.expected("the name of an element", other));
+                return None;
+            }
+            None => {
+                cx.error(
+                    "the element has no \"type\"",
+                    Some("add for example \"type\": \"paragraph\"".into()),
+                );
+                return None;
+            }
+        };
+        let tag = ALIASES
+            .iter()
+            .find(|(a, _)| *a == tag)
+            .map_or(tag.as_str(), |(_, t)| *t);
+        let merged = merge_styles(tag, map, cx);
+        let map = merged.as_ref().unwrap_or(map);
+        cx.nested(|cx| Self::decode_tagged(tag, map, cx))
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        defs.named("Element", |defs| {
+            let mut variants = Vec::new();
+            let mut add = |name: &str, schema: Value, defs: &mut Defs| {
+                let _ = defs;
+                variants.push(json!({
+                    "allOf": [
+                        { "type": "object", "properties": { "type": { "const": name } }, "required": ["type"] },
+                        schema
+                    ]
+                }));
+            };
+            macro_rules! el {
+                ($name:literal, $ty:ty) => {{
+                    let s = <$ty>::schema(defs);
+                    add($name, s, defs);
+                }};
+            }
+            el!("paragraph", Par);
+            el!("heading", Heading);
+            for kind in SPAN_KINDS {
+                let s = Span::schema(defs);
+                add(kind, s, defs);
+            }
+            el!("link", Link);
+            el!("linebreak", Linebreak);
+            el!("space", Space);
+            el!("pagebreak", Pagebreak);
+            el!("colbreak", Colbreak);
+            el!("block", Block);
+            el!("box", InlineBox);
+            el!("stack", Stack);
+            el!("table", Table);
+            el!("grid", Table);
+            el!("list", List);
+            el!("enum", Enum);
+            el!("terms", Terms);
+            el!("line", Line);
+            el!("divider", Line);
+            el!("rect", Rect);
+            el!("ellipse", Ellipse);
+            el!("circle", Ellipse);
+            el!("page_number", PageNumber);
+            el!("page_count", PageCount);
+            el!("pad", Pad);
+            json!({
+                "description": "An element. Every element may also carry \"style\": the name of a style, or an array of names.",
+                "oneOf": variants
+            })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Page and document
+// ---------------------------------------------------------------------------
+
+/// The margins of a page: `auto`, one length, or lengths per side. Beside
+/// `left` and `right` the sides `inside` and `outside` are understood for
+/// documents that are bound.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Margin {
+    /// Left, top, right and bottom; `None` is the automatic margin.
+    pub sides: Sides<Option<Rel>>,
+    /// Whether left and right were given as inside and outside.
+    pub two_sided: bool,
+}
+
+impl Decode for Margin {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        fn one(v: &Value, cx: &mut Cx) -> Option<Option<Rel>> {
+            if v.as_str() == Some("auto") {
+                Some(None)
+            } else {
+                Rel::decode(v, cx).map(Some)
+            }
+        }
+        let Value::Object(map) = v else {
+            return one(v, cx).map(|m| Self {
+                sides: Sides::splat(m),
+                two_sided: false,
+            });
+        };
+        let mut out = Self::default();
+        const KEYS: &[&str] = &[
+            "rest", "x", "y", "left", "top", "right", "bottom", "inside", "outside",
+        ];
+        for key in KEYS {
+            let Some(fv) = map.get(*key) else { continue };
+            let Some(x) = cx.key(key, |cx| one(fv, cx)) else {
+                continue;
+            };
+            match *key {
+                "rest" => out.sides = Sides::splat(x),
+                "x" => {
+                    out.sides.left = x;
+                    out.sides.right = x;
+                }
+                "y" => {
+                    out.sides.top = x;
+                    out.sides.bottom = x;
+                }
+                "left" => out.sides.left = x,
+                "top" => out.sides.top = x,
+                "right" => out.sides.right = x,
+                "bottom" => out.sides.bottom = x,
+                "inside" => {
+                    out.sides.left = x;
+                    out.two_sided = true;
+                }
+                _ => {
+                    out.sides.right = x;
+                    out.two_sided = true;
+                }
+            }
+        }
+        for key in map.keys() {
+            if !KEYS.contains(&key.as_str()) {
+                cx.key(key, |cx| {
+                    cx.error(format!("unknown side \"{key}\""), suggest(key, KEYS));
+                });
+            }
+        }
+        Some(out)
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let item = Rel::schema(defs);
+        json!({
+            "description": "Page margins: \"auto\", one length for all sides, or an object with left, top, right, bottom, x, y, rest, and inside and outside for bound documents.",
+            "anyOf": [item, { "const": "auto" }, { "type": "object" }]
+        })
+    }
+}
+
+keyword! {
+    /// On which side a document is bound.
+    pub enum Binding { Auto = "auto", Left = "left", Right = "right" }
+}
+
+object! {
+    /// The setup of the pages.
+    pub struct PageSetup {
+        /// A paper size by name, such as "a4", "a5", "us-letter" or "us-legal".
+        pub paper: Option<String>,
+        /// The width of the page; overrides the paper size.
+        pub width: Option<Length>,
+        /// The height of the page, or "auto" for a page as high as its content.
+        pub height: Option<Sizing>,
+        /// Whether the page is turned to landscape.
+        pub landscape: bool,
+        /// The margins.
+        pub margin: Margin,
+        /// On which side the document is bound; matters with inside and outside margins.
+        pub binding: Binding,
+        /// The number of text columns.
+        pub columns: usize = 1,
+        /// The gap between text columns.
+        pub column_gutter: Rel = Rel::ratio(0.04),
+        /// The colour of the paper.
+        pub fill: Fill,
+        /// The header, set in the top margin of every page.
+        pub header: Option<Content>,
+        /// The footer, set in the bottom margin of every page.
+        pub footer: Option<Content>,
+        /// How far above the text area the header ends.
+        pub header_ascent: Rel = Rel::ratio(0.3),
+        /// How far below the text area the footer starts.
+        pub footer_descent: Rel = Rel::ratio(0.3),
+        /// A page number pattern, such as "1", "i" or "1 / 1". Shown in the footer if there is none.
+        pub numbering: Option<String>,
+        /// Where the page number stands.
+        pub number_align: Align,
+        /// Content behind the page.
+        pub background: Option<Content>,
+        /// Content in front of the page.
+        pub foreground: Option<Content>,
+    }
+}
+
+object! {
+    /// Information about the document, stored in the file.
+    pub struct Info {
+        /// The title.
+        pub title: Option<String>,
+        /// The authors.
+        pub author: OneOrMany<String>,
+        /// What the document is about.
+        pub subject: Option<String>,
+        /// Keywords.
+        pub keywords: OneOrMany<String>,
+        /// The date as "2026-01-31" or "2026-01-31T12:00:00Z". No date is stored by default, so that the same input gives the same file.
+        pub date: Option<String>,
+    }
+}
+
+object! {
+    /// A document.
+    pub struct Document {
+        /// The version of the format. Must be 1.
+        pub medu: u32,
+        /// Information about the document.
+        pub info: Info,
+        /// The page setup.
+        pub page: PageSetup,
+        /// Styles by name. A style is an object of properties. A style named
+        /// like an element type ("heading", "table", "heading2") sets the
+        /// defaults of that element; other styles are used with "style" on an
+        /// element. A style may extend others with "extends".
+        pub styles: BTreeMap<String, Value>,
+        /// The content.
+        pub content: Content,
+    }
+    flatten(style: StyleProps)
+    required(medu, content)
+}

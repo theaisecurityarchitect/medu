@@ -1,0 +1,368 @@
+//! Frames: the finished layout, independent of any output format.
+
+use std::sync::Arc;
+
+use crate::font::Font;
+use crate::geom::{Abs, Color, Corners, Point, Sides, Size, Stroke, Transform};
+use crate::model::Paint;
+
+/// A positioned glyph of a text run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Glyph {
+    /// The glyph in the font.
+    pub id: u16,
+    /// How far the pen moves, in points.
+    pub x_advance: Abs,
+    /// Horizontal shift of the glyph, in points.
+    pub x_offset: Abs,
+    /// Upward shift of the glyph, in points.
+    pub y_offset: Abs,
+    /// The bytes of the run's text this glyph stands for.
+    pub range: std::ops::Range<u32>,
+}
+
+/// A run of text in one font, size and colour.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRun {
+    /// The font.
+    pub font: Font,
+    /// The font size.
+    pub size: Abs,
+    /// The fill.
+    pub fill: Paint,
+    /// An outline around the glyphs.
+    pub stroke: Option<Stroke>,
+    /// The language, for tagged output.
+    pub lang: Arc<str>,
+    /// The text the glyphs stand for.
+    pub text: String,
+    /// The glyphs in visual order.
+    pub glyphs: Vec<Glyph>,
+}
+
+impl TextRun {
+    /// The width of the run.
+    pub fn width(&self) -> Abs {
+        self.glyphs.iter().map(|g| g.x_advance).sum()
+    }
+}
+
+/// One segment of a path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PathItem {
+    /// Start a new outline.
+    Move(Point),
+    /// A straight line.
+    Line(Point),
+    /// A cubic curve with two control points.
+    Cubic(Point, Point, Point),
+    /// Close the outline.
+    Close,
+}
+
+/// A geometric shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shape {
+    /// The outline.
+    pub path: Vec<PathItem>,
+    /// The fill.
+    pub fill: Option<Paint>,
+    /// Whether the fill follows the even-odd rule.
+    pub even_odd: bool,
+    /// The stroke.
+    pub stroke: Option<Stroke>,
+}
+
+impl Shape {
+    /// A filled rectangle.
+    pub fn rect(size: Size, fill: Paint) -> Self {
+        Self {
+            path: rect_path(size),
+            fill: Some(fill),
+            even_odd: false,
+            stroke: None,
+        }
+    }
+
+    /// A stroked line from the origin to `to`.
+    pub fn line(to: Point, stroke: Stroke) -> Self {
+        Self {
+            path: vec![PathItem::Move(Point::ZERO), PathItem::Line(to)],
+            fill: None,
+            even_odd: false,
+            stroke: Some(stroke),
+        }
+    }
+}
+
+/// The outline of a rectangle at the origin.
+pub fn rect_path(size: Size) -> Vec<PathItem> {
+    vec![
+        PathItem::Move(Point::ZERO),
+        PathItem::Line(Point::new(size.w, 0.0)),
+        PathItem::Line(Point::new(size.w, size.h)),
+        PathItem::Line(Point::new(0.0, size.h)),
+        PathItem::Close,
+    ]
+}
+
+/// The outline of a rectangle with rounded corners at the origin.
+pub fn rounded_rect_path(size: Size, radius: Corners<Abs>) -> Vec<PathItem> {
+    let max = size.w.min(size.h) / 2.0;
+    let r = radius.map(|r| r.clamp(0.0, max.max(0.0)));
+    if r.top_left == 0.0 && r.top_right == 0.0 && r.bottom_right == 0.0 && r.bottom_left == 0.0 {
+        return rect_path(size);
+    }
+    // The distance of the control points that makes a cubic curve closest to
+    // a quarter circle.
+    const K: f64 = 0.552_284_749_830_793_6;
+    let (w, h) = (size.w, size.h);
+    let mut p = vec![PathItem::Move(Point::new(r.top_left, 0.0))];
+    p.push(PathItem::Line(Point::new(w - r.top_right, 0.0)));
+    if r.top_right > 0.0 {
+        let c = r.top_right;
+        p.push(PathItem::Cubic(
+            Point::new(w - c + c * K, 0.0),
+            Point::new(w, c - c * K),
+            Point::new(w, c),
+        ));
+    }
+    p.push(PathItem::Line(Point::new(w, h - r.bottom_right)));
+    if r.bottom_right > 0.0 {
+        let c = r.bottom_right;
+        p.push(PathItem::Cubic(
+            Point::new(w, h - c + c * K),
+            Point::new(w - c + c * K, h),
+            Point::new(w - c, h),
+        ));
+    }
+    p.push(PathItem::Line(Point::new(r.bottom_left, h)));
+    if r.bottom_left > 0.0 {
+        let c = r.bottom_left;
+        p.push(PathItem::Cubic(
+            Point::new(c - c * K, h),
+            Point::new(0.0, h - c + c * K),
+            Point::new(0.0, h - c),
+        ));
+    }
+    p.push(PathItem::Line(Point::new(0.0, r.top_left)));
+    if r.top_left > 0.0 {
+        let c = r.top_left;
+        p.push(PathItem::Cubic(
+            Point::new(0.0, c - c * K),
+            Point::new(c - c * K, 0.0),
+            Point::new(c, 0.0),
+        ));
+    }
+    p.push(PathItem::Close);
+    p
+}
+
+/// The outline of an ellipse filling the given size.
+pub fn ellipse_path(size: Size) -> Vec<PathItem> {
+    const K: f64 = 0.552_284_749_830_793_6;
+    let (rx, ry) = (size.w / 2.0, size.h / 2.0);
+    let (cx, cy) = (rx, ry);
+    let (ox, oy) = (rx * K, ry * K);
+    vec![
+        PathItem::Move(Point::new(cx - rx, cy)),
+        PathItem::Cubic(
+            Point::new(cx - rx, cy - oy),
+            Point::new(cx - ox, cy - ry),
+            Point::new(cx, cy - ry),
+        ),
+        PathItem::Cubic(
+            Point::new(cx + ox, cy - ry),
+            Point::new(cx + rx, cy - oy),
+            Point::new(cx + rx, cy),
+        ),
+        PathItem::Cubic(
+            Point::new(cx + rx, cy + oy),
+            Point::new(cx + ox, cy + ry),
+            Point::new(cx, cy + ry),
+        ),
+        PathItem::Cubic(
+            Point::new(cx - ox, cy + ry),
+            Point::new(cx - rx, cy + oy),
+            Point::new(cx - rx, cy),
+        ),
+        PathItem::Close,
+    ]
+}
+
+/// Where a link leads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Destination {
+    /// A web address.
+    Url(Arc<str>),
+    /// A labelled place in the document.
+    Label(Arc<str>),
+}
+
+/// Something in a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// Text.
+    Text(TextRun),
+    /// A shape.
+    Shape(Shape),
+    /// A nested frame, optionally transformed and clipped.
+    Group(Group),
+    /// An area that links somewhere.
+    Link(Destination, Size),
+    /// A place that can be linked to and that knows its position.
+    Anchor(Arc<str>),
+}
+
+/// A nested frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    /// The content.
+    pub frame: Frame,
+    /// A transformation applied to the content.
+    pub transform: Transform,
+    /// An outline the content is cut off at.
+    pub clip: Option<Vec<PathItem>>,
+}
+
+/// A rectangular area with positioned items.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Frame {
+    /// The size.
+    pub size: Size,
+    /// The distance of the baseline from the top, if it is not the bottom.
+    pub baseline: Option<Abs>,
+    /// The items with the position of their top-left corner (for text: of
+    /// the start of the baseline).
+    pub items: Vec<(Point, Item)>,
+}
+
+impl Frame {
+    /// An empty frame.
+    pub fn new(size: Size) -> Self {
+        Self {
+            size,
+            baseline: None,
+            items: Vec::new(),
+        }
+    }
+
+    /// The distance of the baseline from the top.
+    pub fn baseline(&self) -> Abs {
+        self.baseline.unwrap_or(self.size.h)
+    }
+
+    /// Whether the frame has no items.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Adds an item on top.
+    pub fn push(&mut self, pos: Point, item: Item) {
+        self.items.push((pos, item));
+    }
+
+    /// Adds an item below everything else.
+    pub fn prepend(&mut self, pos: Point, item: Item) {
+        self.items.insert(0, (pos, item));
+    }
+
+    /// Adds a frame as a group. Empty frames are dropped.
+    pub fn push_frame(&mut self, pos: Point, frame: Frame) {
+        if frame.items.is_empty() {
+            return;
+        }
+        // A frame with a single plain item is inlined to keep trees shallow.
+        self.items.push((
+            pos,
+            Item::Group(Group {
+                frame,
+                transform: Transform::IDENTITY,
+                clip: None,
+            }),
+        ));
+    }
+
+    /// Moves all items.
+    pub fn translate(&mut self, by: Point) {
+        if by == Point::ZERO {
+            return;
+        }
+        for (pos, _) in &mut self.items {
+            *pos = *pos + by;
+        }
+    }
+
+    /// Paints a background and border behind the content.
+    pub fn fill_and_stroke(
+        &mut self,
+        fill: Option<Paint>,
+        stroke: &Sides<Option<Stroke>>,
+        outset: Sides<Abs>,
+        radius: Corners<Abs>,
+    ) {
+        let size = Size::new(
+            self.size.w + outset.horizontal(),
+            self.size.h + outset.vertical(),
+        );
+        let pos = Point::new(-outset.left, -outset.top);
+        let uniform = stroke.left == stroke.top
+            && stroke.top == stroke.right
+            && stroke.right == stroke.bottom;
+        let mut shapes = Vec::new();
+        if fill.is_some() || (uniform && stroke.left.is_some()) {
+            shapes.push((
+                pos,
+                Item::Shape(Shape {
+                    path: rounded_rect_path(size, radius),
+                    fill,
+                    even_odd: false,
+                    stroke: if uniform { stroke.left.clone() } else { None },
+                }),
+            ));
+        }
+        if !uniform {
+            let mut side = |s: &Option<Stroke>, from: Point, to: Point| {
+                if let Some(s) = s {
+                    shapes.push((
+                        pos + from,
+                        Item::Shape(Shape::line(to - from, s.clone())),
+                    ));
+                }
+            };
+            side(&stroke.top, Point::ZERO, Point::new(size.w, 0.0));
+            side(&stroke.right, Point::new(size.w, 0.0), Point::new(size.w, size.h));
+            side(&stroke.bottom, Point::new(0.0, size.h), Point::new(size.w, size.h));
+            side(&stroke.left, Point::ZERO, Point::new(0.0, size.h));
+        }
+        if !shapes.is_empty() {
+            self.items.splice(0..0, shapes);
+        }
+    }
+
+    /// Wraps the content in a group that cuts it off at the frame's edge.
+    pub fn clip(&mut self, radius: Corners<Abs>) {
+        let inner = std::mem::take(&mut self.items);
+        let mut frame = Frame::new(self.size);
+        frame.items = inner;
+        self.items.push((
+            Point::ZERO,
+            Item::Group(Group {
+                frame,
+                transform: Transform::IDENTITY,
+                clip: Some(rounded_rect_path(self.size, radius)),
+            }),
+        ));
+    }
+}
+
+/// A finished page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    /// The content; the frame's size is the page size.
+    pub frame: Frame,
+    /// The paper colour.
+    pub fill: Option<Color>,
+    /// The page number as shown, for page labels.
+    pub label: Option<String>,
+}

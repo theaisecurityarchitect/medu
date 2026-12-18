@@ -1,0 +1,18 @@
+# Development tool: renders PDFs to pictures and compares Medu's output with
+# Typst's. It is not part of the workspace and never ships: its dependencies
+# stay out of the library's lock file.
+[package]
+name = "medu-compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+hayro = "0.10.0"
+png = "0.18"
+
+[profile.dev]
+opt-level = 2

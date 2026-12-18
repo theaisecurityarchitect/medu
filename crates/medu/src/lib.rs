@@ -1,1 +1,257 @@
-//! Typesets documents described in JSON. See `docs/ROADMAP.md` for what is planned.
+//! Typesets documents described in JSON.
+//!
+//! ```
+//! let json = r#"{ "medu": 1, "content": ["Hello, world."] }"#;
+//! let fonts = medu::FontBook::new();
+//! let out = medu::render_pdf(json, &fonts, &medu::Limits::default()).unwrap();
+//! assert!(out.pdf.starts_with(b"%PDF-"));
+//! ```
+//!
+//! The JSON is data: nothing in it is executed, no file is opened and no
+//! network connection is made. See `docs/ROADMAP.md` for what works.
+
+#![warn(missing_docs)]
+
+pub mod decode;
+pub mod export;
+pub mod font;
+pub mod frame;
+pub mod geom;
+pub mod layout;
+pub mod model;
+pub mod numbering;
+pub mod style;
+mod values;
+
+use std::time::Duration;
+
+pub use decode::Problem;
+pub use font::FontBook;
+pub use model::Document;
+
+/// Bounds on what a document may cost. Reaching one is an error, never a
+/// crash.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limits {
+    /// The largest input in bytes.
+    pub max_input_bytes: usize,
+    /// The deepest nesting of elements.
+    pub max_depth: usize,
+    /// The most pages.
+    pub max_pages: usize,
+    /// The longest paragraph in bytes.
+    pub max_paragraph_bytes: usize,
+    /// How often the document is laid out again until page numbers settle.
+    pub max_rounds: usize,
+    /// The longest time layout may take. `None` for no limit.
+    pub max_time: Option<Duration>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 16 * 1024 * 1024,
+            max_depth: 48,
+            max_pages: 2000,
+            max_paragraph_bytes: 256 * 1024,
+            max_rounds: 5,
+            max_time: Some(Duration::from_secs(30)),
+        }
+    }
+}
+
+/// Why a document could not be read or set.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// The input is not JSON.
+    Syntax {
+        /// What the parser said.
+        message: String,
+        /// The line, starting at 1.
+        line: usize,
+        /// The column, starting at 1.
+        column: usize,
+    },
+    /// The JSON is not a valid document.
+    Invalid(Vec<Problem>),
+    /// A limit was reached or no font was usable.
+    Layout(layout::Error),
+    /// The output could not be written.
+    Output(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax {
+                message,
+                line,
+                column,
+            } => write!(f, "not valid JSON at line {line}, column {column}: {message}"),
+            Self::Invalid(problems) => {
+                write!(f, "the document has {} problem(s):", problems.len())?;
+                for p in problems {
+                    write!(f, "\n  {p}")?;
+                }
+                Ok(())
+            }
+            Self::Layout(e) => write!(f, "{e}"),
+            Self::Output(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Error {
+    /// The error as JSON, for programs that correct their own documents.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Syntax {
+                message,
+                line,
+                column,
+            } => serde_json::json!({
+                "error": "syntax", "message": message, "line": line, "column": column
+            }),
+            Self::Invalid(problems) => serde_json::json!({
+                "error": "invalid",
+                "problems": problems.iter().map(|p| serde_json::json!({
+                    "path": p.path, "message": p.message, "hint": p.hint
+                })).collect::<Vec<_>>()
+            }),
+            Self::Layout(e) => serde_json::json!({ "error": "layout", "message": e.to_string() }),
+            Self::Output(e) => serde_json::json!({ "error": "output", "message": e }),
+        }
+    }
+}
+
+/// Reads and checks a document.
+pub fn parse(json: &str, limits: &Limits) -> Result<Document, Error> {
+    use decode::{Cx, Decode};
+    let invalid = |message: String, hint: Option<String>| {
+        Error::Invalid(vec![Problem {
+            path: String::new(),
+            message,
+            hint,
+        }])
+    };
+    if json.len() > limits.max_input_bytes {
+        return Err(invalid(
+            format!(
+                "the input has {} bytes; the limit is {}",
+                json.len(),
+                limits.max_input_bytes
+            ),
+            None,
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::Syntax {
+        message: {
+            // serde_json appends the position; it is reported separately.
+            let s = e.to_string();
+            match s.rfind(" at line ") {
+                Some(i) => s[..i].to_owned(),
+                None => s,
+            }
+        },
+        line: e.line(),
+        column: e.column(),
+    })?;
+    let serde_json::Value::Object(map) = &value else {
+        return Err(invalid(
+            format!(
+                "expected a document object, found {}",
+                decode::describe(&value)
+            ),
+            Some("start with { \"medu\": 1, \"content\": [ ... ] }".into()),
+        ));
+    };
+    match map.get("medu").and_then(serde_json::Value::as_u64) {
+        Some(v) if v == u64::from(model::FORMAT_VERSION) => {}
+        Some(v) => {
+            return Err(invalid(
+                format!(
+                    "this document is in format version {v}; this build reads version {}",
+                    model::FORMAT_VERSION
+                ),
+                None,
+            ));
+        }
+        None => {
+            return Err(invalid(
+                "the document does not say its format version".into(),
+                Some("add \"medu\": 1".into()),
+            ));
+        }
+    }
+    let mut cx = Cx::new(limits.max_depth);
+    if let Some(styles) = map.get("styles") {
+        match styles {
+            serde_json::Value::Object(styles) => {
+                for (name, style) in styles {
+                    if !style.is_object() {
+                        cx.key("styles", |cx| {
+                            cx.key(name, |cx| cx.expected("an object of properties", style));
+                        });
+                    }
+                }
+                cx.styles = Some(styles);
+            }
+            other => cx.key("styles", |cx| cx.expected("an object of styles", other)),
+        }
+    }
+    let doc = Document::decode(&value, &mut cx);
+    let problems = cx.finish();
+    match doc {
+        Some(doc) if problems.is_empty() => Ok(doc),
+        _ => Err(Error::Invalid(problems)),
+    }
+}
+
+/// A finished PDF.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rendered {
+    /// The file.
+    pub pdf: Vec<u8>,
+    /// The number of pages.
+    pub pages: usize,
+    /// Notes for the author: things that worked, but probably not as meant.
+    pub warnings: Vec<String>,
+}
+
+/// Lays out a checked document.
+pub fn layout(doc: &Document, fonts: &FontBook, limits: &Limits) -> Result<layout::pages::Layout, Error> {
+    layout::pages::layout_document(doc, fonts, limits).map_err(Error::Layout)
+}
+
+/// Sets a document as PDF.
+pub fn render_pdf(json: &str, fonts: &FontBook, limits: &Limits) -> Result<Rendered, Error> {
+    let doc = parse(json, limits)?;
+    render_document_pdf(&doc, fonts, limits)
+}
+
+/// Sets a checked document as PDF.
+pub fn render_document_pdf(doc: &Document, fonts: &FontBook, limits: &Limits) -> Result<Rendered, Error> {
+    let layout = layout(doc, fonts, limits)?;
+    let lang = doc.style.lang.as_deref().unwrap_or("en");
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang).map_err(|e| Error::Output(e.to_string()))?;
+    Ok(Rendered {
+        pdf,
+        pages: layout.pages.len(),
+        warnings: layout.warnings,
+    })
+}
+
+/// The JSON Schema of the document format.
+pub fn schema() -> serde_json::Value {
+    use decode::{Decode, Defs};
+    let mut defs = Defs::default();
+    let root = Document::schema(&mut defs);
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Medu document",
+        "allOf": [root],
+        "$defs": defs.into_map(),
+    })
+}
