@@ -6,13 +6,13 @@ business documents need beyond that. An item is ticked when it works, has been
 compared page by page with Typst's output where Typst has it, and is documented.
 
 ## 1. Foundation
-- [ ] JSON format with a version, a JSON Schema generated from the Rust types, and errors with the path, the reason and a suggestion
-- [ ] Library API and command line program: `render`, `check`, `schema`
+- [x] JSON format with a version, a JSON Schema generated from the Rust types, and errors with the path, the reason and a suggestion
+- [x] Library API and command line program: `render`, `check`, `schema`
 - [ ] Limits for input size, depth, pages, images, layout rounds and time; hostile input tests and fuzzing
-- [ ] The same input gives the same bytes
+- [x] The same input gives the same bytes
 - [ ] Lengths (absolute, em, percent, fractions), angles, alignment, directions
 - [ ] Styles: defaults by element type, named styles, inheritance, themes
-- [ ] Comparison tool: the same document set by Medu and by Typst, as pictures and as numbers (development only)
+- [x] Comparison tool: the same document set by Medu and by Typst, as pictures and as numbers (development only)
 
 ## 2. Text
 - [ ] Font discovery from given files and bundled fonts, fallback per character, weights, widths, styles, variable fonts
@@ -68,10 +68,10 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Styles and alphabets, operators, spacing classes, symbols by name
 
 ## 7. Templates and data
-- [ ] Reusable components with parameters
-- [ ] Bounded repetition and conditions over supplied data; no general programming language
+- [x] Reusable components with parameters
+- [x] Bounded repetition and conditions over supplied data; no general programming language
 - [ ] Data from CSV and JSON handed over by the caller; formats for numbers, dates and currencies by language
-- [ ] Calculated totals
+- [x] Calculated totals
 - [ ] Company templates: logo, colours, fonts, letterhead; a set of good ones for invoice, offer, contract, report, letter, minutes, CV and slides
 
 ## 8. Output
