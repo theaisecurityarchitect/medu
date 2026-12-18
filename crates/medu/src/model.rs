@@ -2512,6 +2512,10 @@ impl Node {
                 if !m.get("value").is_some_and(Value::is_string) {
                     return None;
                 }
+                // That there are too many was said already.
+                if cx.barcode_room == 0 {
+                    return None;
+                }
                 let symbol = match b.symbol() {
                     Ok(symbol) => symbol,
                     Err(message) => {

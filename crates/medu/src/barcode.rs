@@ -337,10 +337,18 @@ fn qr(value: &str, least: Level) -> Result<Matrix, String> {
             && 4 + length_bits(version) + payload <= data_bytes(version, level) * 8
     };
     let Some(version) = (1..=40).find(|v| fits(*v, least)) else {
+        let bits = data_bytes(40, least) * 8 - 4 - length_bits(40);
+        let (most, what) = match mode {
+            1 => (
+                bits / 10 * 3
+                    + [0, 1, 2][usize::from(bits % 10 >= 4) + usize::from(bits % 10 >= 7)],
+                "digits",
+            ),
+            2 => (bits / 11 * 2 + usize::from(bits % 11 >= 6), "characters"),
+            _ => (bits / 8, "bytes"),
+        };
         return Err(format!(
-            "the text is too long for a QR code: it has {} bytes, and with this level {} fit at most",
-            value.len(),
-            data_bytes(40, least) - 3
+            "the text is too long for a QR code: it has {count} {what}, and with this level {most} fit at most"
         ));
     };
     // More safety costs nothing if there is room left.

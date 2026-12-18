@@ -391,15 +391,15 @@ pub fn lines(text: &str, language: Option<&str>) -> Vec<Line> {
         if c.is_ascii_digit() {
             let mut last = c;
             let len = rest
-                .find(|c: char| {
+                .char_indices()
+                .find(|(i, c)| {
                     let sign = matches!(c, '+' | '-') && matches!(last, 'e' | 'E');
                     let more = c.is_ascii_alphanumeric() || matches!(c, '_' | '.') || sign;
-                    last = c;
-                    !more
+                    last = *c;
+                    // Two dots are a range, not a part of the number.
+                    !more || rest[*i..].starts_with("..")
                 })
-                .unwrap_or(rest.len());
-            // Two dots are a range, not a part of the number.
-            let len = rest[..len].find("..").unwrap_or(len);
+                .map_or(rest.len(), |(i, _)| i);
             take(len, Class::Number, &mut rest);
             continue;
         }

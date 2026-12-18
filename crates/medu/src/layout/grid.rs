@@ -145,6 +145,8 @@ struct Placed {
     height: Abs,
     /// Whether the row continues from the previous region or into the next.
     cont_before: bool,
+    /// Whether the cells were laid out in parts, be it only one.
+    split: bool,
     cont_after: bool,
 }
 
@@ -514,6 +516,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                     y,
                     height: heights[row],
                     cont_before: false,
+                    split: false,
                     cont_after: false,
                 });
                 y += heights[row] + g.row_gutter;
@@ -661,6 +664,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                 y,
                 height: h,
                 cont_before: part > 0,
+                split: true,
                 cont_after: !is_last,
             });
             y += h + g.row_gutter;
@@ -721,7 +725,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let row_pos = |row: usize| by_row.get(&row).map(|i| &placed[*i]);
 
         // Unsplit cells: placed with the row their top edge is in.
-        for p in placed.iter().filter(|p| !p.cont_before && !p.cont_after) {
+        for p in placed.iter().filter(|p| !p.split) {
             for x in 0..ncols {
                 let Some(ci) = self.slot(x, p.row) else {
                     continue;
@@ -754,7 +758,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
             }
         }
         // Parts of split cells.
-        for p in placed.iter().filter(|p| p.cont_before || p.cont_after) {
+        for p in placed.iter().filter(|p| p.split) {
             for x in 0..ncols {
                 let Some(ci) = self.slot(x, p.row) else {
                     continue;

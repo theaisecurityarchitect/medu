@@ -412,6 +412,7 @@ impl Flow<'_, '_, '_> {
     /// Places as many lines of a note as there is room for. The rest, and all
     /// notes after it, go to the next region.
     fn place_note(&mut self, note: Pending) -> Result<()> {
+        self.engine.tick()?;
         let lines = self.note_lines(note.id)?;
         let rest = &lines[note.from.min(lines.len())..];
         let Some(area) = &self.notes else {
@@ -423,9 +424,15 @@ impl Flow<'_, '_, '_> {
         if self.regions.can_break {
             if area.pending.is_empty() {
                 let room = self.remaining() - around - area.hold + 1e-6;
-                while count > 0 && self.note_height(&rest[..count]) > room {
-                    count -= 1;
-                }
+                let leading = area.style.abs(area.style.leading);
+                let mut h = -leading;
+                count = rest
+                    .iter()
+                    .take_while(|line| {
+                        h += line.size.h + leading;
+                        h <= room
+                    })
+                    .count();
                 // No single line is left alone if it can be helped.
                 if count + 1 == rest.len() && count > 2 {
                     count -= 1;
@@ -578,8 +585,16 @@ impl Flow<'_, '_, '_> {
         // The least that has to be kept free lies between these two.
         let (mut low, mut high) = (0.0, over);
         for step in 0..7 {
+            // Blocks deep in each other are dear to lay out again and again;
+            // then some room above the notes may stay empty.
+            if step > 0 && self.engine.note_work > 100_000 {
+                break;
+            }
+            let start = self.engine.ticks;
             let by = if step == 0 { high } else { (low + high) / 2.0 };
             let tried = self.engine.nested(|e| lay(e, lower(by)))?;
+            let work = self.engine.ticks.wrapping_sub(start);
+            self.engine.note_work = self.engine.note_work.saturating_add(work);
             if self.notes_over(&tried)? <= 1e-6 {
                 high = by;
                 frames = tried;
@@ -972,9 +987,23 @@ impl Flow<'_, '_, '_> {
             .any(|i| matches!(i, FItem::Placed { y: Some(_), .. }))
             || !low_floats.is_empty();
         let anchored = anchored && (self.body || !self.regions.can_break);
+        // Space at the end does not push what stands at the foot further down.
+        let loose: Abs = if notes.is_empty() && low_floats.is_empty() {
+            0.0
+        } else {
+            items
+                .iter()
+                .rev()
+                .take_while(|i| matches!(i, FItem::Space { .. } | FItem::Placed { .. }))
+                .map(|i| match i {
+                    FItem::Space { amount, .. } => *amount,
+                    _ => 0.0,
+                })
+                .sum()
+        };
         // Footnotes stand at the foot of the region.
         let height = if finite && (fr_total > 0.0 || aligned || anchored || !notes.is_empty()) {
-            self.regions.height.max(self.used + taken)
+            self.regions.height.max(self.used - loose + taken)
         } else {
             self.used + taken
         };
@@ -1066,17 +1095,21 @@ impl Flow<'_, '_, '_> {
     /// what follows the frame is not torn from it. Returns `false` if the
     /// flow rolled back to an earlier block, which must then be laid out again.
     fn make_room(&mut self, h: Abs, need: Abs) -> Result<bool> {
-        let fits = self.fits(h);
-        let next_fits_need = self.regions.can_break && need <= self.regions.next_height() + 1e-6;
-        let ok = fits && (self.fits(need) || !next_fits_need || self.fresh());
-        if ok || !self.may_progress() {
-            return Ok(true);
+        let mut moved = false;
+        loop {
+            self.pass_notes(h)?;
+            let next_fits_need =
+                self.regions.can_break && need <= self.regions.next_height() + 1e-6;
+            let ok = self.fits(h) && (moved || self.fits(need) || !next_fits_need || self.fresh());
+            if ok || !self.may_progress() {
+                return Ok(true);
+            }
+            self.engine.tick()?;
+            if !self.break_region()? {
+                return Ok(false);
+            }
+            moved = true;
         }
-        if !self.break_region()? {
-            return Ok(false);
-        }
-        self.pass_notes(h)?;
-        Ok(true)
     }
 
     /// Ends the region because something did not fit. A sticky block at the
@@ -1188,15 +1221,14 @@ impl Flow<'_, '_, '_> {
             if k > 0 && !std::mem::take(&mut skip_finish) {
                 self.finish_region()?;
             }
-            if k == 0
-                && count == 1
-                && !self.fits(frame.size.h)
-                && self.may_progress()
-                && !self.break_region()?
-            {
-                return Ok(());
+            let h = frame.size.h;
+            if k == 0 && count == 1 {
+                if !self.make_room(h, h)? {
+                    return Ok(());
+                }
+            } else {
+                self.pass_notes(h)?;
             }
-            self.pass_notes(frame.size.h)?;
             self.push_frame(frame, halign_factor(style), style.valign, sticky, idx)?;
         }
         self.space(below.0, below.1);
@@ -1828,7 +1860,17 @@ impl Flow<'_, '_, '_> {
             let pad = padding.resolve(st.size, Size::new(regions.width, regions.full));
             let inner = shrink_regions(regions, pad);
             let frames = layout_flow_refs(e, nodes, st, inner, false)?;
-            Ok(frames.into_iter().map(|f| pad_frame(f, pad)).collect())
+            let count = frames.len();
+            let padded = frames.into_iter().enumerate().map(|(k, f)| {
+                // An empty first piece stays empty so the block can move on whole.
+                let empty_lead = k == 0 && count > 1 && f.is_empty();
+                let mut f = pad_frame(f, pad);
+                if empty_lead {
+                    f.size.h = 0.0;
+                }
+                f
+            });
+            Ok(padded.collect())
         })?;
         if let Some(role) = role {
             let tags = self.engine.tag(role);

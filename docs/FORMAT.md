@@ -531,9 +531,8 @@ language of the document.
 ## Footnotes
 
 A `footnote` stands in the text where its number should appear. The note is
-set at the foot of the page its number is on; a line never parts from the
-first line of the notes it calls. A note that does not fit continues at the
-foot of the next page. A note that is called from inside a table or another
+set at the foot of the page its number is on. A note that does not fit
+continues at the foot of the next page, and the notes after it begin there. A note that is called from inside a table or another
 block and finds no room on that page opens the notes of the next one. Headers
 and footers have no place for notes; a footnote there gives a warning.
 

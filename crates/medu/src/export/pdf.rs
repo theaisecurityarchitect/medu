@@ -708,6 +708,8 @@ fn check_standard(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) {
     }
     if let Some(problem) = problem {
         cx.key("standard", |cx| cx.error(problem, None));
+    } else if let Err(PdfError(problem)) = configuration(setup) {
+        cx.key("standard", |cx| cx.error(problem, None));
     }
     // An invoice written into the document can be read right away.
     if let Some(source) = &setup.e_invoice
@@ -759,6 +761,72 @@ fn check_attachments(setup: &crate::model::PdfSetup, listed: bool, cx: &mut crat
             });
         }
     }
+}
+
+/// What the PDF writer has to keep to.
+fn configuration(
+    setup: &crate::model::PdfSetup,
+) -> Result<krilla::configure::Configuration, PdfError> {
+    use crate::model::{PdfStandard, PdfVersion as V};
+    use krilla::configure::{Accessibility, Archival, ConfigurationBuilder, PdfVersion};
+    let mut builder = ConfigurationBuilder::new();
+    let mut archival = None;
+    for standard in &setup.standard.0 {
+        let wanted = match standard {
+            PdfStandard::A1b => Archival::A1_B,
+            PdfStandard::A1a => Archival::A1_A,
+            PdfStandard::A2b => Archival::A2_B,
+            PdfStandard::A2u => Archival::A2_U,
+            PdfStandard::A2a => Archival::A2_A,
+            PdfStandard::A3b => Archival::A3_B,
+            PdfStandard::A3u => Archival::A3_U,
+            PdfStandard::A3a => Archival::A3_A,
+            PdfStandard::A4 => Archival::A4,
+            PdfStandard::A4f => Archival::A4F,
+            PdfStandard::A4e => Archival::A4E,
+            PdfStandard::Ua1 => {
+                builder = builder.with_accessibility_validator(Accessibility::UA1);
+                continue;
+            }
+        };
+        if archival.replace(wanted).is_some_and(|a| a != wanted) {
+            return Err(PdfError(
+                "a file can meet only one of the PDF/A standards".into(),
+            ));
+        }
+        builder = builder.with_archival_validator(wanted);
+    }
+    if setup.e_invoice.is_some() {
+        match archival {
+            None => {
+                archival = Some(Archival::A3_B);
+                builder = builder.with_archival_validator(Archival::A3_B);
+            }
+            Some(Archival::A3_B | Archival::A3_U | Archival::A3_A) => {}
+            Some(_) => {
+                return Err(PdfError(
+                    "an electronic invoice has to be PDF/A-3; set standard to \"a-3b\", \"a-3u\" or \"a-3a\", or leave it out".into(),
+                ));
+            }
+        }
+    }
+    if archival == Some(Archival::A4F) && setup.attachments.0.is_empty() {
+        return Err(PdfError(
+            "PDF/A-4f is for files with attachments, and there are none; \"a-4\" is the standard without".into(),
+        ));
+    }
+    if let Some(version) = setup.version {
+        builder = builder.with_version(match version {
+            V::V14 => PdfVersion::Pdf14,
+            V::V15 => PdfVersion::Pdf15,
+            V::V16 => PdfVersion::Pdf16,
+            V::V17 => PdfVersion::Pdf17,
+            V::V20 => PdfVersion::Pdf20,
+        });
+    }
+    builder.finish().map_err(|_| {
+        PdfError("the PDF version and the PDF standard asked for do not go together".into())
+    })
 }
 
 /// The media type usual for a file name.
@@ -930,66 +998,8 @@ pub fn export_pdf(
     files: &crate::image::Files,
     max_time: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, PdfError> {
-    use crate::model::{PdfStandard, PdfVersion as V};
-    use krilla::configure::{Accessibility, Archival, ConfigurationBuilder, PdfVersion};
-    let mut builder = ConfigurationBuilder::new();
-    let mut archival = None;
-    for standard in &setup.standard.0 {
-        let wanted = match standard {
-            PdfStandard::A1b => Archival::A1_B,
-            PdfStandard::A1a => Archival::A1_A,
-            PdfStandard::A2b => Archival::A2_B,
-            PdfStandard::A2u => Archival::A2_U,
-            PdfStandard::A2a => Archival::A2_A,
-            PdfStandard::A3b => Archival::A3_B,
-            PdfStandard::A3u => Archival::A3_U,
-            PdfStandard::A3a => Archival::A3_A,
-            PdfStandard::A4 => Archival::A4,
-            PdfStandard::A4f => Archival::A4F,
-            PdfStandard::A4e => Archival::A4E,
-            PdfStandard::Ua1 => {
-                builder = builder.with_accessibility_validator(Accessibility::UA1);
-                continue;
-            }
-        };
-        if archival.replace(wanted).is_some_and(|a| a != wanted) {
-            return Err(PdfError(
-                "a file can meet only one of the PDF/A standards".into(),
-            ));
-        }
-        builder = builder.with_archival_validator(wanted);
-    }
-    if setup.e_invoice.is_some() {
-        match archival {
-            None => {
-                archival = Some(Archival::A3_B);
-                builder = builder.with_archival_validator(Archival::A3_B);
-            }
-            Some(Archival::A3_B | Archival::A3_U | Archival::A3_A) => {}
-            Some(_) => {
-                return Err(PdfError(
-                    "an electronic invoice has to be PDF/A-3; set standard to \"a-3b\", \"a-3u\" or \"a-3a\", or leave it out".into(),
-                ));
-            }
-        }
-    }
-    if archival == Some(Archival::A4F) && setup.attachments.0.is_empty() {
-        return Err(PdfError(
-            "PDF/A-4f is for files with attachments, and there are none; \"a-4\" is the standard without".into(),
-        ));
-    }
-    if let Some(version) = setup.version {
-        builder = builder.with_version(match version {
-            V::V14 => PdfVersion::Pdf14,
-            V::V15 => PdfVersion::Pdf15,
-            V::V16 => PdfVersion::Pdf16,
-            V::V17 => PdfVersion::Pdf17,
-            V::V20 => PdfVersion::Pdf20,
-        });
-    }
-    let configuration = builder.finish().map_err(|_| {
-        PdfError("the PDF version and the PDF standard asked for do not go together".into())
-    })?;
+    use crate::model::PdfStandard;
+    let configuration = configuration(setup)?;
     let mut document = krilla::Document::new_with(krilla::SerializeSettings {
         configuration,
         enable_tagging: setup.tagged,
@@ -1009,7 +1019,8 @@ pub fn export_pdf(
         links: Vec::new(),
         structure: Structure::new(&clean(lang)),
         page: Size::ZERO,
-        may_smooth: archival.is_none(),
+        may_smooth: setup.e_invoice.is_none()
+            && setup.standard.0.iter().all(|s| *s == PdfStandard::Ua1),
         deadline: max_time.and_then(|t| std::time::Instant::now().checked_add(t)),
         written: 0,
     };

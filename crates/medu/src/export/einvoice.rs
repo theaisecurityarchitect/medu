@@ -10,9 +10,15 @@ const CII: &str = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"
 /// The name space of the parts every kind of document has.
 const RAM: &str =
     "urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100";
-/// The largest XML and the most elements, attributes and texts in it.
+/// The largest XML and the most elements and texts in it.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NODES: u32 = 1_000_000;
+/// The most attributes of an element, and how deep elements may stand in
+/// each other. Real invoices have a handful and about ten.
+const MAX_ATTRIBUTES: usize = 100;
+const MAX_DEPTH: usize = 100;
+/// How many name spaces may be looked at for all names together.
+const MAX_LOOKUPS: usize = 50_000_000;
 
 /// How much of an invoice the XML holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +94,68 @@ impl Profile {
     }
 }
 
+/// Whether the XML takes no more work than its length suggests. The parser
+/// compares the attributes of an element with each other, and looks through
+/// the name spaces for every name.
+fn is_simple(text: &str) -> bool {
+    // The name spaces known inside of the elements that are open.
+    let mut open = vec![0_usize];
+    let mut lookups = 0_usize;
+    let mut rest = text;
+    'next: while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        for (start, end) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
+            if let Some(inner) = rest.strip_prefix(start) {
+                // What has no end is left to the parser.
+                let Some(at) = inner.find(end) else {
+                    return true;
+                };
+                rest = &inner[at + end.len()..];
+                continue 'next;
+            }
+        }
+        if let Some(inner) = rest.strip_prefix("</") {
+            if open.len() > 1 {
+                open.pop();
+            }
+            rest = inner;
+            continue;
+        }
+        let (mut attributes, mut spaces) = (0, 0);
+        let mut quote = None;
+        let mut before = b' ';
+        let mut end = None;
+        for (i, b) in rest.bytes().enumerate().skip(1) {
+            match (quote, b) {
+                (Some(q), _) if q == b => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(b),
+                (None, b'=') => attributes += 1,
+                (None, b'x') if rest[i..].starts_with("xmlns") => spaces += 1,
+                (None, b'>') => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            before = b;
+        }
+        let Some(end) = end else {
+            return true;
+        };
+        let known = open.last().copied().unwrap_or(0) + spaces;
+        lookups = lookups.saturating_add(known * (attributes + 1));
+        if before != b'/' {
+            open.push(known);
+        }
+        if attributes > MAX_ATTRIBUTES || open.len() > MAX_DEPTH || lookups > MAX_LOOKUPS {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    true
+}
+
 /// Checks the form of the XML of an invoice and finds its profile.
 pub fn profile_of(xml: &[u8]) -> Result<Profile, String> {
     let broken = |what: &str| format!("the XML of the invoice is damaged: {what}");
@@ -106,6 +174,9 @@ pub fn profile_of(xml: &[u8]) -> Result<Profile, String> {
         && !encoding.to_ascii_lowercase().contains("utf-8")
     {
         return Err(broken("it says it is not UTF-8"));
+    }
+    if !is_simple(text) {
+        return Err("the XML of the invoice is more intricate than an invoice can be".into());
     }
     let options = roxmltree::ParsingOptions {
         allow_dtd: false,

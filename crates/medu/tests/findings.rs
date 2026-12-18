@@ -475,10 +475,8 @@ fn accessible_documents_skip_no_heading() {
             content.join(",")
         )
     };
-    for good in [&[1, 2, 3, 1, 2][..], &[1, 1], &[]] {
-        if !good.is_empty() {
-            render(&doc(good, r#""ua-1""#)).expect("no level is missing");
-        }
+    for good in [&[1, 2, 3, 1, 2][..], &[1, 1]] {
+        render(&doc(good, r#""ua-1""#)).expect("no level is missing");
     }
     for (bad, name) in [
         (&[1, 4][..], "Level 4"),
@@ -495,13 +493,9 @@ fn accessible_documents_skip_no_heading() {
 
 #[test]
 fn a_link_in_a_header_is_one_for_each_page() {
-    let json = r#"{"medu":1,"pdf":{"compress":false},"page":{"header":[[{"type":"link","to":"https://example.com","text":["one ",{"type":"strong","text":"two"}," three"]}]]},
+    let json = r#"{"medu":1,"page":{"header":[[{"type":"link","to":"https://example.com","text":["one ",{"type":"strong","text":"two"}," three"]}]]},
         "content":["a",{"type":"pagebreak"},"b"]}"#;
-    let json = match medu::parse(json, &Limits::default()) {
-        Ok(_) => json.to_owned(),
-        Err(_) => json.replace(r#""pdf":{"compress":false},"#, ""),
-    };
-    let out = render(&json).expect("render");
+    let out = render(json).expect("render");
     let squeezed: Vec<u8> = out
         .pdf
         .iter()
@@ -854,4 +848,213 @@ fn tables_can_be_referred_to() {
     );
     assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
     assert!(!all_text(&layout).contains("?"));
+}
+
+// ---- the third review ----
+
+/// Where texts are, as (page, text, y), without blanks at the ends.
+fn places(json: &str) -> Vec<(usize, String, f64)> {
+    let layout = layout_of(json);
+    let mut out = Vec::new();
+    for page in 0..layout.pages.len() {
+        for (text, _, y) in runs(&layout, page) {
+            out.push((page, text.trim().to_owned(), y));
+        }
+    }
+    out
+}
+
+/// The one place of a text.
+fn place(all: &[(usize, String, f64)], text: &str) -> (usize, f64) {
+    let found: Vec<_> = all.iter().filter(|(_, t, _)| t.contains(text)).collect();
+    assert_eq!(found.len(), 1, "{text}: {all:?}");
+    (found[0].0, found[0].2)
+}
+
+/// The foot of the text on a page of A4 with the default margins.
+const FOOT: f64 = 841.89 - 70.0;
+
+#[test]
+fn space_after_a_note_does_not_push_it_off_the_page() {
+    for amount in ["8cm", "1cm", "3cm", "40cm"] {
+        let all = places(&format!(
+            r#"{{"medu":1,"content":["Top",{{"type":"space","amount":"20cm"}},["Body",{{"type":"footnote","content":"THENOTE"}}],{{"type":"space","amount":"{amount}"}}]}}"#
+        ));
+        let (page, y) = place(&all, "THENOTE");
+        assert_eq!(page, 0);
+        assert!((FOOT - 12.0..FOOT + 1.0).contains(&y), "{amount}: {y}");
+    }
+}
+
+#[test]
+fn columns_low_on_a_page_do_not_overflow_it() {
+    for (space, content) in [
+        (
+            "18cm",
+            r#"{"type":"rect","height":"12cm","content":[{"type":"space","amount":"11cm"},"BOTTOM"]},"b""#,
+        ),
+        ("24.5cm", r#""one","two","three","BOTTOM""#),
+        (
+            "24.9cm",
+            r#""one",{"type":"rect","height":"2cm","content":["BOTTOM"]}"#,
+        ),
+        (
+            "24cm",
+            r#"{"type":"table","rows":[["one"],["two"],["BOTTOM"]]}"#,
+        ),
+    ] {
+        let all = places(&format!(
+            r#"{{"medu":1,"content":[{{"type":"space","amount":"{space}"}},{{"type":"columns","content":[{content}]}}]}}"#
+        ));
+        place(&all, "BOTTOM");
+        for (_, text, y) in &all {
+            assert!(*y < FOOT + 1.0, "{space}: {text} at {y}");
+        }
+    }
+}
+
+#[test]
+fn a_block_that_is_too_high_is_drawn_once() {
+    let block = r#"{"type":"rect","height":"30cm","content":["ONLYONCE"]}"#;
+    for content in [
+        format!(r#"{{"type":"table","rows":[[[{block}]]]}}"#),
+        format!(r#"{{"type":"list","items":[[{block}],"after"]}}"#),
+        format!(
+            r#"{{"type":"table","header":[["h"]],"footer":[["f"]],"rows":[["x"],[[{block}]],["y"]]}}"#
+        ),
+    ] {
+        place(
+            &places(&format!(r#"{{"medu":1,"content":[{content}]}}"#)),
+            "ONLYONCE",
+        );
+    }
+}
+
+#[test]
+fn padding_takes_a_heading_along() {
+    let all = places(
+        r#"{"medu":1,"content":["Top",{"type":"space","amount":"23cm"},{"type":"heading","text":"HEAD"},{"type":"pad","padding":"1cm","content":["PADDED"]}]}"#,
+    );
+    assert_eq!(place(&all, "HEAD").0, 1);
+    assert_eq!(place(&all, "PADDED").0, 1);
+    // A long note in front of it stays on the page.
+    let layout = layout_of(&format!(
+        r#"{{"medu":1,"content":[["a",{{"type":"footnote","content":"{}"}}],{{"type":"pad","padding":"3cm","content":["PADDED"]}}]}}"#,
+        words(3000, "word")
+    ));
+    assert_eq!(all_text(&layout).matches("word").count(), 3000);
+    for page in 0..layout.pages.len() {
+        for (text, _, y) in runs(&layout, page) {
+            assert!(y < FOOT + 1.0, "{page}: {text} at {y}");
+        }
+    }
+}
+
+#[test]
+fn a_block_waits_until_carried_notes_leave_room() {
+    let layout = layout_of(&format!(
+        r#"{{"medu":1,"page":{{"width":"200pt","height":"200pt","margin":"20pt"}},"content":[["a",{{"type":"footnote","content":"{}"}}],{{"type":"colbreak"}},{{"type":"rect","height":"150pt","content":["BLOCK"]}}]}}"#,
+        words(700, "word")
+    ));
+    assert_eq!(all_text(&layout).matches("word").count(), 700);
+    assert!(all_text(&layout).contains("BLOCK"));
+    for page in 0..layout.pages.len() {
+        for (text, _, y) in runs(&layout, page) {
+            assert!(y < 181.0, "{page}: {text} at {y}");
+        }
+    }
+}
+
+#[test]
+fn long_input_takes_no_more_than_its_length() {
+    let started = Instant::now();
+    // Numbers side by side.
+    let code = format!(
+        r#"{{"medu":1,"content":[{{"type":"code","language":"rust","text":"{}"}}]}}"#,
+        "1..".repeat(40_000)
+    );
+    let _ = render(&code);
+    // A note over very many pages.
+    let note = format!(
+        r#"{{"medu":1,"content":[["a",{{"type":"footnote","content":"{}"}}]]}}"#,
+        "a\\n".repeat(10_000)
+    );
+    render(&note).expect("a long note");
+    // Attributes and name spaces.
+    let xml = |root: String, inside: &str| {
+        format!(
+            "<r:CrossIndustryInvoice xmlns:r=\"urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100\"{root}>{inside}</r:CrossIndustryInvoice>"
+        )
+    };
+    let nested: String = (0..60_000)
+        .map(|i| format!("<a xmlns:n{i}=\"u{i}\">"))
+        .collect();
+    let many = |name: &str| {
+        (0..200_000)
+            .map(|i| format!(" {name}{i}=\"u{i}\""))
+            .collect::<String>()
+    };
+    for bad in [
+        xml(many("a"), ""),
+        xml(many("xmlns:n"), ""),
+        xml(String::new(), &nested),
+    ] {
+        let err = medu::export::einvoice::profile_of(bad.as_bytes()).expect_err("too much");
+        assert!(err.contains("intricate"), "{err}");
+    }
+    // What looks like attributes in a comment or a text is none.
+    let fine = xml(
+        String::new(),
+        &format!(
+            "<!-- <a {0}> --><![CDATA[<a {0}>]]><b c='{0}>'/>",
+            "a=1 ".repeat(1000)
+        ),
+    );
+    let err = medu::export::einvoice::profile_of(fine.as_bytes()).expect_err("no profile");
+    assert!(err.contains("does not name"), "{err}");
+    // More codes than a document may have.
+    let one = format!(r#"{{"type":"barcode","value":"{}"}}"#, "x".repeat(2000));
+    let codes = format!(r#"{{"medu":1,"content":[{}]}}"#, vec![one; 5000].join(","));
+    assert!(medu::parse(&codes, &Limits::default()).is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn impossible_standards_are_found_by_the_check() {
+    for (pdf, good) in [
+        (r#"{"standard":["a-4","ua-1"]}"#, false),
+        (r#"{"standard":"ua-1","version":"2.0"}"#, false),
+        (r#"{"standard":"a-1b","version":"1.7"}"#, false),
+        (r#"{"standard":["a-2a","ua-1"]}"#, true),
+    ] {
+        let json = format!(
+            r#"{{"medu":1,"info":{{"title":"T","date":"2026-01-31"}},"pdf":{pdf},"content":["x"]}}"#
+        );
+        if good {
+            render(&json).expect(pdf);
+        } else {
+            assert_refused(&json, "/pdf/standard", "do not go together");
+        }
+    }
+}
+
+#[test]
+fn the_most_a_code_holds_is_told_right() {
+    let code = |value: &str| {
+        let json = format!(
+            r#"{{"medu":1,"content":[{{"type":"barcode","level":"low","value":"{value}"}}]}}"#
+        );
+        medu::parse(&json, &Limits::default())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    for (one, most) in [("1", 7089), ("A", 4296), ("a", 2953)] {
+        code(&one.repeat(most)).expect(one);
+        let err = code(&one.repeat(most + 1)).expect_err(one);
+        assert!(err.contains(&format!("{most} fit")), "{err}");
+    }
 }

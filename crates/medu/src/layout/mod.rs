@@ -268,6 +268,8 @@ pub struct Engine<'a> {
     pub used_positions: bool,
     started: Instant,
     ticks: u32,
+    /// The work that went into leaving just enough room for notes.
+    note_work: u32,
     hyphens: HashMap<(usize, u64), Option<(u16, Abs)>>,
     missing: BTreeSet<char>,
     /// How deep block layout is nested right now.
@@ -330,6 +332,7 @@ impl<'a> Engine<'a> {
             used_positions: false,
             started: Instant::now(),
             ticks: 0,
+            note_work: 0,
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
             depth: 0,
