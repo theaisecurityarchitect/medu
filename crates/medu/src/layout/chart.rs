@@ -118,22 +118,29 @@ fn written(locale: &Locale, format: &ValueFormat, value: f64, step: Option<f64>)
         // 3 * 0.1 is not quite 0.3 in a computer.
         number = number.round(9);
     }
-    let whole = step.is_some_and(|s| (s - s.round()).abs() < 1e-9);
+    // Neighbours have to differ in what is written.
+    let needed = |step: f64| {
+        (0..=9).find(|n| {
+            let power = 10f64.powi(*n as i32);
+            ((step * power).round() / power - step).abs() <= step.abs() * 1e-3
+        })
+    };
+    let fine = step.map_or(0, |s| needed(s).unwrap_or(9));
     match format {
         ValueFormat::Auto => locale.number_auto(number, if step.is_some() { 9 } else { 6 }),
-        ValueFormat::Number(places) => locale.number(number, *places),
+        ValueFormat::Number(places) => locale.number(number, (*places).max(fine)),
         ValueFormat::Percent(places) => {
-            let fine = step.is_some_and(|s| (s * 100.0 - (s * 100.0).round()).abs() > 1e-9);
-            let places = if fine { (*places).max(1) } else { *places };
+            let fine = step.map_or(0, |s| needed(s * 100.0).unwrap_or(9));
             locale
-                .percent(number, places)
+                .percent(number, (*places).max(fine))
                 .unwrap_or_else(|_| format!("{value:e}"))
         }
         ValueFormat::Currency(code, places) => {
-            let places = if whole && places.is_none() {
-                Some(0)
-            } else {
-                *places
+            let places = match (places, step) {
+                (Some(places), _) => Some((*places).max(fine)),
+                (None, Some(_)) if fine == 0 => Some(0),
+                (None, Some(_)) => Some(Locale::currency_places(code).max(fine)),
+                (None, None) => None,
             };
             locale.currency(number, code, places)
         }
@@ -181,7 +188,7 @@ impl Painter<'_, '_> {
 
     /// Text on one line.
     fn text(&mut self, text: &str, style: &Rc<Style>) -> Result<Frame> {
-        let lines = self.lines(text, style, f64::INFINITY)?;
+        let lines = self.lines(&text.replace(['\n', '\r'], " "), style, f64::INFINITY)?;
         Ok(lines.into_iter().next().unwrap_or_default())
     }
 
@@ -361,7 +368,7 @@ pub fn layout_chart(
     });
     let base = if region.is_finite() { region } else { 340.0 };
     let width = chart.width.resolve(st.size, base).clamp(1.0, MAX);
-    let height = chart.height.resolve(st.size, base).clamp(1.0, MAX);
+    let mut height = chart.height.resolve(st.size, base).clamp(1.0, MAX);
     let quiet = if chart.style.color.is_some() {
         st.clone()
     } else {
@@ -402,6 +409,22 @@ pub fn layout_chart(
         let legend = legend(&mut p, chart, room, side)?;
         let gap = p.style.size;
         let size = legend.size;
+        // Names that need most of the chart make it higher, so that they lie
+        // neither on the data nor on what stands around the chart.
+        let least = if side {
+            size.h
+        } else {
+            size.h + gap + height.min(gap * 10.0) * 0.6
+        };
+        if least > height + 1e-6 {
+            height = least.min(MAX);
+            area.h = height;
+            p.out.size.h = height;
+            p.engine.warn(
+                "the legend of a chart needs more room than the chart has; it was made higher"
+                    .into(),
+            );
+        }
         let at = match place {
             LegendPlace::Right => {
                 area.w = (width - size.w - 1.5 * gap).max(1.0);
@@ -647,27 +670,57 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
     let label_format = chart.label_axis.format.clone().unwrap_or_default();
     let row = size * 1.2;
     let (scale, across, left, right);
+    // Numbers at the tips of columns and bars, and what they need beyond the
+    // lowest mark.
+    let tips =
+        p.show_values && !chart.stacked && matches!(chart.kind, ChartKind::Column | ChartKind::Bar);
+    let mut aside = 0.0;
     let mut name_frames = Vec::new();
     let mut tick_frames = Vec::new();
     if lying {
         // Names to the left, numbers below.
-        for label in &chart.labels {
-            let room = Size::new(area.w * 0.4, area.h / chart.labels.len() as f64);
-            name_frames.push(p.block_within(label, &quiet, room, 1.0)?);
+        let slot = (area.h - top - bottom - row).max(1.0) / chart.labels.len().max(1) as f64;
+        let every = (size * 1.05 / slot).ceil().max(1.0) as usize;
+        for (i, label) in chart.labels.iter().enumerate() {
+            // Of many places some names are enough.
+            name_frames.push(if i.is_multiple_of(every) {
+                let room = Size::new(area.w * 0.4, slot * every as f64);
+                p.block_within(label, &quiet, room, 1.0)?
+            } else {
+                Frame::default()
+            });
         }
         let widest = name_frames.iter().map(|f| f.size.w).fold(0.0, f64::max);
-        left = widest + gap;
+        let (mut first, mut last) = (0.0, 0.0);
+        let ends = extent(chart);
+        if tips {
+            // The numbers at the longest bars have their room as well.
+            last = p.value(ends.1)?.size.w + size * 0.4;
+            if ends.0 < 0.0 {
+                first = p.value(ends.0)?.size.w + size * 0.4;
+            }
+        }
+        let names = widest + gap;
         scale = Scale::new(
             &chart.value_axis,
-            extent(chart),
+            ends,
             true,
-            count(area.w - left, size * 7.0),
+            count(area.w - names, size * 7.0),
         );
+        let length = (area.w - names).max(1.0);
+        first = (first - scale.at(ends.0).max(0.0) * length).max(0.0);
+        last = (last - (1.0 - scale.at(ends.1).min(1.0)) * length).max(0.0);
+        aside = first.min(length * 0.3);
         for t in &scale.ticks {
             let text = written(&p.locale, &value_format, *t, Some(scale.step));
             tick_frames.push(p.text(&text, &quiet)?);
         }
-        right = tick_frames.last().map_or(0.0, |f| f.size.w / 2.0);
+        // The first number stands half to the left of its line.
+        left = (names + aside).max(tick_frames.first().map_or(0.0, |f| f.size.w / 2.0));
+        right = tick_frames
+            .last()
+            .map_or(0.0, |f| f.size.w / 2.0)
+            .max(last.min(length * 0.3));
         across = None;
         bottom += row;
     } else {
@@ -678,11 +731,17 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
             from_zero,
             count(room, size * 2.2),
         );
+        let lowest = extent(chart).0;
+        if tips && lowest < 0.0 {
+            let below = scale.at(lowest).max(0.0) * room.max(1.0);
+            aside = (row - below).max(0.0);
+            bottom += aside;
+        }
         for t in &scale.ticks {
             let text = written(&p.locale, &value_format, *t, Some(scale.step));
             tick_frames.push(p.text(&text, &quiet)?);
         }
-        left = tick_frames.iter().map(|f| f.size.w).fold(0.0, f64::max) + gap;
+        let numbers = tick_frames.iter().map(|f| f.size.w).fold(0.0, f64::max) + gap;
         if scatter {
             let mut ends = (f64::INFINITY, f64::NEG_INFINITY);
             for point in chart.series.iter().flat_map(|s| &s.points) {
@@ -696,17 +755,19 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
                 &chart.label_axis,
                 ends,
                 false,
-                count(area.w - left, size * 7.0),
+                count(area.w - numbers, size * 7.0),
             );
             for t in &s.ticks {
                 let text = written(&p.locale, &label_format, *t, Some(s.step));
                 name_frames.push(p.text(&text, &quiet)?);
             }
+            left = numbers.max(name_frames.first().map_or(0.0, |f| f.size.w / 2.0));
             right = name_frames.last().map_or(0.0, |f| f.size.w / 2.0);
             across = Some(s);
             bottom += row;
         } else {
             across = None;
+            left = numbers;
             right = 0.0;
         }
     }
@@ -768,14 +829,15 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
     for (i, name) in name_frames.into_iter().enumerate() {
         let y = plot.y + slot * (i as f64 + 0.5) - name.size.h / 2.0;
         p.out
-            .push_frame(Point::new(plot.x - gap - name.size.w, y), name);
+            .push_frame(Point::new(plot.x - aside - gap - name.size.w, y), name);
     }
     match level {
         Some(Names::Level(names)) => {
             for (i, name) in names.into_iter().enumerate() {
                 let Some(name) = name else { continue };
                 let x = plot.x + slot * (i as f64 + 0.5) - name.size.w / 2.0;
-                p.out.push_frame(Point::new(x, plot.y + plot.h + gap), name);
+                p.out
+                    .push_frame(Point::new(x, plot.y + plot.h + aside + gap), name);
             }
         }
         Some(Names::Turned(names)) => {
@@ -783,7 +845,7 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
                 let Size { w, h } = name.size;
                 let x = plot.x + slot * (i as f64 + 0.5) - h / 2.0;
                 p.out.push(
-                    Point::new(x, plot.y + plot.h + gap + w),
+                    Point::new(x, plot.y + plot.h + aside + gap + w),
                     Item::Group(Group {
                         frame: name,
                         transform: Transform {
@@ -856,6 +918,11 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
         [sides[0], sides[1], ends[0], ends[1]]
     };
     let cut = cuts.contains(&true);
+    if cut {
+        p.engine.warn(
+            "a chart has values beyond the \"min\" or \"max\" of its axis; they are cut off".into(),
+        );
+    }
     let whole = p.out.size;
     let outer = std::mem::replace(&mut p.out, Frame::new(whole));
     if let Some(s) = &across {
@@ -1102,14 +1169,20 @@ fn lines(p: &mut Painter, chart: &Chart, plot: Area, scale: &Scale) -> Result<()
             if p.show_values {
                 let label = p.value(if chart.stacked { v - b } else { *v })?;
                 let size = label.size;
-                // At a low point the line leaves room below.
-                let higher = |n: Option<usize>| n.and_then(|n| run.get(n)).is_none_or(|q| q.1 > *v);
-                let low = run.len() > 1
-                    && higher(n.checked_sub(1))
-                    && higher(Some(n + 1))
-                    && at.y + size.h + 5.0 < plot.y + plot.h;
-                let y = if low { at.y + 5.0 } else { at.y - size.h - 5.0 };
-                let place = Point::new(at.x - size.w / 2.0, y);
+                let near: Vec<Point> = [n.checked_sub(1), Some(n + 1)]
+                    .into_iter()
+                    .filter_map(|n| run.get(n?))
+                    .map(|(i, v, _)| Point::new(x_of(*i), y_of(*v)))
+                    .collect();
+                // Above the dot, or below where the line would cross that.
+                let x = at.x - size.w / 2.0;
+                let crossed = |y: Abs| {
+                    near.iter()
+                        .any(|q| crosses(at, *q, Point::new(x, y), label.size))
+                };
+                let (above, below) = (at.y - size.h - 5.0, at.y + 5.0);
+                let low = below + size.h < plot.y + plot.h && crossed(above) && !crossed(below);
+                let place = Point::new(x, if low { below } else { above });
                 // Numbers that would lie on others are left out.
                 let free = taken.iter().all(|(q, s)| {
                     place.x >= q.x + s.w + 2.0
@@ -1125,6 +1198,24 @@ fn lines(p: &mut Painter, chart: &Chart, plot: Area, scale: &Scale) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Whether a straight line runs through a box.
+fn crosses(a: Point, b: Point, corner: Point, size: Size) -> bool {
+    let (a, b) = if a.x <= b.x { (a, b) } else { (b, a) };
+    let (from, to) = (a.x.max(corner.x), b.x.min(corner.x + size.w));
+    if from > to {
+        return false;
+    }
+    let y = |x: Abs| {
+        if b.x - a.x > 1e-9 {
+            a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)
+        } else {
+            a.y
+        }
+    };
+    let (p, q) = (y(from), y(to));
+    p.min(q) < corner.y + size.h && p.max(q) > corner.y
 }
 
 /// A pie, or a ring.

@@ -177,8 +177,22 @@ fn tables_become_data() {
         serde_json::json!(["Stift", "A; B", "2.469,50\u{a0}\u{20ac}"])
     );
     // An amount that could be read in two ways is never guessed.
-    let out = medu(&["check", &input, "--csv", &named]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let table = write("unclear.csv", "Artikel;Menge;Preis\nStift;2;1.234\n");
+    let unclear = format!("items={table}");
+    let out = medu(&["check", &input, "--csv", &unclear]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        said.contains("\"Preis\"") && said.contains("--decimal"),
+        "{said}"
+    );
+    for (mark, total) in [(",", "2.468,00"), (".", "2,47")] {
+        let out = medu(&["expand", &input, "--csv", &unclear, "--decimal", mark]);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(total),
+            "{out:?}"
+        );
+    }
     for wrong in [
         &["check", &input, "--csv", &table][..],
         &["check", &input, "--csv", &named, "--decimal", ";"],

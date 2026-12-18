@@ -348,3 +348,137 @@ fn many_large_charts_reach_a_limit() {
         started.elapsed()
     );
 }
+
+type Placed = (String, Point, f64);
+
+/// Where two texts of about this size lie on each other.
+fn overlaps(texts: &[Placed], size: f64) -> Vec<(&Placed, &Placed)> {
+    let mut out = Vec::new();
+    for (n, a) in texts.iter().enumerate() {
+        for b in &texts[n + 1..] {
+            if a.1.x < b.1.x + b.2 - 0.5
+                && b.1.x < a.1.x + a.2 - 0.5
+                && (a.1.y - b.1.y).abs() < size * 0.6
+            {
+                out.push((a, b));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn nothing_written_lies_on_something_else() {
+    let names = |n: usize, t: &str| (0..n).map(|i| format!("{t}{i}")).collect::<Vec<_>>();
+    let series = |n: usize, rows: usize, t: &str| -> Value {
+        (0..n)
+            .map(|s| {
+                let v: Vec<i64> = (0..rows).map(|i| (i * 7 + s * 5) as i64 % 19 - 9).collect();
+                json!({ "name": format!("{t}{s}"), "values": v })
+            })
+            .collect()
+    };
+    for kind in ["column", "bar", "line", "area"] {
+        for (rows, count, height, name) in [
+            (30, 1, "4cm", "n"),
+            (2, 8, "3cm", "A series with quite a long name "),
+            (3, 2, "4cm", "s"),
+            (40, 2, "5cm", "s"),
+        ] {
+            for stacked in [false, true] {
+                if stacked && matches!(kind, "line" | "area") {
+                    continue;
+                }
+                let mut chart = json!({
+                    "type": "chart", "kind": kind, "height": height, "show-values": true,
+                    "labels": names(rows, "n"), "series": series(count, rows, name)
+                });
+                if stacked {
+                    chart["stacked"] = json!(true);
+                }
+                let (texts, _) = drawn(&document(chart));
+                let bad = overlaps(&texts, 8.0);
+                assert!(bad.is_empty(), "{kind} {rows} {stacked}: {bad:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_at_the_ends_of_bars_stay_in_the_chart() {
+    for values in [[-9, 4, 7], [9, 10, 10], [-10, -10, -1]] {
+        for kind in ["bar", "column"] {
+            let doc = json!({
+                "medu": 1, "page": { "width": "12cm", "height": "12cm", "margin": "1cm" },
+                "content": [{
+                    "type": "chart", "kind": kind, "show-values": true, "height": "4cm",
+                    "format": "currency:EUR", "labels": ["a", "b", "c"],
+                    "series": [{ "values": values }]
+                }]
+            });
+            let (texts, _) = drawn(&doc.to_string());
+            assert!(overlaps(&texts, 8.0).is_empty(), "{kind} {values:?}");
+            for (text, at, width) in &texts {
+                let (left, right) = (72.0 / 2.54, 11.0 * 72.0 / 2.54);
+                assert!(
+                    at.x > left - 0.1 && at.x + width < right + 0.1,
+                    "{kind} {values:?}: {text} {at:?}"
+                );
+                assert!(at.y > left && at.y < 5.0 * 72.0 / 2.54 + 0.1, "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_tick_says_another_number() {
+    for (values, format) in [
+        (json!([100.001, 100.002, 100.003]), "number:1"),
+        (json!([0.001, 0.002, 0.0025]), "percent"),
+        (json!([1.1, 1.2, 1.3]), "currency:JPY"),
+        (json!([0.2, 0.4, 0.9]), "number:0"),
+    ] {
+        let mut c = chart("line", json!({ "format": format }));
+        c["series"] = json!([{ "values": values }]);
+        let (texts, _) = drawn(&document(c));
+        let mut ticks: Vec<_> = texts
+            .iter()
+            .map(|t| &t.0)
+            .filter(|t| t.chars().any(|c| c.is_ascii_digit()))
+            .collect();
+        let all = ticks.len();
+        ticks.sort();
+        ticks.dedup();
+        assert!(all >= 3 && ticks.len() == all, "{format}: {texts:?}");
+    }
+}
+
+/// The number of a dot at the foot of a steep line is below it.
+#[test]
+fn lines_leave_their_numbers_free() {
+    let mut c = chart("line", json!({ "show-values": true, "width": "3.5cm" }));
+    c["series"] = json!([{ "values": [41, 93, 42] }]);
+    c["value-axis"] = json!({ "min": 0 });
+    let (texts, _) = drawn(&document(c));
+    let y = |t: &str| texts.iter().find(|x| x.0 == t).expect(t).1.y;
+    let (zero, hundred) = (y("0"), y("100"));
+    let dot = |v: f64| zero + (hundred - zero) * v / 100.0;
+    assert!(y("41") > dot(41.0) && y("42") > dot(42.0), "{texts:?}");
+    assert!(y("93") < dot(93.0), "{texts:?}");
+}
+
+#[test]
+fn what_an_axis_cuts_off_is_reported() {
+    for (value, warned) in [(2000, true), (100, false)] {
+        let mut c = chart("column", json!({ "value-axis": { "max": 100 } }));
+        c["series"] = json!([{ "values": [5, value, 1] }]);
+        c["labels"] = json!(["two\nlines", "b", "c"]);
+        let out = render(&document(c)).expect("chart");
+        assert_eq!(
+            out.warnings.iter().any(|w| w.contains("cut off")),
+            warned,
+            "{:?}",
+            out.warnings
+        );
+    }
+}

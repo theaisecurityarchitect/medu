@@ -1,16 +1,16 @@
 //! Tables from spreadsheets and databases (CSV) as data for a template.
 //!
-//! The first line names the columns. A column holds numbers only if every
-//! cell in it can be nothing else: `007` stays a text, and so does `1.234`
-//! where it might be meant as a thousand and more. A wrong guess would be a
-//! wrong amount in an invoice.
+//! The first line names the columns. A column holds numbers if all its cells
+//! with digits are written like numbers; `007` is a text. Where `1.234` might
+//! be a little more than one or a thousand and more, the caller has to say
+//! which: a wrong guess would be a wrong amount in an invoice.
 
 use serde_json::{Map, Value};
 
 use crate::format::Decimal;
 
 /// How a file is written, as far as the caller knows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CsvOptions {
     /// What stands between the cells. By default the first line tells: a
     /// comma, a semicolon, a tab or a bar.
@@ -18,6 +18,9 @@ pub struct CsvOptions {
     /// What stands before the decimal places, `.` or `,`. Once it is known,
     /// the other one may separate thousands.
     pub decimal: Option<char>,
+    /// Columns that stay as they are written, such as article numbers: the
+    /// names as they are used in paths.
+    pub texts: Vec<String>,
 }
 
 /// The largest file.
@@ -46,7 +49,18 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
     if !matches!(options.decimal, None | Some('.' | ',')) {
         return Err("decimal places follow a point or a comma".into());
     }
-    let delimiter = match options.delimiter {
+    // Excel can be told the separator in a line of its own.
+    let mut rest = text.strip_prefix("sep=").map(str::chars);
+    let told = rest.as_mut().and_then(Iterator::next);
+    let after = rest.map_or("", |r| r.as_str());
+    let (text, told) = match (
+        told,
+        after.strip_prefix("\r\n").or(after.strip_prefix('\n')),
+    ) {
+        (Some(c), Some(after)) => (after, Some(c)),
+        _ => (text, None),
+    };
+    let delimiter = match options.delimiter.or(told) {
         Some(c) if c == '"' || c.is_control() && c != '\t' || c.is_alphanumeric() => {
             return Err(format!("{c:?} cannot stand between cells"));
         }
@@ -56,7 +70,7 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
 
     let mut lines = Lines {
         rest: text,
-        line: 1,
+        line: 1 + usize::from(told.is_some()),
         delimiter,
     };
     let Some((_, head)) = lines.next_row(MAX_COLUMNS)? else {
@@ -88,9 +102,21 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
         }
     }
 
-    let kinds: Vec<Option<char>> = (0..names.len())
-        .map(|i| number_column(rows.iter().map(|r| r[i].as_str()), options.decimal))
-        .collect();
+    if let Some(name) = options.texts.iter().find(|t| !names.contains(t)) {
+        return Err(format!(
+            "the table has no column \"{name}\"; its columns are {}",
+            names.join(", ").chars().take(500).collect::<String>()
+        ));
+    }
+    let mut kinds: Vec<Option<char>> = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        kinds.push(if options.texts.contains(name) {
+            None
+        } else {
+            number_column(rows.iter().map(|r| r[i].as_str()), options.decimal)
+                .map_err(|cell| unclear(name, cell))?
+        });
+    }
     let rows = rows.into_iter().map(|row| {
         let cells = names.iter().zip(&kinds).zip(row);
         let object: Map<String, Value> = cells
@@ -235,34 +261,43 @@ impl Lines<'_> {
     }
 }
 
-/// Whether all cells of a column are numbers, and what stands before their
-/// decimal places.
+fn unclear(column: &str, cell: &str) -> String {
+    let cell: String = cell.trim().chars().take(40).collect();
+    format!(
+        "the numbers in the column \"{column}\" can be read in two ways: {cell} may have decimal places or thousands. Say what stands before decimal places (--decimal , or --decimal .), or that the column is text (--csv-text <table>.{column})"
+    )
+}
+
+/// Whether all cells of a column that have digits are numbers, and what
+/// stands before their decimal places. The error is a cell that can be read
+/// in two ways.
 fn number_column<'a>(
     cells: impl Iterator<Item = &'a str> + Clone,
     decimal: Option<char>,
-) -> Option<char> {
-    let cells = cells.filter(|c| !c.trim().is_empty());
-    cells.clone().next()?;
+) -> Result<Option<char>, &'a str> {
+    // A remark such as "n/a" says nothing about the others.
+    let cells = cells.filter(|c| c.bytes().any(|b| b.is_ascii_digit()));
+    if cells.clone().next().is_none() {
+        return Ok(None);
+    }
+    let all = |d: char| cells.clone().all(|c| number(c, d).is_some());
     if let Some(decimal) = decimal {
-        return cells
-            .clone()
-            .all(|c| number(c, decimal).is_some())
-            .then_some(decimal);
+        return Ok(all(decimal).then_some(decimal));
     }
-    // Without being told, only what cannot be read in two ways is a number.
-    let unclear = |c: &str| {
-        let c = c.trim().trim_start_matches('-');
-        c.split_once(['.', ',']).is_some_and(|(whole, places)| {
-            places.contains(['.', ','])
-                || (places.len() == 3 && whole.len() <= 3 && !whole.starts_with('0'))
-        })
+    let Some(found) = ['.', ','].into_iter().find(|d| all(*d)) else {
+        return Ok(None);
     };
-    if cells.clone().any(unclear) {
-        return None;
+    let mut marked = cells.clone().filter(|c| c.contains(['.', ',']));
+    let Some(example) = marked.clone().next() else {
+        return Ok(Some(found));
+    };
+    // One cell that can be nothing else tells how the others are meant.
+    let other = if found == '.' { ',' } else { '.' };
+    if marked.any(|c| number(c, other).is_none() && c.contains(found)) {
+        Ok(Some(found))
+    } else {
+        Err(example)
     }
-    ['.', ',']
-        .into_iter()
-        .find(|d| cells.clone().all(|c| number(c, *d).is_some()))
 }
 
 /// Reads a number if it is written the way numbers are and codes are not.
@@ -333,15 +368,17 @@ mod tests {
             (&["1,5", "20,25"], json!([1.5, 20.25])),
             (&["0.125"], json!([0.125])),
             (&["1234.567"], json!([1234.567])),
-            // These might be something else.
-            (&["1.234"], json!(["1.234"])),
-            (&["1,234"], json!(["1,234"])),
-            (&["1.234,50"], json!(["1.234,50"])),
+            (&["1.234,50"], json!([1234.5])),
+            (&["1.234", "1.5"], json!([1.234, 1.5])),
+            (&["1.234", "1,50"], json!([1234, 1.5])),
+            (&["1,50", "n/a", "-"], json!([1.5, "n/a", "-"])),
+            // These are something else.
+            (&["12", "12 a"], json!(["12", "12 a"])),
             (&["1.5", "1,5"], json!(["1.5", "1,5"])),
             (&["007", "12"], json!(["007", "12"])),
             (&["+49", "12"], json!(["+49", "12"])),
             (&["1e5"], json!(["1e5"])),
-            (&["12", "x"], json!(["12", "x"])),
+            (&["12", "x"], json!([12, "x"])),
             (&["1234567890123456789"], json!(["1234567890123456789"])),
             (&["1."], json!(["1."])),
             (&[".5"], json!([".5"])),
@@ -360,11 +397,42 @@ mod tests {
     }
 
     #[test]
+    fn what_can_be_read_in_two_ways_is_asked_for() {
+        for cells in ["1.234", "1,234", "1.234\nn/a", "1.234.567", "-1.234\n5"] {
+            let text = format!("n;x\n{}\n", cells.replace('\n', ";\n") + ";");
+            let err = read(text.as_bytes(), CsvOptions::default()).expect_err(cells);
+            assert!(err.contains("\"n\"") && err.contains("--decimal"), "{err}");
+            let options = CsvOptions {
+                texts: vec!["n".into()],
+                ..CsvOptions::default()
+            };
+            let rows = read(text.as_bytes(), options).expect("text");
+            assert_eq!(rows[0]["n"], json!(cells.split('\n').next()), "{cells}");
+        }
+        let options = CsvOptions {
+            texts: vec!["m".into()],
+            ..CsvOptions::default()
+        };
+        assert!(read(b"n\n1", options).is_err());
+    }
+
+    #[test]
+    fn excel_may_name_the_separator() {
+        for text in ["sep=;\na;b,c\n1;2", "sep=;\r\na;b,c\r\n1;2"] {
+            assert_eq!(auto(text), json!([{ "a": 1, "b_c": 2 }]));
+        }
+        assert_eq!(auto("sep=\n1"), json!([{ "sep": 1 }]));
+        let err = read(b"sep=;\na;b\n1", CsvOptions::default()).expect_err("short");
+        assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[test]
     fn a_known_comma_settles_it() {
         let read = |text: &str, decimal| {
             let options = CsvOptions {
                 decimal: Some(decimal),
                 delimiter: Some(';'),
+                texts: Vec::new(),
             };
             read(text.as_bytes(), options).expect("table")
         };
@@ -408,7 +476,7 @@ mod tests {
         for delimiter in ['"', '\n', 'a', '5'] {
             let options = CsvOptions {
                 delimiter: Some(delimiter),
-                decimal: None,
+                ..CsvOptions::default()
             };
             assert!(read(b"a\n1", options).is_err(), "{delimiter:?}");
         }

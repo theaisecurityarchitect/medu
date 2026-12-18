@@ -186,6 +186,18 @@ impl Decimal {
         .ok_or(MathError::Overflow)
     }
 
+    /// The product rounded once, from all its digits.
+    pub fn times_rounded(self, other: Self, places: u32) -> Result<Self, MathError> {
+        let exact = Self {
+            mantissa: self
+                .mantissa
+                .checked_mul(other.mantissa)
+                .ok_or(MathError::Overflow)?,
+            scale: self.scale + other.scale,
+        };
+        exact.round(places).limited().ok_or(MathError::Overflow)
+    }
+
     /// The quotient, to twelve decimal places.
     pub fn over(self, other: Self) -> Result<Self, MathError> {
         if other.mantissa == 0 {
@@ -682,15 +694,19 @@ impl Locale {
         self.number(rounded, places)
     }
 
+    /// The decimal places amounts of a currency have.
+    pub fn currency_places(currency: &str) -> u32 {
+        match currency.to_ascii_uppercase().as_str() {
+            "JPY" | "KRW" | "HUF" | "ISK" | "CLP" | "VND" => 0,
+            "BHD" | "KWD" | "OMR" | "TND" | "JOD" => 3,
+            _ => 2,
+        }
+    }
+
     /// An amount of money. `currency` is an ISO code such as `EUR`; known
     /// codes are written as their sign.
     pub fn currency(&self, value: Decimal, currency: &str, places: Option<u32>) -> String {
         let code = currency.to_ascii_uppercase();
-        let default_places = match code.as_str() {
-            "JPY" | "KRW" | "HUF" | "ISK" | "CLP" | "VND" => 0,
-            "BHD" | "KWD" | "OMR" | "TND" | "JOD" => 3,
-            _ => 2,
-        };
         let sign = match code.as_str() {
             "EUR" => "\u{20ac}",
             "USD" => "$",
@@ -700,7 +716,10 @@ impl Locale {
             "CHF" => "CHF",
             _ => currency,
         };
-        let number = self.number(value, places.unwrap_or(default_places));
+        let number = self.number(
+            value,
+            places.unwrap_or_else(|| Self::currency_places(currency)),
+        );
         // A sign of letters is always set apart from the number.
         let letters = sign.chars().all(char::is_alphabetic);
         if self.currency_first {

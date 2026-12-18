@@ -65,6 +65,9 @@ fn lines(prefix: &str, n: usize) -> String {
         .join(",")
 }
 
+/// No page of these tests has a lower margin than this.
+const FOOT: f64 = 15.0;
+
 /// Every line is there once, below the one before or in a later column.
 fn assert_in_order(layout: &Layout, prefix: &str, n: usize) {
     let mut last = (0, 0.0, 0.0);
@@ -74,7 +77,7 @@ fn assert_in_order(layout: &Layout, prefix: &str, n: usize) {
             || (here.0 == last.0
                 && (here.1 > last.1 + 1.0 || ((here.1 - last.1).abs() < 1.0 && here.2 > last.2)));
         assert!(i == 0 || after, "{prefix}{i}: {here:?} after {last:?}");
-        assert!(here.2 < layout.pages[here.0].frame.size.h);
+        assert!(here.2 < layout.pages[here.0].frame.size.h - FOOT);
         last = here;
     }
 }
@@ -259,5 +262,191 @@ fn what_has_no_effect_is_reported() {
     ] {
         let layout = layout_of(&format!(r#"{{"medu":1,"content":[{element}]}}"#));
         assert_eq!(layout.warnings.len(), 1, "{element}: {:?}", layout.warnings);
+    }
+}
+
+/// A small page without anything around it.
+fn small(content: &str) -> String {
+    format!(
+        r#"{{"medu":1,"size":"8pt","page":{{"width":"200pt","height":"200pt","margin":"20pt"}},"content":[{content}]}}"#
+    )
+}
+
+/// Nothing written stands outside of the body of its page.
+fn assert_on_pages(layout: &Layout, of: &str) {
+    for page in 0..layout.pages.len() {
+        for (text, _, y) in runs(layout, page) {
+            assert!(
+                (20.0..180.5).contains(&y),
+                "{page}: {text} at {y} {of:.300}"
+            );
+        }
+    }
+}
+
+/// Tables, lists, blocks and columns know of the content that waits for the
+/// regions they go on in.
+#[test]
+fn what_waits_takes_its_room_from_everything_after_it() {
+    let items = |prefix: &str| lines(prefix, 45);
+    let rows = (0..45)
+        .map(|i| format!("[\"r{i:03}.\"]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let kinds = [
+        format!(r#"{{"type":"table","columns":1,"rows":[{rows}]}}"#),
+        format!(r#"{{"type":"table","columns":1,"header":[["HEADER"]],"rows":[{rows}]}}"#),
+        format!(r#"{{"type":"list","items":[{}]}}"#, items("r")),
+        format!(r#"{{"type":"block","content":[{}]}}"#, items("r")),
+        format!(
+            r#"{{"type":"pad","padding":"5pt","content":[{}]}}"#,
+            items("r")
+        ),
+        format!(
+            r#"{{"type":"columns","count":2,"content":[{}]}}"#,
+            items("r")
+        ),
+        items("r"),
+    ];
+    for kind in &kinds {
+        for space in [0, 60, 100, 130, 150] {
+            for align in ["top", "bottom"] {
+                for floats in 1..3 {
+                    let place = float("FLO", "90pt", &format!(r#","align":"{align}""#));
+                    let second = float("SEC", "50pt", "");
+                    let json = small(&format!(
+                        r#"{{"type":"space","amount":"{space}pt"}},"a",{place},{}{kind}"#,
+                        if floats == 2 {
+                            second + ","
+                        } else {
+                            String::new()
+                        }
+                    ));
+                    let layout = layout_of(&json);
+                    assert_on_pages(&layout, &json);
+                    for i in 0..45 {
+                        at(&layout, &format!("r{i:03}."));
+                    }
+                    at(&layout, "FLO");
+                    if floats == 2 {
+                        assert!(at(&layout, "SEC").0 >= at(&layout, "FLO").0, "{json}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Content over all columns and content of one column keep their order.
+#[test]
+fn wide_and_narrow_floats_keep_their_order() {
+    for before in (0..40).step_by(3) {
+        for first_wide in [true, false] {
+            let wide = r#","scope":"page""#;
+            let (a, b) = if first_wide { (wide, "") } else { ("", wide) };
+            let json = format!(
+                r#"{{"medu":1,"page":{{"paper":"a6","columns":2}},"content":["x",{}{}{},{},{}]}}"#,
+                lines("a", before),
+                if before == 0 { "" } else { "," },
+                float("F1", "6cm", a),
+                float("F2", "2cm", b),
+                lines("b", 20),
+            );
+            let layout = layout_of(&json);
+            assert!(
+                at(&layout, "F1").0 <= at(&layout, "F2").0,
+                "{before} {first_wide}"
+            );
+            assert_in_order(&layout, "a", before);
+            assert_in_order(&layout, "b", 20);
+        }
+    }
+}
+
+/// A heading never stands without its text, also when only a space is
+/// before it and something floats between.
+#[test]
+fn a_heading_stays_with_its_text_past_a_float() {
+    for space in (60..160).step_by(4) {
+        for align in ["top", "bottom"] {
+            let json = small(&format!(
+                r#"{{"type":"space","amount":"{space}pt"}},{{"type":"heading","text":"HEAD"}},{},"TEXT""#,
+                float("FLO", "20pt", &format!(r#","align":"{align}""#))
+            ));
+            let layout = layout_of(&json);
+            assert_on_pages(&layout, &json);
+            at(&layout, "FLO");
+            assert_eq!(
+                at(&layout, "HEAD").0,
+                at(&layout, "TEXT").0,
+                "{space} {align}"
+            );
+        }
+    }
+}
+
+/// A space higher than a page is no reason to leave it.
+#[test]
+fn large_spaces_move_what_follows_to_the_next_page() {
+    for space in [165, 200, 1000] {
+        let json = small(&format!(
+            r#"{{"type":"space","amount":"{space}pt"}},"X","Y""#
+        ));
+        let layout = layout_of(&json);
+        assert_on_pages(&layout, &json);
+        assert_eq!((at(&layout, "X").0, at(&layout, "Y").0), (1, 1), "{space}");
+    }
+}
+
+/// Notes of a block stay on the page, also with a space at its end.
+#[test]
+fn spaces_in_blocks_leave_room_for_notes() {
+    for space in (0..170).step_by(10) {
+        let json = small(&format!(
+            r#"{{"type":"block","content":[["a",{{"type":"footnote","content":"NOTE"}}],{{"type":"space","amount":"{space}pt"}}]}},"END""#
+        ));
+        let layout = layout_of(&json);
+        assert_on_pages(&layout, &json);
+        at(&layout, "NOTE");
+        at(&layout, "END");
+    }
+}
+
+/// The mark of an item is in the line of its text.
+#[test]
+fn marks_of_lists_stay_with_their_text() {
+    for space in (90..160).step_by(5) {
+        for columns in [1, 2] {
+            let list = r#"{"type":"list","marker":"*","items":["ONE","TWO","THREE"]}"#;
+            let list = if columns == 2 {
+                format!(r#"{{"type":"columns","count":2,"content":[{list}]}}"#)
+            } else {
+                list.to_string()
+            };
+            let json = small(&format!(
+                r#"{{"type":"space","amount":"{space}pt"}},{list}"#
+            ));
+            let layout = layout_of(&json);
+            assert_on_pages(&layout, &json);
+            let texts = ["ONE", "TWO", "THREE"].map(|t| at(&layout, t));
+            let mut marks = Vec::new();
+            for page in 0..layout.pages.len() {
+                for (text, x, y) in runs(&layout, page) {
+                    if text.trim() == "*" {
+                        marks.push((page, x, y));
+                    }
+                }
+            }
+            assert_eq!(marks.len(), 3);
+            for text in texts {
+                assert!(
+                    marks.iter().any(|m| m.0 == text.0
+                        && (m.2 - text.2).abs() < 1.0
+                        && m.1 < text.1
+                        && text.1 - m.1 < 30.0),
+                    "{space} {columns}: {text:?} {marks:?}"
+                );
+            }
+        }
     }
 }

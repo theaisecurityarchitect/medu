@@ -158,6 +158,33 @@ fn wrong_invoices_say_what_is_wrong() {
             "buyer_reference",
         ),
         ("/nonsense", json!(1), "/nonsense", "unknown"),
+        // Codes that no list of the standard has.
+        ("/currency", json!("ABC"), "/currency", "EUR"),
+        ("/buyer/country", json!("XX"), "/buyer/country", "DE"),
+        ("/buyer/country", json!("UK"), "/buyer/country", "GB"),
+        ("/seller/vat_id", json!("XX12"), "/seller/vat_id", "country"),
+        ("/items/0/unit", json!("99"), "/items/0/unit", "HUR"),
+        (
+            "/buyer",
+            json!({ "name": "B", "country": "DE", "electronic_address": "a", "electronic_scheme": "9999" }),
+            "/buyer/electronic_scheme",
+            "0204",
+        ),
+        // Texts of which nothing would be left.
+        ("/number", json!("\u{1}"), "/number", "needs number"),
+        ("/seller/name", json!("\u{1}"), "/seller/name", "name"),
+        (
+            "/items",
+            json!([{ "name": "a", "price": 5, "tax_rate": 0.19, "discount": 1, "discount_reason": " " }]),
+            "/items/0/discount_reason",
+            "discount_reason",
+        ),
+        (
+            "/items/0/price",
+            json!(999_999_999_999_999_i64),
+            "",
+            "too large",
+        ),
     ] {
         let mut i = plain();
         set(&mut i, path, value.clone());
@@ -204,8 +231,10 @@ fn large_numbers_do_no_harm() {
     // Either it can be calculated exactly, or it is refused.
     let _ = medu::parse(&document(&i), &Limits::default());
     let many = json!({ "name": "a", "price": 0.01, "tax_rate": 0.19 });
-    i["items"] = Value::Array(vec![many; 20_000]);
-    assert_eq!(texts(&xml(&i), "GrandTotalAmount"), ["238.00"]);
+    i["items"] = Value::Array(vec![many.clone(); 15_000]);
+    assert_eq!(texts(&xml(&i), "GrandTotalAmount"), ["178.50"]);
+    i["items"] = Value::Array(vec![many; 15_001]);
+    assert!(medu::parse(&document(&i), &Limits::default()).is_err());
 }
 
 #[test]
@@ -252,5 +281,63 @@ fn blank_texts_leave_no_empty_elements() {
             last.starts_with("</") || last.contains("HeaderTradeDelivery"),
             "{last}"
         );
+    }
+}
+
+fn strict() -> Value {
+    let mut i = plain();
+    i["profile"] = json!("xrechnung");
+    i["buyer_reference"] = json!("04011000-12345-03");
+    i["seller"] = json!({
+        "name": "S", "vat_id": "DE123456789", "country": "DE", "postcode": "1", "city": "c",
+        "contact": { "name": "N", "phone": "0401234", "email": "a@example.com" }
+    });
+    i["buyer"] = json!({
+        "name": "B", "country": "DE", "postcode": "1", "city": "c",
+        "electronic_address": "c@example.com"
+    });
+    i
+}
+
+#[test]
+fn discounts_for_programs_stand_in_lines_of_their_own() {
+    for (terms, good) in [
+        ("#SKONTO#TAGE=14#PROZENT=2.00#", true),
+        ("#SKONTO#TAGE=14#PROZENT=2.00#\nThanks", true),
+        ("#SKONTO#TAGE=7#PROZENT=3.00#BASISBETRAG=-10.50#", true),
+        ("Pay #1 now#", true),
+        ("#SKONTO#TAGE=14#PROZENT=2#", false),
+        ("#SKONTO#TAGE=#PROZENT=2.00#", false),
+        ("#SKONTO#TAGE=14#PROZENT=2.00", false),
+        ("#SKONTO#TAGE=14#PROZENT=2.00#X=1.00#", false),
+        ("#", false),
+    ] {
+        let mut i = strict();
+        i["payment"]["terms"] = json!(terms);
+        let ok = medu::parse(&document(&i), &Limits::default());
+        assert_eq!(ok.is_ok(), good, "{terms}: {:?}", ok.err());
+        if good && terms.starts_with('#') {
+            let end = format!("{terms}\n</ram:Description>");
+            assert!(xml(&i).contains(&end), "{terms}");
+        }
+        // Only XRechnung reads them.
+        i["profile"] = json!("en16931");
+        xml(&i);
+    }
+}
+
+/// A product is rounded once, from its exact value.
+#[test]
+fn products_are_rounded_once() {
+    let mut i = plain();
+    for (quantity, price, line) in [
+        ("1.5", "0.329999999999", "0.49"),
+        ("0.5", "0.029999999999", "0.01"),
+        ("0.5", "0.03", "0.02"),
+        ("-0.5", "0.03", "-0.02"),
+    ] {
+        i["items"] =
+            json!([{ "name": "a", "quantity": quantity, "price": price, "tax_rate": 0.19 }]);
+        assert_eq!(texts(&xml(&i), "LineTotalAmount")[0], line, "{quantity}");
     }
 }

@@ -504,7 +504,6 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
     let mut region_fresh = regions.fresh;
     // The region being filled and those after it.
     let mut cur = regions;
-    let mut first_region = true;
     let mut body_rows_in_region = 0usize;
     let mut header_pending = false;
 
@@ -537,7 +536,6 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             cur = cur.next();
             capacity = cur.height;
             region_fresh = true;
-            first_region = false;
             body_rows_in_region = 0;
             if out.len() > engine.limits.max_pages * 4 + 16 {
                 return Err(Error::Limit("a table needs too many pages".into()));
@@ -575,19 +573,25 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             row = end;
             continue;
         }
-        let can_move = cur.can_break && (body_rows_in_region > 0 || !region_fresh);
+        // Below other content the columns may all be lower than the next page.
+        let around = y + reserve;
+        let higher = |h: Abs| need + around <= h + 1e-6;
+        let can_move = cur.can_break
+            && (body_rows_in_region > 0
+                || !region_fresh
+                || cur.ahead.iter().any(higher)
+                || (cur.more && higher(cur.rest)));
         if can_move {
-            if body_rows_in_region == 0 && first_region {
+            if body_rows_in_region == 0 {
                 // Nothing but the header fits: leave the region empty so the
                 // table starts in the next one.
+                header_pending = placed.iter().any(|p| p.row < header);
                 placed.clear();
                 y = 0.0;
-                header_pending = true;
                 out.push(Frame::new(Size::new(l.total_width, 0.0)));
                 cur = cur.next();
                 capacity = cur.height;
                 region_fresh = true;
-                first_region = false;
             } else {
                 finish_region!(true);
             }
@@ -684,13 +688,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         if !g.repeat && footer_h > capacity - y + 1e-6 && cur.can_break && body_rows_in_region > 0 {
             finish_region!(false);
             // Nothing after the footer looks at these any more.
-            let _ = (
-                capacity,
-                cur,
-                region_fresh,
-                first_region,
-                body_rows_in_region,
-            );
+            let _ = (capacity, cur, region_fresh, body_rows_in_region);
         }
         place_rows!(body_end, g.rows);
     }

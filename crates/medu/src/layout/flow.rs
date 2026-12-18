@@ -292,7 +292,8 @@ impl Flow<'_, '_, '_> {
     }
 
     fn fresh(&self) -> bool {
-        self.regions.fresh && !self.has_frames() && self.floats.is_empty()
+        // After a space there is less room than in the next region.
+        self.regions.fresh && !self.has_frames() && self.floats.is_empty() && self.used <= 1e-6
     }
 
     fn remaining(&self) -> Abs {
@@ -514,11 +515,12 @@ impl Flow<'_, '_, '_> {
         }
     }
 
-    /// Opens further regions as long as notes carried over leave no room for
-    /// a frame that would fit into an empty one.
+    /// Opens further regions as long as notes carried over and content that
+    /// floats leave no room for a frame that would fit into an empty one.
     fn pass_notes(&mut self, h: Abs) -> Result<()> {
         while self.used <= 0.0
-            && self.notes.as_ref().is_some_and(|n| !n.placed.is_empty())
+            && (self.notes.as_ref().is_some_and(|n| !n.placed.is_empty())
+                || !self.floats.is_empty())
             && !self.fits(h)
             && h <= self.regions.height + 1e-6
             && self.regions.can_break
@@ -808,7 +810,9 @@ impl Flow<'_, '_, '_> {
             return Ok(());
         }
         // What was named first comes first.
-        if !self.floats.queue.is_empty() {
+        let page = self.out.len() / self.columns;
+        let before = |w: &Wide| w.page > page && w.node < node;
+        if !self.floats.queue.is_empty() || self.wide.iter().any(before) {
             self.floats.queue.push(node);
             return Ok(());
         }
@@ -987,25 +991,32 @@ impl Flow<'_, '_, '_> {
             .any(|i| matches!(i, FItem::Placed { y: Some(_), .. }))
             || !low_floats.is_empty();
         let anchored = anchored && (self.body || !self.regions.can_break);
-        // Space at the end does not push what stands at the foot further down.
-        let loose: Abs = if notes.is_empty() && low_floats.is_empty() {
-            0.0
-        } else {
-            items
-                .iter()
-                .rev()
-                .take_while(|i| matches!(i, FItem::Space { .. } | FItem::Placed { .. }))
-                .map(|i| match i {
-                    FItem::Space { amount, .. } => *amount,
-                    _ => 0.0,
-                })
-                .sum()
-        };
+        // Space at the end does not push what stands at the foot further
+        // down, nor does it make a piece higher than its region.
+        let mut loose: Abs = items
+            .iter()
+            .rev()
+            .take_while(|i| matches!(i, FItem::Space { .. } | FItem::Placed { .. }))
+            .map(|i| match i {
+                FItem::Space { amount, .. } => amount.max(0.0),
+                _ => 0.0,
+            })
+            .sum();
+        // Floating content keeps its distance from text only if there is any.
+        if !items.iter().any(|i| matches!(i, FItem::Frame { .. })) {
+            let next = low_floats.first().or(floats.last());
+            loose += next.map_or(0.0, |f| f.clearance);
+        }
         // Footnotes stand at the foot of the region.
         let height = if finite && (fr_total > 0.0 || aligned || anchored || !notes.is_empty()) {
             self.regions.height.max(self.used - loose + taken)
         } else {
-            self.used + taken
+            let natural = self.used + taken;
+            if finite && self.regions.can_break {
+                natural.min(self.regions.height.max(natural - loose))
+            } else {
+                natural
+            }
         };
         let free = (height - self.used - taken).max(0.0);
         let width = if self.regions.expand && self.regions.width.is_finite() {
@@ -1117,9 +1128,10 @@ impl Flow<'_, '_, '_> {
     fn break_region(&mut self) -> Result<bool> {
         if let Some(st) = self.sticky.take()
             && !self.no_migrate
-            && self.items[..st.item_idx.min(self.items.len())]
-                .iter()
-                .any(|i| matches!(i, FItem::Frame { .. }))
+            && (st.used > 1e-6
+                || self.items[..st.item_idx.min(self.items.len())]
+                    .iter()
+                    .any(|i| matches!(i, FItem::Frame { .. })))
         {
             self.items.truncate(st.item_idx);
             self.drop_notes(st.item_idx);
@@ -1170,12 +1182,39 @@ impl Flow<'_, '_, '_> {
     }
 
     fn child_regions(&self) -> Regions {
-        Regions {
+        let regions = Regions {
             width: self.regions.width,
             height: self.remaining().max(0.0),
             fresh: self.fresh(),
             ..self.regions.clone()
+        };
+        if self.floats.queue.is_empty() || !regions.can_break {
+            return regions;
         }
+        // Content that waits takes its room from the regions that follow.
+        // What spans all columns has the page laid out again anyway.
+        let mut waiting = self
+            .floats
+            .queue
+            .iter()
+            .filter_map(|node| self.float_frames.get(node))
+            .filter(|f| !f.wide || self.columns <= 1)
+            .peekable();
+        let heights = regions.ahead.iter().chain(std::iter::repeat(regions.rest));
+        let mut taken = Vec::new();
+        for height in heights {
+            if waiting.peek().is_none() {
+                break;
+            }
+            let mut by = 0.0;
+            while let Some(f) =
+                waiting.next_if(|f| by <= 0.0 || by + f.frame.size.h <= height + 1e-6)
+            {
+                by += f.frame.size.h + f.clearance;
+            }
+            taken.push(by);
+        }
+        regions.lower(&taken)
     }
 
     /// Places a block that cannot be split.
@@ -1861,11 +1900,12 @@ impl Flow<'_, '_, '_> {
             let inner = shrink_regions(regions, pad);
             let frames = layout_flow_refs(e, nodes, st, inner, false)?;
             let count = frames.len();
+            let mut leading = true;
             let padded = frames.into_iter().enumerate().map(|(k, f)| {
-                // An empty first piece stays empty so the block can move on whole.
-                let empty_lead = k == 0 && count > 1 && f.is_empty();
+                // Empty pieces in front stay empty so the block can move on whole.
+                leading = leading && k + 1 < count && f.is_empty();
                 let mut f = pad_frame(f, pad);
-                if empty_lead {
+                if leading {
                     f.size.h = 0.0;
                 }
                 f

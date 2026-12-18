@@ -13,6 +13,23 @@ use crate::decode::{Cx, Decode, Defs, OneOrMany};
 use crate::format::{Decimal, MathError};
 use crate::{keyword, object};
 
+/// The codes that readers of invoices know, as of the lists EN 16931 names:
+/// units of UN/ECE Recommendations 20 and 21, countries of ISO 3166,
+/// currencies of ISO 4217 and kinds of electronic addresses (EAS).
+const UNIT_CODES: &str = include_str!("codes/units.txt");
+const COUNTRIES: &str = include_str!("codes/countries.txt");
+const CURRENCIES: &str = include_str!("codes/currencies.txt");
+const ADDRESSES: &str = include_str!("codes/addresses.txt");
+
+fn listed(codes: &str, code: &str) -> bool {
+    codes.split_ascii_whitespace().any(|c| c == code)
+}
+
+/// Above this, programs that read invoices no longer calculate exactly.
+const MAX_SUM: f64 = 1e12;
+/// The most lines. More make a file that cannot be embedded.
+const MAX_LINES: usize = 15_000;
+
 /// An exact number: money, a quantity or a rate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Exact(pub Decimal);
@@ -364,7 +381,7 @@ impl Invoice {
         let mut lines = Vec::with_capacity(self.items.len());
         let mut items = Decimal::ZERO;
         for item in &self.items {
-            let whole = item.quantity.0.times(item.price.0)?.round(2);
+            let whole = item.quantity.0.times_rounded(item.price.0, 2)?;
             let line = whole.minus(item.discount.0)?;
             add(item.tax_category, item.tax_rate.0, line)?;
             items = items.plus(line)?;
@@ -383,7 +400,7 @@ impl Invoice {
         let mut tax = Decimal::ZERO;
         let mut taxes: Vec<Tax> = groups.into_values().collect();
         for t in &mut taxes {
-            t.amount = t.basis.times(t.rate)?.round(2);
+            t.amount = t.basis.times_rounded(t.rate, 2)?;
             tax = tax.plus(t.amount)?;
         }
         let total = basis.plus(tax)?;
@@ -404,10 +421,10 @@ impl Invoice {
     pub fn check(&self, cx: &mut Cx) {
         let strict = self.profile == InvoiceProfile::XRechnung;
         need(cx, "number", &self.number);
-        if self.currency.len() != 3 || !self.currency.bytes().all(|b| b.is_ascii_uppercase()) {
+        if !listed(CURRENCIES, &self.currency) {
             cx.key("currency", |cx| {
                 cx.error(
-                    "a currency has three capital letters, such as \"EUR\"",
+                    "this is no currency of today; write its three capital letters, such as \"EUR\"",
                     None,
                 );
             });
@@ -502,12 +519,7 @@ impl Invoice {
                 None,
             );
         }
-        if uses(T::Exempt)
-            && self
-                .exemption
-                .as_deref()
-                .is_none_or(|e| e.trim().is_empty())
-        {
+        if uses(T::Exempt) && self.exemption.as_deref().is_none_or(blank) {
             cx.error("say in exemption why no tax is due", None);
         }
         if strict {
@@ -523,6 +535,12 @@ impl Invoice {
                 cx.error("an invoice needs at least one line", None)
             });
         }
+        if self.items.len() > MAX_LINES {
+            cx.key("items", |cx| {
+                cx.error(format!("an invoice has at most {MAX_LINES} lines"), None)
+            });
+            return;
+        }
         for (i, item) in self.items.iter().enumerate() {
             let check = |cx: &mut Cx| {
                 need(cx, "name", &item.name);
@@ -536,6 +554,9 @@ impl Invoice {
                     });
                 }
                 cents(cx, "discount", item.discount.0);
+                if !item.discount.0.is_zero() {
+                    need(cx, "discount_reason", &item.discount_reason);
+                }
                 if let Some(unit) = &item.unit
                     && unit_code(unit).is_none()
                 {
@@ -559,13 +580,23 @@ impl Invoice {
         cents(cx, "paid", self.paid.0);
 
         if let Some(p) = &self.payment {
-            cx.key("payment", |cx| p.check(cx));
+            cx.key("payment", |cx| p.check(cx, strict));
         } else if strict {
             cx.error("an XRechnung says how it is to be paid; set payment", None);
         }
         match self.sums() {
             Err(e) => cx.error(format!("the sums cannot be calculated: {e}"), None),
             Ok(sums) => {
+                let amounts = sums.lines.iter().chain([
+                    &sums.items,
+                    &sums.discounts,
+                    &sums.charges,
+                    &sums.total,
+                    &sums.due,
+                ]);
+                if amounts.into_iter().any(|a| a.to_f64().abs() >= MAX_SUM) {
+                    cx.error("the amounts are too large for an electronic invoice", None);
+                }
                 if let Some(total) = self.total
                     && total.0 != sums.total
                 {
@@ -675,7 +706,7 @@ impl Invoice {
             debit.and_then(|p| p.creditor_id.as_deref()),
         );
         let reference = payment
-            .and_then(|p| p.reference.as_deref())
+            .and_then(|p| filled(&p.reference))
             .unwrap_or(&self.number);
         x.text("ram:PaymentReference", reference);
         x.text("ram:InvoiceCurrencyCode", &self.currency);
@@ -744,7 +775,19 @@ impl Invoice {
             && (filled(&p.terms).is_some() || p.due.is_some() || debit.is_some())
         {
             x.within("ram:SpecifiedTradePaymentTerms", |x| {
-                x.maybe("ram:Description", p.terms.as_deref());
+                match filled(&p.terms) {
+                    // Terms for programs, such as "#SKONTO#TAGE=14#PROZENT=2.00#",
+                    // stand in lines that all have an end.
+                    Some(terms) if terms.lines().any(|l| l.trim().starts_with('#')) => {
+                        x.within("ram:Description", |x| {
+                            for line in terms.lines().filter(|l| !blank(l)) {
+                                x.escaped(line);
+                                x.0.push('\n');
+                            }
+                        });
+                    }
+                    terms => x.maybe("ram:Description", terms),
+                }
                 if p.due.is_some() {
                     x.day("ram:DueDateDateTime", p.due.as_deref());
                 }
@@ -787,16 +830,22 @@ impl InvoiceParty {
     /// `reached` says whether the invoice comes from or goes to this party.
     fn check(&self, cx: &mut Cx, strict: bool, reached: bool) {
         need(cx, "name", &self.name);
-        if self.country.len() != 2 || !self.country.bytes().all(|b| b.is_ascii_uppercase()) {
+        if !listed(COUNTRIES, &self.country) {
+            let hint = (self.country == "UK").then(|| "the United Kingdom is \"GB\"".to_owned());
             cx.key("country", |cx| {
-                cx.error("a country has two capital letters, such as \"DE\"", None);
+                cx.error(
+                    "this is no country; write its two capital letters, such as \"DE\"",
+                    hint,
+                );
             });
         }
         if let Some(id) = &self.vat_id {
             let id = without_spaces(id);
             let good = id.len() > 4
                 && id.len() <= 14
-                && id.bytes().take(2).all(|b| b.is_ascii_uppercase())
+                && id
+                    .get(..2)
+                    .is_some_and(|c| c == "EL" || listed(COUNTRIES, c))
                 && id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'*');
@@ -805,6 +854,15 @@ impl InvoiceParty {
                     cx.error("a VAT number begins with the letters of its country, such as \"DE123456789\"", None);
                 });
             }
+        }
+        if filled(&self.electronic_address).is_some() && !listed(ADDRESSES, &self.electronic_scheme)
+        {
+            cx.key("electronic_scheme", |cx| {
+                cx.error(
+                    "this kind of address is not in the list EAS; \"EM\" is e-mail, \"0204\" a Leitweg-ID",
+                    None,
+                );
+            });
         }
         if strict {
             for (key, value) in [("postcode", &self.postcode), ("city", &self.city)] {
@@ -827,12 +885,21 @@ impl InvoiceParty {
                 .as_deref()
                 .filter(|_| self.electronic_scheme == "EM")
         };
-        own.or_else(mail).filter(|a| !a.trim().is_empty())
+        own.or_else(mail).filter(|a| !blank(a))
     }
 }
 
 impl InvoicePayment {
-    fn check(&self, cx: &mut Cx) {
+    fn check(&self, cx: &mut Cx, strict: bool) {
+        let mut lines = self.terms.iter().flat_map(|t| t.lines()).map(str::trim);
+        if strict && lines.any(|l| l.starts_with('#') && !discount_line(l)) {
+            cx.key("terms", |cx| {
+                cx.error(
+                    "a line of an XRechnung that begins with \"#\" is a discount for programs",
+                    Some("write it as \"#SKONTO#TAGE=14#PROZENT=2.00#\"".into()),
+                )
+            });
+        }
         day(cx, "due", self.due.as_deref());
         for (key, iban) in [("iban", &self.iban), ("payer_iban", &self.payer_iban)] {
             if let Some(iban) = iban
@@ -870,7 +937,7 @@ impl InvoicePayment {
                     ("creditor_id", &self.creditor_id),
                     ("payer_iban", &self.payer_iban),
                 ] {
-                    if value.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                    if value.as_deref().is_none_or(blank) {
                         missing(key, cx);
                     }
                 }
@@ -880,9 +947,46 @@ impl InvoicePayment {
     }
 }
 
+/// Whether a line says a discount for early payment as XRechnung wants it:
+/// `#SKONTO#TAGE=14#PROZENT=2.00#`, with `BASISBETRAG=100.00#` if need be.
+fn discount_line(line: &str) -> bool {
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let exact = |t: &str| {
+        t.split_once('.')
+            .is_some_and(|(whole, part)| digits(whole) && part.len() == 2 && digits(part))
+    };
+    let Some(rest) = line
+        .strip_prefix("#SKONTO#TAGE=")
+        .and_then(|l| l.strip_suffix('#'))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('#');
+    parts.next().is_some_and(digits)
+        && parts
+            .next()
+            .and_then(|p| p.strip_prefix("PROZENT="))
+            .is_some_and(exact)
+        && parts.next().is_none_or(|p| {
+            p.strip_prefix("BASISBETRAG=")
+                .is_some_and(|p| exact(p.strip_prefix('-').unwrap_or(p)))
+        })
+        && parts.next().is_none()
+}
+
+/// Whether nothing of a text would be seen in the XML.
+fn blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || !in_xml(c))
+}
+
+/// Whether XML can hold a character.
+fn in_xml(c: char) -> bool {
+    matches!(c, '\n' | '\t') || !(c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
+}
+
 /// Reports a text that is missing.
 fn need(cx: &mut Cx, key: &str, value: &str) {
-    if value.trim().is_empty() {
+    if blank(value) {
         cx.key(key, |cx| cx.error(format!("the invoice needs {key}"), None));
     }
 }
@@ -947,11 +1051,7 @@ fn unit_code(unit: &str) -> Option<&str> {
     if let Some((_, code)) = UNITS.iter().find(|(name, _)| *name == unit) {
         return Some(code);
     }
-    let code = (2..=3).contains(&unit.len())
-        && unit
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-    code.then_some(unit)
+    listed(UNIT_CODES, unit).then_some(unit)
 }
 
 fn without_spaces(s: &str) -> String {
@@ -979,7 +1079,7 @@ fn iban_is_valid(iban: &str) -> bool {
 
 /// A text that is there and not blank.
 fn filled(text: &Option<String>) -> Option<&str> {
-    text.as_deref().filter(|t| !t.trim().is_empty())
+    text.as_deref().filter(|t| !blank(t))
 }
 
 /// XML as it is written.
@@ -999,10 +1099,8 @@ impl Xml {
                 '<' => self.0.push_str("&lt;"),
                 '>' => self.0.push_str("&gt;"),
                 '"' => self.0.push_str("&quot;"),
-                '\n' | '\t' => self.0.push(c),
-                // XML cannot hold these.
-                c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => {}
-                c => self.0.push(c),
+                c if in_xml(c) => self.0.push(c),
+                _ => {}
             }
         }
     }
@@ -1012,14 +1110,14 @@ impl Xml {
     }
 
     fn maybe(&mut self, name: &str, text: Option<&str>) {
-        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+        if let Some(text) = text.filter(|t| !blank(t)) {
             self.text(name, text);
         }
     }
 
     /// A text in an element in another, if there is a text.
     fn inside(&mut self, outer: &str, name: &str, text: Option<&str>) {
-        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+        if let Some(text) = text.filter(|t| !blank(t)) {
             self.within(outer, |x| x.text(name, text));
         }
     }

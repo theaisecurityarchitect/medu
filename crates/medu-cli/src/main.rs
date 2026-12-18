@@ -8,7 +8,7 @@ medu - typeset documents from JSON
 
 Usage:
   medu render <input.json> -o <output.pdf> [--data <data.json>] [--csv <name>=<table.csv>]...
-              [--decimal <. or ,>] [--file [name=]<file>]... [--font <file>]... [--json]
+              [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
   medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--json]
   medu expand <input.json> [--data <data.json>] [--csv <name>=<table.csv>]...
   medu invoice <input.json> -o <invoice.xml> [--data <data.json>] [--csv <name>=<table.csv>]...
@@ -19,7 +19,8 @@ Usage:
 --data fills the values of a JSON file into the placeholders of a template.
 --csv hands over a table as a list under a name; its first line names the columns.
 --decimal says whether numbers in these tables have a point or a comma before their
-decimal places; without it, numbers that could be read in two ways stay texts.
+decimal places; without it, a column that could be read in two ways is an error.
+--csv-text <name>.<column> keeps a column as it is written, such as article numbers.
 expand prints the document with its data filled in, without setting it.
 invoice writes only the XML of an electronic invoice that the document has as data.
 --file hands over a picture or attachment the document may name, under its file
@@ -59,6 +60,7 @@ struct Args {
     data: Option<String>,
     tables: Vec<String>,
     decimal: Option<char>,
+    texts: Vec<String>,
     files: Vec<String>,
     json: bool,
 }
@@ -74,6 +76,7 @@ fn parse_args() -> Result<Args, String> {
         data: None,
         tables: Vec::new(),
         decimal: None,
+        texts: Vec::new(),
         files: Vec::new(),
         json: false,
     };
@@ -94,6 +97,9 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err("--decimal is followed by . or ,".into()),
                 }
             }
+            "--csv-text" => out
+                .texts
+                .push(args.next().ok_or("--csv-text needs a table and a column")?),
             "--file" => out
                 .files
                 .push(args.next().ok_or("--file needs a file name")?),
@@ -146,6 +152,22 @@ fn load_tables(
     args: &Args,
     data: Option<serde_json::Value>,
 ) -> Result<Option<serde_json::Value>, String> {
+    let mut texts: Vec<(&str, &str)> = Vec::new();
+    for text in &args.texts {
+        let (table, column) = text
+            .split_once('.')
+            .ok_or_else(|| format!("--csv-text {text} should be written as name.column"))?;
+        if !args
+            .tables
+            .iter()
+            .any(|t| t.split_once('=').is_some_and(|(n, _)| n == table))
+        {
+            return Err(format!(
+                "--csv-text names the table {table}, but no --csv does"
+            ));
+        }
+        texts.push((table, column));
+    }
     if args.tables.is_empty() {
         return Ok(data);
     }
@@ -153,15 +175,20 @@ fn load_tables(
     let Some(map) = data.as_object_mut() else {
         return Err("the data is not an object, so no table can be added to it".into());
     };
-    let options = medu::csv::CsvOptions {
-        decimal: args.decimal,
-        delimiter: None,
-    };
     for table in &args.tables {
         let (name, path) = table
             .split_once('=')
             .filter(|(name, path)| !name.is_empty() && !path.is_empty())
             .ok_or_else(|| format!("--csv {table} should be written as name=file.csv"))?;
+        let options = medu::csv::CsvOptions {
+            decimal: args.decimal,
+            delimiter: None,
+            texts: texts
+                .iter()
+                .filter(|(table, _)| *table == name)
+                .map(|(_, column)| (*column).to_owned())
+                .collect(),
+        };
         let rows =
             medu::csv::read(&read_input(path)?, options).map_err(|e| format!("{path}: {e}"))?;
         map.insert(name.to_owned(), rows);

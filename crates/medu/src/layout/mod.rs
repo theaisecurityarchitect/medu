@@ -216,6 +216,27 @@ impl Regions {
         }
     }
 
+    /// The same regions, of which those after the first are lower by these
+    /// heights.
+    pub fn lower(&self, by: &[Abs]) -> Self {
+        let known = if self.more {
+            self.ahead.len().max(by.len())
+        } else {
+            self.ahead.len()
+        };
+        let ahead = self
+            .ahead
+            .iter()
+            .chain(std::iter::repeat(self.rest))
+            .take(known)
+            .enumerate()
+            .map(|(i, h)| (h - by.get(i).unwrap_or(&0.0)).max(0.0));
+        Self {
+            ahead: Ahead::new(ahead),
+            ..self.clone()
+        }
+    }
+
     /// Whether moving on to the next region can give more room.
     pub fn may_progress(&self) -> bool {
         self.can_break
