@@ -43,8 +43,8 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Tables: automatic, fixed and fractional columns, row and column spans, strokes per edge, striping, repeated header and footer, headers of several levels, breaking rows over pages
 - [ ] Figures with captions, kinds, supplements, placement
 - [ ] Footnotes, also across pages, columns and in tables
-- [ ] Table of contents, lists of figures and tables
-- [ ] Labels, references, links inside and outside the document
+- [x] Table of contents, lists of figures and tables
+- [x] Labels, references, links inside and outside the document
 - [ ] Quotes, dividers
 - [ ] Counters, numbering patterns in all number systems, document state such as the running chapter in the header
 - [ ] Metadata and document information
