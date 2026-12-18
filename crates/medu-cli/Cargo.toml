@@ -13,7 +13,7 @@ name = "medu"
 path = "src/main.rs"
 
 [dependencies]
-medu = { path = "../medu" }
+medu = { path = "../medu", version = "0.0.1" }
 serde_json = "1"
 
 [lints]

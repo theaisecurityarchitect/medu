@@ -164,7 +164,9 @@ fn coverage(face: &ttf_parser::Face) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for c in points {
         // Only keep code points that really map to a glyph.
-        let Some(ch) = char::from_u32(c) else { continue };
+        let Some(ch) = char::from_u32(c) else {
+            continue;
+        };
         if face.glyph_index(ch).is_none() {
             continue;
         }
@@ -183,13 +185,20 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
         return None;
     }
     let em = |v: i16| f64::from(v) / upem;
-    let ascender = em(face.typographic_ascender().unwrap_or_else(|| face.ascender()));
-    let descender = em(face.typographic_descender().unwrap_or_else(|| face.descender()));
+    let ascender = em(face
+        .typographic_ascender()
+        .unwrap_or_else(|| face.ascender()));
+    let descender = em(face
+        .typographic_descender()
+        .unwrap_or_else(|| face.descender()));
     let cap_height = face
         .capital_height()
         .filter(|h| *h > 0)
         .map_or(ascender * 0.7, em);
-    let x_height = face.x_height().filter(|h| *h > 0).map_or(ascender * 0.5, em);
+    let x_height = face
+        .x_height()
+        .filter(|h| *h > 0)
+        .map_or(ascender * 0.5, em);
     let line = |m: Option<ttf_parser::LineMetrics>, pos: f64| match m {
         Some(m) if m.thickness > 0 => (em(m.position), em(m.thickness)),
         _ => (pos, 0.06),
@@ -300,7 +309,11 @@ impl FontBook {
 
     /// The family names in the book, sorted.
     pub fn families(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.fonts.iter().map(|f| f.info().family.as_str()).collect();
+        let mut names: Vec<&str> = self
+            .fonts
+            .iter()
+            .map(|f| f.info().family.as_str())
+            .collect();
         names.sort_unstable();
         names.dedup();
         names

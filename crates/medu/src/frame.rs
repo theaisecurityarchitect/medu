@@ -324,15 +324,20 @@ impl Frame {
         if !uniform {
             let mut side = |s: &Option<Stroke>, from: Point, to: Point| {
                 if let Some(s) = s {
-                    shapes.push((
-                        pos + from,
-                        Item::Shape(Shape::line(to - from, s.clone())),
-                    ));
+                    shapes.push((pos + from, Item::Shape(Shape::line(to - from, s.clone()))));
                 }
             };
             side(&stroke.top, Point::ZERO, Point::new(size.w, 0.0));
-            side(&stroke.right, Point::new(size.w, 0.0), Point::new(size.w, size.h));
-            side(&stroke.bottom, Point::new(0.0, size.h), Point::new(size.w, size.h));
+            side(
+                &stroke.right,
+                Point::new(size.w, 0.0),
+                Point::new(size.w, size.h),
+            );
+            side(
+                &stroke.bottom,
+                Point::new(0.0, size.h),
+                Point::new(size.w, size.h),
+            );
             side(&stroke.left, Point::ZERO, Point::new(0.0, size.h));
         }
         if !shapes.is_empty() {

@@ -146,7 +146,10 @@ impl Decode for Rel {
         match rel_or_fr(v, cx)? {
             Ok(rel) => Some(rel),
             Err(_) => {
-                cx.error("a fraction (fr) is not allowed here", Some(LENGTH_HINT.into()));
+                cx.error(
+                    "a fraction (fr) is not allowed here",
+                    Some(LENGTH_HINT.into()),
+                );
                 None
             }
         }
@@ -244,7 +247,9 @@ impl Decode for Angle {
     }
 
     fn schema(_: &mut Defs) -> Value {
-        length_schema("An angle: degrees as a number, or a string such as \"90deg\", \"1.5rad\" or \"0.25turn\".")
+        length_schema(
+            "An angle: degrees as a number, or a string such as \"90deg\", \"1.5rad\" or \"0.25turn\".",
+        )
     }
 }
 
@@ -306,7 +311,12 @@ fn oklab_to_rgb(l: f64, a: f64, b: f64, alpha: f32) -> Color {
     let r = 4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3;
     let g = -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3;
     let bl = -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3;
-    Color::Rgb(linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(bl), alpha)
+    Color::Rgb(
+        linear_to_srgb(r),
+        linear_to_srgb(g),
+        linear_to_srgb(bl),
+        alpha,
+    )
 }
 
 fn hsv_to_rgb(h: f64, s: f64, v: f64, alpha: f32) -> Color {
@@ -441,10 +451,12 @@ pub fn parse_color(input: &str) -> Result<Color, String> {
         return color.ok_or_else(bad);
     }
     let names: Vec<&str> = NAMED_COLORS.iter().map(|(n, _)| *n).collect();
-    Err(match crate::decode::closest(&lower, names.iter().copied()) {
-        Some(c) => format!("\"{s}\" is not a colour; did you mean \"{c}\"?"),
-        None => format!("\"{s}\" is not a colour"),
-    })
+    Err(
+        match crate::decode::closest(&lower, names.iter().copied()) {
+            Some(c) => format!("\"{s}\" is not a colour; did you mean \"{c}\"?"),
+            None => format!("\"{s}\" is not a colour"),
+        },
+    )
 }
 
 impl Decode for Color {

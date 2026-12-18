@@ -11,7 +11,9 @@ use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::{PageLabel, PageSettings};
-use krilla::paint::{Fill, FillRule, LineCap as KCap, LineJoin as KJoin, Stroke as KStroke, StrokeDash};
+use krilla::paint::{
+    Fill, FillRule, LineCap as KCap, LineJoin as KJoin, Stroke as KStroke, StrokeDash,
+};
 use krilla::surface::Surface;
 use krilla::text::{GlyphId, KrillaGlyph};
 
@@ -169,7 +171,9 @@ impl Exporter {
     }
 
     fn shape(&mut self, surface: &mut Surface, pos: Point, shape: &Shape) {
-        let Some(path) = path_of(&shape.path) else { return };
+        let Some(path) = path_of(&shape.path) else {
+            return;
+        };
         let translate = pos != Point::ZERO;
         if translate {
             surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
@@ -212,7 +216,13 @@ impl Exporter {
                         if let Some(path) = &clipped {
                             surface.push_clip_path(path, &FillRule::NonZero);
                         }
-                        self.frame(surface, &g.frame, Point::ZERO, ts.pre_concat(local), depth + 1)?;
+                        self.frame(
+                            surface,
+                            &g.frame,
+                            Point::ZERO,
+                            ts.pre_concat(local),
+                            depth + 1,
+                        )?;
                         if clipped.is_some() {
                             surface.pop();
                         }
@@ -244,14 +254,23 @@ fn parse_date(s: &str) -> Option<DateTime> {
     }
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<u16>().ok();
     let year = num(0..4)?;
-    let month = u8::try_from(num(5..7)?).ok().filter(|m| (1..=12).contains(m))?;
-    let day = u8::try_from(num(8..10)?).ok().filter(|d| (1..=31).contains(d))?;
+    let month = u8::try_from(num(5..7)?)
+        .ok()
+        .filter(|m| (1..=12).contains(m))?;
+    let day = u8::try_from(num(8..10)?)
+        .ok()
+        .filter(|d| (1..=31).contains(d))?;
     let mut dt = DateTime::new(year).month(month).day(day);
     if b.len() >= 19 && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
         let h = u8::try_from(num(11..13)?).ok().filter(|v| *v < 24)?;
         let m = u8::try_from(num(14..16)?).ok().filter(|v| *v < 60)?;
         let sec = u8::try_from(num(17..19)?).ok().filter(|v| *v < 60)?;
-        dt = dt.hour(h).minute(m).second(sec).utc_offset_hour(0).utc_offset_minute(0);
+        dt = dt
+            .hour(h)
+            .minute(m)
+            .second(sec)
+            .utc_offset_hour(0)
+            .utc_offset_minute(0);
     }
     Some(dt)
 }
@@ -281,7 +300,13 @@ pub fn export_pdf(layout: &Layout, info: &Info, lang: &str) -> Result<Vec<u8>, P
             );
         }
         ex.links.clear();
-        ex.frame(&mut surface, &page.frame, Point::ZERO, Transform::IDENTITY, 0)?;
+        ex.frame(
+            &mut surface,
+            &page.frame,
+            Point::ZERO,
+            Transform::IDENTITY,
+            0,
+        )?;
         surface.finish();
         for (corners, dest) in std::mem::take(&mut ex.links) {
             let xs = corners.map(|c| c.x);

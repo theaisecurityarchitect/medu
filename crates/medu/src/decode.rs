@@ -317,10 +317,7 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
     }
     for req in T::required() {
         if !map.contains_key(*req) && !map.contains_key(&req.replace('_', "-")) {
-            cx.error(
-                format!("{} needs the property \"{req}\"", T::NAME),
-                None,
-            );
+            cx.error(format!("{} needs the property \"{req}\"", T::NAME), None);
         }
     }
     out

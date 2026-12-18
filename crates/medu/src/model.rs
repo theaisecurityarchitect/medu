@@ -266,7 +266,9 @@ impl StrokeSpec {
             Self::None => None,
             Self::Line(p) => {
                 let base = default.unwrap_or_default();
-                let thickness = p.thickness.map_or(base.thickness, |t| t.at(font_size).max(0.0));
+                let thickness = p
+                    .thickness
+                    .map_or(base.thickness, |t| t.at(font_size).max(0.0));
                 let dash = match &p.dash {
                     Some(d) if !d.array.is_empty() => Some((
                         d.array.iter().map(|l| l.abs + l.em * thickness).collect(),
@@ -317,10 +319,17 @@ impl Decode for StrokeSpec {
                 for word in split_stroke_words(s) {
                     let first = word.chars().next().unwrap_or(' ');
                     if first.is_ascii_digit() || first == '.' {
-                        parts.thickness = Some(Length::decode(&Value::String(word.to_owned()), cx)?);
+                        parts.thickness =
+                            Some(Length::decode(&Value::String(word.to_owned()), cx)?);
                     } else if let Some(d) = [
-                        "solid", "dotted", "dashed", "dash-dotted",
-                        "densely-dotted", "loosely-dotted", "densely-dashed", "loosely-dashed",
+                        "solid",
+                        "dotted",
+                        "dashed",
+                        "dash-dotted",
+                        "densely-dotted",
+                        "loosely-dotted",
+                        "densely-dashed",
+                        "loosely-dashed",
                     ]
                     .iter()
                     .find(|d| **d == word)
@@ -1011,7 +1020,7 @@ impl Decode for TableStroke {
             && !m.contains_key("dash")
         {
             return TableLines::decode(v, cx).map(|lines| Self {
-                all: StrokeSpec::None,
+                all: StrokeSpec::Unset,
                 lines,
             });
         }
@@ -1243,7 +1252,9 @@ object! {
 
 /// An element of a document.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(missing_docs)]
+// Nodes live in vectors that are built once; boxing the large ones would
+// cost an allocation each and save nothing that matters.
+#[allow(missing_docs, clippy::large_enum_variant)]
 pub enum Node {
     /// Plain text.
     Text(String),
@@ -1343,18 +1354,34 @@ const ALIASES: &[(&str, &str)] = &[
 ];
 
 /// Follows `extends` and collects the named styles to merge, base first.
+/// The most style layers one element may draw on.
+const MAX_STYLE_LAYERS: usize = 64;
+
 fn collect_styles<'a>(
     styles: &'a Map<String, Value>,
-    name: &str,
+    name: &'a str,
     out: &mut Vec<&'a Map<String, Value>>,
-    depth: usize,
+    chain: &mut Vec<&'a str>,
     cx: &mut Cx,
 ) {
-    if depth > 8 {
+    if chain.contains(&name) {
+        cx.error(format!("style \"{name}\" extends itself"), None);
+        return;
+    }
+    if chain.len() >= 8 {
         cx.error(
             format!("style \"{name}\" extends other styles more than 8 levels deep"),
             None,
         );
+        return;
+    }
+    if out.len() >= MAX_STYLE_LAYERS {
+        if out.len() == MAX_STYLE_LAYERS {
+            cx.error(
+                format!("more than {MAX_STYLE_LAYERS} styles are combined here"),
+                None,
+            );
+        }
         return;
     }
     let Some(Value::Object(style)) = styles.get(name) else {
@@ -1365,39 +1392,55 @@ fn collect_styles<'a>(
         );
         return;
     };
+    chain.push(name);
     match style.get("extends") {
-        Some(Value::String(base)) => collect_styles(styles, base, out, depth + 1, cx),
+        Some(Value::String(base)) => collect_styles(styles, base, out, chain, cx),
         Some(Value::Array(bases)) => {
             for base in bases.iter().filter_map(Value::as_str) {
-                collect_styles(styles, base, out, depth + 1, cx);
+                collect_styles(styles, base, out, chain, cx);
             }
         }
         _ => {}
     }
+    chain.pop();
     out.push(style);
 }
 
 /// Merges the default style of the element type, the named styles and the
-/// element's own properties. Returns `None` if there is nothing to merge.
+/// element itself, in this order.
 fn merge_styles(tag: &str, map: &Map<String, Value>, cx: &mut Cx) -> Option<Map<String, Value>> {
-    let styles = cx.styles?;
+    static NONE: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    let styles = match cx.styles {
+        Some(styles) => styles,
+        None if map.contains_key("style") => NONE.get_or_init(Map::new),
+        None => return None,
+    };
     let mut layers: Vec<&Map<String, Value>> = Vec::new();
+    let mut chain: Vec<&str> = Vec::new();
     if let Some(Value::Object(_)) = styles.get(tag) {
-        collect_styles(styles, tag, &mut layers, 0, cx);
+        collect_styles(styles, tag, &mut layers, &mut chain, cx);
     }
+    let heading_key;
     if tag == "heading" {
         let level = map.get("level").and_then(Value::as_u64).unwrap_or(1);
         let key = format!("heading{level}");
-        if let Some(Value::Object(_)) = styles.get(&key) {
-            collect_styles(styles, &key, &mut layers, 0, cx);
+        heading_key = styles.get_key_value(&key);
+        if let Some((key, Value::Object(_))) = heading_key {
+            collect_styles(styles, key, &mut layers, &mut chain, cx);
         }
     }
     match map.get("style") {
-        Some(Value::String(name)) => collect_styles(styles, name, &mut layers, 0, cx),
+        Some(Value::String(name)) => {
+            cx.key("style", |cx| {
+                collect_styles(styles, name, &mut layers, &mut chain, cx)
+            });
+        }
         Some(Value::Array(names)) => {
             for name in names {
                 match name.as_str() {
-                    Some(name) => collect_styles(styles, name, &mut layers, 0, cx),
+                    Some(name) => cx.key("style", |cx| {
+                        collect_styles(styles, name, &mut layers, &mut chain, cx);
+                    }),
                     None => cx.key("style", |cx| cx.expected("the name of a style", name)),
                 }
             }

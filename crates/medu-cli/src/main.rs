@@ -61,7 +61,9 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-o" | "--output" => out.output = Some(args.next().ok_or("-o needs a file name")?),
-            "--font" => out.fonts.push(args.next().ok_or("--font needs a file name")?),
+            "--font" => out
+                .fonts
+                .push(args.next().ok_or("--font needs a file name")?),
             "--json" => out.json = true,
             "-" => out.input = Some(arg),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
@@ -109,7 +111,8 @@ fn run() -> Result<ExitCode, String> {
         "check" | "render" => {
             let input = args.input.as_deref().ok_or("no input file given")?;
             let bytes = read_input(input)?;
-            let text = String::from_utf8(bytes).map_err(|_| format!("{input} is not UTF-8 text"))?;
+            let text =
+                String::from_utf8(bytes).map_err(|_| format!("{input} is not UTF-8 text"))?;
             let limits = medu::Limits::default();
             if args.command == "check" {
                 return Ok(match medu::parse(&text, &limits) {
@@ -125,7 +128,10 @@ fn run() -> Result<ExitCode, String> {
                     }
                 });
             }
-            let output = args.output.as_deref().ok_or("render needs -o <output.pdf>")?;
+            let output = args
+                .output
+                .as_deref()
+                .ok_or("render needs -o <output.pdf>")?;
             let fonts = load_fonts(&args.fonts)?;
             match medu::render_pdf(&text, &fonts, &limits) {
                 Ok(out) => {

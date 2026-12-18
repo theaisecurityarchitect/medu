@@ -1,0 +1,615 @@
+//! Checks of the foundation: the format, its errors, the limits and that
+//! output can be repeated.
+
+use std::time::Duration;
+
+use medu::font::FontBook;
+use medu::frame::{Frame, Item};
+use medu::{Error, Limits};
+
+fn problems(json: &str) -> Vec<(String, String, Option<String>)> {
+    match medu::parse(json, &Limits::default()) {
+        Err(Error::Invalid(list)) => list
+            .into_iter()
+            .map(|p| (p.path, p.message, p.hint))
+            .collect(),
+        other => panic!("expected problems, got {other:?}"),
+    }
+}
+
+fn text_of(frame: &Frame, out: &mut String) {
+    for (_, item) in &frame.items {
+        match item {
+            Item::Text(run) => out.push_str(&run.text),
+            Item::Group(group) => text_of(&group.frame, out),
+            _ => {}
+        }
+    }
+}
+
+fn page_texts(json: &str) -> Vec<String> {
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).expect("valid document");
+    let layout = medu::layout(&doc, &FontBook::new(), &limits).expect("layout");
+    layout
+        .pages
+        .iter()
+        .map(|page| {
+            let mut s = String::new();
+            text_of(&page.frame, &mut s);
+            s
+        })
+        .collect()
+}
+
+fn example(name: &str) -> String {
+    let path = format!("{}/../../examples/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).expect("example file")
+}
+
+#[test]
+fn smallest_document() {
+    let out = medu::render_pdf(
+        r#"{"medu":1,"content":["Hello"]}"#,
+        &FontBook::new(),
+        &Limits::default(),
+    )
+    .expect("render");
+    assert_eq!(out.pages, 1);
+    assert!(out.pdf.starts_with(b"%PDF-"));
+    assert!(out.warnings.is_empty());
+}
+
+#[test]
+fn version_is_required_and_checked() {
+    let p = problems(r#"{"content":["x"]}"#);
+    assert!(p.iter().any(|(_, m, _)| m.contains("version")), "{p:?}");
+    let p = problems(r#"{"medu":2,"content":["x"]}"#);
+    assert_eq!(p[0].0, "/medu");
+}
+
+#[test]
+fn syntax_errors_have_a_position() {
+    match medu::parse("{\"medu\":1,\n\"content\":[", &Limits::default()) {
+        Err(Error::Syntax { line, .. }) => assert_eq!(line, 2),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn errors_name_the_path_and_suggest() {
+    let p = problems(
+        r#"{"medu":1,"page":{"margn":1},"content":[
+            {"type":"hedding","text":"x"},
+            {"type":"paragraph","txt":"a","size":"12 pts","color":"blu"}
+        ]}"#,
+    );
+    let find = |path: &str| {
+        p.iter()
+            .find(|(at, _, _)| at == path)
+            .unwrap_or_else(|| panic!("no problem at {path}: {p:?}"))
+    };
+    let all = |path: &str| {
+        let (_, m, h) = find(path);
+        format!("{m} {}", h.clone().unwrap_or_default())
+    };
+    assert!(all("/content/0/type").contains("heading"));
+    assert!(all("/content/1/txt").contains("\"text\""));
+    assert!(all("/content/1/color").contains("blue"));
+    assert!(all("/content/1/size").contains("pts"));
+    assert!(all("/page/margn").contains("margin"));
+    // All problems at once, not only the first.
+    assert_eq!(p.len(), 5);
+}
+
+#[test]
+fn problems_are_capped() {
+    let items: Vec<String> = (0..500).map(|_| r#"{"type":"nope"}"#.to_owned()).collect();
+    let json = format!(r#"{{"medu":1,"content":[{}]}}"#, items.join(","));
+    assert!(problems(&json).len() <= 101);
+}
+
+#[test]
+fn error_as_json() {
+    let err = medu::parse(
+        r#"{"medu":1,"content":[{"type":"nope"}]}"#,
+        &Limits::default(),
+    )
+    .expect_err("invalid");
+    let v = err.to_json();
+    assert_eq!(v["error"], "invalid");
+    assert_eq!(v["problems"][0]["path"], "/content/0/type");
+}
+
+#[test]
+fn schema_describes_the_format() {
+    let schema = medu::schema();
+    let text = schema.to_string();
+    assert!(schema["$schema"].is_string());
+    for word in [
+        "paragraph",
+        "heading",
+        "table",
+        "columns",
+        "margin",
+        "justify",
+    ] {
+        assert!(text.contains(word), "schema lacks {word}");
+    }
+    // The schema is the same every time.
+    assert_eq!(text, medu::schema().to_string());
+}
+
+#[test]
+fn keys_accept_dash_and_underscore() {
+    let a =
+        page_texts(r#"{"medu":1,"content":[{"type":"paragraph","text":"x","par-spacing":"2em"}]}"#);
+    let b =
+        page_texts(r#"{"medu":1,"content":[{"type":"paragraph","text":"x","par_spacing":"2em"}]}"#);
+    assert_eq!(a, b);
+}
+
+#[test]
+fn lengths_in_all_units() {
+    for (value, ok) in [
+        ("\"12pt\"", true),
+        ("12", true),
+        ("\"1cm\"", true),
+        ("\"10mm\"", true),
+        ("\"1in\"", true),
+        ("\"1.5em\"", true),
+        ("\"50%\"", true),
+        ("\"50% - 1cm\"", true),
+        ("\"1e400pt\"", false),
+        ("\"NaNpt\"", false),
+        ("\"12 parsecs\"", false),
+    ] {
+        let json =
+            format!(r#"{{"medu":1,"content":[{{"type":"block","width":{value},"content":"x"}}]}}"#);
+        let got = medu::parse(&json, &Limits::default()).is_ok();
+        assert_eq!(got, ok, "width {value}");
+    }
+}
+
+#[test]
+fn named_styles_and_type_defaults() {
+    let json = r##"{"medu":1,
+        "styles":{
+            "heading":{"color":"#ff0000"},
+            "base":{"size":"20pt"},
+            "big":{"extends":"base","weight":"bold"}
+        },
+        "content":[
+            {"type":"heading","text":"Title"},
+            {"type":"paragraph","style":"big","text":"Body"}
+        ]}"##;
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).expect("valid");
+    let layout = medu::layout(&doc, &FontBook::new(), &limits).expect("layout");
+    let mut runs = Vec::new();
+    fn collect<'a>(frame: &'a Frame, out: &mut Vec<&'a medu::frame::TextRun>) {
+        for (_, item) in &frame.items {
+            match item {
+                Item::Text(run) => out.push(run),
+                Item::Group(g) => collect(&g.frame, out),
+                _ => {}
+            }
+        }
+    }
+    collect(&layout.pages[0].frame, &mut runs);
+    let title = runs
+        .iter()
+        .find(|r| r.text.contains("Title"))
+        .expect("title");
+    let body = runs.iter().find(|r| r.text.contains("Body")).expect("body");
+    assert!(
+        format!("{:?}", title.fill).contains("Rgb(1.0, 0.0, 0.0"),
+        "{:?}",
+        title.fill
+    );
+    assert_eq!(body.size, 20.0);
+    assert_eq!(body.font.info().weight, 700);
+}
+
+#[test]
+fn unknown_style_is_reported() {
+    let p = problems(r#"{"medu":1,"content":[{"type":"paragraph","style":"nope","text":"x"}]}"#);
+    assert_eq!(p[0].0, "/content/0/style");
+}
+
+#[test]
+fn style_cycles_end() {
+    let p = problems(
+        r#"{"medu":1,"styles":{"a":{"extends":"b"},"b":{"extends":"a"}},
+            "content":[{"type":"paragraph","style":"a","text":"x"}]}"#,
+    );
+    assert!(!p.is_empty());
+}
+
+#[test]
+fn same_input_same_bytes() {
+    let fonts = FontBook::new();
+    for name in ["invoice", "report", "contract"] {
+        let json = example(name);
+        let a = medu::render_pdf(&json, &fonts, &Limits::default()).expect("render");
+        let b = medu::render_pdf(&json, &FontBook::new(), &Limits::default()).expect("render");
+        assert!(a.pdf == b.pdf, "{name} differs between two runs");
+    }
+}
+
+#[test]
+fn examples_have_their_pages_and_text() {
+    let invoice = page_texts(&example("invoice"));
+    assert_eq!(invoice.len(), 1);
+    let report = page_texts(&example("report"));
+    assert_eq!(report.len(), 3);
+    let contract = page_texts(&example("contract"));
+    assert_eq!(contract.len(), 2);
+    for pages in [&invoice, &report, &contract] {
+        assert!(pages.iter().all(|p| p.chars().count() > 200));
+    }
+}
+
+// ---- limits ----
+
+#[test]
+fn limit_input_size() {
+    let limits = Limits {
+        max_input_bytes: 20,
+        ..Limits::default()
+    };
+    let err =
+        medu::parse(r#"{"medu":1,"content":["Hello there"]}"#, &limits).expect_err("too large");
+    assert!(err.to_string().contains("20"), "{err}");
+}
+
+fn nested(depth: usize) -> String {
+    let mut s = String::from(r#"{"medu":1,"content":"#);
+    for _ in 0..depth {
+        s.push_str(r#"{"type":"block","content":"#);
+    }
+    s.push_str("\"x\"");
+    for _ in 0..depth {
+        s.push('}');
+    }
+    s.push('}');
+    s
+}
+
+#[test]
+fn limit_depth() {
+    let fonts = FontBook::new();
+    assert!(medu::render_pdf(&nested(20), &fonts, &Limits::default()).is_ok());
+    for depth in [60, 100, 5000, 100_000] {
+        let err =
+            medu::render_pdf(&nested(depth), &fonts, &Limits::default()).expect_err("too deep");
+        assert!(
+            matches!(
+                err,
+                Error::Invalid(_) | Error::Syntax { .. } | Error::Layout(_)
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn limit_pages() {
+    let limits = Limits {
+        max_pages: 3,
+        ..Limits::default()
+    };
+    let breaks: Vec<&str> = (0..10).map(|_| r#""x",{"type":"pagebreak"}"#).collect();
+    let json = format!(r#"{{"medu":1,"content":[{}]}}"#, breaks.join(","));
+    let err = medu::render_pdf(&json, &FontBook::new(), &limits).expect_err("too many pages");
+    assert!(matches!(err, Error::Layout(_)), "{err:?}");
+    assert!(err.to_string().contains("pages"), "{err}");
+}
+
+#[test]
+fn limit_paragraph() {
+    let limits = Limits {
+        max_paragraph_bytes: 100,
+        ..Limits::default()
+    };
+    let json = format!(r#"{{"medu":1,"content":["{}"]}}"#, "word ".repeat(50));
+    let err = medu::render_pdf(&json, &FontBook::new(), &limits).expect_err("too long");
+    assert!(err.to_string().contains("paragraph"), "{err}");
+}
+
+#[test]
+fn limit_time() {
+    let limits = Limits {
+        max_time: Some(Duration::from_millis(1)),
+        ..Limits::default()
+    };
+    let json = format!(
+        r#"{{"medu":1,"justify":true,"content":["{}"]}}"#,
+        "some words to set ".repeat(8000)
+    );
+    let started = std::time::Instant::now();
+    let err = medu::render_pdf(&json, &FontBook::new(), &limits).expect_err("too slow");
+    assert!(err.to_string().contains("longer"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn limit_rounds() {
+    // A page count in the text needs a second round; more are not allowed.
+    let limits = Limits {
+        max_rounds: 1,
+        ..Limits::default()
+    };
+    let json = r#"{"medu":1,"content":[[{"type":"page_count"}]]}"#;
+    let out = medu::render_pdf(json, &FontBook::new(), &limits).expect("still renders");
+    assert_eq!(out.pages, 1);
+}
+
+// ---- hostile input ----
+
+#[test]
+fn hostile_values_are_errors_not_crashes() {
+    let fonts = FontBook::new();
+    let cases = [
+        r#"{"medu":1,"content":[{"type":"table","columns":1000000,"rows":[]}]}"#,
+        r#"{"medu":1,"content":[{"type":"table","columns":2,"rows":[[{"type":"cell","colspan":4000000000,"content":"x"}]]}]}"#,
+        r#"{"medu":1,"content":[{"type":"table","columns":2,"rows":[[{"type":"cell","rowspan":4000000000,"content":"x"}]]}]}"#,
+        r#"{"medu":1,"page":{"width":0,"height":0},"content":["x"]}"#,
+        r#"{"medu":1,"page":{"width":-5,"height":"1e300pt"},"content":["x"]}"#,
+        r#"{"medu":1,"page":{"margin":"1000cm"},"content":["x"]}"#,
+        r#"{"medu":1,"page":{"columns":100000},"content":["x"]}"#,
+        r#"{"medu":1,"size":0,"content":["x y z"]}"#,
+        r#"{"medu":1,"size":"1e9pt","content":["x y z"]}"#,
+        r#"{"medu":1,"size":-3,"content":["x y z"]}"#,
+        r#"{"medu":1,"leading":"-100em","content":["x y z","a b c"]}"#,
+        r#"{"medu":1,"content":[{"type":"space","amount":"1e30pt"},"x"]}"#,
+        r#"{"medu":1,"content":[{"type":"space","amount":"-1e30pt"},"x"]}"#,
+        r#"{"medu":1,"content":[{"type":"block","width":"1e30pt","height":"1e30pt","content":"x"}]}"#,
+        r#"{"medu":1,"content":[{"type":"block","inset":"1e30pt","content":"x"}]}"#,
+        r#"{"medu":1,"content":[{"type":"block","breakable":false,"content":[{"type":"space","amount":"5000pt"},"x"]}]}"#,
+        r#"{"medu":1,"content":[{"type":"link","to":"javascript:alert(1)","text":"x"}]}"#,
+        r#"{"medu":1,"content":[{"type":"link","to":"file:///etc/passwd","text":"x"}]}"#,
+        r#"{"medu":1,"content":["\u0000\u0001\u202e\ufffe\ud83d\ude00 \u0301\u0301\u0301"]}"#,
+        r#"{"medu":1,"content":[{"type":"enum","start":18446744073709551615,"items":["a","b"]}]}"#,
+        r#"{"medu":1,"content":[{"type":"list","indent":"1e20pt","items":["a",{"type":"list","items":["b"]}]}]}"#,
+        r#"{"medu":1,"tracking":"1e20pt","word-spacing":"-1e20pt","content":["a b c"]}"#,
+        r#"{"medu":1,"content":[{"type":"line","length":"1e30pt","stroke":"1e30pt + red"}]}"#,
+        r#"{"medu":1,"content":[{"type":"rect","width":"-10pt","height":"-10pt","radius":"1e9pt"}]}"#,
+        r#"{"medu":1,"content":[{"type":"table","columns":["1fr","1e300fr","0fr"],"rows":[["a","b","c"]]}]}"#,
+        r#"{"medu":1,"content":[{"type":"table","columns":["-5pt","200%"],"gutter":"-1e9pt","rows":[["a","b"]]}]}"#,
+        r#"{"medu":1,"page":{"header":[{"type":"space","amount":"5000pt"}],"footer":[{"type":"pagebreak"}]},"content":["x"]}"#,
+        r#"{"medu":1,"content":[{"type":"pagebreak"},{"type":"colbreak"},{"type":"pagebreak"}]}"#,
+    ];
+    let limits = Limits {
+        max_time: Some(Duration::from_secs(10)),
+        max_pages: 50,
+        ..Limits::default()
+    };
+    for case in cases {
+        // Either an error or a document; never a panic, never endless.
+        let started = std::time::Instant::now();
+        let result = medu::render_pdf(case, &fonts, &limits);
+        assert!(started.elapsed() < Duration::from_secs(30), "slow: {case}");
+        if let Ok(out) = result {
+            assert!(out.pages <= 50, "{case}");
+            assert!(out.pdf.starts_with(b"%PDF-"), "{case}");
+        }
+    }
+}
+
+fn link_targets(frame: &Frame, out: &mut Vec<medu::frame::Destination>) {
+    for (_, item) in &frame.items {
+        match item {
+            Item::Link(dest, _) => out.push(dest.clone()),
+            Item::Group(g) => link_targets(&g.frame, out),
+            _ => {}
+        }
+    }
+}
+
+/// Only web, mail and phone addresses leave the document. Anything else is
+/// taken as a label inside it, and noted when no such label exists.
+#[test]
+fn only_harmless_links_leave_the_document() {
+    let limits = Limits::default();
+    let fonts = FontBook::new();
+    for (to, outside) in [
+        ("javascript:alert(1)", false),
+        ("file:///etc/passwd", false),
+        ("data:text/html,x", false),
+        (" JavaScript:x", false),
+        ("https://example.com", true),
+        ("mailto:a@example.com", true),
+        ("tel:+49123", true),
+    ] {
+        let json = format!(r#"{{"medu":1,"content":[{{"type":"link","to":"{to}","text":"x"}}]}}"#);
+        let doc = medu::parse(&json, &limits).expect("valid");
+        let layout = medu::layout(&doc, &fonts, &limits).expect("layout");
+        let mut targets = Vec::new();
+        link_targets(&layout.pages[0].frame, &mut targets);
+        assert_eq!(targets.len(), 1, "{to}");
+        let is_url = matches!(targets[0], medu::frame::Destination::Url(_));
+        assert_eq!(is_url, outside, "{to}");
+        assert_eq!(
+            layout.warnings.is_empty(),
+            outside,
+            "{to}: {:?}",
+            layout.warnings
+        );
+    }
+}
+
+/// A style that extends many styles that extend many styles must not take
+/// long to refuse.
+#[test]
+fn style_fan_out_is_bounded() {
+    let many = vec!["\"a\""; 200].join(",");
+    let json = format!(
+        r#"{{"medu":1,"styles":{{"a":{{"size":10}},"b":{{"extends":[{many}]}},"c":{{"extends":["b","b","b","b","b","b","b","b"]}},"d":{{"extends":["c","c","c","c","c","c","c","c"]}}}},
+            "content":[{{"type":"paragraph","style":["d","d","d"],"text":"x"}}]}}"#
+    );
+    let started = std::time::Instant::now();
+    assert!(medu::parse(&json, &Limits::default()).is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// A small generator of repeatable noise.
+struct Noise(u64);
+
+impl Noise {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+fn mutate(value: &mut serde_json::Value, noise: &mut Noise) {
+    use serde_json::{Value, json};
+    let odd = [
+        json!(null),
+        json!(-1),
+        json!(0),
+        json!(1e308),
+        json!(4294967296u64),
+        json!("1e30pt"),
+        json!("-1e30pt"),
+        json!("100%"),
+        json!("0fr"),
+        json!(""),
+        json!("auto"),
+        json!([]),
+        json!({}),
+        json!(true),
+        json!([[[["x"]]]]),
+        json!({"type":"table","columns":3,"rows":[["a",{"type":"cell","colspan":3,"rowspan":2,"content":"b"}]]}),
+        json!({"type":"block","breakable":false,"height":"3000pt","content":"x"}),
+        json!("\u{202e}\u{5d0}\u{5d1} abc \u{301}\u{200d}"),
+    ];
+    match value {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            if keys.is_empty() {
+                return;
+            }
+            let key = &keys[noise.below(keys.len())];
+            match noise.below(4) {
+                0 => {
+                    map.insert(key.clone(), odd[noise.below(odd.len())].clone());
+                }
+                1 => {
+                    map.remove(key);
+                }
+                _ => {
+                    if let Some(v) = map.get_mut(key) {
+                        mutate(v, noise);
+                    }
+                }
+            }
+        }
+        Value::Array(list) => {
+            if list.is_empty() {
+                return;
+            }
+            let i = noise.below(list.len());
+            match noise.below(5) {
+                0 => list[i] = odd[noise.below(odd.len())].clone(),
+                1 => {
+                    let copy = list[i].clone();
+                    for _ in 0..noise.below(40) {
+                        list.push(copy.clone());
+                    }
+                }
+                _ => mutate(&mut list[i], noise),
+            }
+        }
+        other => *other = odd[noise.below(odd.len())].clone(),
+    }
+}
+
+/// Changes the examples in thousands of small ways. Whatever comes out is
+/// either refused or set; nothing panics and nothing runs away.
+#[test]
+fn changed_examples_never_crash() {
+    let fonts = FontBook::new();
+    let limits = Limits {
+        max_time: Some(Duration::from_secs(5)),
+        max_pages: 40,
+        ..Limits::default()
+    };
+    let rounds: usize = std::env::var("MEDU_MUTATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+    for name in ["invoice", "report", "contract"] {
+        let base: serde_json::Value = serde_json::from_str(&example(name)).expect("json");
+        for _ in 0..rounds {
+            let mut doc = base.clone();
+            for _ in 0..=noise.below(4) {
+                mutate(&mut doc, &mut noise);
+            }
+            let text = doc.to_string();
+            let started = std::time::Instant::now();
+            let result = medu::render_pdf(&text, &fonts, &limits);
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "slow input: {text}"
+            );
+            if let Ok(out) = result {
+                assert!(out.pages <= 40);
+            }
+        }
+    }
+}
+
+/// Cuts and garbles the bytes of an example; the reader must refuse them
+/// politely.
+#[test]
+fn broken_bytes_never_crash() {
+    let limits = Limits::default();
+    let base = example("invoice").into_bytes();
+    let mut noise = Noise(42);
+    for _ in 0..300 {
+        let mut bytes = base.clone();
+        match noise.below(3) {
+            0 => bytes.truncate(noise.below(bytes.len())),
+            1 => {
+                for _ in 0..8 {
+                    let i = noise.below(bytes.len());
+                    bytes[i] = (noise.next() & 0x7f) as u8;
+                }
+            }
+            _ => {
+                let i = noise.below(bytes.len());
+                let j = noise.below(bytes.len());
+                bytes.swap(i, j);
+            }
+        }
+        if let Ok(text) = String::from_utf8(bytes) {
+            let _ = medu::parse(&text, &limits);
+        }
+    }
+}
+
+/// Every JSON example in the format guide is valid and renders.
+#[test]
+fn docs_examples_render() {
+    let path = format!("{}/../../docs/FORMAT.md", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(path).expect("format guide");
+    let fonts = FontBook::new();
+    let mut count = 0;
+    for block in text.split("```json\n").skip(1) {
+        let json = block.split("```").next().expect("end of block");
+        let out = medu::render_pdf(json, &fonts, &Limits::default())
+            .unwrap_or_else(|e| panic!("{e}\nin:\n{json}"));
+        assert!(out.warnings.is_empty(), "{:?}\nin:\n{json}", out.warnings);
+        count += 1;
+    }
+    assert!(count >= 8, "found only {count} examples");
+}

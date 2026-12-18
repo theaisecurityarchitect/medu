@@ -13,6 +13,8 @@ use crate::style::Style;
 pub enum Body<'a> {
     /// Blocks.
     Flow(&'a [Node]),
+    /// The blocks of a list item.
+    Item(&'a [Node]),
     /// Text.
     Inline(&'a [Node]),
     /// A finished frame.
@@ -152,6 +154,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         };
         engine.nested(|engine| match &cell.body {
             Body::Flow(nodes) => layout_flow(engine, nodes, &cell.style, regions),
+            Body::Item(nodes) => super::flow::layout_item_flow(engine, nodes, &cell.style, regions),
             Body::Inline(nodes) => {
                 layout_inline_block(engine, nodes, &cell.style, regions).map(|f| vec![f])
             }
@@ -186,15 +189,19 @@ impl<'a, 'g> Layouter<'a, 'g> {
             let mut spanning: Vec<(usize, Abs)> = Vec::new();
             for (ci, cell) in g.cells.iter().enumerate() {
                 let end = (cell.x + cell.colspan).min(n);
-                let covers_auto = g.cols[cell.x..end].iter().any(|c| matches!(c, Sizing::Auto));
-                let covers_fr = g.cols[cell.x..end].iter().any(|c| matches!(c, Sizing::Fr(_)));
+                let covers_auto = g.cols[cell.x..end]
+                    .iter()
+                    .any(|c| matches!(c, Sizing::Auto));
+                let covers_fr = g.cols[cell.x..end]
+                    .iter()
+                    .any(|c| matches!(c, Sizing::Fr(_)));
                 if !covers_auto || covers_fr {
                     continue;
                 }
                 engine.tick()?;
                 let frames = self.layout_cell(engine, cell, f64::INFINITY, None)?;
-                let w = frames.iter().map(|f| f.size.w).fold(0.0, f64::max)
-                    + cell.inset.horizontal();
+                let w =
+                    frames.iter().map(|f| f.size.w).fold(0.0, f64::max) + cell.inset.horizontal();
                 if cell.colspan == 1 {
                     widths[cell.x] = widths[cell.x].max(w);
                 } else {
@@ -231,7 +238,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
                     let last = fair;
                     fair = redistribute / overlarge as f64;
                     for i in 0..n {
-                        if matches!(g.cols[i], Sizing::Auto) && widths[i] > last && widths[i] <= fair
+                        if matches!(g.cols[i], Sizing::Auto)
+                            && widths[i] > last
+                            && widths[i] <= fair
                         {
                             redistribute -= widths[i];
                             overlarge -= 1;
@@ -334,8 +343,8 @@ impl<'a, 'g> Layouter<'a, 'g> {
             if fixed[last] {
                 continue;
             }
-            let before: Abs = heights[y..last].iter().sum::<Abs>()
-                + g.row_gutter * (last - y) as f64;
+            let before: Abs =
+                heights[y..last].iter().sum::<Abs>() + g.row_gutter * (last - y) as f64;
             heights[last] = heights[last].max(h - before);
         }
         Ok(heights)
@@ -406,8 +415,16 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
     };
     let header_h = span_height(0, header);
     let footer_h = span_height(body_end, g.rows);
-    let header_block = if header > 0 { header_h + g.row_gutter } else { 0.0 };
-    let footer_block = if footer > 0 { footer_h + g.row_gutter } else { 0.0 };
+    let header_block = if header > 0 {
+        header_h + g.row_gutter
+    } else {
+        0.0
+    };
+    let footer_block = if footer > 0 {
+        footer_h + g.row_gutter
+    } else {
+        0.0
+    };
 
     let mut out: Vec<Frame> = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
@@ -454,7 +471,13 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         }};
     }
 
-    let reserve_footer = |repeat: bool| if repeat && footer > 0 { footer_block } else { 0.0 };
+    let reserve_footer = |repeat: bool| {
+        if repeat && footer > 0 {
+            footer_block
+        } else {
+            0.0
+        }
+    };
 
     if header > 0 {
         place_rows!(0, header);
@@ -465,7 +488,12 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         engine.tick()?;
         let end = group_end[row].min(body_end).max(row + 1);
         let need = span_height(row, end);
-        let reserve = reserve_footer(g.repeat) + if end == body_end && !g.repeat { footer_block } else { 0.0 };
+        let reserve = reserve_footer(g.repeat)
+            + if end == body_end && !g.repeat {
+                footer_block
+            } else {
+                0.0
+            };
         let remaining = capacity - y - reserve;
         if need <= remaining + 1e-6 {
             place_rows!(row, end);
@@ -509,10 +537,9 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         }
         // Split the row: every cell flows through the regions.
         let first_h = (capacity - y - reserve_footer(g.repeat)).max(0.0);
-        let rest_h = (regions.rest
-            - if g.repeat { header_block } else { 0.0 }
-            - reserve_footer(g.repeat))
-        .max(1.0);
+        let rest_h =
+            (regions.rest - if g.repeat { header_block } else { 0.0 } - reserve_footer(g.repeat))
+                .max(1.0);
         let mut cell_parts: Vec<(usize, Vec<Frame>)> = Vec::new();
         let mut seen = Vec::new();
         for x in 0..ncols {
@@ -546,7 +573,11 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                     h = h.max(f.size.h + g.cells[*ci].inset.vertical());
                 }
             }
-            let h = if is_last { h } else { h.max(avail.min(regions.rest)) };
+            let h = if is_last {
+                h
+            } else {
+                h.max(avail.min(regions.rest))
+            };
             for (ci, frames) in &mut cell_parts {
                 if let Some(f) = frames.get_mut(part) {
                     parts.push((*ci, y, std::mem::take(f)));
@@ -573,8 +604,14 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
 
     if footer > 0 {
         // The footer of the last region; it moves on if it does not fit.
-        if !g.repeat && footer_h > capacity - y + 1e-6 && regions.can_break && body_rows_in_region > 0 {
+        if !g.repeat
+            && footer_h > capacity - y + 1e-6
+            && regions.can_break
+            && body_rows_in_region > 0
+        {
             finish_region!(false);
+            // Nothing after the footer looks at these any more.
+            let _ = (capacity, region_fresh, first_region, body_rows_in_region);
         }
         place_rows!(body_end, g.rows);
     }
@@ -605,7 +642,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
         // Unsplit cells: placed with the row their top edge is in.
         for p in placed.iter().filter(|p| !p.cont_before && !p.cont_after) {
             for x in 0..ncols {
-                let Some(ci) = self.slot(x, p.row) else { continue };
+                let Some(ci) = self.slot(x, p.row) else {
+                    continue;
+                };
                 let (cx, cy, colspan, rowspan) = {
                     let c = &g.cells[ci];
                     (c.x, c.y, c.colspan, c.rowspan)
@@ -635,7 +674,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
         // Parts of split cells.
         for p in placed.iter().filter(|p| p.cont_before || p.cont_after) {
             for x in 0..ncols {
-                let Some(ci) = self.slot(x, p.row) else { continue };
+                let Some(ci) = self.slot(x, p.row) else {
+                    continue;
+                };
                 let cell = &g.cells[ci];
                 if cell.x != x {
                     continue;
@@ -670,7 +711,11 @@ impl<'a, 'g> Layouter<'a, 'g> {
     fn hline(&self, row: usize, x: usize) -> Option<Stroke> {
         let g = self.g;
         let above = if row > 0 { self.slot(x, row - 1) } else { None };
-        let below = if row < g.rows { self.slot(x, row) } else { None };
+        let below = if row < g.rows {
+            self.slot(x, row)
+        } else {
+            None
+        };
         if let (Some(a), Some(b)) = (above, below)
             && a == b
         {
@@ -706,8 +751,16 @@ impl<'a, 'g> Layouter<'a, 'g> {
     fn vline(&self, col: usize, row: usize) -> Option<Stroke> {
         let g = self.g;
         let ncols = g.cols.len();
-        let left = if col > 0 { self.slot(col - 1, row) } else { None };
-        let right = if col < ncols { self.slot(col, row) } else { None };
+        let left = if col > 0 {
+            self.slot(col - 1, row)
+        } else {
+            None
+        };
+        let right = if col < ncols {
+            self.slot(col, row)
+        } else {
+            None
+        };
         if let (Some(a), Some(b)) = (left, right)
             && a == b
         {
@@ -735,9 +788,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
     fn draw_lines(&self, frame: &mut Frame, placed: &[Placed]) {
         let g = self.g;
         let ncols = g.cols.len();
-        let col_edges = |x: usize| -> (Abs, Abs) {
-            (self.xs[x], self.xs[x] + self.widths[x])
-        };
+        let col_edges = |x: usize| -> (Abs, Abs) { (self.xs[x], self.xs[x] + self.widths[x]) };
         // Horizontal lines: above each placed row, and below it where the
         // next row is not placed directly after it.
         let mut hsegs: Vec<(Abs, Abs, Abs, Stroke)> = Vec::new(); // y, x0, x1, stroke
@@ -797,9 +848,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                     let stroke = self.vline(col, p.row);
                     let (y0, y1) = (p.y, p.y + p.height);
                     match (&mut run, stroke) {
-                        (Some((_, end, s)), Some(st))
-                            if *s == st && (*end - y0).abs() < 1e-6 =>
-                        {
+                        (Some((_, end, s)), Some(st)) if *s == st && (*end - y0).abs() < 1e-6 => {
                             *end = y1;
                         }
                         (r, st) => {

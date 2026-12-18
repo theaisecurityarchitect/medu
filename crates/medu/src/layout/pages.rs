@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use super::flow::layout_flow;
 use super::{Engine, Error, PageCx, Regions, Result};
+use crate::Limits;
 use crate::font::FontBook;
 use crate::frame::{Frame, Item, Page};
 use crate::geom::{Abs, Align, HAlign, PT_PER_MM, Point, Sides, Size, Sizing, VAlign};
 use crate::model::{self, Binding, Document, Node, PageSetup, Parity};
 use crate::numbering::Numbering;
 use crate::style::Style;
-use crate::Limits;
 
 /// An entry of the document outline.
 #[derive(Debug, Clone, PartialEq)]
@@ -237,7 +237,9 @@ fn resolve_page(setup: &PageSetup, style: &Style, engine: &mut Engine) -> Resolv
             let hint = crate::decode::closest(name, names.iter().copied())
                 .map(|c| format!("; did you mean \"{c}\"?"))
                 .unwrap_or_default();
-            engine.warn(format!("the paper \"{name}\" is not known{hint}; a4 is used"));
+            engine.warn(format!(
+                "the paper \"{name}\" is not known{hint}; a4 is used"
+            ));
             Size::new(210.0 * PT_PER_MM, 297.0 * PT_PER_MM)
         }),
         None => Size::new(210.0 * PT_PER_MM, 297.0 * PT_PER_MM),
@@ -324,7 +326,9 @@ pub fn layout_document(doc: &Document, fonts: &FontBook, limits: &Limits) -> Res
         let settled = pages.len() == total || !engine.used_total;
         if settled || rounds >= limits.max_rounds {
             if !settled {
-                engine.warn("the number of pages did not settle; page counts may be off by one".into());
+                engine.warn(
+                    "the number of pages did not settle; page counts may be off by one".into(),
+                );
             }
             let warnings = std::mem::take(&mut engine.warnings);
             return Ok(Layout {
@@ -482,10 +486,12 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             let f = layout_marginal(engine, &fg.0, &base, size, VAlign::Top)?;
             frame.push_frame(Point::ZERO, f);
         }
-        let label = setup.numbering.as_ref().map(|_| engine.page_number_text(Some(
-            // The label is the page's own number, without the total.
-            first_symbol(setup.numbering.as_deref().unwrap_or("1")),
-        )));
+        let label = setup.numbering.as_ref().map(|_| {
+            engine.page_number_text(Some(
+                // The label is the page's own number, without the total.
+                first_symbol(setup.numbering.as_deref().unwrap_or("1")),
+            ))
+        });
         pages.push(Page {
             frame,
             fill: match &setup.fill {
@@ -551,7 +557,13 @@ pub fn anchor_positions(pages: &[Page]) -> HashMap<Arc<str>, (usize, Point)> {
                 Item::Anchor(name) => {
                     out.entry(name.clone()).or_insert((page, p));
                 }
-                Item::Group(g) => visit(&g.frame, g.transform.apply(Point::ZERO) + p, page, out, depth + 1),
+                Item::Group(g) => visit(
+                    &g.frame,
+                    g.transform.apply(Point::ZERO) + p,
+                    page,
+                    out,
+                    depth + 1,
+                ),
                 _ => {}
             }
         }

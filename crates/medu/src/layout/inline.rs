@@ -126,8 +126,7 @@ impl Collector {
     fn push_object(&mut self, frame: Frame) {
         let start = self.text.len();
         self.text.push(OBJ);
-        self.segs
-            .push((start..self.text.len(), Seg::Object(frame)));
+        self.segs.push((start..self.text.len(), Seg::Object(frame)));
     }
 
     fn push_space(&mut self, width: Abs) {
@@ -137,7 +136,12 @@ impl Collector {
 }
 
 /// The style of a span of the given kind inside `style`.
-pub fn span_style(kind: &str, outer: &Rc<Style>, style: Rc<Style>, explicit: &crate::model::StyleProps) -> Rc<Style> {
+pub fn span_style(
+    kind: &str,
+    outer: &Rc<Style>,
+    style: Rc<Style>,
+    explicit: &crate::model::StyleProps,
+) -> Rc<Style> {
     match kind {
         "strong" if explicit.weight.is_none() => {
             style.with(|s| s.weight = (outer.weight + 300).min(900))
@@ -153,7 +157,11 @@ pub fn span_style(kind: &str, outer: &Rc<Style>, style: Rc<Style>, explicit: &cr
             if explicit.size.is_none() {
                 s.size = outer.size * 0.6;
             }
-            s.script = Some(if kind == "sub" { Script::Sub } else { Script::Super });
+            s.script = Some(if kind == "sub" {
+                Script::Sub
+            } else {
+                Script::Super
+            });
         }),
         "smallcaps" => style.with(|s| s.smallcaps = true),
         "upper" => style.with(|s| s.case = Case::Upper),
@@ -263,7 +271,9 @@ fn shape_with(
     tried: &mut Vec<usize>,
     out: &mut Vec<SGlyph>,
 ) {
-    let Some(face) = font.face() else { return };
+    let Some(face) = engine.face(font) else {
+        return;
+    };
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     buffer.push_str(&text[range.clone()]);
     buffer.guess_segment_properties();
@@ -321,7 +331,10 @@ fn shape_with(
         let info = &infos[i];
         let cstart = info.cluster.min(len);
         let cend = ends[i].max(cstart);
-        let c = text[range.start + cstart as usize..].chars().next().unwrap_or(' ');
+        let c = text[range.start + cstart as usize..]
+            .chars()
+            .next()
+            .unwrap_or(' ');
         if info.glyph_id == 0 && !is_invisible(c) {
             // A stretch of missing glyphs: find its extent in the text.
             let mut lo = cstart;
@@ -426,10 +439,18 @@ struct Prepared {
     unsafe_at: Vec<bool>,
     rtl: bool,
     any_rtl: bool,
+    /// For every byte offset, the item and the glyph that end at or span
+    /// over it (`u32::MAX` if none).
+    cover: Vec<(u32, u32)>,
+    /// Per item: its glyphs are in text order (reversed for right-to-left).
+    mono: Vec<bool>,
 }
 
 fn is_newline(c: char) -> bool {
-    matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+    matches!(
+        c,
+        '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 impl Prepared {
@@ -477,7 +498,11 @@ impl Prepared {
             }
             let ends = !c.is_alphabetic() || iter.peek().is_none();
             if ends && let Some(ws) = word_start.take() {
-                let we = if c.is_alphabetic() { i + c.len_utf8() } else { i };
+                let we = if c.is_alphabetic() {
+                    i + c.len_utf8()
+                } else {
+                    i
+                };
                 self.hyphenate_word(from + ws, &segment[ws..we], f);
             }
         }
@@ -487,11 +512,15 @@ impl Prepared {
         if word.len() > 200 {
             return;
         }
-        let Some(style) = self.style_at(offset) else { return };
+        let Some(style) = self.style_at(offset) else {
+            return;
+        };
         if !style.hyphenates() {
             return;
         }
-        let Some(lang) = hyph_lang(&style.lang) else { return };
+        let Some(lang) = hyph_lang(&style.lang) else {
+            return;
+        };
         let count = word.chars().count();
         let end = offset + word.len();
         let mut chars = 0;
@@ -508,25 +537,25 @@ impl Prepared {
     }
 
     fn style_at(&self, offset: usize) -> Option<&Rc<Style>> {
-        self.items.iter().find_map(|item| match item {
-            PItem::Text { range, style, .. } if range.contains(&offset) => Some(style),
-            _ => None,
-        })
+        let from = self
+            .items
+            .partition_point(|item| item.range().end <= offset);
+        self.items[from..]
+            .iter()
+            .take_while(|item| item.range().start <= offset)
+            .find_map(|item| match item {
+                PItem::Text { range, style, .. } if range.contains(&offset) => Some(style),
+                _ => None,
+            })
     }
 
     /// The glyph that ends right before `offset`, with its style.
     fn glyph_before(&self, offset: usize) -> Option<(&SGlyph, &Rc<Style>)> {
-        self.items.iter().find_map(|item| match item {
-            PItem::Text { range, style, glyphs, .. }
-                if range.start < offset && offset <= range.end =>
-            {
-                glyphs
-                    .iter()
-                    .find(|g| (g.start as usize) < offset && offset <= g.end as usize)
-                    .map(|g| (g, style))
-            }
+        let &(item, glyph) = self.cover.get(offset)?;
+        match self.items.get(item as usize)? {
+            PItem::Text { style, glyphs, .. } => glyphs.get(glyph as usize).map(|g| (g, style)),
             _ => None,
-        })
+        }
     }
 }
 
@@ -659,8 +688,12 @@ impl Prepared {
         let trimmed = trim_end(&self.text, start, end, bp).max(start);
         let mut items: Vec<LItem<'a>> = Vec::new();
         let safe = |i: usize| !self.unsafe_at.get(i).copied().unwrap_or(false);
-        for item in &self.items {
+        let from = self.items.partition_point(|item| item.range().end < start);
+        for (index, item) in self.items.iter().enumerate().skip(from) {
             let ir = item.range();
+            if ir.start > end {
+                break;
+            }
             match item {
                 PItem::Space { at, level, width } => {
                     if *at >= start && (*at < end || (*at == end && end == self.text.len())) {
@@ -695,14 +728,27 @@ impl Prepared {
                         std::borrow::Cow::Borrowed(glyphs.as_slice())
                     } else if cut_safe {
                         // Glyphs are contiguous in either direction.
-                        let first = glyphs
-                            .iter()
-                            .position(|g| (g.start as usize) >= a && (g.start as usize) < b);
-                        let last = glyphs
-                            .iter()
-                            .rposition(|g| (g.start as usize) >= a && (g.start as usize) < b);
+                        let inside = |g: &SGlyph| (g.start as usize) >= a && (g.start as usize) < b;
+                        let (first, last) = if !self.mono.get(index).copied().unwrap_or(false) {
+                            (
+                                glyphs.iter().position(inside),
+                                glyphs.iter().rposition(inside).map(|l| l + 1),
+                            )
+                        } else if level % 2 == 1 {
+                            (
+                                Some(glyphs.partition_point(|g| (g.start as usize) >= b)),
+                                Some(glyphs.partition_point(|g| (g.start as usize) >= a)),
+                            )
+                        } else {
+                            (
+                                Some(glyphs.partition_point(|g| (g.start as usize) < a)),
+                                Some(glyphs.partition_point(|g| (g.start as usize) < b)),
+                            )
+                        };
                         match (first, last) {
-                            (Some(f), Some(l)) => std::borrow::Cow::Borrowed(&glyphs[f..=l]),
+                            (Some(f), Some(l)) if f < l => {
+                                std::borrow::Cow::Borrowed(&glyphs[f..l])
+                            }
                             _ => continue,
                         }
                     } else {
@@ -791,7 +837,11 @@ impl Prepared {
         }
         // A space at the very end (kept by a forced break) is not stretched.
         if let Some(LItem::Text { glyphs, level, .. }) = items.last() {
-            let g = if level % 2 == 1 { glyphs.first() } else { glyphs.last() };
+            let g = if level % 2 == 1 {
+                glyphs.first()
+            } else {
+                glyphs.last()
+            };
             if let Some(g) = g
                 && g.is_space()
                 && m.justifiables > 0
@@ -868,13 +918,14 @@ const MAX_ACTIVE: usize = 400;
 
 impl Prepared {
     /// First fit: every line takes as much as fits.
-    fn break_simple(&self, engine: &mut Engine, width: Abs) -> Vec<(usize, Breakpoint)> {
+    fn break_simple(&self, engine: &mut Engine, width: Abs) -> Result<Vec<(usize, Breakpoint)>> {
         let mut breaks = Vec::new();
         let mut start = 0;
         let mut last: Option<(usize, Breakpoint)> = None;
         let mut points = Vec::new();
         self.breakpoints(|end, bp| points.push((end, bp)));
         for (end, bp) in points {
+            engine.tick()?;
             let mut fits = self.measure(engine, start, end, bp).width <= width + 1e-6;
             if !fits && let Some((last_end, last_bp)) = last.take() {
                 breaks.push((last_end, last_bp));
@@ -892,11 +943,14 @@ impl Prepared {
         if let Some(l) = last {
             breaks.push(l);
         }
-        breaks
+        Ok(breaks)
     }
 
     /// Chooses the breaks with the lowest total cost over the paragraph.
-    fn break_optimized(&self, engine: &mut Engine, width: Abs) -> Vec<(usize, Breakpoint)> {
+    // `active` moves on while the candidates are walked; the new bound is
+    // meant for the next breakpoint.
+    #[allow(clippy::needless_range_loop, clippy::mut_range_bound)]
+    fn break_optimized(&self, engine: &mut Engine, width: Abs) -> Result<Vec<(usize, Breakpoint)>> {
         struct Entry {
             pred: usize,
             total: Cost,
@@ -918,6 +972,7 @@ impl Prepared {
         self.breakpoints(|end, bp| points.push((end, bp)));
         let font_size = self.style.size;
         for (end, bp) in points {
+            engine.tick()?;
             let mut best: Option<Entry> = None;
             if table.len() - active > MAX_ACTIVE {
                 active = table.len() - MAX_ACTIVE;
@@ -965,7 +1020,7 @@ impl Prepared {
             idx = table[idx].pred;
         }
         breaks.reverse();
-        breaks
+        Ok(breaks)
     }
 }
 
@@ -1025,7 +1080,12 @@ impl Prepared {
         if self.any_rtl {
             let levels: Vec<u8> = line.items.iter().map(LItem::level).collect();
             let max = levels.iter().copied().max().unwrap_or(0);
-            let min_odd = levels.iter().copied().filter(|l| l % 2 == 1).min().unwrap_or(max + 1);
+            let min_odd = levels
+                .iter()
+                .copied()
+                .filter(|l| l % 2 == 1)
+                .min()
+                .unwrap_or(max + 1);
             let mut level = max;
             while level >= min_odd && level > 0 {
                 let mut i = 0;
@@ -1047,7 +1107,12 @@ impl Prepared {
 
         // Hanging punctuation at the end of the line.
         if let Some(&last) = order.last()
-            && let LItem::Text { glyphs, level, style, .. } = &line.items[last]
+            && let LItem::Text {
+                glyphs,
+                level,
+                style,
+                ..
+            } = &line.items[last]
             && style.overhang
             && level % 2 == 0
             && let Some(g) = glyphs.last()
@@ -1056,7 +1121,12 @@ impl Prepared {
             remaining += overhang(g.c) * g.adv;
         }
         if let Some(&first_item) = order.first()
-            && let LItem::Text { glyphs, level, style, .. } = &line.items[first_item]
+            && let LItem::Text {
+                glyphs,
+                level,
+                style,
+                ..
+            } = &line.items[first_item]
             && style.overhang
             && level % 2 == 1
             && let Some(g) = glyphs.first()
@@ -1210,8 +1280,12 @@ impl Prepared {
         let _ = natural;
         let factor = self.style.align.factor(self.rtl);
         let frame_width = width;
-        let align_offset =
-            remaining.max(0.0) * factor + if remaining < 0.0 && self.rtl { remaining } else { 0.0 };
+        let align_offset = remaining.max(0.0) * factor
+            + if remaining < 0.0 && self.rtl {
+                remaining
+            } else {
+                0.0
+            };
         let mut frame = Frame::new(Size::new(frame_width, top + bottom));
         frame.baseline = Some(top);
 
@@ -1322,7 +1396,11 @@ pub fn layout_par(
         match seg {
             Seg::Space(width) => items.push(PItem::Space {
                 at: range.start,
-                level: if range.start < text.len() { level_at(range.start) } else { base_level },
+                level: if range.start < text.len() {
+                    level_at(range.start)
+                } else {
+                    base_level
+                },
                 width,
             }),
             Seg::Object(frame) => items.push(PItem::Object {
@@ -1397,6 +1475,28 @@ pub fn layout_par(
         unsafe_at[r.end] = false;
     }
 
+    let mut cover = vec![(u32::MAX, u32::MAX); n + 1];
+    let mut mono = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let PItem::Text { glyphs, level, .. } = item else {
+            mono.push(true);
+            continue;
+        };
+        for (k, g) in glyphs.iter().enumerate() {
+            let end = (g.end as usize).min(n);
+            for slot in cover.iter_mut().take(end + 1).skip(g.start as usize + 1) {
+                if slot.0 == u32::MAX {
+                    *slot = (index as u32, k as u32);
+                }
+            }
+        }
+        mono.push(if level % 2 == 1 {
+            glyphs.windows(2).all(|w| w[0].start >= w[1].start)
+        } else {
+            glyphs.windows(2).all(|w| w[0].start <= w[1].start)
+        });
+    }
+
     let p = Prepared {
         text,
         items,
@@ -1410,6 +1510,8 @@ pub fn layout_par(
         unsafe_at,
         rtl,
         any_rtl,
+        cover,
+        mono,
     };
 
     let break_width = (width - hang).max(0.0);
@@ -1419,14 +1521,15 @@ pub fn layout_par(
         Linebreaks::Optimized => true,
     };
     let breaks = if optimized && width.is_finite() {
-        p.break_optimized(engine, break_width)
+        p.break_optimized(engine, break_width)?
     } else {
-        p.break_simple(engine, break_width)
+        p.break_simple(engine, break_width)?
     };
 
     let mut lines = Vec::with_capacity(breaks.len());
     let mut start = 0;
     for (end, bp) in breaks {
+        engine.tick()?;
         lines.push(p.line(engine, start, end, bp)?);
         start = end;
     }

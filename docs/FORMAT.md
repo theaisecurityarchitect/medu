@@ -1,0 +1,256 @@
+# The document format
+
+A Medu document is one JSON object. This page is a guide; the complete list of
+elements and properties, with a description of each, is the JSON Schema that
+`medu schema` prints. Every example on this page is rendered by the tests.
+
+Only what is described here works today. The [roadmap](ROADMAP.md) says what
+is still to come.
+
+## The smallest document
+
+```json
+{ "medu": 1, "content": ["Hello."] }
+```
+
+`medu` is the version of the format and must be `1`. `content` is what stands
+on the pages.
+
+## Content
+
+Content is an array of blocks. Inside it,
+
+- a string is a paragraph,
+- an object with a `"type"` is an element,
+- an array is one paragraph made of several pieces of text.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "heading", "text": "Report" },
+    "A paragraph is just a string.",
+    ["A paragraph with ", { "type": "strong", "text": "bold" }, " and ",
+     { "type": "emph", "text": "italic" }, " words."],
+    { "type": "paragraph", "text": "The long form of a paragraph.", "align": "center" }
+  ]
+}
+```
+
+A line break inside a string (`\n`) ends the line. Property names may be
+written with `-` or `_`: `par-spacing` and `par_spacing` are the same.
+
+## Values
+
+| Value | Written as |
+|---|---|
+| Length | a number of points, or `"12pt"`, `"2.5cm"`, `"10mm"`, `"1in"`, `"1.2em"` |
+| Relative length | a length, `"50%"`, or both: `"100% - 2cm"` |
+| Track or space size | a relative length, `"auto"`, or a share of what is left: `"1fr"` |
+| Colour | `"#1a2b3c"`, `"#abc"`, a name such as `"navy"`, `"rgb(20, 40, 60)"`, `"luma(40%)"`, `"cmyk(0%, 50%, 100%, 0%)"`, `"oklab(...)"`, `"oklch(60% 0.15 250)"`, `"hsl(...)"`, `"hsv(...)"`, `"linear-rgb(...)"` |
+| Alignment | `"left"`, `"center"`, `"right"`, `"start"`, `"end"`, `"top"`, `"horizon"`, `"bottom"`, or one of each: `"right bottom"` |
+| Stroke | `"0.5pt + #999"`, a length, a colour, `"none"`, or an object with `thickness`, `paint`, `dash`, `cap`, `join` |
+| Sides | one value for all, or an object with `left`, `right`, `top`, `bottom`, `x`, `y`, `rest` |
+
+`em` is the current font size.
+
+## Text properties
+
+These may be set on the document, on any element that holds text, and in a
+style. They are inherited by everything inside.
+
+`font`, `size`, `weight` (100 to 900, or `"bold"`), `italic`, `color`,
+`tracking`, `word-spacing`, `lang`, `region`, `hyphenate`, `justify`, `align`,
+`leading`, `par-spacing`, `first-line-indent`, `hanging-indent`, `linebreaks`
+(`auto`, `simple`, `optimized`), `kerning`, `ligatures`, `features`,
+`number-type` (`lining`, `old-style`), `number-width` (`proportional`,
+`tabular`), `smallcaps`, `case` (`upper`, `lower`), `underline`, `strike`,
+`overline`, `highlight`, `baseline-shift`, `dir` (`ltr`, `rtl`), `top-edge`,
+`bottom-edge`, `overhang`.
+
+```json
+{
+  "medu": 1,
+  "lang": "de",
+  "justify": true,
+  "size": "10pt",
+  "content": [
+    "Blocksatz mit Silbentrennung nach den Regeln der gewählten Sprache; die Zeilenumbrüche werden für den ganzen Absatz zugleich gewählt.",
+    { "type": "paragraph", "text": "1234567890", "number-type": "old-style", "tracking": "0.5pt" }
+  ]
+}
+```
+
+Text within a paragraph: `span` (only carries properties), `strong`, `emph`,
+`underline`, `strike`, `overline`, `highlight`, `sub`, `super`, `smallcaps`,
+`upper`, `lower`, `link`, `linebreak`, `box`, `page-number`, `page-count`.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    ["H", { "type": "sub", "text": "2" }, "O, see ",
+     { "type": "link", "to": "https://example.com", "text": "the site" },
+     " or ", { "type": "link", "to": "intro", "text": "the introduction" }, "."],
+    { "type": "heading", "text": "Introduction", "label": "intro" }
+  ]
+}
+```
+
+A link leads to a label in the document, or to an `http`, `https`, `mailto`
+or `tel` address. Nothing else leaves the document.
+
+## Styles
+
+`styles` gives names to sets of properties. A style named like an element type
+(`heading`, `heading2`, `table`, `cell`, `block`, ...) applies to every such
+element that is written as an object. Other styles are used with `"style": "name"` or a list of names.
+A style may build on others with `extends`. What is written on the element
+itself wins.
+
+```json
+{
+  "medu": 1,
+  "styles": {
+    "heading": { "color": "#1f3a5f" },
+    "heading2": { "size": "12pt" },
+    "note": { "size": "9pt", "color": "#555" },
+    "warning": { "extends": "note", "color": "#a00", "weight": "bold" }
+  },
+  "content": [
+    { "type": "heading", "text": "Terms" },
+    { "type": "heading", "level": 2, "text": "Payment" },
+    { "type": "paragraph", "style": "note", "text": "Within 14 days." },
+    { "type": "paragraph", "style": "warning", "text": "Late fees apply." }
+  ]
+}
+```
+
+## The page
+
+```json
+{
+  "medu": 1,
+  "page": {
+    "paper": "a4",
+    "margin": { "x": "2.5cm", "top": "3cm", "bottom": "2.5cm" },
+    "header": [{ "type": "paragraph", "align": "right", "size": "9pt", "text": "Example Ltd" }],
+    "footer": [{ "type": "paragraph", "align": "center", "size": "9pt",
+                 "text": ["Page ", { "type": "page-number" }, " of ", { "type": "page-count" }] }]
+  },
+  "info": { "title": "Example", "author": "Example Ltd", "keywords": ["one", "two"] },
+  "content": ["First page.", { "type": "pagebreak" }, "Second page."]
+}
+```
+
+`page` also takes `width`, `height`, `landscape`, `columns`, `column-gutter`,
+`fill`, `background`, `foreground`, `numbering` (such as `"1"`, `"i"` or
+`"1 / 1"`), `number-align`, `binding`, `header-ascent` and `footer-descent`.
+Margins may be given as `inside` and `outside` for double-sided documents.
+
+`info` is written into the PDF: `title`, `author`, `subject`, `keywords`,
+`date`.
+
+## Blocks
+
+| Element | What it is |
+|---|---|
+| `paragraph` | A paragraph: `text` |
+| `heading` | `text`, `level` 1 to 6, `numbering` such as `"1.1"`, `label`, `outlined`, `bookmarked` |
+| `block` | A box around `content`: `width`, `height`, `inset`, `outset`, `fill`, `stroke`, `radius`, `clip`, `breakable`, `sticky`, `above`, `below`, `spacing` |
+| `pad` | `content` with `padding` around it |
+| `stack` | `items` one below the other with `spacing` |
+| `table`, `grid` | See below |
+| `list`, `enum`, `terms` | See below |
+| `space` | Vertical space: `amount`, `weak` |
+| `pagebreak`, `colbreak` | A new page (`to`: `odd` or `even`) or column; `weak` |
+| `line`, `divider` | A line: `length`, `angle`, `start`, `end`, `stroke` |
+| `rect`, `ellipse`, `circle` | A shape, optionally with `content` inside |
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "block", "fill": "#f4f6f8", "stroke": { "left": "2pt + #1f3a5f" },
+      "inset": "8pt", "radius": "2pt",
+      "content": ["A note in a box.", "With two paragraphs."] },
+    { "type": "space", "amount": "1cm" },
+    { "type": "divider", "stroke": "0.5pt + #999" },
+    { "type": "rect", "width": "3cm", "height": "1cm", "fill": "#dde", "radius": "3pt" }
+  ]
+}
+```
+
+## Lists
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "list", "items": ["One", "Two",
+        ["Three, with a list inside", { "type": "list", "items": ["Deeper"] }]] },
+    { "type": "enum", "numbering": "a)", "start": 3, "items": ["Third", "Fourth"] },
+    { "type": "terms", "items": [
+        { "term": "Medu", "description": "Sets documents from JSON." },
+        { "term": "JSON", "description": "A data format." }] }
+  ]
+}
+```
+
+`list` takes `marker` (one per nesting level), `indent`, `body-indent`,
+`spacing` and `tight`; `enum` also `numbering`, `start` and `reversed`. An item
+is a string, an element, or an array of blocks.
+
+## Tables
+
+`columns` is a count or the size of every column. `rows` is an array of rows;
+a row is an array of cells. A cell is a string, an array of content, or a
+`cell` object with `content`, `colspan`, `rowspan`, `align`, `fill`, `inset`
+and `stroke`. `header` and `footer` rows are repeated on every page the table
+covers.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "table",
+      "columns": ["1fr", "auto", "auto"],
+      "column-align": ["left", "right"],
+      "header": [["Item", "Qty", "Price"]],
+      "rows": [
+        ["Consulting", "8", "960.00"],
+        ["Travel", "1", "120.00"],
+        [{ "type": "cell", "colspan": 2, "content": "Total", "weight": "bold" }, "1,080.00"]
+      ],
+      "fill": { "even": "#f6f6f6" },
+      "stroke": { "rows": "0.3pt + #ccc" } }
+  ]
+}
+```
+
+By default a table has a line at the top and bottom and one under the header,
+and its header is bold. `stroke` with an object changes lines by place: `top`,
+`bottom`, `header`, `footer`, `rows`, `columns`, `outer`; places that are not
+named keep their default, and `"none"` removes a line. One stroke instead of
+an object draws every line with it.
+`fill` is one colour or an object with `header`, `footer`, `odd`, `even`,
+`all`. A `grid` is a table without lines and padding, for arranging things.
+
+## Errors
+
+A document that is not valid is not rendered. Every problem is reported at
+once, each with the place as a JSON Pointer, the reason and, where Medu can
+tell, the fix:
+
+```text
+/content/1/txt: unknown property "txt" in Par (did you mean "text"? ...)
+/content/1/color: "blu" is not a colour; did you mean "blue"? ...
+```
+
+`medu check --json` and `Error::to_json` give the same as data.
+
+## Limits
+
+Input is treated as hostile. The limits, all adjustable through `Limits` in
+the library: 16 MB of input, 48 levels of nesting, 2000 pages, 256 KB per
+paragraph, 5 layout rounds, 30 seconds. Reaching one is an error.

@@ -87,7 +87,10 @@ impl std::fmt::Display for Error {
                 message,
                 line,
                 column,
-            } => write!(f, "not valid JSON at line {line}, column {column}: {message}"),
+            } => write!(
+                f,
+                "not valid JSON at line {line}, column {column}: {message}"
+            ),
             Self::Invalid(problems) => {
                 write!(f, "the document has {} problem(s):", problems.len())?;
                 for p in problems {
@@ -167,23 +170,35 @@ pub fn parse(json: &str, limits: &Limits) -> Result<Document, Error> {
             Some("start with { \"medu\": 1, \"content\": [ ... ] }".into()),
         ));
     };
-    match map.get("medu").and_then(serde_json::Value::as_u64) {
-        Some(v) if v == u64::from(model::FORMAT_VERSION) => {}
-        Some(v) => {
-            return Err(invalid(
-                format!(
-                    "this document is in format version {v}; this build reads version {}",
-                    model::FORMAT_VERSION
-                ),
-                None,
-            ));
-        }
+    let at_version = |message: String| {
+        Error::Invalid(vec![decode::Problem {
+            path: "/medu".into(),
+            message,
+            hint: Some(format!("write \"medu\": {}", model::FORMAT_VERSION)),
+        }])
+    };
+    match map.get("medu") {
         None => {
             return Err(invalid(
                 "the document does not say its format version".into(),
                 Some("add \"medu\": 1".into()),
             ));
         }
+        Some(v) => match v.as_u64() {
+            Some(n) if n == u64::from(model::FORMAT_VERSION) => {}
+            Some(n) => {
+                return Err(at_version(format!(
+                    "this document is in format version {n}; this build reads version {}",
+                    model::FORMAT_VERSION
+                )));
+            }
+            None => {
+                return Err(at_version(format!(
+                    "expected the format version as a whole number, found {}",
+                    decode::describe(v)
+                )));
+            }
+        },
     }
     let mut cx = Cx::new(limits.max_depth);
     if let Some(styles) = map.get("styles") {
@@ -221,7 +236,11 @@ pub struct Rendered {
 }
 
 /// Lays out a checked document.
-pub fn layout(doc: &Document, fonts: &FontBook, limits: &Limits) -> Result<layout::pages::Layout, Error> {
+pub fn layout(
+    doc: &Document,
+    fonts: &FontBook,
+    limits: &Limits,
+) -> Result<layout::pages::Layout, Error> {
     layout::pages::layout_document(doc, fonts, limits).map_err(Error::Layout)
 }
 
@@ -232,10 +251,15 @@ pub fn render_pdf(json: &str, fonts: &FontBook, limits: &Limits) -> Result<Rende
 }
 
 /// Sets a checked document as PDF.
-pub fn render_document_pdf(doc: &Document, fonts: &FontBook, limits: &Limits) -> Result<Rendered, Error> {
+pub fn render_document_pdf(
+    doc: &Document,
+    fonts: &FontBook,
+    limits: &Limits,
+) -> Result<Rendered, Error> {
     let layout = layout(doc, fonts, limits)?;
     let lang = doc.style.lang.as_deref().unwrap_or("en");
-    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang).map_err(|e| Error::Output(e.to_string()))?;
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang)
+        .map_err(|e| Error::Output(e.to_string()))?;
     Ok(Rendered {
         pdf,
         pages: layout.pages.len(),
