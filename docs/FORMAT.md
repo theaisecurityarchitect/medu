@@ -648,8 +648,8 @@ limited (`Limits::template`).
 
 `pdf` says how the file is written. `version` is `"1.4"` to `"2.0"` (1.7 by
 default). `standard` asks for an archive format: `"a-1b"`,
-`"a-1a"`, `"a-2b"`, `"a-2u"`, `"a-2a"`, `"a-3b"`, `"a-3u"`, `"a-3a"` or
-`"a-4"`. These need a date in `info`. `"ua-1"` asks for an accessible
+`"a-1a"`, `"a-2b"`, `"a-2u"`, `"a-2a"`, `"a-3b"`, `"a-3u"`, `"a-3a"`,
+`"a-4"`, `"a-4f"` (with attachments) or `"a-4e"` (for engineering). These need a date in `info`. `"ua-1"` asks for an accessible
 document, which needs a title. Both may be asked for at once:
 `["a-2a", "ua-1"]`. A document that
 cannot meet the standard, for example because PDF/A-1 knows no transparency,
@@ -684,6 +684,53 @@ if it is decoration. A figure drawn with shapes is described by its caption.
   ]
 }
 ```
+
+### Attachments
+
+`attachments` in `pdf` puts files into the PDF. `file` names a file handed
+over (`--file` on the command line) or is a `data:` address.
+
+```json
+{
+  "medu": 1,
+  "info": { "date": "2026-01-31" },
+  "pdf": {
+    "attachments": [
+      { "file": "data:text/csv;base64,YTtiCjE7Mgo=", "name": "prices.csv",
+        "description": "All prices", "relation": "data" }
+    ]
+  },
+  "content": ["The prices are attached."]
+}
+```
+
+`name` is what readers see, by default the name of the file; it is a plain
+file name without a folder. `media_type` is told from the name unless given.
+`relation` says what the file is to the document: `"source"`, `"data"`,
+`"alternative"`, `"supplement"` or `"unspecified"`; it is written where the
+version or the standard knows it (PDF 2.0 and PDF/A-3). `date` is the date of
+the file, by default the one in `info`. Of the archive formats only PDF/A-3
+and `"a-4f"` allow attachments. All together may have 128 MB.
+
+### Electronic invoices
+
+`e_invoice` in `pdf` makes the PDF an invoice that programs can read
+(ZUGFeRD, Factur-X). It names a file handed over, or a `data:` address, with
+the invoice as UN/CEFACT XML:
+
+```
+"info": { "title": "Invoice 2026-0001", "date": "2026-01-31" },
+"pdf": { "e_invoice": "invoice.xml" }
+```
+
+Medu reads the profile (MINIMUM, BASIC WL, BASIC, EN 16931, EXTENDED or
+XRECHNUNG) from the XML, attaches it under the name the standard wants, and
+writes PDF/A-3. `"standard"` may ask for `"a-3u"` or `"a-3a"` instead of
+`"a-3b"`.
+
+Medu does not make the XML, and it does not check its sums and rules or
+whether it says the same as the pages. Check the finished file with a
+validator for electronic invoices before you send the first one.
 
 ## Errors
 

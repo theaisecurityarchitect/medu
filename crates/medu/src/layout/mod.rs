@@ -339,21 +339,7 @@ impl<'a> Engine<'a> {
             return Ok(p.clone());
         }
         let shown: String = src.chars().take(60).collect();
-        let data = match crate::image::data_uri(src) {
-            Some(Ok(bytes)) => std::sync::Arc::new(bytes),
-            Some(Err(message)) => return Err(Error::Image(message)),
-            None => match self.files.get(src) {
-                Some(data) => data.clone(),
-                None => {
-                    let names: Vec<&str> = self.files.names().take(2000).collect();
-                    let hint = crate::decode::suggest(src, &names)
-                        .map_or(String::new(), |h| format!("; {h}"));
-                    return Err(Error::Image(format!(
-                        "there is no file named \"{shown}\"{hint}; a picture is a file handed over by name or a data: address"
-                    )));
-                }
-            },
-        };
+        let data = self.files.resolve(src).map_err(Error::Image)?;
         let (format, width, height, dpi) =
             crate::image::probe(&data).map_err(|e| Error::Image(format!("\"{shown}\": {e}")))?;
         let pixels = u64::from(width) * u64::from(height);

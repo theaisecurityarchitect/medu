@@ -1328,6 +1328,7 @@ fn examples_as_pdf_a() {
         ("a-3b", "3", Some("B")),
         ("a-3u", "3", Some("U")),
         ("a-4", "4", None),
+        ("a-4e", "4", Some("E")),
     ] {
         for name in ["invoice", "report", "contract"] {
             let json = with_pdf(name, &format!(r#"{{"standard":"{standard}"}}"#));
@@ -1929,4 +1930,186 @@ fn a_link_in_a_line_is_one_area() {
         .filter(|w| *w == b"/Subtype/Link")
         .count();
     assert_eq!(links, 1);
+}
+
+// ---- attachments and electronic invoices ----
+
+fn render_files(json: &str, files: &[(&str, &[u8])]) -> Result<medu::Rendered, medu::Error> {
+    let mut set = medu::Files::new();
+    for (name, data) in files {
+        assert!(set.insert(*name, data.to_vec()));
+    }
+    medu::render(&medu::Input {
+        json,
+        data: None,
+        fonts: &FontBook::new(),
+        files: &set,
+        limits: &Limits::default(),
+    })
+}
+
+/// Every entry of the table of positions leads to its object, and the table
+/// is where the end of the file says.
+fn positions_are_right(pdf: &[u8]) {
+    let find_last = |word: &str| {
+        pdf.windows(word.len())
+            .rposition(|w| w == word.as_bytes())
+            .expect("word")
+    };
+    let end = std::str::from_utf8(&pdf[find_last("startxref")..]).expect("ascii");
+    let table: usize = end.lines().nth(1).expect("line").parse().expect("number");
+    let text = std::str::from_utf8(&pdf[table..]).expect("ascii");
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("xref"));
+    let count: usize = lines.next().expect("count")[2..].parse().expect("count");
+    for i in 0..count {
+        let line = lines.next().expect("entry");
+        if line.contains('n') {
+            let at: usize = line[..10].parse().expect("position");
+            assert!(
+                pdf[at..].starts_with(format!("{i} 0 obj").as_bytes()),
+                "object {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn files_are_attached() {
+    let doc = |standard: &str, more: &str| {
+        format!(
+            r#"{{"medu":1,"info":{{"date":"2026-01-31"}},"pdf":{{"standard":{standard},"attachments":[
+                {{"file":"data/prices.csv","relation":"data","description":"All prices"}},
+                {{"file":"data:text/plain;base64,TWVkdQ==","name":"Größe.txt"{more}}}]}},"content":["x"]}}"#
+        )
+    };
+    let files: &[(&str, &[u8])] = &[("data/prices.csv", b"a;b\n1;2\n")];
+    for standard in ["[]", r#""a-3b""#, r#""a-3u""#, r#""a-4f""#] {
+        let out = render_files(&doc(standard, ""), files).expect(standard);
+        for part in [
+            "(prices.csv)",
+            "/EmbeddedFiles",
+            "(All prices)",
+            "/text#2Fcsv",
+        ] {
+            assert!(has(&out.pdf, part), "{standard}: {part}");
+        }
+        let related = has(&out.pdf, "/AFRelationship/Data");
+        assert_eq!(related, standard != "[]", "{standard}");
+        positions_are_right(&out.pdf);
+        assert_eq!(out, render_files(&doc(standard, ""), files).expect("again"));
+    }
+    for standard in ["a-1b", "a-2b", "a-4"] {
+        let err = render_files(&doc(&format!("\"{standard}\""), ""), files).expect_err(standard);
+        assert!(err.to_string().contains("attachments"), "{err}");
+    }
+    let err = render_files(&doc("[]", ""), &[("data/price.csv", b"")]).expect_err("missing");
+    assert!(err.to_string().contains("price.csv"), "{err}");
+    let err = render_files(
+        r#"{"medu":1,"info":{"date":"2026-01-31"},"pdf":{"standard":"a-4f"},"content":["x"]}"#,
+        &[],
+    )
+    .expect_err("nothing attached");
+    assert!(err.to_string().contains("a-4"), "{err}");
+}
+
+#[test]
+fn bad_attachments_are_refused_with_their_place() {
+    let limits = Limits::default();
+    for attachment in [
+        r#"{"file":"data:text/plain;base64,TWVkdQ=="}"#,
+        r#"{"file":"a.txt","name":""}"#,
+        r#"{"file":"a.txt","name":"../a.txt"}"#,
+        r#"{"file":"a.txt","name":"c:\\a.txt"}"#,
+        r#"{"file":"a.txt","name":".."}"#,
+        r#"{"file":"a.txt","name":"a\u202etxt.exe"}"#,
+        r#"{"file":"a.txt","name":"a\u0000.txt"}"#,
+        r#"{"file":"a.txt","name":"FIRST.txt"}"#,
+        r#"{"file":"a.txt","media_type":"text"}"#,
+        r#"{"file":"a.txt","date":"yesterday"}"#,
+        r#"{"name":"a.txt"}"#,
+        r#"{"file":"factur-x.xml"}"#,
+    ] {
+        let json = format!(
+            r#"{{"medu":1,"pdf":{{"e_invoice":"i.xml","attachments":[{{"file":"first.txt"}},{attachment}]}},"content":["x"]}}"#
+        );
+        match medu::parse(&json, &limits) {
+            Err(medu::Error::Invalid(problems)) => assert!(
+                problems[0].path.starts_with("/pdf/attachments/1"),
+                "{attachment}: {problems:?}"
+            ),
+            other => panic!("{attachment}: {other:?}"),
+        }
+    }
+    // One large file under many names does not make an endless PDF.
+    let many: Vec<String> = (0..200)
+        .map(|i| format!(r#"{{"file":"big","name":"{i}.bin"}}"#))
+        .collect();
+    let json = format!(
+        r#"{{"medu":1,"pdf":{{"attachments":[{}]}},"content":["x"]}}"#,
+        many.join(",")
+    );
+    let err = render_files(&json, &[("big", &[0; 1 << 20][..])]).expect_err("too much");
+    assert!(err.to_string().contains("128 MB"), "{err}");
+}
+
+const INVOICE_XML: &str = include_str!("data/invoice-cii.xml");
+
+#[test]
+fn an_electronic_invoice() {
+    let doc = |standard: &str, info: &str| {
+        format!(
+            r#"{{"medu":1,"lang":"de","info":{{{info}}},"pdf":{{"standard":{standard},"e_invoice":"i.xml"}},"content":[{{"type":"heading","text":"Rechnung"}}]}}"#
+        )
+    };
+    // A title that looks like the end of the metadata changes nothing.
+    let info =
+        r#""date":"2026-01-31","title":"</rdf:RDF><pdfaExtension:schemas><rdf:Bag> startxref""#;
+    for standard in ["[]", r#""a-3b""#, r#""a-3u""#, r#"["a-3a","ua-1"]"#] {
+        for (profile, level, name, relation) in [
+            (
+                "urn:cen.eu:en16931:2017",
+                "EN 16931",
+                "factur-x.xml",
+                "Alternative",
+            ),
+            (
+                "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0",
+                "XRECHNUNG",
+                "xrechnung.xml",
+                "Alternative",
+            ),
+            (
+                "urn:factur-x.eu:1p0:minimum",
+                "MINIMUM",
+                "factur-x.xml",
+                "Data",
+            ),
+        ] {
+            let xml = INVOICE_XML.replace("urn:cen.eu:en16931:2017", profile);
+            let out = render_files(&doc(standard, info), &[("i.xml", xml.as_bytes())])
+                .unwrap_or_else(|e| panic!("{standard} {level}: {e}"));
+            for part in [
+                format!("<fx:ConformanceLevel>{level}</fx:ConformanceLevel>"),
+                format!("<fx:DocumentFileName>{name}</fx:DocumentFileName>"),
+                "<pdfaSchema:prefix>fx</pdfaSchema:prefix>".into(),
+                "<pdfaid:part>3</pdfaid:part>".into(),
+                format!("/AFRelationship/{relation}"),
+                format!("({name})"),
+            ] {
+                assert!(has(&out.pdf, &part), "{standard} {level}: {part}");
+            }
+            positions_are_right(&out.pdf);
+        }
+    }
+    let xml = INVOICE_XML.as_bytes();
+    for (standard, info, files, word) in [
+        (r#""a-2b""#, info, &[("i.xml", xml)][..], "PDF/A-3"),
+        ("[]", "", &[("i.xml", xml)][..], "info.date"),
+        ("[]", info, &[("i.xml", &b"<a/>"[..])][..], "not an invoice"),
+        ("[]", info, &[("other.xml", xml)][..], "other.xml"),
+    ] {
+        let err = render_files(&doc(standard, info), files).expect_err(word);
+        assert!(err.to_string().contains(word), "{err}");
+    }
 }

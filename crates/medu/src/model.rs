@@ -2328,7 +2328,8 @@ keyword! {
     /// A standard the PDF is written to.
     pub enum PdfStandard {
         A1b = "a-1b", A1a = "a-1a", A2b = "a-2b", A2u = "a-2u", A2a = "a-2a",
-        A3b = "a-3b", A3u = "a-3u", A3a = "a-3a", A4 = "a-4", Ua1 = "ua-1"
+        A3b = "a-3b", A3u = "a-3u", A3a = "a-3a", A4 = "a-4", A4f = "a-4f", A4e = "a-4e",
+        Ua1 = "ua-1"
     }
 }
 
@@ -2337,15 +2338,49 @@ keyword! {
     pub enum PdfVersion { V14 = "1.4", V15 = "1.5", V16 = "1.6", V17 = "1.7", V20 = "2.0" }
 }
 
+keyword! {
+    /// What a file attached to a PDF is to the document.
+    pub enum Relation {
+        Unspecified = "unspecified",
+        Source = "source",
+        Data = "data",
+        Alternative = "alternative",
+        Supplement = "supplement",
+    }
+}
+
+object! {
+    /// A file that travels inside the PDF.
+    pub struct Attachment {
+        /// The file: the name of a file handed over, or a data: address.
+        pub file: String,
+        /// The name readers see. By default the name of the file; a data: address needs one.
+        pub name: Option<String>,
+        /// What the file is, in words. By default its name.
+        pub description: Option<String>,
+        /// The media type, such as "text/csv". By default told from the name.
+        pub media_type: Option<String>,
+        /// What the file is to the document: the "source" it was made from, "data" shown in it, an "alternative" form of it, or a "supplement" to it.
+        pub relation: Relation,
+        /// When the file was last changed. By default the date in info.
+        pub date: Option<String>,
+    }
+    required(file)
+}
+
 object! {
     /// How the PDF file is written.
     pub struct PdfSetup {
-        /// A standard the file has to meet, or a list of them: for archives "a-1b", "a-1a", "a-2b", "a-2u", "a-2a", "a-3b", "a-3u", "a-3a" or "a-4", for accessible documents "ua-1". A document that cannot meet it is not written, and the reasons are given.
+        /// A standard the file has to meet, or a list of them: for archives "a-1b", "a-1a", "a-2b", "a-2u", "a-2a", "a-3b", "a-3u", "a-3a", "a-4", "a-4f" or "a-4e", for accessible documents "ua-1". A document that cannot meet it is not written, and the reasons are given.
         pub standard: OneOrMany<PdfStandard>,
         /// Whether the file says which text is a heading, a list, a table and so on, so that it can be read out. Standards for accessibility need it.
         pub tagged: bool = true,
         /// The version of PDF, "1.4" to "2.0". By default 1.7, or what the standard asks for.
         pub version: Option<PdfVersion>,
+        /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a" and "a-4f" allow them.
+        pub attachments: OneOrMany<Attachment>,
+        /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML. The profile is read from the XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The XML has to say the same as the pages; Medu does not check that.
+        pub e_invoice: Option<String>,
     }
 }
 

@@ -253,6 +253,9 @@ fn parse_here(
             });
         });
     }
+    if let Some(doc) = &doc {
+        cx.key("pdf", |cx| export::pdf::check_attachments(&doc.pdf, cx));
+    }
     let problems = cx.finish();
     match doc {
         Some(doc) if problems.is_empty() => Ok(doc),
@@ -384,7 +387,7 @@ pub struct Input<'a> {
     pub data: Option<&'a serde_json::Value>,
     /// The fonts.
     pub fonts: &'a FontBook,
-    /// The files the document may name, such as pictures.
+    /// The files the document may name: pictures and attachments.
     pub files: &'a Files,
     /// The limits.
     pub limits: &'a Limits,
@@ -397,15 +400,7 @@ pub fn render(input: &Input) -> Result<Rendered, Error> {
 
 fn render_here(input: &Input) -> Result<Rendered, Error> {
     let doc = parse_with_data(input.json, input.data, input.limits)?;
-    let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
-    let lang = doc.style.lang.as_deref().unwrap_or("en");
-    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf)
-        .map_err(|e| Error::Output(e.to_string()))?;
-    Ok(Rendered {
-        pdf,
-        pages: layout.pages.len(),
-        warnings: layout.warnings,
-    })
+    render_document_here(&doc, input.fonts, input.files, input.limits)
 }
 
 /// Sets a document as PDF.
@@ -431,17 +426,18 @@ pub fn render_document_pdf(
     fonts: &FontBook,
     limits: &Limits,
 ) -> Result<Rendered, Error> {
-    roomy(|| render_document_here(doc, fonts, limits))
+    roomy(|| render_document_here(doc, fonts, &Files::new(), limits))
 }
 
 fn render_document_here(
     doc: &Document,
     fonts: &FontBook,
+    files: &Files,
     limits: &Limits,
 ) -> Result<Rendered, Error> {
-    let layout = layout(doc, fonts, limits)?;
+    let layout = layout_with_files(doc, fonts, files, limits)?;
     let lang = doc.style.lang.as_deref().unwrap_or("en");
-    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf)
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf, files)
         .map_err(|e| Error::Output(e.to_string()))?;
     Ok(Rendered {
         pdf,

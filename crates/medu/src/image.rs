@@ -54,6 +54,22 @@ impl Files {
         self.map.get(name)
     }
 
+    /// The bytes a source names: a file handed over, or a `data:` address.
+    pub fn resolve(&self, src: &str) -> Result<FileBytes, String> {
+        match data_uri(src) {
+            Some(bytes) => bytes.map(Arc::new),
+            None => self.get(src).cloned().ok_or_else(|| {
+                let names: Vec<&str> = self.names().take(2000).collect();
+                let hint =
+                    crate::decode::suggest(src, &names).map_or(String::new(), |h| format!("; {h}"));
+                let shown: String = src.chars().take(60).collect();
+                format!(
+                    "there is no file named \"{shown}\"{hint}; a file is handed over by name or written as a data: address"
+                )
+            }),
+        }
+    }
+
     /// The names, sorted.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.map.keys().map(String::as_str)

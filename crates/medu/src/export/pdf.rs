@@ -6,6 +6,7 @@ use std::sync::Arc;
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::destination::{Destination as KDest, XyzDestination};
+use krilla::embed::{AssociationKind, EmbedError, EmbeddedFile, MimeType};
 use krilla::geom::{PathBuilder, Point as KPoint, Rect, Transform as KTransform};
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
@@ -18,6 +19,7 @@ use krilla::paint::{
 use krilla::surface::Surface;
 use krilla::text::{GlyphId, KrillaGlyph};
 
+use super::einvoice;
 use super::tags::{Place, Structure};
 use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun};
 use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
@@ -591,6 +593,175 @@ pub fn date_is_valid(s: &str) -> bool {
     parse_date(s).is_some()
 }
 
+/// The most bytes of all attachments together.
+const MAX_ATTACHED_BYTES: usize = 128 * 1024 * 1024;
+
+/// Whether a name may be given to an attachment. Programs save the file under
+/// it, so it must not lead to another folder or look like something else.
+fn name_is_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.trim() == name
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.chars().any(|c| {
+            c.is_control()
+                || "/\\:*?\"<>|".contains(c)
+                // Marks that turn or hide parts of the name.
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{061c}')
+        })
+}
+
+/// The name an attachment has in the file.
+fn attached_name(a: &crate::model::Attachment) -> &str {
+    match &a.name {
+        Some(name) => name,
+        None if a.file.starts_with("data:") => "",
+        // Files may be handed over with the folder they come from.
+        None => a.file.rsplit(['/', '\\']).next().unwrap_or(""),
+    }
+}
+
+/// Checks what can be told about the attachments without their files.
+pub fn check_attachments(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) {
+    let mut seen = std::collections::HashSet::new();
+    let shown = |s: &str| s.chars().take(60).collect::<String>();
+    for (i, a) in setup.attachments.0.iter().enumerate() {
+        let name = attached_name(a);
+        let problem = if name.is_empty() && a.name.is_none() {
+            Some("the attachment needs a name".to_owned())
+        } else if !name_is_safe(name) {
+            Some(format!(
+                "\"{}\" cannot be the name of an attachment; use a plain file name such as \"prices.csv\"",
+                shown(name)
+            ))
+        } else if !seen.insert(name.to_lowercase()) {
+            Some(format!("two attachments are named \"{}\"", shown(name)))
+        } else if setup.e_invoice.is_some()
+            && ["factur-x.xml", "xrechnung.xml"].contains(&name.to_lowercase().as_str())
+        {
+            Some(format!(
+                "the name \"{name}\" belongs to the electronic invoice"
+            ))
+        } else if a.date.as_deref().is_some_and(|d| !date_is_valid(d)) {
+            Some("the date of the attachment is not a date; write 2026-01-31 or 2026-01-31T12:00:00Z".into())
+        } else if a
+            .media_type
+            .as_deref()
+            .is_some_and(|m| m.len() > 127 || MimeType::new(m).is_none())
+        {
+            Some("the media type of the attachment is not one; write it as \"text/csv\"".into())
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            cx.key("attachments", |cx| {
+                cx.index(i, |cx| cx.error(problem, None))
+            });
+        }
+    }
+}
+
+/// The media type usual for a file name.
+fn media_type(name: &str) -> &'static str {
+    let ending = name.rsplit_once('.').map_or("", |(_, e)| e).to_lowercase();
+    match ending.as_str() {
+        "csv" => "text/csv",
+        "txt" | "md" => "text/plain",
+        "xml" => "text/xml",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Puts the attachments and the electronic invoice into the file.
+fn attach(
+    document: &mut krilla::Document,
+    info: &Info,
+    setup: &crate::model::PdfSetup,
+    files: &crate::image::Files,
+) -> Result<Option<einvoice::Profile>, PdfError> {
+    use crate::model::Relation;
+    let mut left = MAX_ATTACHED_BYTES;
+    let mut embed = |name: &str,
+                     description: &str,
+                     media: &str,
+                     association_kind: AssociationKind,
+                     date: Option<&str>,
+                     data: crate::image::FileBytes| {
+        left = left.checked_sub(data.len()).ok_or_else(|| {
+            PdfError(format!(
+                "the attachments have more than {} MB together",
+                MAX_ATTACHED_BYTES >> 20
+            ))
+        })?;
+        document
+            .embed_file(EmbeddedFile {
+                path: name.to_owned(),
+                mime_type: MimeType::new(media),
+                description: Some(clean(description)),
+                association_kind,
+                data: data.into(),
+                modification_date: date.or(info.date.as_deref()).and_then(parse_date),
+                compress: None,
+                location: None,
+            })
+            .ok_or_else(|| PdfError(format!("two attachments are named \"{name}\"")))
+    };
+    for a in &setup.attachments.0 {
+        let name = attached_name(a);
+        // A checked document has only good names; one built by a program may not.
+        if !name_is_safe(name) {
+            return Err(PdfError("an attachment has no usable name".into()));
+        }
+        let data = files.resolve(&a.file).map_err(PdfError)?;
+        embed(
+            name,
+            a.description.as_deref().unwrap_or(name),
+            a.media_type.as_deref().unwrap_or_else(|| media_type(name)),
+            match a.relation {
+                Relation::Unspecified => AssociationKind::Unspecified,
+                Relation::Source => AssociationKind::Source,
+                Relation::Data => AssociationKind::Data,
+                Relation::Alternative => AssociationKind::Alternative,
+                Relation::Supplement => AssociationKind::Supplement,
+            },
+            a.date.as_deref(),
+            data,
+        )?;
+    }
+    let Some(source) = &setup.e_invoice else {
+        return Ok(None);
+    };
+    let xml = files.resolve(source).map_err(PdfError)?;
+    let profile = einvoice::profile_of(&xml).map_err(PdfError)?;
+    embed(
+        profile.file_name(),
+        "The invoice as data (Factur-X, ZUGFeRD)",
+        "text/xml",
+        if profile.is_whole() {
+            AssociationKind::Alternative
+        } else {
+            AssociationKind::Data
+        },
+        None,
+        xml,
+    )?;
+    Ok(Some(profile))
+}
+
 /// Text for the metadata: what XML cannot hold is left out.
 fn clean(s: &str) -> String {
     s.chars()
@@ -652,6 +823,7 @@ pub fn export_pdf(
     info: &Info,
     lang: &str,
     setup: &crate::model::PdfSetup,
+    files: &crate::image::Files,
 ) -> Result<Vec<u8>, PdfError> {
     use crate::model::{PdfStandard, PdfVersion as V};
     use krilla::configure::{Accessibility, Archival, ConfigurationBuilder, PdfVersion};
@@ -668,6 +840,8 @@ pub fn export_pdf(
             PdfStandard::A3u => Archival::A3_U,
             PdfStandard::A3a => Archival::A3_A,
             PdfStandard::A4 => Archival::A4,
+            PdfStandard::A4f => Archival::A4F,
+            PdfStandard::A4e => Archival::A4E,
             PdfStandard::Ua1 => {
                 builder = builder.with_accessibility_validator(Accessibility::UA1);
                 continue;
@@ -679,6 +853,25 @@ pub fn export_pdf(
             ));
         }
         builder = builder.with_archival_validator(wanted);
+    }
+    if setup.e_invoice.is_some() {
+        match archival {
+            None => {
+                archival = Some(Archival::A3_B);
+                builder = builder.with_archival_validator(Archival::A3_B);
+            }
+            Some(Archival::A3_B | Archival::A3_U | Archival::A3_A) => {}
+            Some(_) => {
+                return Err(PdfError(
+                    "an electronic invoice has to be PDF/A-3; set standard to \"a-3b\", \"a-3u\" or \"a-3a\", or leave it out".into(),
+                ));
+            }
+        }
+    }
+    if archival == Some(Archival::A4F) && setup.attachments.0.is_empty() {
+        return Err(PdfError(
+            "PDF/A-4f is for files with attachments, and there are none; \"a-4\" is the standard without".into(),
+        ));
     }
     if let Some(version) = setup.version {
         builder = builder.with_version(match version {
@@ -830,8 +1023,9 @@ pub fn export_pdf(
         meta = meta.creation_date(date);
     }
     document.set_metadata(meta);
+    let invoice = attach(&mut document, info, setup, files)?;
 
-    document.finish().map_err(|e| match e {
+    let pdf = document.finish().map_err(|e| match e {
         krilla::error::KrillaError::Validation(errors) => {
             use krilla::configure::ValidationError as E;
             let mut reasons: Vec<&str> = Vec::new();
@@ -860,6 +1054,12 @@ pub fn export_pdf(
                         "a picture has no description; set alt, or alt \"\" if it is decoration"
                     }
                     E::MissingHeadingTitle => "a heading is empty",
+                    E::EmbeddedFile(EmbedError::Existence, _) => {
+                        "it has attachments, which only \"a-3b\", \"a-3u\", \"a-3a\" and \"a-4f\" allow"
+                    }
+                    E::EmbeddedFile(EmbedError::MissingDate, _) => {
+                        "an attachment has no date; set info.date or the date of the attachment"
+                    }
                     E::MissingTagging => "the standard needs a tagged document",
                     _ => "it breaks a rule of the standard",
                 };
@@ -873,5 +1073,11 @@ pub fn export_pdf(
             ))
         }
         other => PdfError(format!("{other:?}").chars().take(300).collect()),
-    })
+    })?;
+    match invoice {
+        None => Ok(pdf),
+        Some(profile) => einvoice::mark(&pdf, profile).ok_or_else(|| {
+            PdfError("the metadata of the electronic invoice could not be added".into())
+        }),
+    }
 }

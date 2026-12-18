@@ -17,8 +17,8 @@ Usage:
 <input.json> may be - to read standard input; -o - writes to standard output.
 --data fills the values of a JSON file into the placeholders of a template.
 expand prints the document with its data filled in, without setting it.
---file hands over a picture the document may name, under its file name or under
-the name in front of \"=\". Medu reads no other files and never uses the network.
+--file hands over a picture or attachment the document may name, under its file
+name or under the name in front of \"=\". Medu reads no other files and never uses the network.
 --font adds a font file (TTF, OTF, TTC); it may be given several times.
 --json prints problems as JSON for programs that correct their own documents.
 
