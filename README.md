@@ -16,5 +16,48 @@ typesetting system. The JSON is data: nothing in it is executed.
 - **Safe with hostile input.** No network, no files beyond those handed over,
   and limits on size, depth, pages and time.
 
-Medu is at its very beginning. What works is ticked in the
-[roadmap](docs/ROADMAP.md).
+Medu is at its beginning. What works is ticked in the
+[roadmap](docs/ROADMAP.md); the format is described in
+[docs/FORMAT.md](docs/FORMAT.md).
+
+## Use
+
+```sh
+medu render invoice.json -o invoice.pdf     # set a document
+medu render in.json -o out.pdf --font Brand.ttf --json
+medu check invoice.json                     # only say what is wrong
+medu schema > medu.schema.json              # the JSON Schema of the format
+medu fonts                                  # the fonts Medu knows
+```
+
+`render` and `check` end with 0 if all is well, 1 if the document is not
+valid or cannot be set, and 2 if the command itself was wrong. With `--json`
+problems are printed as data: each with its place in the document, the
+reason, and a hint.
+
+```json
+{ "medu": 1, "content": [{ "type": "heading", "text": "Hello" }, "A first paragraph."] }
+```
+
+From Rust:
+
+```rust
+let fonts = medu::font::FontBook::new();
+let out = medu::render_pdf(json, &fonts, &medu::Limits::default())?;
+std::fs::write("out.pdf", out.pdf)?;
+```
+
+## Examples
+
+`examples/` holds an invoice, a report and a contract, each as Medu JSON and
+as a Typst source that describes the same pages. Typst is the yardstick
+during development: `tools/compare` renders both PDFs and counts the pixels
+that differ. Typst is not part of Medu and is not shipped with it.
+
+## Fonts
+
+Medu carries Libertinus Serif (SIL Open Font License), DejaVu Sans Mono
+(Bitstream Vera and DejaVu licence) and New Computer Modern Math (GUST Font
+License), about 4.4 MB together; see `crates/medu/fonts`. Building without
+the `bundled-fonts` feature leaves them out. Further fonts are handed over as
+files; Medu never looks for fonts on the system.

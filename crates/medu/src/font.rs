@@ -3,7 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use rustybuzz::ttf_parser;
+use harfrust::font::name::NameId;
+use harfrust::font::{Format, Kind};
 
 /// The bytes of a font file, shared without copying.
 pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -53,6 +54,8 @@ pub struct FontInfo {
 
 struct FontInner {
     data: FontBytes,
+    /// The parsed font, with its caches for shaping.
+    parsed: harfrust::Font,
     index: u32,
     id: usize,
     info: FontInfo,
@@ -117,59 +120,48 @@ impl Font {
         cov.get(i).is_some_and(|&(start, _)| start <= c)
     }
 
-    /// Parses the face for shaping. `None` only if the data changed under us,
-    /// which it cannot.
-    pub fn face(&self) -> Option<rustybuzz::Face<'_>> {
-        rustybuzz::Face::from_slice((*self.0.data).as_ref(), self.0.index)
+    /// The parsed font, for shaping.
+    pub fn parsed(&self) -> &harfrust::Font {
+        &self.0.parsed
+    }
+
+    /// The glyph for a character and its width in multiples of the font
+    /// size, if the face has one.
+    pub fn glyph(&self, c: char) -> Option<(u16, f64)> {
+        let font = &self.0.parsed;
+        let id = font.charmap().map_unicode(c)?;
+        let short = u16::try_from(id.to_u32()).ok().filter(|id| *id != 0)?;
+        let adv = font.glyph_metrics().h_advance_exact(id).to_f64();
+        Some((short, adv / self.0.metrics.units_per_em))
     }
 }
 
-fn family_name(face: &ttf_parser::Face) -> Option<String> {
-    let mut best: Option<(u8, String)> = None;
-    for name in face.names() {
-        let rank = match name.name_id {
-            ttf_parser::name_id::TYPOGRAPHIC_FAMILY => 2,
-            ttf_parser::name_id::FAMILY => 1,
-            _ => continue,
+fn family_name(font: &harfrust::Font) -> Option<String> {
+    let names = font.names();
+    for id in [NameId::TYPOGRAPHIC_FAMILY_NAME, NameId::FAMILY_NAME] {
+        let Some(name) = names.get(id).and_then(|n| n.english_or_first()) else {
+            continue;
         };
-        if !name.is_unicode() {
-            continue;
-        }
-        let Some(s) = name.to_string() else { continue };
-        if s.is_empty() || s.len() > 256 {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(r, _)| rank > *r) {
-            best = Some((rank, s));
+        let s: String = name.name().chars().take(257).collect();
+        if !s.is_empty() && s.chars().count() <= 256 {
+            return Some(s);
         }
     }
-    best.map(|(_, s)| s)
+    None
 }
 
-fn coverage(face: &ttf_parser::Face) -> Vec<(u32, u32)> {
-    let mut points: Vec<u32> = Vec::new();
-    if let Some(cmap) = face.tables().cmap {
-        for sub in cmap.subtables {
-            if sub.is_unicode() {
-                sub.codepoints(|c| {
-                    if points.len() < 1_200_000 {
-                        points.push(c);
-                    }
-                });
-            }
-        }
-    }
+fn coverage(font: &harfrust::Font) -> Vec<(u32, u32)> {
+    let mut points: Vec<u32> = font
+        .charmap()
+        .unicodes()
+        .filter(|(c, glyph)| glyph.to_u32() != 0 && char::from_u32(*c).is_some())
+        .map(|(c, _)| c)
+        .take(1_200_000)
+        .collect();
     points.sort_unstable();
     points.dedup();
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for c in points {
-        // Only keep code points that really map to a glyph.
-        let Some(ch) = char::from_u32(c) else {
-            continue;
-        };
-        if face.glyph_index(ch).is_none() {
-            continue;
-        }
         match ranges.last_mut() {
             Some((_, end)) if *end + 1 == c => *end = c,
             _ => ranges.push((c, c)),
@@ -178,33 +170,49 @@ fn coverage(face: &ttf_parser::Face) -> Vec<(u32, u32)> {
     ranges
 }
 
+/// The width class from 1 to 9 for a width given as a ratio of normal.
+fn width_class(ratio: f32) -> u16 {
+    const CLASSES: [f32; 9] = [0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.5, 2.0];
+    let mut best = 5;
+    let mut distance = f32::INFINITY;
+    for (i, class) in CLASSES.iter().enumerate() {
+        let d = (class - ratio).abs();
+        if d < distance {
+            distance = d;
+            best = i as u16 + 1;
+        }
+    }
+    best
+}
+
 fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
-    let face = ttf_parser::Face::parse((**data).as_ref(), index).ok()?;
-    let upem = f64::from(face.units_per_em());
-    if upem <= 0.0 {
+    let face = harfrust::Font::new(data.clone(), index)?;
+    // Only TrueType and OpenType files can be embedded.
+    if !matches!(face.kind(), Kind::Sfnt(..)) {
         return None;
     }
-    let em = |v: i16| f64::from(v) / upem;
-    let ascender = em(face
-        .typographic_ascender()
-        .unwrap_or_else(|| face.ascender()));
-    let descender = em(face
-        .typographic_descender()
-        .unwrap_or_else(|| face.descender()));
-    let cap_height = face
-        .capital_height()
-        .filter(|h| *h > 0)
-        .map_or(ascender * 0.7, em);
-    let x_height = face
-        .x_height()
-        .filter(|h| *h > 0)
-        .map_or(ascender * 0.5, em);
-    let line = |m: Option<ttf_parser::LineMetrics>, pos: f64| match m {
-        Some(m) if m.thickness > 0 => (em(m.position), em(m.thickness)),
+    let m = face.metrics();
+    if m.raw_units_per_em == 0 {
+        return None;
+    }
+    let upem = f64::from(m.units_per_em);
+    let line = m.typo_line.or(m.hhea_line)?;
+    let ascender = line.ascender.to_f64() / upem;
+    let descender = line.descender.to_f64() / upem;
+    let positive = |v: Option<f64>| v.filter(|h| *h > 0.0).map(|h| h / upem);
+    // A font that does not give these heights is measured by its ascender,
+    // as Typst does.
+    let cap_height = positive(m.cap_height.map(|h| h.to_f64())).unwrap_or(ascender);
+    let x_height = positive(m.x_height.map(|h| h.to_f64())).unwrap_or(ascender);
+    let sm = face.style_metrics();
+    let deco = |d: Option<harfrust::font::metrics::Decoration>, pos: f64| match d {
+        Some(d) if d.thickness.to_f64() > 0.0 => {
+            (d.position.to_f64() / upem, d.thickness.to_f64() / upem)
+        }
         _ => (pos, 0.06),
     };
-    let underline = line(face.underline_metrics(), -0.1);
-    let strikethrough = line(face.strikeout_metrics(), x_height * 0.6);
+    let underline = deco(sm.underline, -0.1);
+    let strikethrough = deco(sm.strike_through, ascender * 0.3);
     let metrics = FontMetrics {
         units_per_em: upem,
         ascender,
@@ -215,16 +223,24 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
         strikethrough,
         overline: (cap_height + underline.1 * 1.5, underline.1),
     };
+    let attrs = face.default_attributes();
+    let weight = attrs.weight.value();
+    let slanted = sm.italic_angle.is_some_and(|a| a.to_f64() != 0.0);
     let info = FontInfo {
         family: family_name(&face)?,
-        weight: face.weight().to_number().clamp(1, 1000),
-        italic: face.is_italic() || face.is_oblique(),
-        stretch: face.width().to_number(),
-        monospaced: face.is_monospaced(),
+        weight: if weight.is_finite() {
+            weight.round().clamp(1.0, 1000.0) as u16
+        } else {
+            400
+        },
+        italic: !matches!(attrs.style, harfrust::font::attribute::Style::Normal) || slanted,
+        stretch: width_class(attrs.width.ratio()),
+        monospaced: sm.is_fixed_pitch.unwrap_or(false),
     };
     let coverage = coverage(&face);
     Some(Font(Arc::new(FontInner {
         data: data.clone(),
+        parsed: face,
         index,
         id,
         info,
@@ -286,9 +302,10 @@ impl FontBook {
         if bytes.len() > MAX_FONT_BYTES {
             return 0;
         }
-        let count = ttf_parser::fonts_in_collection(bytes)
-            .unwrap_or(1)
-            .min(MAX_FACES_PER_FILE);
+        let count = match Format::new(bytes) {
+            Some(Format::Sfnt(count)) => count.min(MAX_FACES_PER_FILE),
+            _ => return 0,
+        };
         let mut added = 0;
         for index in 0..count {
             if self.fonts.len() >= MAX_FACES {

@@ -214,14 +214,10 @@ fn collect(
     Ok(())
 }
 
-fn features(style: &Style) -> Vec<rustybuzz::Feature> {
+fn features(style: &Style) -> Vec<harfrust::Feature> {
     let mut out = Vec::new();
     let mut add = |tag: &[u8; 4], value: u32| {
-        out.push(rustybuzz::Feature::new(
-            rustybuzz::ttf_parser::Tag::from_bytes(tag),
-            value,
-            ..,
-        ));
+        out.push(harfrust::Feature::new(harfrust::Tag::new(tag), value, ..));
     };
     if !style.kerning {
         add(b"kern", 0);
@@ -271,22 +267,28 @@ fn shape_with(
     tried: &mut Vec<usize>,
     out: &mut Vec<SGlyph>,
 ) {
-    let Some(face) = engine.face(font) else {
-        return;
-    };
-    let mut buffer = rustybuzz::UnicodeBuffer::new();
-    buffer.push_str(&text[range.clone()]);
-    buffer.guess_segment_properties();
-    buffer.set_direction(if rtl {
-        rustybuzz::Direction::RightToLeft
+    let face = harfrust::ShaperFont::new(font.parsed());
+    let mut shaped = harfrust::Buffer::new();
+    shaped.push_str(&text[range.clone()]);
+    shaped.guess_segment_properties();
+    shaped.set_direction(if rtl {
+        harfrust::Direction::RightToLeft
     } else {
-        rustybuzz::Direction::LeftToRight
+        harfrust::Direction::LeftToRight
     });
-    if let Ok(lang) = style.lang.parse::<rustybuzz::Language>() {
-        buffer.set_language(lang);
+    if let Ok(lang) = style.lang.parse::<harfrust::Language>() {
+        shaped.set_language(Some(lang));
     }
     let feats = features(style);
-    let shaped = rustybuzz::shape(&face, &feats, buffer);
+    let options = harfrust::ShapeOptions::new().features(&feats);
+    if harfrust::shape(&face, &mut shaped, options).is_err() {
+        // A font that cannot be shaped contributes nothing; say so.
+        engine.warn(format!(
+            "the font \"{}\" could not be used to set text",
+            font.info().family
+        ));
+        return;
+    }
     let infos = shaped.glyph_infos();
     let positions = shaped.glyph_positions();
     let upem = font.metrics().units_per_em;

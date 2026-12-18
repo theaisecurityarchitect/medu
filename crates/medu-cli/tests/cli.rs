@@ -1,0 +1,122 @@
+//! Runs the command line program the way a caller would.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn medu(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_medu"))
+        .args(args)
+        .output()
+        .expect("run medu")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+    dir.join(name)
+}
+
+fn write(name: &str, text: &str) -> String {
+    let path = scratch(name);
+    std::fs::write(&path, text).expect("write input");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn render_writes_a_pdf() {
+    let input = write("ok.json", r#"{"medu":1,"content":["Hello"]}"#);
+    let output = scratch("ok.pdf");
+    let out = medu(&["render", &input, "-o", &output.to_string_lossy(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json report");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["pages"], 1);
+    let pdf = std::fs::read(output).expect("pdf");
+    assert!(pdf.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn render_to_standard_output() {
+    let input = write("stdout.json", r#"{"medu":1,"content":["Hello"]}"#);
+    let out = medu(&["render", &input, "-o", "-"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn check_reports_problems_as_data() {
+    let input = write(
+        "bad.json",
+        r#"{"medu":1,"content":[{"type":"paragraph","txt":"x"}]}"#,
+    );
+    let out = medu(&["check", &input, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+    let start = text.iter().position(|b| *b == b'{').expect("json");
+    let report: serde_json::Value = serde_json::from_slice(&text[start..]).expect("json report");
+    assert_eq!(report["error"], "invalid");
+    assert_eq!(report["problems"][0]["path"], "/content/0/txt");
+    assert!(
+        report["problems"][0]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("text"))
+    );
+}
+
+#[test]
+fn check_accepts_a_valid_document() {
+    let input = write("fine.json", r#"{"medu":1,"content":["Hello"]}"#);
+    let out = medu(&["check", &input]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn invalid_documents_write_nothing() {
+    let input = write("bad2.json", r#"{"medu":1,"content":[{"type":"nope"}]}"#);
+    let output = scratch("never.pdf");
+    let _ = std::fs::remove_file(&output);
+    let out = medu(&["render", &input, "-o", &output.to_string_lossy()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!output.exists());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("/content/0/type"), "{text}");
+}
+
+#[test]
+fn schema_is_json() {
+    let out = medu(&["schema"]);
+    assert_eq!(out.status.code(), Some(0));
+    let schema: serde_json::Value = serde_json::from_slice(&out.stdout).expect("schema");
+    assert!(schema["$defs"].is_object());
+}
+
+#[test]
+fn fonts_lists_the_bundled_families() {
+    let out = medu(&["fonts"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Libertinus Serif"), "{text}");
+}
+
+#[test]
+fn wrong_use_ends_with_two() {
+    for args in [
+        &["frobnicate"][..],
+        &["render"][..],
+        &["render", "/nonexistent/medu/input.json", "-o", "x.pdf"][..],
+        &[][..],
+    ] {
+        let out = medu(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_file_that_is_not_text_is_refused() {
+    let path = scratch("binary.json");
+    std::fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).expect("write");
+    let out = medu(&["check", &path.to_string_lossy()]);
+    assert_ne!(out.status.code(), Some(0));
+    assert_ne!(out.status.code(), None, "must not crash");
+}

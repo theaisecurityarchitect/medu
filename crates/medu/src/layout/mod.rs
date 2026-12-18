@@ -127,8 +127,6 @@ pub struct Engine<'a> {
     ticks: u32,
     hyphens: HashMap<(usize, u64), Option<(u16, Abs)>>,
     missing: BTreeSet<char>,
-    /// Parsed faces: parsing one for every shaped piece is far too slow.
-    faces: HashMap<usize, Option<std::rc::Rc<rustybuzz::Face<'a>>>>,
     /// How deep block layout is nested right now.
     pub depth: usize,
 }
@@ -149,7 +147,6 @@ impl<'a> Engine<'a> {
             ticks: 0,
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
-            faces: HashMap::new(),
             depth: 0,
         }
     }
@@ -197,27 +194,13 @@ impl<'a> Engine<'a> {
             .ok_or_else(|| Error::Font("no fonts are available".into()))
     }
 
-    /// The parsed face of a font of the book, kept for the whole layout.
-    pub fn face(&mut self, font: &Font) -> Option<std::rc::Rc<rustybuzz::Face<'a>>> {
-        let book: &'a FontBook = self.fonts;
-        let own = book.fonts().get(font.id()).filter(|f| *f == font)?;
-        self.faces
-            .entry(font.id())
-            .or_insert_with(|| own.face().map(std::rc::Rc::new))
-            .clone()
-    }
-
     /// The glyph and width of a hyphen in a font at a size.
     pub fn hyphen(&mut self, font: &Font, size: Abs) -> Option<(u16, Abs)> {
         let key = (font.id(), size.to_bits());
         if let Some(h) = self.hyphens.get(&key) {
             return *h;
         }
-        let h = self.face(font).and_then(|face| {
-            let id = face.glyph_index('-')?;
-            let adv = face.glyph_hor_advance(id)?;
-            Some((id.0, f64::from(adv) / font.metrics().units_per_em * size))
-        });
+        let h = font.glyph('-').map(|(id, adv)| (id, adv * size));
         self.hyphens.insert(key, h);
         h
     }
