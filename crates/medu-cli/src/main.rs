@@ -1,4 +1,4 @@
-//! The `medu` command: `render`, `check` and `schema`.
+//! The `medu` command: `render`, `check`, `expand`, `invoice`, `schema` and `fonts`.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -11,6 +11,7 @@ Usage:
               [--decimal <. or ,>] [--file [name=]<file>]... [--font <file>]... [--json]
   medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--json]
   medu expand <input.json> [--data <data.json>] [--csv <name>=<table.csv>]...
+  medu invoice <input.json> -o <invoice.xml> [--data <data.json>] [--csv <name>=<table.csv>]...
   medu schema
   medu fonts  [--font <file>]...
 
@@ -20,6 +21,7 @@ Usage:
 --decimal says whether numbers in these tables have a point or a comma before their
 decimal places; without it, numbers that could be read in two ways stay texts.
 expand prints the document with its data filled in, without setting it.
+invoice writes only the XML of an electronic invoice that the document has as data.
 --file hands over a picture or attachment the document may name, under its file
 name or under the name in front of \"=\". Medu reads no other files and never uses the network.
 --font adds a font file (TTF, OTF, TTC); it may be given several times.
@@ -167,6 +169,16 @@ fn load_tables(
     Ok(Some(data))
 }
 
+fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
+    if output == "-" {
+        std::io::stdout()
+            .write_all(bytes)
+            .map_err(|e| format!("cannot write standard output: {e}"))
+    } else {
+        std::fs::write(output, bytes).map_err(|e| format!("cannot write {output}: {e}"))
+    }
+}
+
 fn report(err: &medu::Error, json: bool) {
     if json {
         println!("{}", err.to_json());
@@ -190,7 +202,7 @@ fn run() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        "check" | "render" | "expand" => {
+        "check" | "render" | "expand" | "invoice" => {
             let input = args.input.as_deref().ok_or("no input file given")?;
             let bytes = read_input(input)?;
             let text =
@@ -238,7 +250,24 @@ fn run() -> Result<ExitCode, String> {
             let output = args
                 .output
                 .as_deref()
-                .ok_or("render needs -o <output.pdf>")?;
+                .ok_or_else(|| format!("{} needs -o <output>", args.command))?;
+            if args.command == "invoice" {
+                let doc = match medu::parse_with_data(&text, data.as_ref(), &limits) {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        report(&e, args.json);
+                        return Ok(ExitCode::from(1));
+                    }
+                };
+                let Some(medu::invoice::EInvoice::Data(invoice)) = &doc.pdf.e_invoice else {
+                    return Err("the document has no invoice as data in pdf.e_invoice".into());
+                };
+                let xml = invoice
+                    .xml(doc.info.date.as_deref())
+                    .map_err(|e| e.to_string())?;
+                write_output(output, xml.as_bytes())?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let fonts = load_fonts(&args.fonts)?;
             let files = load_files(&args.files)?;
             let input = medu::Input {
@@ -250,14 +279,7 @@ fn run() -> Result<ExitCode, String> {
             };
             match medu::render(&input) {
                 Ok(out) => {
-                    if output == "-" {
-                        std::io::stdout()
-                            .write_all(&out.pdf)
-                            .map_err(|e| format!("cannot write standard output: {e}"))?;
-                    } else {
-                        std::fs::write(output, &out.pdf)
-                            .map_err(|e| format!("cannot write {output}: {e}"))?;
-                    }
+                    write_output(output, &out.pdf)?;
                     if args.json && output != "-" {
                         println!(
                             "{}",

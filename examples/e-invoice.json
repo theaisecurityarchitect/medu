@@ -1,0 +1,458 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "size": "10pt",
+  "info": {
+    "title": "Rechnung {{invoice.number}}",
+    "author": "{{company.legal}}",
+    "date": "{{invoice.date}}"
+  },
+  "data": {
+    "company": {
+      "name": "Nordlicht Software",
+      "legal": "Nordlicht Software GmbH",
+      "tagline": "Software für den Mittelstand",
+      "street": "Hafenstraße 12",
+      "city": "20457 Hamburg",
+      "phone": "040 1234567",
+      "email": "rechnung@nordlicht.example",
+      "iban": "DE89 3704 0044 0532 0130 00",
+      "bic": "COBADEFFXXX",
+      "vat_id": "DE123456789",
+      "signer": "Jonas Petersen",
+      "postcode": "20457",
+      "place": "Hamburg"
+    },
+    "customer": {
+      "name": "Bäckerei Sonnenschein KG",
+      "contact": "Frau Marlene Überbacher",
+      "salutation": "Sehr geehrte Frau Überbacher,",
+      "street": "Mühlenweg 7",
+      "city": "34117 Kassel",
+      "postcode": "34117",
+      "place": "Kassel",
+      "email": "buero@sonnenschein.example",
+      "leitweg": "04011000-12345-03"
+    },
+    "invoice": {
+      "number": "2026-0417",
+      "date": "2026-12-18",
+      "period": "November 2026",
+      "due": "2027-01-08",
+      "tax_rate": 0.19,
+      "start": "2026-11-01",
+      "end": "2026-11-30"
+    },
+    "items": [
+      {
+        "text": "Wartungsvertrag Kassensystem",
+        "note": "Monatspauschale laut Vertrag vom 1. März 2025",
+        "qty": 1,
+        "price": 189,
+        "code": "flat"
+      },
+      {
+        "text": "Einrichtung Online-Bestellformular",
+        "qty": 6.5,
+        "unit": "Std.",
+        "price": 96,
+        "code": "hour"
+      },
+      {
+        "text": "Schulung der Mitarbeitenden vor Ort",
+        "qty": 3,
+        "unit": "Std.",
+        "price": 96,
+        "code": "hour"
+      },
+      {
+        "text": "Anfahrt Hamburg–Kassel und zurück",
+        "qty": 620,
+        "unit": "km",
+        "price": 0.42,
+        "code": "km"
+      },
+      {
+        "text": "Bondrucker Epson TM-T88VII",
+        "qty": 2,
+        "price": 329,
+        "code": "piece"
+      }
+    ]
+  },
+  "let": {
+    "net": "sum(round(items.*.qty * items.*.price, 2))",
+    "tax": "round(net * invoice.tax_rate, 2)",
+    "total": "net + tax"
+  },
+  "pdf": {
+    "standard": [
+      "a-3a",
+      "ua-1"
+    ],
+    "e_invoice": {
+      "profile": "xrechnung",
+      "number": "{{invoice.number}}",
+      "buyer_reference": "{{customer.leitweg}}",
+      "seller": {
+        "name": "{{company.legal}}",
+        "vat_id": "{{company.vat_id}}",
+        "street": "{{company.street}}",
+        "postcode": "{{company.postcode}}",
+        "city": "{{company.place}}",
+        "country": "DE",
+        "contact": {
+          "name": "{{company.signer}}",
+          "phone": "{{company.phone}}",
+          "email": "{{company.email}}"
+        }
+      },
+      "buyer": {
+        "name": "{{customer.name}}",
+        "street": "{{customer.street}}",
+        "postcode": "{{customer.postcode}}",
+        "city": "{{customer.place}}",
+        "country": "DE",
+        "electronic_address": "{{customer.email}}"
+      },
+      "period": {
+        "start": "{{invoice.start}}",
+        "end": "{{invoice.end}}"
+      },
+      "items": [
+        {
+          "type": "each",
+          "in": "items",
+          "as": "it",
+          "content": [
+            {
+              "name": "{{it.text}}",
+              "note": "{{it.note | default:''}}",
+              "quantity": "{{it.qty}}",
+              "unit": "{{it.code}}",
+              "price": "{{it.price}}",
+              "tax_rate": "{{invoice.tax_rate}}"
+            }
+          ]
+        }
+      ],
+      "payment": {
+        "iban": "{{company.iban}}",
+        "bic": "{{company.bic}}",
+        "account_name": "{{company.legal}}",
+        "due": "{{invoice.due}}"
+      },
+      "total": "{{total}}"
+    }
+  },
+  "page": {
+    "paper": "a4",
+    "margin": {
+      "x": "2.2cm",
+      "top": "2.2cm",
+      "bottom": "2.8cm"
+    },
+    "footer": [
+      {
+        "type": "line",
+        "stroke": "0.4pt + #999999",
+        "below": "6pt"
+      },
+      {
+        "type": "grid",
+        "columns": [
+          "1fr",
+          "1fr",
+          "auto"
+        ],
+        "size": "8pt",
+        "color": "#555555",
+        "rows": [
+          [
+            "{{company.legal}}\n{{company.street}} · {{company.city}}",
+            "IBAN {{company.iban}}\nBIC {{company.bic}} · USt-IdNr. {{company.vat_id}}",
+            {
+              "type": "cell",
+              "align": "right",
+              "content": [
+                [
+                  "Seite ",
+                  {
+                    "type": "page_number"
+                  },
+                  " von ",
+                  {
+                    "type": "page_count"
+                  }
+                ]
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  },
+  "styles": {
+    "label": {
+      "size": "8pt",
+      "color": "#666666"
+    },
+    "total": {
+      "weight": "bold"
+    }
+  },
+  "content": [
+    {
+      "type": "grid",
+      "columns": [
+        "1fr",
+        "auto"
+      ],
+      "rows": [
+        [
+          [
+            {
+              "type": "paragraph",
+              "size": "20pt",
+              "weight": "bold",
+              "color": "#0b4f6c",
+              "text": "{{company.name}}"
+            },
+            {
+              "type": "paragraph",
+              "style": "label",
+              "text": "{{company.tagline}}"
+            }
+          ],
+          {
+            "type": "cell",
+            "align": "right",
+            "size": "9pt",
+            "content": "{{company.street}}\n{{company.city}}\nTelefon {{company.phone}}\n{{company.email}}"
+          }
+        ]
+      ]
+    },
+    {
+      "type": "space",
+      "amount": "1.6cm"
+    },
+    {
+      "type": "paragraph",
+      "style": "label",
+      "text": "{{company.legal}} · {{company.street}} · {{company.city}}"
+    },
+    "{{customer.name}}\n{{customer.contact}}\n{{customer.street}}\n{{customer.city}}",
+    {
+      "type": "space",
+      "amount": "1.2cm"
+    },
+    {
+      "type": "grid",
+      "columns": [
+        "1fr",
+        "auto",
+        "auto"
+      ],
+      "column_gutter": "14pt",
+      "row_gutter": "4pt",
+      "rows": [
+        [
+          {
+            "type": "cell",
+            "rowspan": 3,
+            "align": "bottom",
+            "content": {
+              "type": "heading",
+              "text": "Rechnung"
+            }
+          },
+          {
+            "type": "paragraph",
+            "style": "label",
+            "text": "Rechnungsnummer"
+          },
+          "{{invoice.number}}"
+        ],
+        [
+          {
+            "type": "paragraph",
+            "style": "label",
+            "text": "Rechnungsdatum"
+          },
+          "{{invoice.date | date}}"
+        ],
+        [
+          {
+            "type": "paragraph",
+            "style": "label",
+            "text": "Leistungszeitraum"
+          },
+          "{{invoice.period}}"
+        ]
+      ]
+    },
+    "{{customer.salutation}}",
+    "für die im November erbrachten Leistungen erlauben wir uns, Ihnen folgende Positionen in Rechnung zu stellen:",
+    {
+      "type": "table",
+      "columns": [
+        "auto",
+        "1fr",
+        "auto",
+        "auto",
+        "auto"
+      ],
+      "column_align": [
+        "left",
+        "left",
+        "right",
+        "right",
+        "right"
+      ],
+      "inset": {
+        "x": "6pt",
+        "y": "5pt"
+      },
+      "stroke": {
+        "top": "0.8pt",
+        "header": "0.5pt",
+        "rows": "0.3pt + #cccccc",
+        "footer": "0.5pt",
+        "bottom": "0.8pt"
+      },
+      "fill": {
+        "header": "#eef4f7"
+      },
+      "header": [
+        [
+          "Pos.",
+          "Beschreibung",
+          "Menge",
+          "Einzelpreis",
+          "Betrag"
+        ]
+      ],
+      "rows": [
+        {
+          "type": "each",
+          "in": "items",
+          "as": "it",
+          "index": "n",
+          "let": {
+            "amount": "round(it.qty * it.price, 2)"
+          },
+          "content": [
+            [
+              "{{n}}",
+              [
+                [
+                  "{{it.text}}"
+                ],
+                {
+                  "type": "if",
+                  "test": "it.note",
+                  "content": [
+                    {
+                      "type": "paragraph",
+                      "style": "label",
+                      "text": "{{it.note}}"
+                    }
+                  ]
+                }
+              ],
+              [
+                [
+                  "{{it.qty | number}}",
+                  {
+                    "type": "if",
+                    "test": "it.unit",
+                    "content": [
+                      " {{it.unit}}"
+                    ]
+                  }
+                ]
+              ],
+              "{{it.price | currency:EUR}}",
+              "{{amount | currency:EUR}}"
+            ]
+          ]
+        }
+      ],
+      "footer": [
+        [
+          {
+            "type": "cell",
+            "colspan": 4,
+            "align": "right",
+            "content": "Zwischensumme"
+          },
+          "{{net | currency:EUR}}"
+        ],
+        [
+          {
+            "type": "cell",
+            "colspan": 4,
+            "align": "right",
+            "stroke": {
+              "top": null
+            },
+            "content": "Umsatzsteuer {{invoice.tax_rate | percent}}"
+          },
+          {
+            "type": "cell",
+            "stroke": {
+              "top": null
+            },
+            "content": "{{tax | currency:EUR}}"
+          }
+        ],
+        [
+          {
+            "type": "cell",
+            "colspan": 4,
+            "align": "right",
+            "style": "total",
+            "content": "Rechnungsbetrag"
+          },
+          {
+            "type": "cell",
+            "style": "total",
+            "content": "{{total | currency:EUR}}"
+          }
+        ]
+      ]
+    },
+    {
+      "type": "block",
+      "fill": "#f6f6f6",
+      "inset": "10pt",
+      "radius": "3pt",
+      "stroke": {
+        "left": "2pt + #0b4f6c"
+      },
+      "content": [
+        [
+          "Bitte überweisen Sie den Betrag von ",
+          {
+            "type": "strong",
+            "text": "{{total | currency:EUR}}"
+          },
+          " bis zum ",
+          {
+            "type": "strong",
+            "text": "{{invoice.due | date}}"
+          },
+          " unter Angabe der Rechnungsnummer auf das unten genannte Konto."
+        ]
+      ]
+    },
+    "Vielen Dank für Ihr Vertrauen und die gute Zusammenarbeit.",
+    "Mit freundlichen Grüßen",
+    {
+      "type": "space",
+      "amount": "0.8cm"
+    },
+    "{{company.signer}}\n{{company.legal}}"
+  ]
+}

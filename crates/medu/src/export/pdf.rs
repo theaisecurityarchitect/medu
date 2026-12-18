@@ -23,6 +23,7 @@ use super::einvoice;
 use super::tags::{Place, Structure};
 use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun};
 use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
+use crate::invoice::EInvoice;
 use crate::layout::pages::{Layout, anchor_positions};
 use crate::model::Info;
 use crate::paint::{Area, Gradient, GradientShape, Paint, PaintBase, Pattern, PatternKind};
@@ -712,7 +713,10 @@ fn check_standard(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) {
         cx.key("standard", |cx| cx.error(problem, None));
     }
     // An invoice written into the document can be read right away.
-    if let Some(source) = &setup.e_invoice
+    if let Some(EInvoice::Data(invoice)) = &setup.e_invoice {
+        cx.key("e_invoice", |cx| invoice.check(cx));
+    }
+    if let Some(EInvoice::File(source)) = &setup.e_invoice
         && let Some(xml) = crate::image::data_uri(source)
         && let Err(message) = xml.and_then(|xml| einvoice::profile_of(&xml))
     {
@@ -908,10 +912,16 @@ fn attach(
             data,
         )?;
     }
-    let Some(source) = &setup.e_invoice else {
-        return Ok(None);
+    let xml = match &setup.e_invoice {
+        None => return Ok(None),
+        Some(EInvoice::File(source)) => files.resolve(source).map_err(PdfError)?,
+        Some(EInvoice::Data(invoice)) => {
+            let xml = invoice
+                .xml(info.date.as_deref())
+                .map_err(|e| PdfError(format!("the sums of the invoice: {e}")))?;
+            std::sync::Arc::new(xml.into_bytes())
+        }
     };
-    let xml = files.resolve(source).map_err(PdfError)?;
     let profile = einvoice::profile_of(&xml).map_err(PdfError)?;
     embed(
         profile.file_name(),

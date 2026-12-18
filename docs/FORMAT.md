@@ -859,22 +859,62 @@ the file, by default the one in `info`. Of the archive formats only PDF/A-3,
 ### Electronic invoices
 
 `e_invoice` in `pdf` makes the PDF an invoice that programs can read
-(ZUGFeRD, Factur-X). It names a file handed over, or a `data:` address, with
-the invoice as UN/CEFACT XML:
+(ZUGFeRD, Factur-X, XRechnung). Give the invoice as data, and Medu
+calculates the sums, checks the rules, writes the XML and puts it into the
+file:
+
+```json
+{
+  "medu": 1,
+  "info": { "title": "Invoice 2026-0001", "date": "2026-01-31" },
+  "pdf": {
+    "e_invoice": {
+      "number": "2026-0001",
+      "seller": { "name": "Example Ltd", "vat_id": "DE123456789", "street": "Hafenstraße 12",
+        "postcode": "20457", "city": "Hamburg", "country": "DE" },
+      "buyer": { "name": "Bakery Sunshine", "postcode": "34117", "city": "Kassel", "country": "DE" },
+      "items": [
+        { "name": "Consulting", "quantity": 6.5, "unit": "hour", "price": 96, "tax_rate": 0.19 }
+      ],
+      "payment": { "iban": "DE89 3704 0044 0532 0130 00", "due": "2026-02-14" },
+      "total": 742.56
+    }
+  },
+  "content": ["Total 742.56 €"]
+}
+```
+
+- `profile` is `en16931` for companies in Europe, or `xrechnung` for German
+  authorities; that one also needs a `buyer_reference` (the Leitweg-ID), a
+  `contact` of the seller and the addresses for electronic invoices.
+- Prices are without tax. Rates are shares: `0.19` is 19 %. Where no tax is
+  due, `tax_category` says why: `zero`, `exempt` (with the reason in
+  `exemption`), `reverse-charge`, `intra-community`, `export` or `outside`.
+- `discounts` and `charges` change the whole invoice, `discount` a line.
+  `paid` is taken off what is due. `kind` makes a `credit-note`, a
+  `correction` or another kind; `corrects` names the first invoice.
+- `total` is the sum with tax that the pages show. If the invoice comes to
+  another one, the document is refused.
+
+Medu writes the pages from `content`, not from this object, so both have to
+say the same. A template takes care of that: fill both from the same `data`,
+as `examples/e-invoice.json` does. `medu invoice document.json -o invoice.xml`
+writes only the XML, which is how German authorities want an XRechnung.
+Whether the tax is right for what you sell, Medu cannot know.
+
+An invoice that another program made as UN/CEFACT XML is named instead: the
+name of a file handed over, or a `data:` address.
 
 ```
-"info": { "title": "Invoice 2026-0001", "date": "2026-01-31" },
 "pdf": { "e_invoice": "invoice.xml" }
 ```
 
-Medu reads the profile (MINIMUM, BASIC WL, BASIC, EN 16931, EXTENDED or
-XRECHNUNG) from the XML, attaches it under the name the standard wants, and
-writes PDF/A-3. `"standard"` may ask for `"a-3u"` or `"a-3a"` instead of
-`"a-3b"`.
+Medu reads its profile (MINIMUM, BASIC WL, BASIC, EN 16931, EXTENDED or
+XRECHNUNG) and attaches it under the name the standard wants. It does not
+check the sums and rules of such a file.
 
-Medu does not make the XML, and it does not check its sums and rules or
-whether it says the same as the pages. Check the finished file with a
-validator for electronic invoices before you send the first one.
+Either way the PDF is PDF/A-3 and needs a date in `info`. `"standard"` may
+ask for `"a-3u"` or `"a-3a"` instead of `"a-3b"`.
 
 ## Errors
 

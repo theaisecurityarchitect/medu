@@ -23,6 +23,7 @@ pub mod frame;
 pub mod geom;
 pub mod highlight;
 pub mod image;
+pub mod invoice;
 pub mod layout;
 pub mod model;
 pub mod numbering;

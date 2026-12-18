@@ -232,6 +232,18 @@ impl Decimal {
         self.mantissa as f64 / 10f64.powi(self.scale as i32)
     }
 
+    /// Plain digits with a point and exactly `places` decimal places.
+    pub fn fixed(self, places: u32) -> String {
+        let (whole, frac) = self.digits(places);
+        let sign = if self.round(places).mantissa < 0 {
+            "-"
+        } else {
+            ""
+        };
+        let point = if places > 0 { "." } else { "" };
+        format!("{sign}{whole}{point}{frac}")
+    }
+
     /// The digits before and after the decimal point, without a sign, with
     /// exactly `places` decimal places.
     fn digits(self, places: u32) -> (String, String) {

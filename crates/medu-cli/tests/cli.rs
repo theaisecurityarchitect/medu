@@ -208,3 +208,13 @@ fn files_are_handed_over_by_name() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("logo.png"));
 }
+
+#[test]
+fn invoice_writes_only_the_xml() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/e-invoice.json");
+    let out = medu(&["invoice", example, "-o", "-"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.starts_with(b"<?xml"));
+    let input = write("no-invoice.json", r#"{"medu":1,"content":["Hello"]}"#);
+    assert_eq!(medu(&["invoice", &input, "-o", "-"]).status.code(), Some(2));
+}

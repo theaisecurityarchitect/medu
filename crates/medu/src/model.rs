@@ -3006,8 +3006,8 @@ object! {
         pub version: Option<PdfVersion>,
         /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a", "a-4f" and "a-4e" allow them.
         pub attachments: OneOrMany<Attachment>,
-        /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML. The profile is read from the XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The XML has to say the same as the pages; Medu does not check that.
-        pub e_invoice: Option<String>,
+        /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML; or the invoice as an object, which Medu calculates, checks and writes as XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The data have to say the same as the pages; give total to have at least the sum compared.
+        pub e_invoice: Option<crate::invoice::EInvoice>,
     }
 }
 

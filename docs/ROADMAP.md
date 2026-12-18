@@ -81,7 +81,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] PDF/A-1 to PDF/A-4 in all levels: all work; the examples pass veraPDF in 1b, 1a, 2b, 2u, 2a, 3b, 3a and 4; 3u, 4e and 4f are not yet checked with it
 - [x] PDF/UA-1 and tagged PDF: structure, table headers, alternative text, artifacts and language; the examples pass veraPDF, which cannot judge what only a person can
 - [x] File attachments
-- [ ] Electronic invoices (ZUGFeRD, Factur-X): XML handed over is embedded and declared; not yet checked with an outside validator; making the XML from data is missing
+- [x] Electronic invoices (ZUGFeRD, Factur-X, XRechnung): from data, calculated and checked, or from XML handed over; samples of every kind of tax pass the validator of KoSIT (XRechnung 3.0.2, EN 16931) and the PDFs pass veraPDF
 - [ ] PNG and SVG pages
 - [ ] HTML
 
