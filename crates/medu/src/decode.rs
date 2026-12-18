@@ -61,6 +61,7 @@ pub struct Cx<'a> {
     /// values. Without it a small document with a large style on many
     /// elements would grow without bound.
     pub style_room: usize,
+    serial: u32,
 }
 
 impl<'a> Cx<'a> {
@@ -74,6 +75,7 @@ impl<'a> Cx<'a> {
             max_depth,
             depth: 0,
             style_room: 64 << 20,
+            serial: 0,
         }
     }
 
@@ -148,6 +150,13 @@ impl<'a> Cx<'a> {
         let out = f(self);
         self.depth -= 1;
         out
+    }
+
+    /// The next number for an element that has to be told apart from
+    /// others of its kind even when it is copied.
+    pub fn serial(&mut self) -> u32 {
+        self.serial = self.serial.saturating_add(1);
+        self.serial
     }
 
     /// Whether no further problem will be kept, so that the work of

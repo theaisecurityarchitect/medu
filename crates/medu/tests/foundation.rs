@@ -1218,3 +1218,70 @@ fn full_enum_numbers_show_their_parents() {
         assert!(text.contains(number), "{number} in {text}");
     }
 }
+
+// ---- footnotes ----
+
+fn notes_of(frame: &Frame, out: &mut Vec<u32>) {
+    for (_, item) in &frame.items {
+        match item {
+            Item::Note(id) => out.push(*id),
+            Item::Group(group) => notes_of(&group.frame, out),
+            _ => {}
+        }
+    }
+}
+
+/// Every footnote stands on the page that calls it, once, in order.
+#[test]
+fn footnotes_stay_with_their_text() {
+    let lorem = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.";
+    let mut items = String::new();
+    for i in 1..=30 {
+        items.push_str(&format!(
+            r#"["Paragraph {i}",{{"type":"footnote","content":"Note text {i}."}}," says: {lorem}"],"#
+        ));
+    }
+    let json = format!(
+        r#"{{"medu":1,"page":{{"paper":"a6"}},"content":[
+            {{"type":"outline"}},
+            {{"type":"heading","text":["Title",{{"type":"footnote","content":"Note text 0."}}]}},
+            {items}"end"]}}"#
+    );
+    let limits = Limits::default();
+    let doc = medu::parse(&json, &limits).expect("valid");
+    let layout = medu::layout(&doc, &FontBook::new(), &limits).expect("layout");
+    assert!(layout.pages.len() > 3);
+    let mut seen = 0;
+    for page in &layout.pages {
+        let mut text = String::new();
+        text_of(&page.frame, &mut text);
+        let mut called = Vec::new();
+        notes_of(&page.frame, &mut called);
+        for id in &called {
+            // The heading comes first, so note 0 is its note.
+            assert!(
+                text.contains(&format!("Note text {id}.")),
+                "note {id} is not on its page"
+            );
+            seen += 1;
+        }
+        assert_eq!(
+            text.matches("Note text").count(),
+            called.len(),
+            "a page holds notes that it does not call"
+        );
+        // The foot of the page is never overrun.
+        assert!(page.frame.size.h <= 420.0, "{}", page.frame.size.h);
+    }
+    assert_eq!(seen, 31);
+}
+
+#[test]
+fn footnotes_are_numbered_by_pattern() {
+    let json = r#"{"medu":1,"content":[[
+        "a",{"type":"footnote","numbering":"a","content":"first"},
+        " b",{"type":"footnote","numbering":"a","content":"second"}]]}"#;
+    let text = &page_texts(json)[0];
+    assert!(text.contains("afirst"), "{text}");
+    assert!(text.contains("bsecond"), "{text}");
+}

@@ -51,6 +51,39 @@ pub struct Target {
     pub anchor: Arc<str>,
 }
 
+/// A footnote: its number, where links to it lead, and its text.
+#[derive(Debug, Clone)]
+pub struct NoteInfo {
+    /// The number as it is shown.
+    pub number: String,
+    /// The anchor at the note.
+    pub anchor: Arc<str>,
+    /// The text of the note.
+    pub body: Vec<Node>,
+}
+
+/// Inline content without its footnotes, for places that repeat a text:
+/// the note belongs to where the text stands first.
+pub fn without_notes(nodes: &[Node]) -> Vec<Node> {
+    nodes
+        .iter()
+        .filter(|n| !matches!(n, Node::Footnote(_)))
+        .map(|n| match n {
+            Node::Span(s) => {
+                let mut s = s.clone();
+                s.text.0 = without_notes(&s.text.0);
+                Node::Span(s)
+            }
+            Node::Link(l) => {
+                let mut l = l.clone();
+                l.text.0 = without_notes(&l.text.0);
+                Node::Link(l)
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
 /// What is known about a figure before layout.
 #[derive(Debug, Clone)]
 pub struct FigureInfo {
@@ -121,6 +154,10 @@ pub struct DocInfo {
     pub figures: HashMap<usize, FigureInfo>,
     /// The language of the document.
     pub lang: String,
+    /// The footnotes in document order.
+    pub footnotes: Vec<NoteInfo>,
+    /// Footnotes by the number they were given when the document was read.
+    pub footnote_ids: HashMap<u32, u32>,
     /// What was odd about the labels, for the warnings.
     pub notes: Vec<String>,
 }
@@ -145,6 +182,7 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
                 }
             }
             Node::Quote(q) => walk(&q.content.0, f),
+            Node::Footnote(n) => walk(&n.content.0, f),
             Node::Repeat(r) => walk(&r.content.0, f),
             Node::Ellipse(e) => walk(&e.content.0, f),
             Node::Stack(s) => {
@@ -206,7 +244,6 @@ pub fn plain_text(nodes: &[Node]) -> String {
     out
 }
 
-/// The address of a node, used as its identity during one layout.
 /// Takes a label for one element. A label that is taken already, or that
 /// could be mistaken for an anchor Medu makes itself, is not given out.
 fn claim(info: &mut DocInfo, label: &Option<String>) -> Option<String> {
@@ -288,7 +325,7 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 outlined: h.outlined,
                 number: number.clone(),
                 text,
-                body: h.text.0.clone(),
+                body: without_notes(&h.text.0),
                 kind: "heading".into(),
             });
             info.headings
@@ -296,6 +333,24 @@ pub fn analyze(doc: &Document) -> DocInfo {
         }
         Node::Table(t) => {
             claim(&mut info, &t.label);
+        }
+        Node::Footnote(n) => {
+            let at = info.footnotes.len();
+            if let Ok(id) = u32::try_from(at)
+                && !info.footnote_ids.contains_key(&n.serial.0)
+            {
+                let count = at as u64 + 1;
+                let number = match Numbering::parse(n.numbering.as_deref().unwrap_or("1")) {
+                    Some(pattern) => pattern.apply(&[count]),
+                    None => count.to_string(),
+                };
+                info.footnote_ids.insert(n.serial.0, id);
+                info.footnotes.push(NoteInfo {
+                    number,
+                    anchor: Arc::from(format!("\u{1}note-{at}")),
+                    body: n.content.0.clone(),
+                });
+            }
         }
         Node::Figure(fig) => {
             // A figure that holds a table counts with the tables.
@@ -374,7 +429,7 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 body: fig
                     .caption
                     .as_ref()
-                    .map(|c| c.0.clone())
+                    .map(|c| without_notes(&c.0))
                     .unwrap_or_default(),
                 kind,
             });
@@ -625,7 +680,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 fresh: true,
                 expand: true,
             };
-            let frames = layout_flow(engine, run, &base, regions)?;
+            let frames = super::flow::layout_body_flow(engine, run, &base, regions)?;
             for chunk in frames.chunks(columns) {
                 page_columns.push(chunk.to_vec());
                 if page_columns.len() > engine.limits.max_pages {

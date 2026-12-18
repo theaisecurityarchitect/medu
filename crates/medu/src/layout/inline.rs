@@ -215,7 +215,19 @@ fn collect(
         match node {
             Node::Text(s) => out.push_text(s, style),
             Node::Span(span) => {
-                let inner = span_style(&span.kind, style, style.apply(&span.style), &span.style);
+                let applied = style.apply(&span.style);
+                let inner = if matches!(span.kind.as_str(), "sub" | "super")
+                    && span.style.size.is_none()
+                    && has_script_glyphs(
+                        engine,
+                        &applied,
+                        &super::pages::plain_text(&span.text.0),
+                        span.kind == "super",
+                    ) {
+                    with_script_feature(&applied, span.kind == "super")
+                } else {
+                    span_style(&span.kind, style, applied, &span.style)
+                };
                 collect(engine, &span.text.0, &inner, width, out)?;
             }
             Node::Link(link) => {
@@ -250,6 +262,32 @@ fn collect(
                     None => st,
                 };
                 out.push_text(&text, &st);
+            }
+            Node::Footnote(n) => {
+                let Some(&id) = engine.info.footnote_ids.get(&n.serial.0) else {
+                    continue;
+                };
+                let note = &engine.info.footnotes[id as usize];
+                let applied = style.apply(&n.style);
+                let sup = if has_script_glyphs(engine, &applied, &note.number, true) {
+                    with_script_feature(&applied, true)
+                } else {
+                    span_style(
+                        "super",
+                        style,
+                        applied,
+                        &crate::model::StyleProps::default(),
+                    )
+                }
+                .with(|s| s.link = Some(crate::frame::Destination::Label(note.anchor.clone())));
+                // The number stays with the word before it, and the mark
+                // that calls the note stays with the number.
+                let mut mark = Frame::new(crate::geom::Size::ZERO);
+                mark.push(crate::geom::Point::ZERO, crate::frame::Item::Note(id));
+                out.push_text("\u{2060}", style);
+                out.push_object(mark);
+                out.push_text("\u{2060}", style);
+                out.push_text(&note.number, &sup);
             }
             Node::RunningHeading(h) => {
                 let text = engine.running_heading(h.level, h.numbered);
@@ -305,6 +343,49 @@ fn collect(
         }
     }
     Ok(())
+}
+
+/// The style that asks the font for its own small raised or lowered glyphs.
+fn with_script_feature(style: &Rc<Style>, raised: bool) -> Rc<Style> {
+    let tag = if raised { *b"sups" } else { *b"subs" };
+    style.with(|s| {
+        let mut feats: Vec<([u8; 4], u32)> = s.features.to_vec();
+        feats.retain(|(t, _)| *t != tag);
+        feats.push((tag, 1));
+        s.features = std::sync::Arc::from(feats);
+    })
+}
+
+/// Whether the font has a glyph of its own for every character of a sub-
+/// or superscript. Then those are used; otherwise the text is made small
+/// and moved.
+fn has_script_glyphs(engine: &mut Engine, style: &Rc<Style>, text: &str, raised: bool) -> bool {
+    if text.is_empty() || text.len() > 512 {
+        return false;
+    }
+    let Ok(font) = engine.font(style) else {
+        return false;
+    };
+    let ids = |feature: Option<&[u8; 4]>| -> Option<Vec<u32>> {
+        let face = harfrust::ShaperFont::new(font.parsed());
+        let mut buffer = harfrust::Buffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let feats: Vec<harfrust::Feature> = feature
+            .map(|tag| harfrust::Feature::new(harfrust::Tag::new(tag), 1, ..))
+            .into_iter()
+            .collect();
+        let options = harfrust::ShapeOptions::new().features(&feats);
+        harfrust::shape(&face, &mut buffer, options).ok()?;
+        Some(buffer.glyph_infos().iter().map(|i| i.glyph_id).collect())
+    };
+    let tag = if raised { b"sups" } else { b"subs" };
+    let (Some(plain), Some(script)) = (ids(None), ids(Some(tag))) else {
+        return false;
+    };
+    plain.len() == script.len()
+        && plain.len() == text.chars().count()
+        && plain.iter().zip(&script).all(|(a, b)| *a != 0 && a != b)
 }
 
 fn features(style: &Style) -> Vec<harfrust::Feature> {

@@ -272,6 +272,30 @@ language of the document.
 }
 ```
 
+## Footnotes
+
+A `footnote` stands in the text where its number should appear. The note is
+set at the foot of the page its number is on; a line never parts from the
+notes it calls. A note that is called from inside a table or another block
+and finds no room on that page opens the notes of the next one.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    [
+      "Revenue grew by 12 %",
+      { "type": "footnote", "content": "Adjusted for currency effects." },
+      " in the past year."
+    ]
+  ]
+}
+```
+
+`numbering` changes the pattern, for example `"a"` or `"i"`. Sub- and
+superscripts, and with them the numbers of footnotes, use the small figures
+the font brings along when it has them for every character.
+
 ## Quotes
 
 A `quote` in a line gets the quotation marks of the language. With

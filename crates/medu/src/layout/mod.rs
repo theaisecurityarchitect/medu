@@ -146,6 +146,8 @@ pub struct Engine<'a> {
     /// that hold them live as long as the layout, so their place tells
     /// them apart.
     font_lists: std::collections::HashSet<usize>,
+    /// The footnotes that have their place at the foot of a page.
+    pub notes_placed: std::collections::HashSet<u32>,
     /// Natural widths of table cells that were measured already.
     pub measured: HashMap<MeasureKey, Abs>,
 }
@@ -185,6 +187,7 @@ impl<'a> Engine<'a> {
             missing: BTreeSet::new(),
             depth: 0,
             measured: HashMap::new(),
+            notes_placed: std::collections::HashSet::new(),
             font_lists: std::collections::HashSet::new(),
         }
     }

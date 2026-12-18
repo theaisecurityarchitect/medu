@@ -214,6 +214,9 @@ pub enum Item {
     Link(Destination, Size),
     /// A place that can be linked to and that knows its position.
     Anchor(Arc<str>),
+    /// The place a footnote is called from; its text goes to the foot of
+    /// the same page.
+    Note(u32),
 }
 
 /// A placed picture.

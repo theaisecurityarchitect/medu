@@ -275,7 +275,7 @@ impl Exporter {
                     .map(|c| ts.apply(c));
                     self.links.push((corners, dest.clone()));
                 }
-                Item::Anchor(_) => {}
+                Item::Anchor(_) | Item::Note(_) => {}
             }
         }
         Ok(())

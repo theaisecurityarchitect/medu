@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use crate::decode::{Cx, Decode, Defs, OneOrMany, decode_map, suggest};
+use crate::decode::{Cx, Decode, Defs, Object, OneOrMany, decode_map, suggest};
 use crate::geom::{
     Align, Angle, Color, Corners, Dir, Length, LineCap, LineJoin, Rel, Sides, Sizing, Spacing,
 };
@@ -1396,6 +1396,31 @@ object! {
     flatten(style: StyleProps)
 }
 
+/// The place of an element among those of its kind, given when the
+/// document is read. It is not part of the format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Serial(pub u32);
+
+impl Object for Serial {
+    const NAME: &'static str = "Serial";
+    fn field_names(_: &mut Vec<&'static str>) {}
+    fn set_field(&mut self, _: &str, _: &Value, _: &mut Cx) -> bool {
+        false
+    }
+    fn field_schemas(_: &mut Defs, _: &mut Map<String, Value>) {}
+}
+
+object! {
+    /// A footnote: a number in the text, and the note at the foot of the page.
+    pub struct Footnote {
+        /// The text of the note.
+        pub content: Inline,
+        /// The numbering pattern, "1" by default.
+        pub numbering: Option<String>,
+    }
+    flatten(style: StyleProps, serial: Serial)
+}
+
 object! {
     /// The number of the current page, for headers and footers.
     pub struct PageNumber {
@@ -1456,6 +1481,7 @@ pub enum Node {
     Outline(Outline),
     RunningHeading(RunningHeading),
     Quote(Quote),
+    Footnote(Footnote),
     PageNumber(PageNumber),
     PageCount(PageCount),
     Pad(Pad),
@@ -1474,6 +1500,7 @@ impl Node {
                 | Self::PageNumber(_)
                 | Self::PageCount(_)
                 | Self::Ref(_)
+                | Self::Footnote(_)
                 | Self::Repeat(_)
                 | Self::RunningHeading(_)
         ) || matches!(self, Self::Quote(q) if !q.block)
@@ -1508,6 +1535,7 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("outline", "A table of contents or list of figures."),
     ("running_heading", "The heading current on a page."),
     ("quote", "A quotation."),
+    ("footnote", "A footnote."),
     ("page_number", "The number of the current page."),
     ("page_count", "The number of pages."),
     ("pad", "Space around content."),
@@ -1775,6 +1803,11 @@ impl Node {
             "outline" => Self::Outline(decode_map(m, cx)),
             "running_heading" => Self::RunningHeading(decode_map(m, cx)),
             "quote" => Self::Quote(decode_map(m, cx)),
+            "footnote" => {
+                let mut note: Footnote = decode_map(m, cx);
+                note.serial = Serial(cx.serial());
+                Self::Footnote(note)
+            }
             "ellipse" | "circle" => {
                 let mut e: Ellipse = decode_map(m, cx);
                 e.circle = tag == "circle";
@@ -1881,6 +1914,7 @@ impl Decode for Node {
             el!("outline", Outline);
             el!("running_heading", RunningHeading);
             el!("quote", Quote);
+            el!("footnote", Footnote);
             el!("page_number", PageNumber);
             el!("page_count", PageCount);
             el!("pad", Pad);

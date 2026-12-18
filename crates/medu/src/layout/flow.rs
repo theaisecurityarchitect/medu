@@ -63,6 +63,40 @@ struct Flow<'e, 'a> {
     /// This is the body of a list item.
     attach: bool,
     max_width: Abs,
+    /// The footnotes of the region, if this flow is the body of a page.
+    notes: Option<NoteArea>,
+}
+
+/// The footnotes at the foot of a region.
+struct NoteArea {
+    /// The style of the notes.
+    style: Rc<Style>,
+    /// The space between the text and the line above the notes.
+    clearance: Abs,
+    /// The space above each note.
+    gap: Abs,
+    /// The notes of this region: the item that called each, and its frame.
+    placed: Vec<(usize, u32, Frame)>,
+    /// Notes that found no room and go to the next region.
+    pending: Vec<u32>,
+    /// The height the notes take with the space and line above them.
+    height: Abs,
+    /// Notes that were laid out already.
+    ready: std::collections::HashMap<u32, Frame>,
+}
+
+/// The marks in a frame that call footnotes.
+fn note_marks(frame: &Frame, out: &mut Vec<u32>, depth: usize) {
+    if depth > 256 {
+        return;
+    }
+    for (_, item) in &frame.items {
+        match item {
+            Item::Note(id) => out.push(*id),
+            Item::Group(group) => note_marks(&group.frame, out, depth + 1),
+            _ => {}
+        }
+    }
 }
 
 impl Flow<'_, '_> {
@@ -75,7 +109,150 @@ impl Flow<'_, '_> {
     }
 
     fn remaining(&self) -> Abs {
-        self.regions.height - self.used
+        self.regions.height - self.used - self.notes.as_ref().map_or(0.0, |n| n.height)
+    }
+
+    /// Lays out a footnote: indent, number, text.
+    fn note_frame(&mut self, id: u32) -> Result<Frame> {
+        let Some(area) = &self.notes else {
+            return Ok(Frame::new(Size::ZERO));
+        };
+        if let Some(frame) = area.ready.get(&id) {
+            return Ok(frame.clone());
+        }
+        let style = area.style.clone();
+        let info = self.engine.info;
+        let Some(note) = info.footnotes.get(id as usize) else {
+            return Ok(Frame::new(Size::ZERO));
+        };
+        let mut nodes = vec![
+            Node::Space(model::Space {
+                amount: Spacing::Rel(crate::geom::Rel::em(1.0)),
+                weak: false,
+            }),
+            Node::Span(model::Span {
+                text: model::Inline(vec![Node::Text(note.number.clone())]),
+                kind: "super".into(),
+                style: model::StyleProps::default(),
+            }),
+            Node::Space(model::Space {
+                amount: Spacing::Rel(crate::geom::Rel::em(0.05)),
+                weak: true,
+            }),
+        ];
+        // A note inside a note would have nowhere to go.
+        nodes.extend(super::pages::without_notes(&note.body));
+        let regions = Regions {
+            expand: true,
+            ..Regions::unbounded(self.regions.width)
+        };
+        let mut frame = self
+            .engine
+            .nested(|e| layout_inline_block(e, &nodes, &style, regions))?;
+        frame.size.w = frame.size.w.max(self.regions.width.min(1.0e7));
+        frame.prepend(Point::ZERO, Item::Anchor(note.anchor.clone()));
+        if let Some(area) = &mut self.notes
+            && area.ready.len() < 100_000
+        {
+            area.ready.insert(id, frame.clone());
+        }
+        Ok(frame)
+    }
+
+    /// The height the notes called from `frame` will need in this region.
+    fn note_need(&mut self, frame: &Frame) -> Result<Abs> {
+        if self.notes.is_none() {
+            return Ok(0.0);
+        }
+        let mut ids = Vec::new();
+        note_marks(frame, &mut ids, 0);
+        let mut need = 0.0;
+        let mut first = self.notes.as_ref().is_some_and(|n| n.placed.is_empty());
+        for id in ids {
+            if self.engine.notes_placed.contains(&id) {
+                continue;
+            }
+            let h = self.note_frame(id)?.size.h;
+            need += self.note_cost(h, first);
+            first = false;
+        }
+        Ok(need)
+    }
+
+    /// What a note of height `h` adds to the area: the gap above it, and
+    /// for the first note the clearance under the text.
+    fn note_cost(&self, h: Abs, first: bool) -> Abs {
+        let Some(area) = &self.notes else { return 0.0 };
+        h + area.gap + if first { area.clearance } else { 0.0 }
+    }
+
+    /// Gives the notes called from the frame just pushed their place.
+    fn take_notes(&mut self, ids: Vec<u32>, item_idx: usize) {
+        for id in ids {
+            if !self.engine.notes_placed.insert(id) {
+                continue;
+            }
+            let Ok(frame) = self.note_frame(id) else {
+                continue;
+            };
+            let first = self.notes.as_ref().is_some_and(|n| n.placed.is_empty());
+            let cost = self.note_cost(frame.size.h, first);
+            let fits = self.fits(cost) || !self.regions.can_break;
+            let Some(area) = &mut self.notes else { return };
+            if fits && area.pending.is_empty() {
+                area.height += cost;
+                area.placed.push((item_idx, id, frame));
+            } else {
+                area.pending.push(id);
+            }
+        }
+    }
+
+    /// Notes that found no room before open the area of the new region.
+    fn carry_notes(&mut self) {
+        let pending = match &mut self.notes {
+            Some(area) => std::mem::take(&mut area.pending),
+            None => return,
+        };
+        for id in pending {
+            let Ok(frame) = self.note_frame(id) else {
+                continue;
+            };
+            let first = self.notes.as_ref().is_some_and(|n| n.placed.is_empty());
+            let cost = self.note_cost(frame.size.h, first);
+            if let Some(area) = &mut self.notes {
+                area.height += cost;
+                area.placed.push((0, id, frame));
+            }
+        }
+    }
+
+    /// Takes back the notes of items that are removed from the region.
+    fn drop_notes(&mut self, from_item: usize) {
+        let Some(mut area) = self.notes.take() else {
+            return;
+        };
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut area.placed)
+            .into_iter()
+            .partition(|(item, _, _)| *item < from_item);
+        for (_, id, _) in &gone {
+            self.engine.notes_placed.remove(id);
+        }
+        area.placed = keep;
+        area.height = 0.0;
+        self.notes = Some(area);
+        let heights: Vec<Abs> = self
+            .notes
+            .iter()
+            .flat_map(|a| a.placed.iter().map(|(_, _, f)| f.size.h))
+            .collect();
+        let mut total = 0.0;
+        for (i, h) in heights.into_iter().enumerate() {
+            total += self.note_cost(h, i == 0);
+        }
+        if let Some(area) = &mut self.notes {
+            area.height = total;
+        }
     }
 
     fn fits(&self, h: Abs) -> bool {
@@ -144,6 +321,7 @@ impl Flow<'_, '_> {
         self.regions.fresh = true;
         self.used = 0.0;
         self.sticky = None;
+        self.carry_notes();
     }
 
     fn build_region(&mut self) -> Frame {
@@ -158,12 +336,20 @@ impl Flow<'_, '_> {
             .iter()
             .any(|i| matches!(i, FItem::Frame { valign, .. } if *valign != VAlign::Top));
         let finite = self.regions.height.is_finite();
-        let height = if finite && (fr_total > 0.0 || aligned) {
-            self.regions.height.max(self.used)
-        } else {
-            self.used
+        let (notes, reserve) = match &mut self.notes {
+            Some(area) => {
+                let reserve = std::mem::take(&mut area.height);
+                (std::mem::take(&mut area.placed), reserve)
+            }
+            None => (Vec::new(), 0.0),
         };
-        let free = (height - self.used).max(0.0);
+        // Footnotes stand at the foot of the region.
+        let height = if finite && (fr_total > 0.0 || aligned || !notes.is_empty()) {
+            self.regions.height.max(self.used + reserve)
+        } else {
+            self.used + reserve
+        };
+        let free = (height - self.used - reserve).max(0.0);
         let width = if self.regions.expand && self.regions.width.is_finite() {
             self.regions.width
         } else {
@@ -199,6 +385,30 @@ impl Flow<'_, '_> {
                 }
             }
         }
+        if let Some(area) = &self.notes
+            && !notes.is_empty()
+        {
+            let st = &area.style;
+            let mut y = height - reserve + area.clearance;
+            let rule = model::Line {
+                length: crate::geom::Rel {
+                    ratio: 0.3,
+                    length: Length::ZERO,
+                },
+                stroke: model::StrokeSpec::Line(model::StrokeParts {
+                    thickness: Some(Length::em(0.05)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            frame.push_frame(Point::new(0.0, y), layout_line(&rule, st, width));
+            for (_, _, note) in notes {
+                y += area.gap;
+                let h = note.size.h;
+                frame.push_frame(Point::new(0.0, y), note);
+                y += h;
+            }
+        }
         frame
     }
 
@@ -226,6 +436,7 @@ impl Flow<'_, '_> {
                 .any(|i| matches!(i, FItem::Frame { .. }))
         {
             self.items.truncate(st.item_idx);
+            self.drop_notes(st.item_idx);
             self.frames = self
                 .items
                 .iter()
@@ -256,8 +467,15 @@ impl Flow<'_, '_> {
         }
         self.used += frame.size.h;
         self.max_width = self.max_width.max(frame.size.w);
+        let mut marks = Vec::new();
+        if self.notes.is_some() {
+            note_marks(&frame, &mut marks, 0);
+        }
         self.items.push(FItem::Frame { frame, x, valign });
         self.frames += 1;
+        if !marks.is_empty() {
+            self.take_notes(marks, self.items.len() - 1);
+        }
     }
 
     fn child_regions(&self) -> Regions {
@@ -369,7 +587,9 @@ impl Flow<'_, '_> {
             if i > 0 {
                 self.space(leading, LEADING);
             }
-            if !self.make_room(line.size.h, needs[i]) {
+            // A line and the notes it calls stay on one page.
+            let notes = self.note_need(&line)?;
+            if !self.make_room(line.size.h + notes, needs[i] + notes) {
                 return Ok(());
             }
             self.push_frame(line, halign_factor(style), style.valign, false, idx);
@@ -1023,6 +1243,33 @@ fn layout_flow_with(
     layout_flow_refs(engine, &refs, style, regions, attach)
 }
 
+/// Lays out the body of pages: the flow that gives footnotes their place
+/// at the foot of the region they are called from.
+pub fn layout_body_flow(
+    engine: &mut Engine,
+    nodes: &[Node],
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<Vec<Frame>> {
+    let refs: Vec<&Node> = nodes.iter().collect();
+    let notes = (!engine.info.footnotes.is_empty()).then(|| NoteArea {
+        style: style.with(|s| {
+            s.size = style.size * 0.85;
+            s.leading = Length::em(0.5);
+            s.first_line_indent = Length::ZERO;
+            s.hanging_indent = Length::ZERO;
+            s.align = HAlign::Start;
+        }),
+        clearance: style.abs(Length::em(1.0)),
+        gap: style.abs(Length::em(0.5)),
+        placed: Vec::new(),
+        pending: Vec::new(),
+        height: 0.0,
+        ready: std::collections::HashMap::new(),
+    });
+    run_flow(engine, &refs, style, regions, false, notes)
+}
+
 /// Lays out blocks that live in different places. Headings and figures
 /// are known by where they are in the document, so they are never copied.
 pub fn layout_flow_refs(
@@ -1032,7 +1279,19 @@ pub fn layout_flow_refs(
     regions: Regions,
     attach: bool,
 ) -> Result<Vec<Frame>> {
+    run_flow(engine, nodes, style, regions, attach, None)
+}
+
+fn run_flow(
+    engine: &mut Engine,
+    nodes: &[&Node],
+    style: &Rc<Style>,
+    regions: Regions,
+    attach: bool,
+    notes: Option<NoteArea>,
+) -> Result<Vec<Frame>> {
     let mut flow = Flow {
+        notes,
         attach,
         engine,
         regions,
@@ -1066,6 +1325,10 @@ pub fn layout_flow_refs(
             )));
         }
         i += 1;
+    }
+    // Notes that found no room on the last page get one more.
+    if flow.notes.as_ref().is_some_and(|n| !n.pending.is_empty()) {
+        flow.finish_region();
     }
     let frame = flow.build_region();
     flow.out.push(frame);
