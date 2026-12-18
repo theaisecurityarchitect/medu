@@ -77,8 +77,8 @@ compared page by page with Typst's output where Typst has it, and is documented.
 
 ## 8. Output
 - [ ] PDF 1.4 to 2.0 with subset fonts, bookmarks, named destinations, page labels
-- [ ] PDF/A-1 to PDF/A-4 in all levels
-- [ ] PDF/UA-1 and tagged PDF: structure, table headers, alternative text, artifacts, language
+- [ ] PDF/A-1 to PDF/A-4 in all levels: A-1b to A-4 work; A-4e, A-4f and a check with veraPDF are missing
+- [ ] PDF/UA-1 and tagged PDF: structure, table headers, alternative text, artifacts and language work and pass the checks of krilla; not yet checked with veraPDF
 - [ ] File attachments; electronic invoices (ZUGFeRD, Factur-X)
 - [ ] PNG and SVG pages
 - [ ] HTML

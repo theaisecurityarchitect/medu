@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::flow::{layout_flow, layout_inline_block};
 use super::{Engine, Error, Regions, Result};
-use crate::frame::{Frame, Item, Shape};
+use crate::frame::{ArtifactKind, Frame, Item, Role, Shape, Tag};
 use crate::geom::{Abs, Point, Sides, Size, Sizing, Stroke};
 use crate::model::Node;
 use crate::paint::Paint;
@@ -71,6 +71,19 @@ pub struct GridLines {
     pub footer: Option<Stroke>,
 }
 
+/// What the cells of a grid are for those who do not see it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GridRole {
+    /// Only an arrangement on the page.
+    Layout,
+    /// A table.
+    Table,
+    /// Items with a label in column 1 and content in column 3.
+    List,
+    /// Items with content in column 1.
+    Entries,
+}
+
 /// A grid ready for layout.
 pub struct GridInput<'a> {
     /// Column sizes.
@@ -97,6 +110,8 @@ pub struct GridInput<'a> {
     pub width: Option<Abs>,
     /// The font size, for relative sizes.
     pub font_size: Abs,
+    /// What the cells are.
+    pub role: GridRole,
     /// Whether the cells hold content of the document itself, which stays
     /// where it is, so that what was measured once can be remembered.
     pub stable: bool,
@@ -115,6 +130,12 @@ struct Layouter<'a, 'g> {
     /// Finished cell frames for rows that are not split.
     frames: Vec<Option<Frame>>,
     total_width: Abs,
+    /// The first of the numbers for sections, rows and cells.
+    first_element: u64,
+    /// Whether the header and the footer were placed before: what is
+    /// repeated is not read out again.
+    head_done: bool,
+    foot_done: bool,
 }
 
 /// A row, or a part of a split row, placed in a region.
@@ -429,6 +450,9 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         slots,
         frames: (0..g.cells.len()).map(|_| None).collect(),
         total_width: 0.0,
+        first_element: engine.elements_from(3 + g.rows + g.cells.len()),
+        head_done: false,
+        foot_done: false,
     };
     l.measure_columns(engine, &regions)?;
     let heights = l.measure_rows(engine, &regions)?;
@@ -689,7 +713,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let ncols = g.cols.len();
         let mut frame = Frame::new(Size::new(self.total_width, height));
         let mut fills: Vec<(Point, Item)> = Vec::new();
-        let mut content: Vec<(Point, Frame)> = Vec::new();
+        let mut content: Vec<(Point, Frame, Vec<Tag>)> = Vec::new();
 
         // Where each row sits in this region.
         let by_row: std::collections::HashMap<usize, usize> = placed
@@ -729,6 +753,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 content.push((
                     Point::new(pos.x + inset.left, pos.y + inset.top + free * valign),
                     f,
+                    self.tags(ci),
                 ));
             }
         }
@@ -756,15 +781,69 @@ impl<'a, 'g> Layouter<'a, 'g> {
             content.push((
                 Point::new(self.xs[cell.x] + cell.inset.left, y + cell.inset.top),
                 f,
+                self.tags(ci),
             ));
         }
 
         frame.items.extend(fills);
-        for (pos, f) in content {
+        for (pos, mut f, tags) in content {
+            if !tags.is_empty() {
+                f.tag(tags);
+            }
             frame.push_frame(pos, f);
         }
+        let header = g.header_rows.min(g.rows);
+        let body_end = g.rows - g.footer_rows.min(g.rows - header);
+        self.head_done |= placed.iter().any(|p| p.row < header);
+        self.foot_done |= placed.iter().any(|p| p.row >= body_end);
         self.draw_lines(&mut frame, placed);
         Ok(frame)
+    }
+
+    /// The elements a cell stands in.
+    fn tags(&self, ci: usize) -> Vec<Tag> {
+        let g = self.g;
+        let cell = &g.cells[ci];
+        let row = self.first_element + 3 + cell.y as u64;
+        let own = self.first_element + 3 + (g.rows + ci) as u64;
+        let tag = |id: u64, role: Role| Tag { id, role };
+        match g.role {
+            GridRole::Layout => Vec::new(),
+            GridRole::List | GridRole::Entries => {
+                let label = g.role == GridRole::List && cell.x == 1;
+                vec![
+                    tag(row, Role::Item),
+                    tag(own, if label { Role::Label } else { Role::Body }),
+                ]
+            }
+            GridRole::Table => {
+                let header = g.header_rows.min(g.rows);
+                let body_end = g.rows - g.footer_rows.min(g.rows - header);
+                let (section, role, again) = if cell.y < header {
+                    (0, Role::Head, self.head_done)
+                } else if cell.y < body_end {
+                    (1, Role::Rows, false)
+                } else {
+                    (2, Role::Foot, self.foot_done)
+                };
+                if again {
+                    return vec![tag(0, Role::Artifact(ArtifactKind::Page))];
+                }
+                let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+                vec![
+                    tag(self.first_element + section, role),
+                    tag(row, Role::Row),
+                    tag(
+                        own,
+                        Role::Cell {
+                            header: cell.y < header,
+                            columns: count(cell.colspan.min(g.cols.len() - cell.x)),
+                            rows: count(cell.rowspan.min(g.rows - cell.y)),
+                        },
+                    ),
+                ]
+            }
+        }
     }
 
     /// The stroke of the horizontal line above row `row` (or below the last

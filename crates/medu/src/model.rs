@@ -2327,7 +2327,8 @@ object! {
 keyword! {
     /// A standard the PDF is written to.
     pub enum PdfStandard {
-        A1b = "a-1b", A2b = "a-2b", A2u = "a-2u", A3b = "a-3b", A3u = "a-3u", A4 = "a-4"
+        A1b = "a-1b", A1a = "a-1a", A2b = "a-2b", A2u = "a-2u", A2a = "a-2a",
+        A3b = "a-3b", A3u = "a-3u", A3a = "a-3a", A4 = "a-4", Ua1 = "ua-1"
     }
 }
 
@@ -2339,8 +2340,10 @@ keyword! {
 object! {
     /// How the PDF file is written.
     pub struct PdfSetup {
-        /// A standard for archiving the file has to meet: "a-1b", "a-2b", "a-2u", "a-3b", "a-3u" or "a-4". A document that cannot meet it is not written, and the reasons are given.
-        pub standard: Option<PdfStandard>,
+        /// A standard the file has to meet, or a list of them: for archives "a-1b", "a-1a", "a-2b", "a-2u", "a-2a", "a-3b", "a-3u", "a-3a" or "a-4", for accessible documents "ua-1". A document that cannot meet it is not written, and the reasons are given.
+        pub standard: OneOrMany<PdfStandard>,
+        /// Whether the file says which text is a heading, a list, a table and so on, so that it can be read out. Standards for accessibility need it.
+        pub tagged: bool = true,
         /// The version of PDF, "1.4" to "2.0". By default 1.7, or what the standard asks for.
         pub version: Option<PdfVersion>,
     }

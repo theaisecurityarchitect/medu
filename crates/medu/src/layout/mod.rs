@@ -191,6 +191,12 @@ pub struct Engine<'a> {
     pub notes_placed: std::collections::HashSet<u32>,
     /// Whether the heights of columns are being balanced right now.
     pub balancing: bool,
+    /// The caption being laid out, by its place.
+    pub caption: Option<usize>,
+    /// Whether pictures are part of a figure that is described as a whole.
+    pub in_figure: bool,
+    /// The last number given to an element.
+    elements: u64,
     /// Natural widths of table cells that were measured already.
     pub measured: HashMap<MeasureKey, Abs>,
 }
@@ -230,6 +236,9 @@ impl<'a> Engine<'a> {
             missing: BTreeSet::new(),
             depth: 0,
             balancing: false,
+            caption: None,
+            in_figure: false,
+            elements: 0,
             measured: HashMap::new(),
             notes_placed: std::collections::HashSet::new(),
             font_lists: std::collections::HashSet::new(),
@@ -267,6 +276,34 @@ impl<'a> Engine<'a> {
     /// The time spent so far.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// A number for an element of the document that no other one has.
+    pub fn element(&mut self) -> u64 {
+        self.elements_from(1)
+    }
+
+    /// The first of `count` such numbers.
+    pub fn elements_from(&mut self, count: usize) -> u64 {
+        let first = self.elements + 1;
+        self.elements += count as u64;
+        first
+    }
+
+    /// A tag for a new element.
+    pub fn tag(&mut self, role: crate::frame::Role) -> Vec<crate::frame::Tag> {
+        vec![crate::frame::Tag {
+            id: self.element(),
+            role,
+        }]
+    }
+
+    /// Where a link leads, with a number of its own.
+    pub fn link_to(&mut self, to: Destination) -> crate::style::LinkTo {
+        crate::style::LinkTo {
+            to,
+            id: self.element(),
+        }
     }
 
     /// Records a warning, once, and not endlessly many.

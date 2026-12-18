@@ -647,8 +647,11 @@ limited (`Limits::template`).
 ## The PDF file
 
 `pdf` says how the file is written. `version` is `"1.4"` to `"2.0"` (1.7 by
-default). `standard` asks for an archive format: `"a-1b"`, `"a-2b"`, `"a-2u"`,
-`"a-3b"`, `"a-3u"` or `"a-4"`. These need a date in `info`. A document that
+default). `standard` asks for an archive format: `"a-1b"`,
+`"a-1a"`, `"a-2b"`, `"a-2u"`, `"a-2a"`, `"a-3b"`, `"a-3u"`, `"a-3a"` or
+`"a-4"`. These need a date in `info`. `"ua-1"` asks for an accessible
+document, which needs a title. Both may be asked for at once:
+`["a-2a", "ua-1"]`. A document that
 cannot meet the standard, for example because PDF/A-1 knows no transparency,
 is not written, and the error says why.
 
@@ -658,6 +661,27 @@ is not written, and the error says why.
   "info": { "title": "Annual report", "date": "2026-01-31" },
   "pdf": { "standard": "a-2b" },
   "content": ["Kept for the long term."]
+}
+```
+
+Every file says which text is a heading, a paragraph, a list, a table with its
+header cells, a figure, a quotation or a footnote, so that it can be read out
+or turned into another form. Headers, footers and repeated table headers are
+left out of that. `"tagged": false` writes a smaller file without it. What
+Medu cannot know is yours to say: give every picture an `alt`, or an empty one
+if it is decoration. A figure drawn with shapes is described by its caption.
+
+```json
+{
+  "medu": 1,
+  "lang": "en",
+  "info": { "title": "Open to all", "date": "2026-01-31" },
+  "pdf": { "standard": ["a-2a", "ua-1"] },
+  "content": [
+    { "type": "heading", "text": "Results" },
+    { "type": "figure", "caption": "One circle for everyone", "content": [
+      { "type": "circle", "radius": "1cm", "fill": "teal" } ] }
+  ]
 }
 ```
 

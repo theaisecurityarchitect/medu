@@ -9,7 +9,7 @@ use super::flow::layout_flow;
 use super::{Engine, Error, PageCx, Regions, Result};
 use crate::Limits;
 use crate::font::FontBook;
-use crate::frame::{Frame, Item, Page};
+use crate::frame::{ArtifactKind, Frame, Item, Page, Role};
 use crate::geom::{Abs, Align, HAlign, PT_PER_MM, Point, Sides, Size, Sizing, VAlign};
 use crate::model::{self, Binding, Document, Node, PageSetup, Parity};
 use crate::numbering::Numbering;
@@ -876,7 +876,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         let mut frame = Frame::new(size);
 
         if let Some(bg) = setup.background {
-            let f = layout_marginal(engine, &bg.0, &base, size, VAlign::Top)?;
+            let f = layout_marginal(engine, &bg.0, &base, size, VAlign::Top, ArtifactKind::Page)?;
             frame.push_frame(Point::ZERO, f);
         }
         for (c, col) in cols.into_iter().enumerate() {
@@ -890,14 +890,28 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         if let Some(header) = setup.header {
             let ascent = setup.header_ascent.resolve(base.size, margin.top);
             let area = Size::new(body_w, (margin.top - ascent).max(0.0));
-            let f = layout_marginal(engine, &header.0, &base, area, VAlign::Bottom)?;
+            let f = layout_marginal(
+                engine,
+                &header.0,
+                &base,
+                area,
+                VAlign::Bottom,
+                ArtifactKind::Header,
+            )?;
             frame.push_frame(Point::new(margin.left, 0.0), f);
         }
         let descent = setup.footer_descent.resolve(base.size, margin.bottom);
         let footer_area = Size::new(body_w, (margin.bottom - descent).max(0.0));
         let footer_pos = Point::new(margin.left, page_h - margin.bottom + descent);
         if let Some(footer) = setup.footer {
-            let f = layout_marginal(engine, &footer.0, &base, footer_area, VAlign::Top)?;
+            let f = layout_marginal(
+                engine,
+                &footer.0,
+                &base,
+                footer_area,
+                VAlign::Top,
+                ArtifactKind::Footer,
+            )?;
             frame.push_frame(footer_pos, f);
         } else if setup.numbering.is_some() {
             // A page number where the setup asks for it; centred at the
@@ -908,15 +922,29 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             if v == Some(VAlign::Top) {
                 let ascent = setup.header_ascent.resolve(base.size, margin.top);
                 let area = Size::new(body_w, (margin.top - ascent).max(0.0));
-                let f = layout_marginal(engine, &number, &st, area, VAlign::Bottom)?;
+                let f = layout_marginal(
+                    engine,
+                    &number,
+                    &st,
+                    area,
+                    VAlign::Bottom,
+                    ArtifactKind::Header,
+                )?;
                 frame.push_frame(Point::new(margin.left, 0.0), f);
             } else {
-                let f = layout_marginal(engine, &number, &st, footer_area, VAlign::Top)?;
+                let f = layout_marginal(
+                    engine,
+                    &number,
+                    &st,
+                    footer_area,
+                    VAlign::Top,
+                    ArtifactKind::Footer,
+                )?;
                 frame.push_frame(footer_pos, f);
             }
         }
         if let Some(fg) = setup.foreground {
-            let f = layout_marginal(engine, &fg.0, &base, size, VAlign::Top)?;
+            let f = layout_marginal(engine, &fg.0, &base, size, VAlign::Top, ArtifactKind::Page)?;
             frame.push_frame(Point::ZERO, f);
         }
         let label = setup.numbering.as_ref().map(|_| {
@@ -958,6 +986,7 @@ fn layout_marginal(
     style: &Rc<Style>,
     area: Size,
     valign: VAlign,
+    kind: ArtifactKind,
 ) -> Result<Frame> {
     let regions = Regions {
         expand: true,
@@ -971,6 +1000,8 @@ fn layout_marginal(
     let mut frame = Frame::new(area);
     let y = (area.h - inner.size.h) * valign.factor();
     frame.push_frame(Point::new(0.0, y), inner);
+    let tags = engine.tag(Role::Artifact(kind));
+    frame.tag(tags);
     Ok(frame)
 }
 

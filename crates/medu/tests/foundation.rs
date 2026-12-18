@@ -484,7 +484,7 @@ fn hostile_values_are_errors_not_crashes() {
 fn link_targets(frame: &Frame, out: &mut Vec<medu::frame::Destination>) {
     for (_, item) in &frame.items {
         match item {
-            Item::Link(dest, _) => out.push(dest.clone()),
+            Item::Link(dest, ..) => out.push(dest.clone()),
             Item::Group(g) => link_targets(&g.frame, out),
             _ => {}
         }
@@ -1786,4 +1786,147 @@ fn the_page_setup_changes_within_a_document() {
 fn a_wrong_page_change_is_reported_in_its_place() {
     let p = problems(r#"{"medu":1,"content":["a",{"type":"pagebreak","page":{"colums":2}},"b"]}"#);
     assert_eq!(p[0].0, "/content/1/page/colums");
+}
+
+/// What a document tells those who do not see it: the elements of all pages
+/// by name, each once, indented by depth.
+fn structure(json: &str) -> Vec<String> {
+    use medu::frame::{Role, Tag};
+    fn name(role: &Role) -> String {
+        format!("{role:?}")
+            .chars()
+            .take_while(|c| c.is_alphanumeric())
+            .collect()
+    }
+    fn walk(
+        frame: &Frame,
+        path: &[u64],
+        seen: &mut std::collections::HashSet<Vec<u64>>,
+        out: &mut Vec<String>,
+    ) {
+        for (_, item) in &frame.items {
+            let Item::Group(g) = item else { continue };
+            let mut path = path.to_vec();
+            let mut hidden = false;
+            for Tag { id, role } in &g.tags {
+                if matches!(role, Role::Artifact(_)) {
+                    hidden = true;
+                    break;
+                }
+                path.push(*id);
+                if seen.insert(path.clone()) {
+                    out.push(format!("{}{}", " ".repeat(path.len() - 1), name(role)));
+                }
+            }
+            if !hidden {
+                walk(&g.frame, &path, seen, out);
+            }
+        }
+    }
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).expect("valid document");
+    let layout = medu::layout(&doc, &FontBook::new(), &limits).expect("layout");
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
+    for page in &layout.pages {
+        walk(&page.frame, &[], &mut seen, &mut out);
+    }
+    out
+}
+
+#[test]
+fn elements_are_told_apart_for_those_who_do_not_see_them() {
+    let found = structure(
+        r#"{"medu":1,"page":{"header":["Left out"]},"content":[
+        {"type":"heading","text":"Title"},"Text",
+        {"type":"list","items":["one"]},
+        {"type":"figure","caption":"Words","content":[{"type":"circle"}]}]}"#,
+    );
+    assert_eq!(
+        found,
+        [
+            "Heading",
+            "Paragraph",
+            "List",
+            " Item",
+            "  Label",
+            "  Body",
+            "   Paragraph",
+            "Figure",
+            " Caption"
+        ]
+    );
+}
+
+/// A table over several pages is one table; its repeated header is told once.
+#[test]
+fn a_broken_table_stays_one() {
+    let rows: Vec<String> = (0..80).map(|i| format!(r#"["r{i}",""]"#)).collect();
+    let found = structure(&format!(
+        r#"{{"medu":1,"content":[{{"type":"table","columns":["1fr","1fr"],
+            "header":[["A","B"]],"rows":[{}]}}]}}"#,
+        rows.join(",")
+    ));
+    let count = |n: &str| found.iter().filter(|f| f.trim() == n).count();
+    assert_eq!(count("Table"), 1);
+    assert_eq!((count("Head"), count("Rows")), (1, 1));
+    assert_eq!(count("Row"), 81);
+    assert_eq!(count("Cell"), 162);
+}
+
+#[test]
+fn accessible_documents_need_described_pictures() {
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let render = |alt: &str, title: &str, standard: &str| {
+        medu::render_pdf(
+            &format!(
+                r#"{{"medu":1,"info":{{"date":"2026-01-31"{title}}},"pdf":{{"standard":{standard}}},
+                "page":{{"numbering":"1","header":[["See ",{{"type":"link","to":"https://example.com","text":"us"}}]]}},
+                "content":[{{"type":"outline"}},{{"type":"heading","text":"A"}},
+                {{"type":"image","src":"{PIXEL}"{alt}}},
+                ["x",{{"type":"footnote","content":["note"]}}]]}}"#
+            ),
+            &FontBook::new(),
+            &Limits::default(),
+        )
+    };
+    let title = r#","title":"T""#;
+    for alt in [r#","alt":"A pixel""#, r#","alt":"""#] {
+        for standard in [r#""ua-1""#, r#"["a-2a","ua-1"]"#, r#""a-3a""#] {
+            let out = render(alt, title, standard);
+            assert!(out.is_ok(), "{alt} {standard}: {:?}", out.err());
+        }
+    }
+    let refused = |alt: &str, title: &str, standard: &str| {
+        render(alt, title, standard)
+            .expect_err("refused")
+            .to_string()
+    };
+    let err = refused("", title, r#""ua-1""#);
+    assert!(err.contains("alt"), "{err}");
+    let err = refused(r#","alt":"x""#, "", r#""ua-1""#);
+    assert!(err.contains("title"), "{err}");
+    let err = refused("", title, r#"["a-2b","a-3b"]"#);
+    assert!(err.contains("only one"), "{err}");
+}
+
+/// The dots of a table of contents are no links of their own.
+#[test]
+fn a_link_in_a_line_is_one_area() {
+    let out = medu::render_pdf(
+        r#"{"medu":1,"content":[{"type":"outline"},{"type":"heading","text":"A"}]}"#,
+        &FontBook::new(),
+        &Limits::default(),
+    )
+    .expect("render");
+    let squeezed: Vec<u8> = out
+        .pdf
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let links = squeezed
+        .windows(13)
+        .filter(|w| *w == b"/Subtype/Link")
+        .count();
+    assert_eq!(links, 1);
 }

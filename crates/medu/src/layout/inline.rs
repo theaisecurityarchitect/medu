@@ -232,6 +232,7 @@ fn collect(
             }
             Node::Link(link) => {
                 let dest = engine.destination(&link.to);
+                let dest = engine.link_to(dest);
                 let inner = style.apply(&link.style).with(|s| s.link = Some(dest));
                 collect(engine, &link.text.0, &inner, width, out)?;
             }
@@ -273,7 +274,10 @@ fn collect(
                 let (text, dest) = engine.reference(r);
                 let st = style.apply(&r.style);
                 let st = match dest {
-                    Some(dest) => st.with(|s| s.link = Some(dest)),
+                    Some(dest) => {
+                        let dest = engine.link_to(dest);
+                        st.with(|s| s.link = Some(dest))
+                    }
                     None => st,
                 };
                 out.push_text(&text, &st);
@@ -283,6 +287,7 @@ fn collect(
                     continue;
                 };
                 let note = &engine.info.footnotes[id as usize];
+                let to = engine.link_to(crate::frame::Destination::Label(note.anchor.clone()));
                 let applied = style.apply(&n.style);
                 let sup = if has_script_glyphs(engine, &applied, &note.number, true) {
                     with_script_feature(&applied, true)
@@ -294,7 +299,7 @@ fn collect(
                         &crate::model::StyleProps::default(),
                     )
                 }
-                .with(|s| s.link = Some(crate::frame::Destination::Label(note.anchor.clone())));
+                .with(|s| s.link = Some(to));
                 // The number stays with the word before it, and the mark
                 // that calls the note stays with the number.
                 let mut mark = Frame::new(crate::geom::Size::ZERO);
@@ -1414,6 +1419,12 @@ impl Prepared {
                                         frame: f,
                                         transform: crate::geom::Transform::IDENTITY,
                                         clip: None,
+                                        tags: vec![crate::frame::Tag {
+                                            id: 0,
+                                            role: crate::frame::Role::Artifact(
+                                                crate::frame::ArtifactKind::Decoration,
+                                            ),
+                                        }],
                                     }),
                                 ));
                                 dx += step + apart;
@@ -1436,6 +1447,7 @@ impl Prepared {
                             frame: f,
                             transform: crate::geom::Transform::IDENTITY,
                             clip: None,
+                            tags: Vec::new(),
                         }),
                     ));
                     x += w;
@@ -1523,6 +1535,7 @@ impl Prepared {
                                     lang: style.lang.clone(),
                                     text,
                                     glyphs,
+                                    link: style.link.as_ref().map(|l| l.id),
                                 }),
                             ));
                         }
@@ -1603,7 +1616,7 @@ impl Prepared {
                 let b = style.size * -fm.descender;
                 frame.push(
                     Point::new(align_offset + dx, top - shift - t),
-                    Item::Link(dest.clone(), Size::new(w, t + b)),
+                    Item::Link(dest.to.clone(), Size::new(w, t + b), dest.id),
                 );
             }
         }

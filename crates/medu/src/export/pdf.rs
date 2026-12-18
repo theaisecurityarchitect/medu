@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use krilla::action::{Action, LinkAction};
-use krilla::annotation::{LinkAnnotation, Target};
+use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::destination::{Destination as KDest, XyzDestination};
 use krilla::geom::{PathBuilder, Point as KPoint, Rect, Transform as KTransform};
 use krilla::metadata::{DateTime, Metadata};
@@ -18,6 +18,7 @@ use krilla::paint::{
 use krilla::surface::Surface;
 use krilla::text::{GlyphId, KrillaGlyph};
 
+use super::tags::{Place, Structure};
 use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun};
 use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::layout::pages::{Layout, anchor_positions};
@@ -322,15 +323,54 @@ fn ktransform(t: Transform) -> KTransform {
     )
 }
 
+/// Makes one area of the pieces of a link that stand beside each other in a
+/// line, such as words in different styles or the dots in a table of
+/// contents. Areas are left, top, right and bottom.
+fn join_links(links: Vec<([Point; 4], Destination, usize)>) -> Vec<([f64; 4], Destination, usize)> {
+    let mut out: Vec<([f64; 4], Destination, usize)> = Vec::new();
+    // Where the last area of each link is in the list.
+    let mut last: HashMap<usize, usize> = HashMap::new();
+    for (corners, dest, node) in links {
+        let edge = |f: fn(f64, f64) -> f64, v: [f64; 4]| v.into_iter().reduce(f).unwrap_or(0.0);
+        let (xs, ys) = (corners.map(|c| c.x), corners.map(|c| c.y));
+        let area = [
+            edge(f64::min, xs),
+            edge(f64::min, ys),
+            edge(f64::max, xs),
+            edge(f64::max, ys),
+        ];
+        if let Some(at) = last.get(&node)
+            && let before = &mut out[*at].0
+            && area[3].min(before[3]) - area[1].max(before[1])
+                > 0.5 * (area[3] - area[1]).min(before[3] - before[1])
+        {
+            *before = [
+                before[0].min(area[0]),
+                before[1].min(area[1]),
+                before[2].max(area[2]),
+                before[3].max(area[3]),
+            ];
+            continue;
+        }
+        last.insert(node, out.len());
+        out.push((area, dest, node));
+    }
+    out
+}
+
 struct Exporter {
     fonts: HashMap<usize, krilla::text::Font>,
     /// Pictures by the address of their data, so that one file is embedded once.
     images: HashMap<(usize, bool), krilla::image::Image>,
     anchors: HashMap<Arc<str>, (usize, Point)>,
     /// Links found on the current page: area corners in page coordinates.
-    links: Vec<([Point; 4], Destination)>,
+    links: Vec<([Point; 4], Destination, usize)>,
+    structure: Structure,
     /// The size of the current page.
     page: Size,
+    /// Whether pictures may ask to be smoothed when enlarged. Standards for
+    /// archives do not allow it, and viewers may do as they like anyway.
+    may_smooth: bool,
 }
 
 impl Exporter {
@@ -355,7 +395,10 @@ impl Exporter {
         pos: Point,
         run: &TextRun,
         ts: Transform,
+        place: Place,
     ) -> Result<(), PdfError> {
+        self.structure
+            .text(surface, place, run.link, &run.lang, &run.text);
         let font = self.font(&run.font)?;
         let size = run.size;
         let glyphs: Vec<KrillaGlyph> = run
@@ -394,20 +437,31 @@ impl Exporter {
         Ok(())
     }
 
-    fn shape(&mut self, surface: &mut Surface, pos: Point, shape: &Shape, ts: Transform) {
+    fn shape(
+        &mut self,
+        surface: &mut Surface,
+        pos: Point,
+        shape: &Shape,
+        ts: Transform,
+        place: Place,
+    ) {
         let Some(path) = path_of(&shape.path) else {
             return;
         };
         let translate = pos != Point::ZERO;
-        if translate {
-            surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
-        }
         let canvas = |around: f64| Canvas {
             to_page: ts.pre_concat(Transform::translate(pos.x, pos.y)),
             page: self.page,
             origin: Point::ZERO,
             own: Canvas::of_path(&shape.path, around),
         };
+        if shape.fill.is_none() && shape.stroke.is_none() {
+            return;
+        }
+        self.structure.drawing(surface, place);
+        if translate {
+            surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
+        }
         let fill = shape
             .fill
             .as_ref()
@@ -436,16 +490,17 @@ impl Exporter {
         let Some(size) = krilla::geom::Size::from_wh(item.size.w as f32, item.size.h as f32) else {
             return Ok(());
         };
-        let key = (Arc::as_ptr(&item.picture.data) as usize, item.smooth);
+        let smooth = item.smooth && self.may_smooth;
+        let key = (Arc::as_ptr(&item.picture.data) as usize, smooth);
         let image = match self.images.get(&key) {
             Some(image) => image.clone(),
             None => {
                 let data: krilla::Data = item.picture.data.clone().into();
                 let made = match item.picture.format {
-                    ImageFormat::Png => krilla::image::Image::from_png(data, item.smooth),
-                    ImageFormat::Jpeg => krilla::image::Image::from_jpeg(data, item.smooth),
-                    ImageFormat::Gif => krilla::image::Image::from_gif(data, item.smooth),
-                    ImageFormat::WebP => krilla::image::Image::from_webp(data, item.smooth),
+                    ImageFormat::Png => krilla::image::Image::from_png(data, smooth),
+                    ImageFormat::Jpeg => krilla::image::Image::from_jpeg(data, smooth),
+                    ImageFormat::Gif => krilla::image::Image::from_gif(data, smooth),
+                    ImageFormat::WebP => krilla::image::Image::from_webp(data, smooth),
                 }
                 .map_err(|e| PdfError(format!("a picture cannot be read: {e}")))?;
                 self.images.insert(key, made.clone());
@@ -466,6 +521,7 @@ impl Exporter {
         frame: &Frame,
         origin: Point,
         ts: Transform,
+        place: Place,
         depth: usize,
     ) -> Result<(), PdfError> {
         if depth > 512 {
@@ -474,12 +530,16 @@ impl Exporter {
         for (pos, item) in &frame.items {
             let p = origin + *pos;
             match item {
-                Item::Text(run) => self.text(surface, p, run, ts)?,
-                Item::Shape(shape) => self.shape(surface, p, shape, ts),
-                Item::Image(image) => self.image(surface, p, image)?,
+                Item::Text(run) => self.text(surface, p, run, ts, place)?,
+                Item::Shape(shape) => self.shape(surface, p, shape, ts, place),
+                Item::Image(image) => {
+                    self.structure.drawing(surface, place);
+                    self.image(surface, p, image)?;
+                }
                 Item::Group(g) => {
+                    let place = self.structure.enter(place, &g.tags);
                     if g.transform.is_identity() && g.clip.is_none() {
-                        self.frame(surface, &g.frame, p, ts, depth + 1)?;
+                        self.frame(surface, &g.frame, p, ts, place, depth + 1)?;
                     } else {
                         let local = Transform::translate(p.x, p.y).pre_concat(g.transform);
                         // Content blown up beyond what numbers in a PDF can
@@ -487,6 +547,7 @@ impl Exporter {
                         if !ts.pre_concat(local).is_drawable() {
                             continue;
                         }
+                        self.structure.finish(surface);
                         surface.push_transform(&ktransform(local));
                         let clipped = g.clip.as_ref().and_then(|c| path_of(c));
                         if let Some(path) = &clipped {
@@ -497,15 +558,17 @@ impl Exporter {
                             &g.frame,
                             Point::ZERO,
                             ts.pre_concat(local),
+                            place,
                             depth + 1,
                         )?;
+                        self.structure.finish(surface);
                         if clipped.is_some() {
                             surface.pop();
                         }
                         surface.pop();
                     }
                 }
-                Item::Link(dest, size) => {
+                Item::Link(dest, size, id) => {
                     let corners = [
                         Point::new(p.x, p.y),
                         Point::new(p.x + size.w, p.y),
@@ -513,7 +576,8 @@ impl Exporter {
                         Point::new(p.x, p.y + size.h),
                     ]
                     .map(|c| ts.apply(c));
-                    self.links.push((corners, dest.clone()));
+                    let node = self.structure.link(place, *id);
+                    self.links.push((corners, dest.clone(), node));
                 }
                 Item::Anchor(_) | Item::Note(_) => {}
             }
@@ -590,17 +654,31 @@ pub fn export_pdf(
     setup: &crate::model::PdfSetup,
 ) -> Result<Vec<u8>, PdfError> {
     use crate::model::{PdfStandard, PdfVersion as V};
-    use krilla::configure::{Archival, ConfigurationBuilder, PdfVersion};
+    use krilla::configure::{Accessibility, Archival, ConfigurationBuilder, PdfVersion};
     let mut builder = ConfigurationBuilder::new();
-    if let Some(standard) = setup.standard {
-        builder = builder.with_archival_validator(match standard {
+    let mut archival = None;
+    for standard in &setup.standard.0 {
+        let wanted = match standard {
             PdfStandard::A1b => Archival::A1_B,
+            PdfStandard::A1a => Archival::A1_A,
             PdfStandard::A2b => Archival::A2_B,
             PdfStandard::A2u => Archival::A2_U,
+            PdfStandard::A2a => Archival::A2_A,
             PdfStandard::A3b => Archival::A3_B,
             PdfStandard::A3u => Archival::A3_U,
+            PdfStandard::A3a => Archival::A3_A,
             PdfStandard::A4 => Archival::A4,
-        });
+            PdfStandard::Ua1 => {
+                builder = builder.with_accessibility_validator(Accessibility::UA1);
+                continue;
+            }
+        };
+        if archival.replace(wanted).is_some_and(|a| a != wanted) {
+            return Err(PdfError(
+                "a file can meet only one of the PDF/A standards".into(),
+            ));
+        }
+        builder = builder.with_archival_validator(wanted);
     }
     if let Some(version) = setup.version {
         builder = builder.with_version(match version {
@@ -616,14 +694,24 @@ pub fn export_pdf(
     })?;
     let mut document = krilla::Document::new_with(krilla::SerializeSettings {
         configuration,
+        enable_tagging: setup.tagged,
         ..Default::default()
     });
+    let tagged = setup.tagged
+        || setup.standard.0.iter().any(|s| {
+            matches!(
+                s,
+                PdfStandard::A1a | PdfStandard::A2a | PdfStandard::A3a | PdfStandard::Ua1
+            )
+        });
     let mut ex = Exporter {
         fonts: HashMap::new(),
         images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),
         links: Vec::new(),
+        structure: Structure::new(&clean(lang)),
         page: Size::ZERO,
+        may_smooth: archival.is_none(),
     };
     for page in &layout.pages {
         let Size { w, h } = page.frame.size;
@@ -641,6 +729,7 @@ pub fn export_pdf(
                 Point::ZERO,
                 &Shape::rect(page.frame.size, fill.clone()),
                 Transform::IDENTITY,
+                Structure::root(),
             );
         }
         ex.links.clear();
@@ -649,19 +738,17 @@ pub fn export_pdf(
             &page.frame,
             Point::ZERO,
             Transform::IDENTITY,
+            Structure::root(),
             0,
         )?;
+        ex.structure.finish(&mut surface);
         surface.finish();
-        for (corners, dest) in std::mem::take(&mut ex.links) {
-            let xs = corners.map(|c| c.x);
-            let ys = corners.map(|c| c.y);
-            let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
-            let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        for (area, dest, node) in join_links(std::mem::take(&mut ex.links)) {
             let Some(rect) = Rect::from_ltrb(
-                min(xs) as f32,
-                min(ys) as f32,
-                max(xs) as f32,
-                max(ys) as f32,
+                area[0] as f32,
+                area[1] as f32,
+                area[2] as f32,
+                area[3] as f32,
             ) else {
                 continue;
             };
@@ -677,7 +764,20 @@ pub fn export_pdf(
                     None => continue,
                 },
             };
-            kpage.add_annotation(LinkAnnotation::new(rect, target).into());
+            let words = ex.structure.link_text(node).map_or_else(
+                || match &dest {
+                    Destination::Url(url) => url.to_string(),
+                    Destination::Label(_) => "Link".to_owned(),
+                },
+                str::to_owned,
+            );
+            let annotation = Annotation::new_link(LinkAnnotation::new(rect, target), Some(words));
+            if tagged {
+                let id = kpage.add_tagged_annotation(annotation);
+                ex.structure.add(node, id);
+            } else {
+                kpage.add_annotation(annotation);
+            }
         }
         kpage.finish();
     }
@@ -707,6 +807,9 @@ pub fn export_pdf(
     }
     close(&mut stack, &mut outline, 0);
     document.set_outline(outline);
+    if tagged {
+        document.set_tag_tree(std::mem::replace(&mut ex.structure, Structure::new("")).into_tree());
+    }
 
     let mut meta = Metadata::new()
         .creator("Medu".to_owned())
@@ -753,6 +856,10 @@ pub fn export_pdf(
                     E::ContainsPostScript(_) => {
                         "it has a conic gradient, which the standard does not allow"
                     }
+                    E::MissingAltText(_) => {
+                        "a picture has no description; set alt, or alt \"\" if it is decoration"
+                    }
+                    E::MissingHeadingTitle => "a heading is empty",
                     E::MissingTagging => "the standard needs a tagged document",
                     _ => "it breaks a rule of the standard",
                 };

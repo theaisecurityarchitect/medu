@@ -10,7 +10,9 @@ use std::sync::Arc;
 use super::grid::{Body, GCell, GridInput, GridLines, layout_grid};
 use super::inline::{halign_factor, layout_par};
 use super::{Engine, Error, Regions, Result};
-use crate::frame::{Destination, Frame, Item, PathItem, Shape, ellipse_path};
+use crate::frame::{
+    ArtifactKind, Destination, Frame, Item, PathItem, Role, Shape, Tag, ellipse_path,
+};
 use crate::geom::{
     Abs, HAlign, Length, Point, Sides, Size, Sizing, Spacing, Stroke, Transform, VAlign,
 };
@@ -166,6 +168,8 @@ impl Flow<'_, '_> {
             .nested(|e| layout_inline_block(e, &nodes, &style, regions))?;
         frame.size.w = frame.size.w.max(self.regions.width.min(1.0e7));
         frame.prepend(Point::ZERO, Item::Anchor(note.anchor.clone()));
+        let tags = self.engine.tag(Role::Note);
+        frame.tag(tags);
         if let Some(area) = &mut self.notes
             && area.ready.len() < 100_000
         {
@@ -583,10 +587,11 @@ impl Flow<'_, '_> {
         nodes: &[Node],
         style: &Rc<Style>,
         outer_size: Abs,
+        role: Role,
         idx: usize,
     ) -> Result<()> {
         let indent = self.after_par && !style.first_line_indent.is_zero();
-        let lines = layout_par(
+        let mut lines = layout_par(
             self.engine,
             nodes,
             style,
@@ -595,6 +600,8 @@ impl Flow<'_, '_> {
             indent,
         )?;
         let _ = outer_size;
+        let tags = self.engine.tag(role);
+        tag_all(&mut lines, &tags);
         let spacing = style.abs(style.par_spacing);
         let leading = style.abs(style.leading);
         self.space(spacing, PAR);
@@ -638,12 +645,23 @@ impl Flow<'_, '_> {
             Node::Par(p) => {
                 self.after_par = was_par;
                 let st = style.apply(&p.style);
-                self.par(&p.text.0, &st, style.size, idx)?;
+                let role = if self.engine.caption == Some(super::pages::node_id(p)) {
+                    Role::Caption
+                } else {
+                    Role::Paragraph
+                };
+                self.par(&p.text.0, &st, style.size, role, idx)?;
                 self.after_par = true;
             }
             n if n.is_inline() => {
                 self.after_par = was_par;
-                self.par(std::slice::from_ref(n), style, style.size, idx)?;
+                self.par(
+                    std::slice::from_ref(n),
+                    style,
+                    style.size,
+                    Role::Paragraph,
+                    idx,
+                )?;
                 self.after_par = true;
             }
             Node::Heading(h) => {
@@ -693,6 +711,11 @@ impl Flow<'_, '_> {
                 {
                     first.prepend(Point::ZERO, Item::Anchor(anchor));
                 }
+                let title = super::pages::plain_text(&h.text.0);
+                let tags = self
+                    .engine
+                    .tag(Role::Heading(h.level.clamp(1, 6), title.into()));
+                tag_all(&mut lines, &tags);
                 let leading = st.abs(st.leading);
                 self.space(above, BLOCK);
                 let total: Abs = lines.iter().map(|l| l.size.h).sum::<Abs>()
@@ -747,7 +770,7 @@ impl Flow<'_, '_> {
                 let st = style.apply(&p.style);
                 let sp = (st.abs(Length::em(1.2)), PAR);
                 let nodes: Vec<&Node> = p.content.0.iter().collect();
-                self.pad(&nodes, p.padding, &st, sp, sp, idx)?;
+                self.pad(&nodes, p.padding, &st, [sp, sp], None, idx)?;
             }
             Node::Columns(c) => {
                 let st = style.apply(&c.style);
@@ -808,6 +831,10 @@ impl Flow<'_, '_> {
                     regions.height = f64::INFINITY;
                 }
                 let mut frames = self.engine.nested(|e| layout_table(e, t, &st, regions))?;
+                if !t.grid {
+                    let tags = self.engine.tag(Role::Table);
+                    tag_all(&mut frames, &tags);
+                }
                 // Links to the label of the table lead to where it starts.
                 if let Some(label) = &t.label
                     && self.engine.info.labels.contains(label)
@@ -836,7 +863,11 @@ impl Flow<'_, '_> {
                     self.space(st.abs(Length::em(1.2)), PAR);
                 }
                 let regions = self.child_regions();
-                let frames = self.engine.nested(|e| layout_list(e, node, &st, regions))?;
+                let mut frames = self.engine.nested(|e| layout_list(e, node, &st, regions))?;
+                let tags = self.engine.tag(Role::List {
+                    numbered: matches!(node, Node::Enum(_)),
+                });
+                tag_all(&mut frames, &tags);
                 self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx);
             }
             Node::Stack(s) => {
@@ -950,7 +981,7 @@ impl Flow<'_, '_> {
                 };
                 let above = (st.abs(Length::em(2.4)), BLOCK);
                 let below = (st.abs(Length::em(1.8)), BLOCK);
-                self.pad(&nodes, padding, &st, above, below, idx)?;
+                self.pad(&nodes, padding, &st, [above, below], Some(Role::Quote), idx)?;
             }
             Node::Rect(_) | Node::Ellipse(_) => {
                 let regions = self.child_regions();
@@ -973,18 +1004,22 @@ impl Flow<'_, '_> {
         nodes: &[&Node],
         padding: Sides<crate::geom::Rel>,
         st: &Rc<Style>,
-        above: (Abs, u8),
-        below: (Abs, u8),
+        [above, below]: [(Abs, u8); 2],
+        role: Option<Role>,
         idx: usize,
     ) -> Result<()> {
         self.space(above.0, above.1);
         let regions = self.child_regions();
         let pad = padding.resolve(st.size, Size::new(regions.width, regions.full));
-        let frames = self.engine.nested(|e| {
+        let mut frames: Vec<Frame> = self.engine.nested(|e| {
             let inner = shrink_regions(regions, pad);
             let frames = layout_flow_refs(e, nodes, st, inner, false)?;
             Ok(frames.into_iter().map(|f| pad_frame(f, pad)).collect())
         })?;
+        if let Some(role) = role {
+            let tags = self.engine.tag(role);
+            tag_all(&mut frames, &tags);
+        }
         self.multi(frames, st, below, false, idx);
         Ok(())
     }
@@ -1043,10 +1078,33 @@ impl Flow<'_, '_> {
         regions.height = f64::INFINITY;
         regions.expand = true;
         let anchor = known.map(|k| k.anchor.clone());
+        // A drawing is described as a whole; a table or text speaks for
+        // itself and is only kept together with its caption.
+        let (drawn, alt) = describe(&fig.content.0);
+        let role = if drawn {
+            let caption = fig.caption.as_ref().map(|c| super::pages::plain_text(&c.0));
+            Role::Figure(alt.or(caption).filter(|t| !t.is_empty()).map(Into::into))
+        } else {
+            Role::Part
+        };
+        let caption = nodes.iter().find_map(|n| match n {
+            Node::Par(p)
+                if fig.caption.is_some() && !fig.content.0.iter().any(|c| std::ptr::eq(c, *n)) =>
+            {
+                Some(super::pages::node_id(p))
+            }
+            _ => None,
+        });
+        let before = (self.engine.caption, self.engine.in_figure);
+        self.engine.caption = caption;
+        self.engine.in_figure = before.1 || drawn;
         let frames = self
             .engine
-            .nested(|e| layout_flow_refs(e, &nodes, &st, regions, false))?;
-        if let Some(mut frame) = frames.into_iter().next() {
+            .nested(|e| layout_flow_refs(e, &nodes, &st, regions, false));
+        (self.engine.caption, self.engine.in_figure) = before;
+        let tags = self.engine.tag(role);
+        if let Some(mut frame) = frames?.into_iter().next() {
+            frame.tag(tags);
             if let Some(anchor) = anchor {
                 frame.prepend(Point::ZERO, Item::Anchor(anchor));
             }
@@ -1150,6 +1208,7 @@ impl Flow<'_, '_> {
             s.hanging_indent = Length::ZERO;
             s.align = HAlign::Start;
         });
+        let contents = self.engine.element();
         for (entry, prefix) in entries.into_iter().zip(prefixes) {
             let level = usize::from(entry.level.max(1)) - 1;
             let base: Abs = match o.indent {
@@ -1169,7 +1228,20 @@ impl Flow<'_, '_> {
             let mut nodes = entry.body.clone();
             nodes.extend(fill.iter().cloned());
             nodes.push(Node::Text(format!("\u{2060}{page}")));
-            let linked = plain.with(|s| s.link = Some(Destination::Label(entry.anchor.clone())));
+            let to = self
+                .engine
+                .link_to(Destination::Label(entry.anchor.clone()));
+            let linked = plain.with(|s| s.link = Some(to));
+            let tags = vec![
+                Tag {
+                    id: contents,
+                    role: Role::Contents,
+                },
+                Tag {
+                    id: self.engine.element(),
+                    role: Role::Entry,
+                },
+            ];
             let lines = layout_par(self.engine, &nodes, &linked, width - inset, true, false)?;
             self.space(leading, BLOCK);
             let mut prefix = prefix;
@@ -1184,6 +1256,7 @@ impl Flow<'_, '_> {
                     row.push_frame(Point::new(inset - hang, y), p);
                 }
                 row.push_frame(Point::new(inset, 0.0), line);
+                row.tag(tags.clone());
                 if !self.make_room(row.size.h, row.size.h) {
                     return Ok(());
                 }
@@ -1266,7 +1339,42 @@ fn layout_image(
     if fit == ImageFit::Cover && (fitted.w > target.w + 1e-6 || fitted.h > target.h + 1e-6) {
         frame.clip(crate::geom::Corners::splat(0.0));
     }
+    if !engine.in_figure {
+        // A picture with an empty description is decoration.
+        let tags = engine.tag(match img.alt.as_deref().map(str::trim) {
+            Some("") => Role::Artifact(ArtifactKind::Decoration),
+            alt => Role::Figure(alt.map(Into::into)),
+        });
+        frame.tag(tags);
+    }
     Ok(frame)
+}
+
+/// Says of all parts of an element what they belong to.
+fn tag_all(frames: &mut [Frame], tags: &[Tag]) {
+    for frame in frames {
+        frame.tag(tags.to_vec());
+    }
+}
+
+/// Whether the content of a figure is a drawing, and how its pictures are
+/// described.
+fn describe(nodes: &[Node]) -> (bool, Option<String>) {
+    let (mut drawn, mut table) = (false, false);
+    let mut words: Vec<&str> = Vec::new();
+    super::pages::walk(nodes, &mut |n| match n {
+        Node::Image(i) => {
+            drawn = true;
+            words.extend(i.alt.as_deref());
+        }
+        Node::Line(_) | Node::Rect(_) | Node::Ellipse(_) | Node::Polygon(_) | Node::Curve(_) => {
+            drawn = true;
+        }
+        Node::Table(t) if !t.grid => table = true,
+        _ => {}
+    });
+    let alt = (!words.is_empty()).then(|| words.join("; "));
+    (drawn && !table, alt)
 }
 
 /// The style and the spacing above and below a heading.
@@ -2037,6 +2145,11 @@ pub fn layout_table(
         width,
         font_size: fs,
         stable: true,
+        role: if t.grid {
+            super::grid::GridRole::Layout
+        } else {
+            super::grid::GridRole::Table
+        },
     };
     layout_grid(engine, &input, regions)
 }
@@ -2135,6 +2248,7 @@ fn layout_list_inner(
                 width: None,
                 font_size: fs,
                 stable: false,
+                role: super::grid::GridRole::List,
             };
             layout_grid(engine, &input, regions)
         }
@@ -2197,6 +2311,7 @@ fn layout_list_inner(
                 width: None,
                 font_size: fs,
                 stable: false,
+                role: super::grid::GridRole::List,
             };
             out.extend(layout_grid(engine, &input, regions)?);
             Ok(out)
@@ -2252,6 +2367,7 @@ fn layout_list_inner(
                 width: None,
                 font_size: fs,
                 stable: false,
+                role: super::grid::GridRole::Entries,
             };
             layout_grid(engine, &input, regions)
         }

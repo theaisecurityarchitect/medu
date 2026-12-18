@@ -38,6 +38,8 @@ pub struct TextRun {
     pub text: String,
     /// The glyphs in visual order.
     pub glyphs: Vec<Glyph>,
+    /// The number of the link the text is part of.
+    pub link: Option<u64>,
 }
 
 impl TextRun {
@@ -210,8 +212,9 @@ pub enum Item {
     Group(Group),
     /// A picture drawn into an area of this size.
     Image(ImageItem),
-    /// An area that links somewhere.
-    Link(Destination, Size),
+    /// An area that links somewhere, and the number of the link: a link
+    /// over several lines has several areas.
+    Link(Destination, Size, u64),
     /// A place that can be linked to and that knows its position.
     Anchor(Arc<str>),
     /// The place a footnote is called from; its text goes to the foot of
@@ -241,6 +244,88 @@ pub struct Group {
     pub transform: Transform,
     /// An outline the content is cut off at.
     pub clip: Option<Vec<PathItem>>,
+    /// The elements of the document the content belongs to, outermost first.
+    pub tags: Vec<Tag>,
+}
+
+/// What a part of a page is for those who do not see it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tag {
+    /// The number of the element. Parts with the same number within the same
+    /// element are one, even when they stand on different pages.
+    pub id: u64,
+    /// What it is.
+    pub role: Role,
+}
+
+/// The kinds of elements a reader is told about.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Role {
+    /// Things that belong together.
+    Part,
+    /// A paragraph.
+    Paragraph,
+    /// A heading with its level and text.
+    Heading(u8, Arc<str>),
+    /// A list.
+    List {
+        /// Whether its items are numbered.
+        numbered: bool,
+    },
+    /// An item of a list.
+    Item,
+    /// The number or bullet of an item.
+    Label,
+    /// The content of an item.
+    Body,
+    /// A table.
+    Table,
+    /// The header rows of a table.
+    Head,
+    /// The rows of a table.
+    Rows,
+    /// The footer rows of a table.
+    Foot,
+    /// A row of a table.
+    Row,
+    /// A cell of a table.
+    Cell {
+        /// Whether it names the column below it.
+        header: bool,
+        /// The columns it covers.
+        columns: u32,
+        /// The rows it covers.
+        rows: u32,
+    },
+    /// A picture or drawing, and what it shows in words.
+    Figure(Option<Arc<str>>),
+    /// The caption of a figure or table.
+    Caption,
+    /// A quotation.
+    Quote,
+    /// A table of contents.
+    Contents,
+    /// An entry of a table of contents.
+    Entry,
+    /// A footnote.
+    Note,
+    /// A link.
+    Link,
+    /// Nothing that is part of the text.
+    Artifact(ArtifactKind),
+}
+
+/// The kinds of things on a page that are not part of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    /// The header of a page.
+    Header,
+    /// The footer of a page.
+    Footer,
+    /// Anything else that comes from the division into pages.
+    Page,
+    /// Lines, areas and the like.
+    Decoration,
 }
 
 /// A rectangular area with positioned items.
@@ -297,6 +382,7 @@ impl Frame {
                 frame,
                 transform: Transform::IDENTITY,
                 clip: None,
+                tags: Vec::new(),
             }),
         ));
     }
@@ -315,6 +401,25 @@ impl Frame {
         });
     }
 
+    /// Says which elements of the document the content belongs to.
+    pub fn tag(&mut self, tags: Vec<Tag>) {
+        let cell = matches!(tags.last().map(|t| &t.role), Some(Role::Cell { .. }));
+        if self.items.is_empty() && !cell {
+            return;
+        }
+        let mut inner = Frame::new(self.size);
+        inner.items = std::mem::take(&mut self.items);
+        self.items.push((
+            Point::ZERO,
+            Item::Group(Group {
+                frame: inner,
+                transform: Transform::IDENTITY,
+                clip: None,
+                tags,
+            }),
+        ));
+    }
+
     /// Puts all items into a group with this transformation.
     pub fn transform(&mut self, transform: Transform) {
         let mut inner = Frame::new(self.size);
@@ -326,6 +431,7 @@ impl Frame {
                     frame: inner,
                     transform,
                     clip: None,
+                    tags: Vec::new(),
                 }),
             ));
         }
@@ -404,6 +510,7 @@ impl Frame {
                 frame,
                 transform: Transform::IDENTITY,
                 clip: Some(rounded_rect_path(self.size, radius)),
+                tags: Vec::new(),
             }),
         ));
     }

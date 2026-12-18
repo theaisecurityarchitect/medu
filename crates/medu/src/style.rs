@@ -10,6 +10,15 @@ use crate::model::{
 };
 use crate::paint::Paint;
 
+/// Where text links to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkTo {
+    /// The place.
+    pub to: Destination,
+    /// Tells the links of a document apart.
+    pub id: u64,
+}
+
 /// A raised or lowered run of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Script {
@@ -95,7 +104,7 @@ pub struct Style {
     /// Whether straight quotes become typographic ones, and which kind.
     pub smart_quotes: crate::model::SmartQuotes,
     /// Where the text links to.
-    pub link: Option<Destination>,
+    pub link: Option<LinkTo>,
     /// Raised or lowered text.
     pub script: Option<Script>,
 }
