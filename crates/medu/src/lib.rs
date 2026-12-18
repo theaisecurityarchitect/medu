@@ -242,7 +242,10 @@ fn parse_here(
         cx.key("info", |cx| {
             cx.key("date", |cx| {
                 cx.error(
-                    format!("\"{}\" is not a date", date.chars().take(40).collect::<String>()),
+                    format!(
+                        "\"{}\" is not a date",
+                        date.chars().take(40).collect::<String>()
+                    ),
                     Some("write 2026-01-31 or 2026-01-31T12:00:00Z".into()),
                 );
             });

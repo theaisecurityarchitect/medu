@@ -422,6 +422,9 @@ fn shape_with(
 
     let base = range.start as u32;
     let mut i = 0;
+    // Up to where a stretch of missing glyphs was found to have no fallback,
+    // so that it is looked at once and not again for each of its glyphs.
+    let mut hopeless = 0usize;
     while i < n {
         let info = &infos[i];
         let cstart = info.cluster.min(len);
@@ -430,7 +433,7 @@ fn shape_with(
             .chars()
             .next()
             .unwrap_or(' ');
-        if info.glyph_id == 0 && !is_invisible(c) {
+        if info.glyph_id == 0 && !is_invisible(c) && i >= hopeless {
             // A stretch of missing glyphs: find its extent in the text.
             let mut lo = cstart;
             let mut hi = cend;
@@ -457,6 +460,7 @@ fn shape_with(
                 continue;
             }
             tried.pop();
+            hopeless = j;
             engine.warn_missing_glyph(first);
             // Fall through and keep the missing-glyph boxes of this font.
         }
@@ -1642,7 +1646,13 @@ pub fn layout_par(
             mono.push(true);
             continue;
         };
+        // The glyphs of one cluster share its range; it is filled once.
+        let mut filled = (u32::MAX, u32::MAX);
         for (k, g) in glyphs.iter().enumerate() {
+            if filled == (g.start, g.end) {
+                continue;
+            }
+            filled = (g.start, g.end);
             let end = (g.end as usize).min(n);
             for slot in cover.iter_mut().take(end + 1).skip(g.start as usize + 1) {
                 if slot.0 == u32::MAX {

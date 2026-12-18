@@ -325,7 +325,11 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
             let mut names = Vec::new();
             T::field_names(&mut names);
             // A name far longer than any property is no misspelling.
-            let hint = if k.len() <= 64 { suggest(k, &names) } else { None };
+            let hint = if k.len() <= 64 {
+                suggest(k, &names)
+            } else {
+                None
+            };
             let shown: String = key.chars().take(64).collect();
             cx.key(&shown, |cx| {
                 cx.error(format!("unknown property \"{shown}\" in {}", T::NAME), hint);
@@ -695,6 +699,10 @@ impl<T: Decode> Decode for BTreeMap<String, T> {
             cx.expected("an object", v);
             return None;
         };
+        if map.len() > MAX_ENTRIES {
+            cx.error(format!("more than {MAX_ENTRIES} entries"), None);
+            return None;
+        }
         let mut out = BTreeMap::new();
         for (k, item) in map {
             if let Some(x) = cx.key(k, |cx| T::decode(item, cx)) {
@@ -723,6 +731,10 @@ impl Decode for Value {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OneOrMany<T>(pub Vec<T>);
 
+/// How many entries short lists and maps of settings may have: fonts to
+/// try, font features, authors, keywords.
+pub const MAX_ENTRIES: usize = 256;
+
 impl<T> Default for OneOrMany<T> {
     fn default() -> Self {
         Self(Vec::new())
@@ -732,6 +744,10 @@ impl<T> Default for OneOrMany<T> {
 impl<T: Decode> Decode for OneOrMany<T> {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
         match v {
+            Value::Array(items) if items.len() > MAX_ENTRIES => {
+                cx.error(format!("more than {MAX_ENTRIES} entries"), None);
+                None
+            }
             Value::Array(_) => Vec::<T>::decode(v, cx).map(Self),
             _ => T::decode(v, cx).map(|x| Self(vec![x])),
         }

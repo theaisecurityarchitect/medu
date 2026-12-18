@@ -347,6 +347,47 @@ fn limit_rounds() {
 
 // ---- hostile input ----
 
+fn assert_finite(frame: &Frame, case: &str) {
+    for (point, item) in &frame.items {
+        assert!(
+            point.x.is_finite() && point.y.is_finite(),
+            "{point:?} in {case}"
+        );
+        if let Item::Group(group) = item {
+            assert_finite(&group.frame, case);
+        }
+    }
+}
+
+/// What must be refused when the document is read.
+#[test]
+fn strict_values() {
+    let bad = [
+        r##"{"medu":1,"fill":"#+1+2+3","content":["x"]}"##,
+        r#"{"medu":1,"size":"1pt + ","content":["x"]}"#,
+        r#"{"medu":1,"size":"1 - 2 - ","content":["x"]}"#,
+        r#"{"medu":1,"info":{"date":"2026-+1-+1T+1:+1:+1"},"content":["x"]}"#,
+        r#"{"medu":1,"info":{"date":"yesterday"},"content":["x"]}"#,
+        r#"{"medu":1,"content":[{"type":"line","stroke":{"dash":[-5,10]}}]}"#,
+        r#"{"medu":1,"content":[{"type":"space","amount":"-1fr"}]}"#,
+        r#"{"medu":1,"styles":{"block":{"content":["x"]}},"content":["x"]}"#,
+        r#"{"medu":1,"styles":{"a":{"text":"x"}},"content":["x"]}"#,
+    ];
+    for case in bad {
+        assert!(medu::parse(case, &Limits::default()).is_err(), "{case}");
+    }
+    let good = [
+        r#"{"medu":1,"info":{"date":"2026-01-31"},"content":["x"]}"#,
+        r#"{"medu":1,"info":{"date":"2026-01-31T12:00:00Z"},"content":["x"]}"#,
+        r##"{"medu":1,"content":[{"type":"block","stroke":{"thickness":"1pt","paint":"#f00"},"content":"x"}]}"##,
+        r##"{"medu":1,"content":[{"type":"table","stroke":{"cap":"round","paint":"#00f"},"rows":[["a"]]}]}"##,
+        r#"{"medu":1,"content":[{"type":"table","stroke":{"rows":"1pt"},"rows":[["a"]]}]}"#,
+    ];
+    for case in good {
+        medu::parse(case, &Limits::default()).unwrap_or_else(|e| panic!("{case}: {e}"));
+    }
+}
+
 #[test]
 fn hostile_values_are_errors_not_crashes() {
     let fonts = FontBook::new();
@@ -379,6 +420,27 @@ fn hostile_values_are_errors_not_crashes() {
         r#"{"medu":1,"content":[{"type":"table","columns":["-5pt","200%"],"gutter":"-1e9pt","rows":[["a","b"]]}]}"#,
         r#"{"medu":1,"page":{"header":[{"type":"space","amount":"5000pt"}],"footer":[{"type":"pagebreak"}]},"content":["x"]}"#,
         r#"{"medu":1,"content":[{"type":"pagebreak"},{"type":"colbreak"},{"type":"pagebreak"}]}"#,
+        // The largest values that pass the check, so that layout sees them.
+        r#"{"medu":1,"content":[{"type":"space","amount":"9e6pt"},"x"]}"#,
+        r#"{"medu":1,"content":[{"type":"space","amount":"-9e6pt"},"x"]}"#,
+        r#"{"medu":1,"content":[{"type":"block","width":"9e6pt","height":"9e6pt","content":"x"}]}"#,
+        r#"{"medu":1,"content":[{"type":"block","inset":"9e6pt","content":"x"}]}"#,
+        r#"{"medu":1,"content":[{"type":"block","inset":"-9e6pt","content":"x"},"y"]}"#,
+        r#"{"medu":1,"content":[{"type":"pad","padding":"-9e6pt","content":"x"},"y"]}"#,
+        r#"{"medu":1,"content":[{"type":"list","indent":"9e6pt","items":["a",{"type":"list","items":["b"]}]}]}"#,
+        r#"{"medu":1,"tracking":"9e6pt","word-spacing":"-9e6pt","content":["a b c"]}"#,
+        r#"{"medu":1,"content":[{"type":"line","length":"9e6pt","stroke":"9e6pt + red"}]}"#,
+        r#"{"medu":1,"content":[{"type":"table","columns":2,"column-gutter":"9e6pt","rows":[["a","b"]]}]}"#,
+        // What the review found.
+        r#"{"medu":1,"content":[{"type":"table","rows":[[{"type":"cell","colspan":9223372036854775807},{"type":"cell","colspan":9223372036854775807},{"type":"cell","colspan":9223372036854775807}]]}]}"#,
+        r#"{"medu":1,"page":{"width":5,"height":5,"margin":0},"content":["Hi"]}"#,
+        r#"{"medu":1,"page":{"width":5,"margin":0},"content":["Hi"]}"#,
+        r#"{"medu":1,"page":{"height":5,"margin":0},"content":["Hi"]}"#,
+        r#"{"medu":1,"content":[{"type":"stack","items":["a",{"type":"space","amount":"0fr"},"b"]}]}"#,
+        r#"{"medu":1,"content":[{"type":"stack","spacing":"0fr","items":["a","b"]}]}"#,
+        r#"{"medu":1,"content":[["a",{"type":"space","amount":"0fr"},"b"]]}"#,
+        r#"{"medu":1,"content":[{"type":"line","stroke":{"dash":[0,0]}}]}"#,
+        r#"{"medu":1,"info":{"subject":"]]>\u0000","author":["&\u0000\u0001\uffff"]},"content":["x"]}"#,
     ];
     let limits = Limits {
         max_time: Some(Duration::from_secs(10)),
@@ -390,6 +452,18 @@ fn hostile_values_are_errors_not_crashes() {
         let started = std::time::Instant::now();
         let result = medu::render_pdf(case, &fonts, &limits);
         assert!(started.elapsed() < Duration::from_secs(30), "slow: {case}");
+        // Whatever is laid out sits at real positions.
+        if let Ok(doc) = medu::parse(case, &limits)
+            && let Ok(layout) = medu::layout(&doc, &fonts, &limits)
+        {
+            for page in &layout.pages {
+                assert!(
+                    page.frame.size.w.is_finite() && page.frame.size.h.is_finite(),
+                    "{case}"
+                );
+                assert_finite(&page.frame, case);
+            }
+        }
         if let Ok(out) = result {
             assert!(out.pages <= 50, "{case}");
             assert!(out.pdf.starts_with(b"%PDF-"), "{case}");
@@ -964,7 +1038,10 @@ fn nesting_counts_elements_once() {
         (r#"{"type":"box","content":["#, "]}"),
         (r#"{"type":"quote","block":true,"content":["#, "]}"),
         (r#"{"type":"figure","content":["#, "]}"),
-        (r#"{"type":"terms","items":[{"term":"t","description":["#, "]}]}"),
+        (
+            r#"{"type":"terms","items":[{"term":"t","description":["#,
+            "]}]}",
+        ),
     ];
     for (open, close) in kinds {
         for depth in [limits.max_depth / 2, limits.max_depth - 2] {
@@ -972,7 +1049,10 @@ fn nesting_counts_elements_once() {
             if let Err(e) = medu::parse(&json, &limits) {
                 // JSON itself may not nest deeply enough for some kinds;
                 // then both steps have to refuse.
-                assert!(medu::render_pdf(&json, &fonts, &limits).is_err(), "{open}: {e}");
+                assert!(
+                    medu::render_pdf(&json, &fonts, &limits).is_err(),
+                    "{open}: {e}"
+                );
                 assert!(depth > 30, "{open} at {depth}: {e}");
                 continue;
             }
@@ -981,5 +1061,160 @@ fn nesting_counts_elements_once() {
         }
         let json = wrapped(limits.max_depth + 1, open, close);
         assert!(medu::parse(&json, &limits).is_err(), "{open}");
+    }
+}
+
+/// A property on the element wins over a style however either is spelled.
+#[test]
+fn element_beats_style_in_any_spelling() {
+    for (in_style, on_element) in [
+        ("par_spacing", "par-spacing"),
+        ("par-spacing", "par_spacing"),
+    ] {
+        let mut items = String::new();
+        for _ in 0..10 {
+            items.push_str(&format!(
+                r#"{{"type":"p","style":"big","{on_element}":"0pt","text":"a"}},"#
+            ));
+        }
+        let json = format!(
+            r#"{{"medu":1,"styles":{{"big":{{"{in_style}":"300pt"}}}},"content":[{}"z"]}}"#,
+            items
+        );
+        assert_eq!(
+            page_texts(&json).len(),
+            1,
+            "{in_style} against {on_element}"
+        );
+    }
+}
+
+/// Styles cannot multiply a document.
+#[test]
+fn styles_are_paid_for() {
+    let font = "x".repeat(100_000);
+    let mut items = String::new();
+    for _ in 0..3000 {
+        items.push_str(r#"{"type":"p","text":"a"},"#);
+    }
+    let json = format!(
+        r#"{{"medu":1,"styles":{{"paragraph":{{"font":["{font}"]}}}},"content":[{items}"z"]}}"#
+    );
+    let err = medu::parse(&json, &Limits::default()).expect_err("too much");
+    assert!(err.to_string().contains("styles add too much"), "{err}");
+}
+
+/// Headings keep their number, bookmark and link target wherever they are,
+/// and tables can be linked to.
+#[test]
+fn headings_and_tables_inside_other_elements_are_found() {
+    let json = r#"{"medu":1,"content":[
+        {"type":"terms","items":[{"term":"T","description":["x",
+            {"type":"heading","text":"InTerms","numbering":"1.","label":"L"}]}]},
+        {"type":"quote","block":true,"content":[
+            {"type":"heading","text":"InQuote","numbering":"1."}]},
+        {"type":"figure","content":[{"type":"heading","text":"InFigure","numbering":"1."}]},
+        ["go ",{"type":"link","to":"L","text":"there"},
+         " and ",{"type":"link","to":"tab","text":"table"}],
+        {"type":"table","label":"tab","rows":[["a"]]},
+        {"type":"heading","text":"Top","numbering":"1."}]}"#;
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).expect("valid");
+    let layout = medu::layout(&doc, &FontBook::new(), &limits).expect("layout");
+    assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+    let titles: Vec<&str> = layout
+        .outline
+        .iter()
+        .filter(|e| e.bookmarked)
+        .map(|e| e.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        ["1. InTerms", "2. InQuote", "3. InFigure", "4. Top"]
+    );
+    let mut anchors = Vec::new();
+    anchors_of(&layout.pages[0].frame, &mut anchors);
+    for wanted in ["L", "tab"] {
+        assert!(
+            anchors.iter().any(|a| a == wanted),
+            "{wanted} in {anchors:?}"
+        );
+    }
+    let text = &page_texts(json)[0];
+    for number in ["1.", "2.", "3.", "4."] {
+        assert!(text.contains(number), "{number} in {text}");
+    }
+}
+
+fn anchors_of(frame: &Frame, out: &mut Vec<String>) {
+    for (_, item) in &frame.items {
+        match item {
+            Item::Anchor(name) => out.push(name.to_string()),
+            Item::Group(group) => anchors_of(&group.frame, out),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn labels_used_twice_are_reported() {
+    let json = r#"{"medu":1,"content":[
+        {"type":"heading","text":"A","label":"x"},
+        {"type":"heading","text":"B","label":"x"}]}"#;
+    let out = medu::render_pdf(json, &FontBook::new(), &Limits::default()).expect("render");
+    assert!(
+        out.warnings.iter().any(|w| w.contains("more than once")),
+        "{:?}",
+        out.warnings
+    );
+}
+
+/// Inputs that once took minutes.
+#[test]
+fn slow_inputs_stay_fast() {
+    let fonts = FontBook::new();
+    let limits = Limits::default();
+    let marks = format!(
+        r#"{{"medu":1,"content":["a{}"]}}"#,
+        "\u{0301}".repeat(60_000)
+    );
+    let missing = format!(
+        r#"{{"medu":1,"content":["{}"]}}"#,
+        "\u{4e2d}".repeat(60_000)
+    );
+    let mut nested = String::from("\"leaf\"");
+    for _ in 0..30 {
+        nested = format!(r#"{{"type":"table","rows":[[{nested},"b"]]}}"#);
+    }
+    let nested = format!(r#"{{"medu":1,"content":[{nested}]}}"#);
+    let mut keys = String::new();
+    for i in 0..60_000 {
+        keys.push_str(&format!(r#""{}{i:07}":1,"#, "k".repeat(50)));
+    }
+    let keys = format!(r#"{{{keys}"medu":1,"content":[]}}"#);
+    for (name, json) in [
+        ("marks", marks),
+        ("missing", missing),
+        ("nested", nested),
+        ("keys", keys),
+    ] {
+        let started = std::time::Instant::now();
+        let _ = medu::render_pdf(&json, &fonts, &limits);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{name} took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn full_enum_numbers_show_their_parents() {
+    let json = r#"{"medu":1,"content":[{"type":"enum","numbering":"1.1","full":true,"items":[
+        ["First",{"type":"enum","numbering":"1.1","full":true,"items":["a","b"]}],
+        ["Second",{"type":"enum","numbering":"1.1","full":true,"items":["c"]}]]}]}"#;
+    let text = &page_texts(json)[0];
+    for number in ["1.1", "1.2", "2.1"] {
+        assert!(text.contains(number), "{number} in {text}");
     }
 }

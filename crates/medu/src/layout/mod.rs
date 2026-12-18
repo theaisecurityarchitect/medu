@@ -142,6 +142,10 @@ pub struct Engine<'a> {
     missing: BTreeSet<char>,
     /// How deep block layout is nested right now.
     pub depth: usize,
+    /// The lists of font families that were checked already. The styles
+    /// that hold them live as long as the layout, so their place tells
+    /// them apart.
+    font_lists: std::collections::HashSet<usize>,
     /// Natural widths of table cells that were measured already.
     pub measured: HashMap<MeasureKey, Abs>,
 }
@@ -181,6 +185,7 @@ impl<'a> Engine<'a> {
             missing: BTreeSet::new(),
             depth: 0,
             measured: HashMap::new(),
+            font_lists: std::collections::HashSet::new(),
         }
     }
 
@@ -226,7 +231,10 @@ impl<'a> Engine<'a> {
 
     /// The font for a style.
     pub fn font(&mut self, style: &Style) -> Result<Font> {
-        for family in style.fonts.iter() {
+        // Each list of families is checked once, not for every piece of text.
+        let list = style.fonts.as_ptr() as usize;
+        let fresh = self.font_lists.len() < 4096 && self.font_lists.insert(list);
+        for family in style.fonts.iter().filter(|_| fresh) {
             if !self.fonts.has_family(family) {
                 let known = self.fonts.families();
                 let hint = crate::decode::closest(family, known.iter().copied())

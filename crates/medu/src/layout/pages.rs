@@ -213,8 +213,10 @@ fn claim(info: &mut DocInfo, label: &Option<String>) -> Option<String> {
     let label = label.as_ref()?;
     let shown: String = label.chars().take(40).collect();
     if label.chars().any(char::is_control) {
-        info.notes
-            .push(format!("the label \"{}\" holds control characters and is ignored", shown.escape_default()));
+        info.notes.push(format!(
+            "the label \"{}\" holds control characters and is ignored",
+            shown.escape_default()
+        ));
         return None;
     }
     if !info.labels.insert(label.clone()) {

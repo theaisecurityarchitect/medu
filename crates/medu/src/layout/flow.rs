@@ -47,6 +47,8 @@ struct Sticky {
 }
 
 struct Flow<'e, 'a> {
+    /// How many of the items are frames.
+    frames: usize,
     engine: &'e mut Engine<'a>,
     regions: Regions,
     /// Height taken in the current region.
@@ -65,7 +67,7 @@ struct Flow<'e, 'a> {
 
 impl Flow<'_, '_> {
     fn has_frames(&self) -> bool {
-        self.items.iter().any(|i| matches!(i, FItem::Frame { .. }))
+        self.frames > 0
     }
 
     fn fresh(&self) -> bool {
@@ -147,6 +149,7 @@ impl Flow<'_, '_> {
     fn build_region(&mut self) -> Frame {
         self.trim_trailing_weak();
         let items = std::mem::take(&mut self.items);
+        self.frames = 0;
         let fr_total: f64 = items
             .iter()
             .map(|i| if let FItem::Fr(f) = i { *f } else { 0.0 })
@@ -223,6 +226,11 @@ impl Flow<'_, '_> {
                 .any(|i| matches!(i, FItem::Frame { .. }))
         {
             self.items.truncate(st.item_idx);
+            self.frames = self
+                .items
+                .iter()
+                .filter(|i| matches!(i, FItem::Frame { .. }))
+                .count();
             self.used = st.used;
             self.finish_region();
             self.no_migrate = true;
@@ -249,6 +257,7 @@ impl Flow<'_, '_> {
         self.used += frame.size.h;
         self.max_width = self.max_width.max(frame.size.w);
         self.items.push(FItem::Frame { frame, x, valign });
+        self.frames += 1;
     }
 
     fn child_regions(&self) -> Regions {
@@ -1029,6 +1038,7 @@ pub fn layout_flow_refs(
         regions,
         used: 0.0,
         items: Vec::new(),
+        frames: 0,
         out: Vec::new(),
         sticky: None,
         no_migrate: false,
@@ -1105,8 +1115,9 @@ fn shrink_regions(r: Regions, inset: Sides<Abs>) -> Regions {
 
 fn pad_frame(mut frame: Frame, inset: Sides<Abs>) -> Frame {
     frame.translate(Point::new(inset.left, inset.top));
-    frame.size.w += inset.horizontal();
-    frame.size.h += inset.vertical();
+    // Negative padding can take away at most what is there.
+    frame.size.w = (frame.size.w + inset.horizontal()).max(0.0);
+    frame.size.h = (frame.size.h + inset.vertical()).max(0.0);
     if let Some(b) = &mut frame.baseline {
         *b += inset.top;
     }
@@ -1258,10 +1269,7 @@ pub fn layout_table(
             .iter()
             .chain(&t.rows)
             .chain(&t.footer)
-            .map(|r| {
-                r.iter()
-                    .fold(0usize, |n, c| n.saturating_add(c.0.colspan))
-            })
+            .map(|r| r.iter().fold(0usize, |n, c| n.saturating_add(c.0.colspan)))
             .max()
             .unwrap_or(1)
             .clamp(1, model::MAX_TRACKS);

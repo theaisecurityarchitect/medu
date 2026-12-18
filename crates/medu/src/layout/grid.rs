@@ -682,7 +682,13 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let mut content: Vec<(Point, Frame)> = Vec::new();
 
         // Where each row sits in this region.
-        let row_pos = |row: usize| placed.iter().find(|p| p.row == row);
+        let by_row: std::collections::HashMap<usize, usize> = placed
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, p)| (p.row, i))
+            .collect();
+        let row_pos = |row: usize| by_row.get(&row).map(|i| &placed[*i]);
 
         // Unsplit cells: placed with the row their top edge is in.
         for p in placed.iter().filter(|p| !p.cont_before && !p.cont_after) {
