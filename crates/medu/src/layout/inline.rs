@@ -237,7 +237,22 @@ fn collect(
             }
             Node::Linebreak(_) => out.push_text("\n", style),
             Node::PageNumber(p) => {
-                let text = engine.page_number_text(p.numbering.as_deref());
+                let text = if engine.page.place > 0 {
+                    engine.page_number_text(p.numbering.as_deref())
+                } else {
+                    // Text is set before it is known which page it comes to
+                    // stand on; a mark finds that out for the next round.
+                    let anchor: std::sync::Arc<str> =
+                        std::sync::Arc::from(format!("\u{1}page-{}", p.serial.0));
+                    let mut mark = Frame::new(crate::geom::Size::ZERO);
+                    mark.push(
+                        crate::geom::Point::ZERO,
+                        crate::frame::Item::Anchor(anchor.clone()),
+                    );
+                    out.push_object(mark);
+                    out.push_text("\u{2060}", style);
+                    engine.page_number_at(&anchor, p.numbering.as_deref())
+                };
                 out.push_text(&text, style);
             }
             Node::PageCount(p) => {

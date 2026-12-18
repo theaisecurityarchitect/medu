@@ -139,7 +139,9 @@ impl Regions {
 /// What is known about the pages while a header or footer is laid out.
 #[derive(Debug, Clone, Default)]
 pub struct PageCx {
-    /// The number of the page being laid out, starting at 1.
+    /// The place of the page being laid out in the document, starting at 1.
+    pub place: usize,
+    /// The number the page counts as.
     pub number: usize,
     /// The number of pages found in the previous round.
     pub total: usize,
@@ -240,7 +242,7 @@ impl<'a> Engine<'a> {
             at,
             len,
             size.to_bits(),
-            self.page.number,
+            self.page.place,
             self.page.total,
             self.list_depth,
             self.enum_parents.clone(),
@@ -399,15 +401,41 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// The number of the page an anchor was on in the last round, written
+    /// by a pattern or the way that page writes its number.
+    pub fn page_number_at(&mut self, anchor: &str, pattern: Option<&str>) -> String {
+        self.used_positions = true;
+        let (number, own) = self
+            .positions
+            .and_then(|p| p.numbers.get(*p.page.get(anchor)?).cloned())
+            .unwrap_or((1, None));
+        let total = self.page.total;
+        let before = std::mem::replace(
+            &mut self.page,
+            PageCx {
+                place: 0,
+                number,
+                total,
+                numbering: own,
+            },
+        );
+        let text = self.page_number_text(pattern);
+        self.page = before;
+        text
+    }
+
     /// The page number, as the document shows it, of the page an anchor
     /// was on in the last round. `None` in the first round.
     pub fn page_of(&mut self, anchor: &str) -> Option<String> {
         self.used_positions = true;
-        let page = *self.positions?.page.get(anchor)?;
-        let pattern = self.page.numbering.as_deref().unwrap_or("1");
+        let positions = self.positions?;
+        let page = *positions.page.get(anchor)?;
+        let (number, pattern) = positions.numbers.get(page)?;
+        // A page that shows no number of its own is counted in digits.
+        let pattern = pattern.as_deref().unwrap_or("1");
         Some(match Numbering::parse(pattern) {
-            Some(n) => n.apply_last(&[page as u64 + 1]),
-            None => (page + 1).to_string(),
+            Some(n) => n.apply_last(&[*number as u64]),
+            None => number.to_string(),
         })
     }
 
@@ -454,7 +482,7 @@ impl<'a> Engine<'a> {
         let Some(positions) = self.positions else {
             return String::new();
         };
-        let page = self.page.number.saturating_sub(1);
+        let page = self.page.place.saturating_sub(1);
         let mut current: Option<&pages::OutlineEntry> = None;
         for entry in &self.info.outline {
             if entry.kind != "heading" || entry.level != level {

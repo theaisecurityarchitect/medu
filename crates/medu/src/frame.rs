@@ -416,6 +416,11 @@ pub struct Page {
     pub frame: Frame,
     /// What the paper is painted with.
     pub fill: Option<Paint>,
+    /// The number the page counts as. It differs from its place in the
+    /// document where counting starts anew.
+    pub number: usize,
+    /// How the number is written.
+    pub numbering: Option<String>,
     /// The page number as shown, for page labels.
     pub label: Option<String>,
 }

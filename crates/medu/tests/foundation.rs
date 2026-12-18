@@ -1742,3 +1742,48 @@ fn archives_refuse_conic_gradients_and_take_the_others() {
     let err = render("conic").expect_err("refused").to_string();
     assert!(err.contains("conic"), "{err}");
 }
+
+/// A page break can change the paper, take the header away and count anew;
+/// what is not named stays, and references show numbers as the pages do.
+#[test]
+fn the_page_setup_changes_within_a_document() {
+    let json = r#"{"medu":1,"page":{"paper":"a5","numbering":"i","header":["HEAD"]},"content":[
+        ["to ",{"type":"ref","to":"k","form":"page","supplement":""}," from ",{"type":"page-number"},"."],
+        {"type":"pagebreak"},"Second.",
+        {"type":"pagebreak","number":7,"page":{"numbering":"1","header":null}},
+        {"type":"heading","text":"Chapter","label":"k"},
+        {"type":"pagebreak","page":{"landscape":true}},["Here ",{"type":"page-number"},"."]]}"#;
+    let texts = page_texts(json);
+    let clean: Vec<String> = texts.iter().map(|t| t.replace('\u{2060}', "")).collect();
+    assert!(clean[0].contains("to 7 from i."), "{clean:?}");
+    assert!(
+        clean[1].contains("HEAD") && clean[1].ends_with("ii"),
+        "{clean:?}"
+    );
+    assert!(
+        !clean[2].contains("HEAD") && clean[2].ends_with('7'),
+        "{clean:?}"
+    );
+    assert!(clean[3].contains("Here 8."), "{clean:?}");
+    let limits = Limits::default();
+    let doc = medu::parse(json, &limits).expect("valid document");
+    let layout = medu::layout(&doc, &FontBook::new(), &limits).expect("layout");
+    let sizes: Vec<bool> = layout
+        .pages
+        .iter()
+        .map(|p| p.frame.size.w > p.frame.size.h)
+        .collect();
+    assert_eq!(sizes, [false, false, false, true]);
+    let labels: Vec<_> = layout
+        .pages
+        .iter()
+        .filter_map(|p| p.label.clone())
+        .collect();
+    assert_eq!(labels, ["i", "ii", "7", "8"]);
+}
+
+#[test]
+fn a_wrong_page_change_is_reported_in_its_place() {
+    let p = problems(r#"{"medu":1,"content":["a",{"type":"pagebreak","page":{"colums":2}},"b"]}"#);
+    assert_eq!(p[0].0, "/content/1/page/colums");
+}

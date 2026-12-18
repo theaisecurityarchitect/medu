@@ -150,6 +150,28 @@ itself wins.
 `"1 / 1"`), `number-align`, `binding`, `header-ascent` and `footer-descent`.
 Margins may be given as `inside` and `outside` for double-sided documents.
 
+A page break can change the page setup from there on: `page` names what is to
+be different, the rest stays, and `null` takes a header or footer away. With
+`number` counting starts anew. References and the table of contents show the
+numbers as the pages do.
+
+```json
+{
+  "medu": 1,
+  "page": { "paper": "a4", "numbering": "i", "header": ["Preface"] },
+  "content": [
+    { "type": "outline" },
+    { "type": "pagebreak", "number": 1, "page": { "numbering": "1", "header": null } },
+    { "type": "heading", "text": "The report" },
+    { "type": "pagebreak", "page": { "landscape": true, "columns": 2 } },
+    { "type": "heading", "text": "Wide tables" }
+  ]
+}
+```
+
+`page-number` also works in the text. In the header of a table that repeats
+over pages it shows the number of the first one.
+
 `info` is written into the PDF: `title`, `author`, `subject`, `keywords`,
 `date`.
 
@@ -165,7 +187,7 @@ Margins may be given as `inside` and `outside` for double-sided documents.
 | `table`, `grid` | See below |
 | `list`, `enum`, `terms` | See below |
 | `space` | Vertical space: `amount`, `weak` |
-| `pagebreak`, `colbreak` | A new page (`to`: `odd` or `even`) or column; `weak` |
+| `pagebreak`, `colbreak` | A new page (`to`: `odd` or `even`; `page` and `number`, see [The page](#the-page)) or column; `weak` |
 | `line`, `divider` | A line: `length`, `angle`, `start`, `end`, `stroke` |
 | `image` | A picture, see below |
 | `rect`, `ellipse`, `circle` | A shape, optionally with `content` inside |

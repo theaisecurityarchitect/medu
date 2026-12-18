@@ -724,6 +724,45 @@ object! {
         pub weak: bool,
         /// Continue on an odd or an even page, inserting an empty page if needed.
         pub to: Parity,
+        /// What changes about the page setup from here on. What is not named stays; null takes a header or the like away.
+        pub page: Option<Box<PageChange>>,
+        /// The number the next page gets; the pages after it count on.
+        pub number: Option<u32>,
+    }
+}
+
+/// Properties of the page setup that change within a document.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PageChange {
+    /// The new values.
+    pub setup: PageSetup,
+    /// Which of them were given.
+    pub given: Vec<String>,
+}
+
+impl PageChange {
+    /// Whether a property was given.
+    pub fn has(&self, name: &str) -> bool {
+        self.given.iter().any(|g| g == name)
+    }
+}
+
+impl Decode for PageChange {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let setup = PageSetup::decode(v, cx)?;
+        let mut known = Vec::new();
+        PageSetup::field_names(&mut known);
+        let given = v
+            .as_object()?
+            .keys()
+            .map(|k| k.replace('-', "_"))
+            .filter(|k| known.contains(&k.as_str()))
+            .collect();
+        Some(Self { setup, given })
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        PageSetup::schema(defs)
     }
 }
 
@@ -1441,11 +1480,12 @@ object! {
 }
 
 object! {
-    /// The number of the current page, for headers and footers.
+    /// The number of the current page.
     pub struct PageNumber {
         /// The pattern, for example "1", "i" or "1 / 1" (page and page count).
         pub numbering: Option<String>,
     }
+    flatten(serial: Serial)
 }
 
 object! {
@@ -1994,7 +2034,11 @@ impl Node {
                 }
                 Self::Curve(c)
             }
-            "page_number" => Self::PageNumber(decode_map(m, cx)),
+            "page_number" => {
+                let mut n: PageNumber = decode_map(m, cx);
+                n.serial = Serial(cx.serial());
+                Self::PageNumber(n)
+            }
             "page_count" => Self::PageCount(decode_map(m, cx)),
             "pad" => Self::Pad(decode_map(m, cx)),
             "columns" => {

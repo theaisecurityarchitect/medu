@@ -98,6 +98,8 @@ pub struct FigureInfo {
 pub struct Positions {
     /// Pages by anchor.
     pub page: HashMap<Arc<str>, usize>,
+    /// The number each page counts as, and how it is written.
+    pub numbers: Vec<(usize, Option<String>)>,
 }
 
 /// Words Medu writes itself, by language.
@@ -503,8 +505,56 @@ struct ResolvedPage {
     binding_right: bool,
 }
 
-fn resolve_page(setup: &PageSetup, style: &Style, engine: &mut Engine) -> ResolvedPage {
-    let mut size = match &setup.paper {
+/// The page setup in force: each property from where it was last given.
+macro_rules! setup_in_force {
+    ($($field:ident: $ty:ty),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        struct Setup<'a> { $($field: &'a $ty,)* }
+
+        impl<'a> Setup<'a> {
+            fn of(s: &'a PageSetup) -> Self {
+                Self { $($field: &s.$field,)* }
+            }
+
+            /// The setup after a change.
+            fn changed(mut self, by: &'a model::PageChange) -> Self {
+                if by.has("paper") {
+                    // A new paper is not bound to the old size.
+                    self.width = &by.setup.width;
+                    self.height = &by.setup.height;
+                }
+                $(if by.has(stringify!($field)) { self.$field = &by.setup.$field; })*
+                self
+            }
+        }
+
+        #[cfg(test)]
+        const SETUP_FIELDS: &[&str] = &[$(stringify!($field)),*];
+    };
+}
+
+setup_in_force! {
+    paper: Option<String>,
+    width: Option<crate::geom::Length>,
+    height: Option<Sizing>,
+    landscape: bool,
+    margin: model::Margin,
+    binding: Binding,
+    columns: usize,
+    column_gutter: crate::geom::Rel,
+    fill: model::Fill,
+    header: Option<model::Content>,
+    footer: Option<model::Content>,
+    header_ascent: crate::geom::Rel,
+    footer_descent: crate::geom::Rel,
+    numbering: Option<String>,
+    number_align: Align,
+    background: Option<model::Content>,
+    foreground: Option<model::Content>,
+}
+
+fn resolve_page(setup: &Setup, style: &Style, engine: &mut Engine) -> ResolvedPage {
+    let mut size = match setup.paper {
         Some(name) => paper_size(name).unwrap_or_else(|| {
             let names = paper_names();
             let hint = crate::decode::closest(name, names.iter().copied())
@@ -526,7 +576,7 @@ fn resolve_page(setup: &PageSetup, style: &Style, engine: &mut Engine) -> Resolv
         Some(Sizing::Auto) => auto_height = true,
         _ => {}
     }
-    if setup.landscape && size.w < size.h {
+    if *setup.landscape && size.w < size.h {
         std::mem::swap(&mut size.w, &mut size.h);
     }
     size.w = size.w.clamp(1.0, MAX_PAGE_SIDE);
@@ -614,6 +664,10 @@ pub fn layout_document(
                     .into_iter()
                     .map(|(anchor, (page, _))| (anchor, page))
                     .collect(),
+                numbers: pages
+                    .iter()
+                    .map(|p| (p.number, p.numbering.clone()))
+                    .collect(),
             }
         } else {
             Positions::default()
@@ -644,20 +698,50 @@ pub fn layout_document(
     }
 }
 
+/// The measures of a page setup.
+struct Geometry {
+    rp: ResolvedPage,
+    columns: usize,
+    gutter: Abs,
+    body_w: Abs,
+    col_w: Abs,
+    body_h: Abs,
+}
+
+impl Geometry {
+    fn new(setup: &Setup, base: &Style, engine: &mut Engine) -> Self {
+        let rp = resolve_page(setup, base, engine);
+        let columns = (*setup.columns).clamp(1, 16);
+        let gutter = setup.column_gutter.resolve(base.size, rp.size.w).max(0.0);
+        let body_w = rp.size.w - rp.margin.horizontal();
+        let col_w = ((body_w - gutter * (columns - 1) as f64) / columns as f64).max(1.0);
+        let body_h = if rp.auto_height {
+            f64::INFINITY
+        } else {
+            rp.size.h - rp.margin.vertical()
+        };
+        Self {
+            rp,
+            columns,
+            gutter,
+            body_w,
+            col_w,
+            body_h,
+        }
+    }
+}
+
+/// A page whose text is set: its columns and the setup it follows.
+struct Sheet<'a> {
+    columns: Vec<Frame>,
+    setup: Setup<'a>,
+    geometry: Rc<Geometry>,
+    /// The number it gets instead of counting on.
+    restart: Option<usize>,
+}
+
 fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     let base = Rc::new(Style::default()).apply(&doc.style);
-    let setup = &doc.page;
-    let rp = resolve_page(setup, &base, engine);
-    let columns = setup.columns.clamp(1, 16);
-    let gutter = setup.column_gutter.resolve(base.size, rp.size.w).max(0.0);
-    let body_w = rp.size.w - rp.margin.horizontal();
-    let col_w = ((body_w - gutter * (columns - 1) as f64) / columns as f64).max(1.0);
-    let body_h = if rp.auto_height {
-        f64::INFINITY
-    } else {
-        rp.size.h - rp.margin.vertical()
-    };
-
     // Split the content at page breaks.
     let nodes = &doc.content.0;
     let mut runs: Vec<(&[Node], Option<&model::Pagebreak>)> = Vec::new();
@@ -670,8 +754,11 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     }
     runs.push((&nodes[start..], None));
 
-    // Each page is a list of column frames.
-    let mut page_columns: Vec<Vec<Frame>> = Vec::new();
+    let mut setup = Setup::of(&doc.page);
+    let mut geometry = Rc::new(Geometry::new(&setup, &base, engine));
+    // The number the next page is given, if it does not just count on.
+    let mut restart: Option<usize> = None;
+    let mut page_columns: Vec<Sheet> = Vec::new();
     let run_count = runs.len();
     for (ri, (run, brk)) in runs.into_iter().enumerate() {
         let is_last = ri + 1 == run_count;
@@ -680,21 +767,27 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         // no page when they are empty.
         let skip = empty && (brk.is_some_and(|b| b.weak) || (is_last && !page_columns.is_empty()));
         if !skip {
+            let g = &geometry;
             let regions = Regions {
-                width: col_w,
-                height: body_h,
-                full: body_h,
+                width: g.col_w,
+                height: g.body_h,
+                full: g.body_h,
                 again: 0,
                 again_height: 0.0,
-                more: !rp.auto_height,
-                rest: body_h,
-                can_break: !rp.auto_height,
+                more: !g.rp.auto_height,
+                rest: g.body_h,
+                can_break: !g.rp.auto_height,
                 fresh: true,
                 expand: true,
             };
             let frames = super::flow::layout_body_flow(engine, run, &base, regions)?;
-            for chunk in frames.chunks(columns) {
-                page_columns.push(chunk.to_vec());
+            for chunk in frames.chunks(g.columns) {
+                page_columns.push(Sheet {
+                    columns: chunk.to_vec(),
+                    setup,
+                    geometry: geometry.clone(),
+                    restart: restart.take(),
+                });
                 if page_columns.len() > engine.limits.max_pages {
                     return Err(Error::Limit(format!(
                         "the document has more than {} pages",
@@ -712,20 +805,55 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 Parity::Even => next_is_odd,
             };
             if need_blank && !page_columns.is_empty() {
-                page_columns.push(Vec::new());
+                page_columns.push(Sheet {
+                    columns: Vec::new(),
+                    setup,
+                    geometry: geometry.clone(),
+                    restart: None,
+                });
+            }
+            if let Some(n) = pb.number {
+                restart = Some(n as usize);
+            }
+            if let Some(change) = &pb.page {
+                setup = setup.changed(change);
+                geometry = Rc::new(Geometry::new(&setup, &base, engine));
             }
         }
     }
     if page_columns.is_empty() {
-        page_columns.push(Vec::new());
+        page_columns.push(Sheet {
+            columns: Vec::new(),
+            setup,
+            geometry,
+            restart,
+        });
     }
 
     let count = page_columns.len();
     let mut pages = Vec::with_capacity(count);
-    for (i, cols) in page_columns.into_iter().enumerate() {
+    let mut number = 0usize;
+    for (i, sheet) in page_columns.into_iter().enumerate() {
         engine.tick()?;
+        let Sheet {
+            columns: cols,
+            setup,
+            geometry,
+            restart,
+        } = sheet;
+        let Geometry {
+            rp,
+            columns,
+            gutter,
+            body_w,
+            col_w,
+            ..
+        } = &*geometry;
+        let (columns, gutter, body_w, col_w) = (*columns, *gutter, *body_w, *col_w);
+        number = restart.unwrap_or(number + 1);
         engine.page = PageCx {
-            number: i + 1,
+            place: i + 1,
+            number,
             total: engine.page.total,
             numbering: setup.numbering.clone(),
         };
@@ -747,7 +875,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         let size = Size::new(rp.size.w, page_h);
         let mut frame = Frame::new(size);
 
-        if let Some(bg) = &setup.background {
+        if let Some(bg) = setup.background {
             let f = layout_marginal(engine, &bg.0, &base, size, VAlign::Top)?;
             frame.push_frame(Point::ZERO, f);
         }
@@ -759,7 +887,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             };
             frame.push_frame(Point::new(x, margin.top), col);
         }
-        if let Some(header) = &setup.header {
+        if let Some(header) = setup.header {
             let ascent = setup.header_ascent.resolve(base.size, margin.top);
             let area = Size::new(body_w, (margin.top - ascent).max(0.0));
             let f = layout_marginal(engine, &header.0, &base, area, VAlign::Bottom)?;
@@ -768,15 +896,15 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         let descent = setup.footer_descent.resolve(base.size, margin.bottom);
         let footer_area = Size::new(body_w, (margin.bottom - descent).max(0.0));
         let footer_pos = Point::new(margin.left, page_h - margin.bottom + descent);
-        if let Some(footer) = &setup.footer {
+        if let Some(footer) = setup.footer {
             let f = layout_marginal(engine, &footer.0, &base, footer_area, VAlign::Top)?;
             frame.push_frame(footer_pos, f);
         } else if setup.numbering.is_some() {
             // A page number where the setup asks for it; centred at the
             // bottom by default.
-            let Align { h, v } = setup.number_align;
+            let Align { h, v } = *setup.number_align;
             let st = base.with(|s| s.align = h.unwrap_or(HAlign::Center));
-            let number = [Node::PageNumber(model::PageNumber { numbering: None })];
+            let number = [Node::PageNumber(model::PageNumber::default())];
             if v == Some(VAlign::Top) {
                 let ascent = setup.header_ascent.resolve(base.size, margin.top);
                 let area = Size::new(body_w, (margin.top - ascent).max(0.0));
@@ -787,7 +915,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 frame.push_frame(footer_pos, f);
             }
         }
-        if let Some(fg) = &setup.foreground {
+        if let Some(fg) = setup.foreground {
             let f = layout_marginal(engine, &fg.0, &base, size, VAlign::Top)?;
             frame.push_frame(Point::ZERO, f);
         }
@@ -799,7 +927,9 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         });
         pages.push(Page {
             frame,
-            fill: match &setup.fill {
+            number,
+            numbering: setup.numbering.clone(),
+            fill: match setup.fill {
                 model::Fill::Paint(p) => Some(p.clone()),
                 _ => None,
             },
@@ -878,4 +1008,18 @@ pub fn anchor_positions(pages: &[Page]) -> HashMap<Arc<str>, (usize, Point)> {
         visit(&page.frame, Point::ZERO, i, &mut out, 0);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::Object;
+
+    /// A property added to the page setup has to take part in changes of it.
+    #[test]
+    fn every_property_of_the_setup_can_change() {
+        let mut names = Vec::new();
+        PageSetup::field_names(&mut names);
+        assert_eq!(names, SETUP_FIELDS);
+    }
 }

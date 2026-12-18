@@ -28,7 +28,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 
 ## 3. Page and layout
 - [ ] Paper sizes, orientation, margins (also inside and outside), binding, background and foreground, fill, automatic height
-- [ ] Headers, footers, page numbers and their patterns; changes of the page setup within a document
+- [x] Headers, footers, page numbers and their patterns; changes of the page setup within a document
 - [ ] Page breaks (also to odd or even), column breaks, weak spacing
 - [ ] Blocks and boxes: size, inset, outset, radius, stroke, fill, clipping, keeping together, sticky
 - [x] Columns, also within blocks, and balancing
