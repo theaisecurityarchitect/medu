@@ -56,7 +56,16 @@ impl SGlyph {
 enum Seg {
     Text(Rc<Style>),
     Object(Frame),
-    Space(Abs),
+    /// A gap: a fixed width, a share of what the line has left, and what
+    /// is repeated across it.
+    Space(Abs, f64, Option<Rc<Leader>>),
+}
+
+/// What fills a gap that stretches: the dots of a table of contents.
+#[derive(Debug)]
+struct Leader {
+    frame: Frame,
+    gap: Abs,
 }
 
 /// A piece of the paragraph after shaping.
@@ -76,6 +85,8 @@ enum PItem {
         at: usize,
         level: u8,
         width: Abs,
+        fr: f64,
+        leader: Option<Rc<Leader>>,
     },
 }
 
@@ -149,7 +160,12 @@ impl Collector {
 
     fn push_space(&mut self, width: Abs) {
         let at = self.text.len();
-        self.segs.push((at..at, Seg::Space(width)));
+        self.segs.push((at..at, Seg::Space(width, 0.0, None)));
+    }
+
+    fn push_fr(&mut self, fr: f64, leader: Option<Rc<Leader>>) {
+        let at = self.text.len();
+        self.segs.push((at..at, Seg::Space(0.0, fr, leader)));
     }
 }
 
@@ -219,9 +235,68 @@ fn collect(
             Node::Space(space) => {
                 let width = match space.amount {
                     crate::geom::Spacing::Rel(rel) => rel.resolve(style.size, 0.0),
-                    crate::geom::Spacing::Fr(_) => 0.0,
+                    crate::geom::Spacing::Fr(fr) => {
+                        out.push_fr(fr.clamp(0.0, 1.0e6), None);
+                        continue;
+                    }
                 };
                 out.push_space(width);
+            }
+            Node::Ref(r) => {
+                let (text, dest) = engine.reference(r);
+                let st = style.apply(&r.style);
+                let st = match dest {
+                    Some(dest) => st.with(|s| s.link = Some(dest)),
+                    None => st,
+                };
+                out.push_text(&text, &st);
+            }
+            Node::RunningHeading(h) => {
+                let text = engine.running_heading(h.level, h.numbered);
+                out.push_text(&text, style);
+            }
+            Node::Quote(q) if !q.block => {
+                let st = style.apply(&q.style);
+                let marks = if q.quotes.unwrap_or(true) {
+                    Some(if st.smart_quotes == SmartQuotes::Off {
+                        st.with(|s| s.smart_quotes = SmartQuotes::On)
+                    } else {
+                        st.clone()
+                    })
+                } else {
+                    None
+                };
+                if let Some(on) = &marks {
+                    out.push_text("\"", on);
+                }
+                for node in &q.content.0 {
+                    match node {
+                        Node::Par(p) => {
+                            let inner = st.apply(&p.style);
+                            collect(engine, &p.text.0, &inner, width, out)?;
+                        }
+                        n if n.is_inline() => {
+                            collect(engine, std::slice::from_ref(n), &st, width, out)?;
+                        }
+                        _ => engine.warn(
+                            "a quote in a line can only hold text; use \"block\": true for other content".into(),
+                        ),
+                    }
+                }
+                if let Some(on) = &marks {
+                    out.push_text("\"", on);
+                }
+            }
+            Node::Repeat(repeat) => {
+                let unbounded = super::Regions {
+                    expand: false,
+                    ..super::Regions::unbounded(f64::INFINITY)
+                };
+                let st = style.apply(&repeat.style);
+                let frame =
+                    super::flow::layout_inline_block(engine, &repeat.content.0, &st, unbounded)?;
+                let gap = st.abs(repeat.gap).max(0.0);
+                out.push_fr(1.0, Some(Rc::new(Leader { frame, gap })));
             }
             other => {
                 let frame = super::layout_inline_object(engine, other, style, width)?;
@@ -676,6 +751,8 @@ enum LItem<'a> {
     Space {
         level: u8,
         width: Abs,
+        fr: f64,
+        leader: Option<&'a Leader>,
     },
 }
 
@@ -715,11 +792,19 @@ impl Prepared {
                 break;
             }
             match item {
-                PItem::Space { at, level, width } => {
+                PItem::Space {
+                    at,
+                    level,
+                    width,
+                    fr,
+                    leader,
+                } => {
                     if *at >= start && (*at < end || (*at == end && end == self.text.len())) {
                         items.push(LItem::Space {
                             level: *level,
                             width: *width,
+                            fr: *fr,
+                            leader: leader.as_deref(),
                         });
                     }
                 }
@@ -1157,6 +1242,21 @@ impl Prepared {
             remaining += amount;
         }
 
+        // Gaps that stretch take all the room the line has left.
+        let total_fr: f64 = line
+            .items
+            .iter()
+            .map(|item| match item {
+                LItem::Space { fr, .. } => *fr,
+                _ => 0.0,
+            })
+            .sum();
+        let mut fr_unit = 0.0;
+        if total_fr > 0.0 && remaining > 0.0 && remaining.is_finite() {
+            fr_unit = remaining / total_fr;
+            remaining = 0.0;
+        }
+
         let mut ratio = 0.0;
         let mut extra = 0.0;
         if remaining < 0.0 && m.shrink > 0.0 {
@@ -1184,7 +1284,44 @@ impl Prepared {
         let mut any_text = false;
         for &idx in &order {
             match &line.items[idx] {
-                LItem::Space { width, .. } => x += *width,
+                LItem::Space {
+                    width, fr, leader, ..
+                } => {
+                    let w = *width + *fr * fr_unit;
+                    if let Some(leader) = leader {
+                        // As many copies as fit, spread over the whole gap.
+                        let cell = leader.frame.size.w;
+                        let step = cell + leader.gap;
+                        if cell > 0.0 && step > 0.0 && w >= cell {
+                            let count = (((w + leader.gap) / step).floor()).clamp(1.0, 20_000.0);
+                            let rest = w + leader.gap - count * step;
+                            let apart = if count > 1.0 {
+                                rest / (count - 1.0)
+                            } else {
+                                0.0
+                            };
+                            let base = leader.frame.baseline();
+                            top = top.max(base);
+                            bottom = bottom.max(leader.frame.size.h - base);
+                            let mut dx = 0.0;
+                            for _ in 0..count as usize {
+                                let mut f = leader.frame.clone();
+                                f.baseline = None;
+                                placed.push((
+                                    x + dx,
+                                    base,
+                                    Item::Group(crate::frame::Group {
+                                        frame: f,
+                                        transform: crate::geom::Transform::IDENTITY,
+                                        clip: None,
+                                    }),
+                                ));
+                                dx += step + apart;
+                            }
+                        }
+                    }
+                    x += w;
+                }
                 LItem::Object { frame, .. } => {
                     top = top.max(frame.baseline());
                     bottom = bottom.max(frame.size.h - frame.baseline());
@@ -1415,7 +1552,9 @@ pub fn layout_par(
     let mut items = Vec::with_capacity(col.segs.len());
     for (range, seg) in col.segs {
         match seg {
-            Seg::Space(width) => items.push(PItem::Space {
+            Seg::Space(width, fr, leader) => items.push(PItem::Space {
+                fr,
+                leader,
                 at: range.start,
                 level: if range.start < text.len() {
                     level_at(range.start)

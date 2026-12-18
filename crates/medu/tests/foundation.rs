@@ -849,3 +849,87 @@ fn odd_picture_sizes_are_harmless() {
         }
     }
 }
+
+// ---- figures, references, contents ----
+
+const LONG_DOC: &str = r#"{"medu":1,"lang":"de","page":{"paper":"a6","numbering":"1",
+  "header":[[{"type":"running-heading"}]]},"content":[
+  {"type":"outline"},
+  {"type":"outline","target":"figure","title":"Abbildungen"},
+  {"type":"pagebreak"},
+  {"type":"heading","text":"Einleitung","numbering":"1.1","label":"a"},
+  ["Siehe ",{"type":"ref","to":"f"}," auf ",{"type":"ref","to":"f","form":"page"},
+   " und ",{"type":"ref","to":"a"},"."],
+  {"type":"pagebreak"},
+  "Noch Einleitung.",
+  {"type":"heading","text":"Zahlen","numbering":"1.1"},
+  {"type":"pagebreak"},
+  {"type":"figure","label":"f","caption":"Ein Feld","content":[
+    {"type":"rect","width":"3cm","height":"1cm"}]},
+  {"type":"figure","caption":"Werte","content":[{"type":"table","rows":[["a"]]}]}
+]}"#;
+
+#[test]
+fn contents_references_and_running_headings() {
+    let pages = page_texts(LONG_DOC);
+    assert_eq!(pages.len(), 4);
+    let squeezed: Vec<String> = pages
+        .iter()
+        .map(|p| p.replace(['.', ' ', '\u{2060}'], ""))
+        .collect();
+    // The table of contents knows the pages; the list of figures leaves
+    // the table out.
+    assert!(squeezed[0].contains("1Einleitung2"), "{}", pages[0]);
+    assert!(squeezed[0].contains("2Zahlen3"), "{}", pages[0]);
+    assert!(
+        squeezed[0].contains("Abbildung\u{a0}1EinFeld4"),
+        "{}",
+        pages[0]
+    );
+    assert!(!squeezed[0].contains("Werte"), "{}", pages[0]);
+    // References name the kind, the number and the page.
+    assert!(
+        pages[1].contains("Siehe Abbildung\u{a0}1 auf Seite\u{a0}4 und Abschnitt\u{a0}1."),
+        "{}",
+        pages[1]
+    );
+    // The header: the heading that starts on the page, else the last one.
+    assert!(pages[1].contains("1 Einleitung"), "{}", pages[1]);
+    assert!(pages[2].contains("2 Zahlen"), "{}", pages[2]);
+    assert!(!pages[2].contains("1 Einleitung"), "{}", pages[2]);
+    assert!(pages[3].contains("2 Zahlen"), "{}", pages[3]);
+    // Captions count figures and tables apart.
+    assert!(
+        pages[3].contains("Abbildung\u{a0}1: Ein Feld"),
+        "{}",
+        pages[3]
+    );
+    assert!(pages[3].contains("Tabelle\u{a0}1: Werte"), "{}", pages[3]);
+}
+
+#[test]
+fn unknown_reference_warns() {
+    let json = r#"{"medu":1,"content":[
+        {"type":"heading","text":"A","label":"intro"},
+        [{"type":"ref","to":"intra"}]]}"#;
+    let out = medu::render_pdf(json, &FontBook::new(), &Limits::default()).expect("render");
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("intra") && w.contains("intro")),
+        "{:?}",
+        out.warnings
+    );
+    assert!(page_texts(json)[0].contains("??"));
+}
+
+#[test]
+fn quotes_in_the_line_and_as_blocks() {
+    let json = r#"{"medu":1,"lang":"de","content":[
+        ["Er sagte ",{"type":"quote","content":"nein"},"."],
+        {"type":"quote","block":true,"attribution":"Sokrates","content":"Ich weiß."}]}"#;
+    let text = &page_texts(json)[0];
+    assert!(text.contains("Er sagte „nein“."), "{text}");
+    assert!(text.contains("Ich weiß."), "{text}");
+    assert!(text.contains("\u{2014} Sokrates"), "{text}");
+}

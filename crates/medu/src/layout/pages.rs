@@ -28,6 +28,73 @@ pub struct OutlineEntry {
     pub bookmarked: bool,
     /// Whether the entry belongs in a table of contents.
     pub outlined: bool,
+    /// The number alone, if there is one.
+    pub number: Option<String>,
+    /// The text alone.
+    pub text: String,
+    /// The text with its formatting.
+    pub body: Vec<Node>,
+    /// "heading", or the kind of a figure.
+    pub kind: String,
+}
+
+/// What a reference needs to know about its target.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// The word in front of the number, such as "Figure".
+    pub supplement: String,
+    /// The number, if the target is numbered.
+    pub number: Option<String>,
+    /// The title or caption as plain text.
+    pub title: String,
+    /// The anchor placed at the target.
+    pub anchor: Arc<str>,
+}
+
+/// What is known about a figure before layout.
+#[derive(Debug, Clone)]
+pub struct FigureInfo {
+    /// "Figure 3", if the figure is counted.
+    pub prefix: Option<String>,
+    /// The anchor to place at the figure.
+    pub anchor: Arc<str>,
+}
+
+/// On which page (counted from 0) every anchor was in the last round.
+#[derive(Debug, Default, PartialEq)]
+pub struct Positions {
+    /// Pages by anchor.
+    pub page: HashMap<Arc<str>, usize>,
+}
+
+/// Words Medu writes itself, by language.
+pub fn word(lang: &str, key: &str) -> &'static str {
+    let lang = lang.get(..2).unwrap_or("en").to_ascii_lowercase();
+    let row: [&'static str; 5] = match lang.as_str() {
+        "de" => [
+            "Abbildung",
+            "Tabelle",
+            "Abschnitt",
+            "Seite",
+            "Inhaltsverzeichnis",
+        ],
+        "fr" => ["Fig.", "Tableau", "Section", "page", "Table des matières"],
+        "es" => ["Figura", "Tabla", "Sección", "página", "Índice"],
+        "it" => ["Figura", "Tabella", "Sezione", "pag.", "Indice"],
+        "nl" => ["Figuur", "Tabel", "Hoofdstuk", "pagina", "Inhoudsopgave"],
+        "pt" => ["Figura", "Tabela", "Seção", "página", "Sumário"],
+        "pl" => ["Rysunek", "Tabela", "Sekcja", "strona", "Spis treści"],
+        "sv" => ["Figur", "Tabell", "Avsnitt", "sida", "Innehåll"],
+        "da" => ["Figur", "Tabel", "Afsnit", "side", "Indhold"],
+        _ => ["Figure", "Table", "Section", "page", "Contents"],
+    };
+    match key {
+        "figure" => row[0],
+        "table" => row[1],
+        "section" => row[2],
+        "page" => row[3],
+        _ => row[4],
+    }
 }
 
 /// What is known about a heading before layout.
@@ -46,8 +113,14 @@ pub struct DocInfo {
     pub labels: BTreeSet<String>,
     /// Headings by the address of their node.
     pub headings: HashMap<usize, HeadingInfo>,
-    /// The outline in document order.
+    /// Headings and figures in document order.
     pub outline: Vec<OutlineEntry>,
+    /// What can be referenced, by label.
+    pub targets: HashMap<String, Target>,
+    /// Figures by the address of their node.
+    pub figures: HashMap<usize, FigureInfo>,
+    /// The language of the document.
+    pub lang: String,
 }
 
 /// Calls `f` for every element in the content, in document order.
@@ -63,6 +136,14 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             Node::InlineBox(b) => walk(&b.content.0, f),
             Node::Pad(p) => walk(&p.content.0, f),
             Node::Rect(r) => walk(&r.content.0, f),
+            Node::Figure(fig) => {
+                walk(&fig.content.0, f);
+                if let Some(c) = &fig.caption {
+                    walk(&c.0, f);
+                }
+            }
+            Node::Quote(q) => walk(&q.content.0, f),
+            Node::Repeat(r) => walk(&r.content.0, f),
             Node::Ellipse(e) => walk(&e.content.0, f),
             Node::Stack(s) => {
                 for item in &s.items {
@@ -101,6 +182,9 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             | Node::Colbreak(_)
             | Node::Line(_)
             | Node::Image(_)
+            | Node::Ref(_)
+            | Node::Outline(_)
+            | Node::RunningHeading(_)
             | Node::PageNumber(_)
             | Node::PageCount(_) => {}
         }
@@ -127,8 +211,13 @@ pub fn node_id<T>(node: &T) -> usize {
 
 /// Gathers labels, heading numbers and the outline.
 pub fn analyze(doc: &Document) -> DocInfo {
-    let mut info = DocInfo::default();
+    let mut info = DocInfo {
+        lang: doc.style.lang.clone().unwrap_or_else(|| "en".into()),
+        ..DocInfo::default()
+    };
+    let lang = info.lang.clone();
     let mut counters: Vec<u64> = Vec::new();
+    let mut figure_counts: HashMap<String, u64> = HashMap::new();
     let mut index = 0usize;
     walk(&doc.content.0, &mut |node| match node {
         Node::Heading(h) => {
@@ -156,14 +245,29 @@ pub fn analyze(doc: &Document) -> DocInfo {
             let text = plain_text(&h.text.0);
             let title = match &number {
                 Some(n) => format!("{n} {text}"),
-                None => text,
+                None => text.clone(),
             };
+            if let Some(label) = &h.label {
+                info.targets.insert(
+                    label.clone(),
+                    Target {
+                        supplement: word(&lang, "section").to_owned(),
+                        number: number.clone(),
+                        title: text.clone(),
+                        anchor: anchor.clone(),
+                    },
+                );
+            }
             info.outline.push(OutlineEntry {
                 level: h.level,
                 title,
                 anchor: anchor.clone(),
                 bookmarked: h.bookmarked,
                 outlined: h.outlined,
+                number: number.clone(),
+                text,
+                body: h.text.0.clone(),
+                kind: "heading".into(),
             });
             info.headings
                 .insert(node_id(h), HeadingInfo { number, anchor });
@@ -172,6 +276,92 @@ pub fn analyze(doc: &Document) -> DocInfo {
             if let Some(l) = &t.label {
                 info.labels.insert(l.clone());
             }
+        }
+        Node::Figure(fig) => {
+            // A figure that holds a table counts with the tables.
+            let kind = fig.kind.clone().unwrap_or_else(|| {
+                if fig.content.0.iter().any(|n| matches!(n, Node::Table(_))) {
+                    "table".into()
+                } else {
+                    "figure".into()
+                }
+            });
+            let pattern = fig.numbering.as_deref().unwrap_or("1");
+            let number = if pattern == "none" {
+                None
+            } else {
+                let count = figure_counts.entry(kind.clone()).or_insert(0);
+                *count += 1;
+                Some(match Numbering::parse(pattern) {
+                    Some(n) => n.apply(&[*count]),
+                    None => count.to_string(),
+                })
+            };
+            let supplement = fig
+                .supplement
+                .clone()
+                .unwrap_or_else(|| match kind.as_str() {
+                    "figure" => word(&lang, "figure").to_owned(),
+                    "table" => word(&lang, "table").to_owned(),
+                    other => {
+                        let mut chars = other.chars();
+                        match chars.next() {
+                            Some(first) => first.to_uppercase().chain(chars).collect(),
+                            None => String::new(),
+                        }
+                    }
+                });
+            let anchor: Arc<str> = match &fig.label {
+                Some(l) => {
+                    info.labels.insert(l.clone());
+                    Arc::from(l.as_str())
+                }
+                None => Arc::from(format!("\u{1}figure-{index}")),
+            };
+            index += 1;
+            let caption = fig
+                .caption
+                .as_ref()
+                .map(|c| plain_text(&c.0))
+                .unwrap_or_default();
+            let prefix = number.as_ref().map(|n| {
+                if supplement.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{supplement}\u{a0}{n}")
+                }
+            });
+            if let Some(label) = &fig.label {
+                info.targets.insert(
+                    label.clone(),
+                    Target {
+                        supplement: supplement.clone(),
+                        number: number.clone(),
+                        title: caption.clone(),
+                        anchor: anchor.clone(),
+                    },
+                );
+            }
+            info.outline.push(OutlineEntry {
+                level: 1,
+                title: match &prefix {
+                    Some(p) => format!("{p}: {caption}"),
+                    None => caption.clone(),
+                },
+                anchor: anchor.clone(),
+                bookmarked: false,
+                outlined: fig.outlined && fig.caption.is_some(),
+                number: prefix.clone(),
+                text: caption,
+                body: fig
+                    .caption
+                    .as_ref()
+                    .map(|c| c.0.clone())
+                    .unwrap_or_default(),
+                kind,
+            });
+            info.figures
+                .insert(node_id(fig), FigureInfo { prefix, anchor });
         }
         _ => {}
     });
@@ -323,13 +513,26 @@ pub fn layout_document(
     let info = analyze(doc);
     let mut total = 1usize;
     let mut rounds = 0;
+    let mut positions = Positions::default();
     loop {
         rounds += 1;
         let mut engine = Engine::new(fonts, files, limits, &info);
+        engine.positions = Some(&positions);
         engine.page.total = total;
         engine.page.numbering = doc.page.numbering.clone();
         let pages = layout_pages(&mut engine, doc)?;
-        let settled = pages.len() == total || !engine.used_total;
+        // Page numbers that the text shows have to be those of this round.
+        let now = if engine.used_positions {
+            Positions {
+                page: anchor_positions(&pages)
+                    .into_iter()
+                    .map(|(anchor, (page, _))| (anchor, page))
+                    .collect(),
+            }
+        } else {
+            Positions::default()
+        };
+        let settled = (pages.len() == total || !engine.used_total) && now == positions;
         if settled || rounds >= limits.max_rounds {
             if !settled {
                 engine.warn(
@@ -344,6 +547,8 @@ pub fn layout_document(
                 rounds,
             });
         }
+        drop(engine);
+        positions = now;
         total = pages.len();
     }
 }

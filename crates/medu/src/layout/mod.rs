@@ -132,6 +132,10 @@ pub struct Engine<'a> {
     pub enum_parents: Vec<u64>,
     /// Whether the page count was asked for, so that it has to settle.
     pub used_total: bool,
+    /// Where anchors were in the last round.
+    pub positions: Option<&'a pages::Positions>,
+    /// Whether the page of an anchor was asked for, so that it has to settle.
+    pub used_positions: bool,
     started: Instant,
     ticks: u32,
     hyphens: HashMap<(usize, u64), Option<(u16, Abs)>>,
@@ -160,6 +164,8 @@ impl<'a> Engine<'a> {
             list_depth: 0,
             enum_parents: Vec::new(),
             used_total: false,
+            positions: None,
+            used_positions: false,
             started: Instant::now(),
             ticks: 0,
             hyphens: HashMap::new(),
@@ -314,6 +320,83 @@ impl<'a> Engine<'a> {
             }
             Some(n) => n.apply(&[self.page.number as u64]),
             None => self.page.number.to_string(),
+        }
+    }
+
+    /// The page number, as the document shows it, of the page an anchor
+    /// was on in the last round. `None` in the first round.
+    pub fn page_of(&mut self, anchor: &str) -> Option<String> {
+        self.used_positions = true;
+        let page = *self.positions?.page.get(anchor)?;
+        let pattern = self.page.numbering.as_deref().unwrap_or("1");
+        Some(match Numbering::parse(pattern) {
+            Some(n) => n.apply_last(&[page as u64 + 1]),
+            None => (page + 1).to_string(),
+        })
+    }
+
+    /// What a reference shows and where it leads.
+    pub fn reference(&mut self, r: &crate::model::Ref) -> (String, Option<Destination>) {
+        let Some(target) = self.info.targets.get(&r.to).cloned() else {
+            let names: Vec<&str> = self.info.targets.keys().map(String::as_str).collect();
+            let hint =
+                crate::decode::suggest(&r.to, &names).map_or(String::new(), |h| format!("; {h}"));
+            self.warn(format!(
+                "a reference points to \"{}\", but no heading or figure has that label{hint}",
+                r.to
+            ));
+            return ("??".into(), None);
+        };
+        let dest = Some(Destination::Label(target.anchor.clone()));
+        let lang = self.info.lang.clone();
+        if r.form == Some(crate::model::RefForm::Page) {
+            let page = self.page_of(&target.anchor).unwrap_or_else(|| "?".into());
+            let supplement = r
+                .supplement
+                .clone()
+                .unwrap_or_else(|| pages::word(&lang, "page").to_owned());
+            return if supplement.is_empty() {
+                (page, dest)
+            } else {
+                (format!("{supplement}\u{a0}{page}"), dest)
+            };
+        }
+        let supplement = r.supplement.clone().unwrap_or(target.supplement);
+        let text = match (&target.number, supplement.is_empty()) {
+            (Some(n), true) => n.clone(),
+            (Some(n), false) => format!("{supplement}\u{a0}{n}"),
+            // What has no number is referred to by its title.
+            (None, _) => target.title.clone(),
+        };
+        (text, dest)
+    }
+
+    /// The heading current on the page being set: the first one of the
+    /// level that starts on it, or else the last one before it.
+    pub fn running_heading(&mut self, level: u8, numbered: bool) -> String {
+        self.used_positions = true;
+        let Some(positions) = self.positions else {
+            return String::new();
+        };
+        let page = self.page.number.saturating_sub(1);
+        let mut current: Option<&pages::OutlineEntry> = None;
+        for entry in &self.info.outline {
+            if entry.kind != "heading" || entry.level != level {
+                continue;
+            }
+            match positions.page.get(&entry.anchor) {
+                Some(&p) if p < page => current = Some(entry),
+                Some(&p) if p == page => {
+                    current = Some(entry);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        match current {
+            Some(entry) if numbered => entry.title.clone(),
+            Some(entry) => entry.text.clone(),
+            None => String::new(),
         }
     }
 

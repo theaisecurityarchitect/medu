@@ -214,6 +214,84 @@ than the space; `alt` describes it for those who cannot see it.
 A picture may have 40 million pixels, all pictures of a document together
 250 million (`Limits::max_image_pixels`, `max_total_image_pixels`).
 
+## Figures, references and contents
+
+A `figure` gives content a number and a caption and keeps both together.
+Figures that hold a table are counted as tables, the others as figures; `kind`
+names a counter of your own. The word in front of the number follows the
+language of the document.
+
+```json
+{
+  "medu": 1,
+  "page": { "numbering": "1" },
+  "content": [
+    { "type": "outline" },
+    { "type": "heading", "text": "Results", "numbering": "1.1", "label": "results" },
+    [
+      "The share is shown in ",
+      { "type": "ref", "to": "fig:share" },
+      ", see ",
+      { "type": "ref", "to": "results" },
+      " on ",
+      { "type": "ref", "to": "results", "form": "page" },
+      "."
+    ],
+    {
+      "type": "figure",
+      "label": "fig:share",
+      "caption": "Share by region.",
+      "content": [{ "type": "rect", "width": "4cm", "height": "2cm", "fill": "#cccccc" }]
+    },
+    { "type": "outline", "target": "figure", "title": "Figures" }
+  ]
+}
+```
+
+- `ref` writes "Figure 1", "Table 2" or "Section 1.1" and links to the target.
+  `"form": "page"` writes the page instead. `supplement` replaces the word; an
+  empty text leaves it out. A reference to a label that does not exist shows
+  `??` and gives a warning.
+- `outline` lists the headings with their pages. `target` lists figures of a
+  kind instead (`"figure"`, `"table"`), `depth` stops at a heading level,
+  `title` replaces the title (empty for none), `fill` replaces the dots.
+- `running-heading` in a header or footer shows the heading that is current on
+  the page: the first one that starts on it, or else the last one before it.
+- `repeat` fills the room a line has left with copies of its content.
+
+```json
+{
+  "medu": 1,
+  "page": {
+    "header": [[{ "type": "running-heading" }, { "type": "space", "amount": "1fr" }, "Annual report"]]
+  },
+  "content": [
+    { "type": "heading", "text": "Outlook", "numbering": "1." },
+    ["Name ", { "type": "repeat", "content": "_" }]
+  ]
+}
+```
+
+## Quotes
+
+A `quote` in a line gets the quotation marks of the language. With
+`"block": true` it is set apart, and `attribution` names the source.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    ["She said ", { "type": "quote", "content": "not yet" }, " and left."],
+    {
+      "type": "quote",
+      "block": true,
+      "attribution": "Socrates",
+      "content": "I know that I know nothing."
+    }
+  ]
+}
+```
+
 ## Lists
 
 ```json

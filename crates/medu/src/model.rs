@@ -1291,6 +1291,112 @@ object! {
 }
 
 object! {
+    /// Content repeated across the room a line has left: the dots between a title and its page number.
+    pub struct Repeat {
+        /// What is repeated.
+        pub content: Inline,
+        /// The space between two copies.
+        pub gap: Length,
+    }
+    flatten(style: StyleProps)
+}
+
+keyword! {
+    /// Where the caption of a figure stands.
+    pub enum CaptionPosition { Bottom = "bottom", Top = "top" }
+}
+
+object! {
+    /// A figure: a picture, table or other content with a number and a caption.
+    pub struct Figure {
+        /// What the figure shows.
+        pub content: Content,
+        /// The caption.
+        pub caption: Option<Inline>,
+        /// What is counted together: "figure", "table", or a name of your own. A figure that holds a table is a "table" unless told otherwise.
+        pub kind: Option<String>,
+        /// The word in front of the number, such as "Figure". By default it follows from kind and language.
+        pub supplement: Option<String>,
+        /// The numbering pattern, "1" by default. "none" leaves the figure uncounted.
+        pub numbering: Option<String>,
+        /// A name by which the figure can be referenced.
+        pub label: Option<String>,
+        /// Where the caption stands.
+        pub caption_position: Option<CaptionPosition>,
+        /// The space between content and caption.
+        pub gap: Option<Length>,
+        /// Whether the figure appears in lists of figures.
+        pub outlined: bool = true,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    flatten(style: StyleProps)
+}
+
+keyword! {
+    /// What a reference shows.
+    pub enum RefForm { Normal = "normal", Page = "page" }
+}
+
+object! {
+    /// A reference to a labelled heading, figure or table: "Figure 3", "Section 2.1", or its page.
+    pub struct Ref {
+        /// The label of the target.
+        pub to: String,
+        /// The word in front of the number; by default that of the target. An empty text leaves it out.
+        pub supplement: Option<String>,
+        /// "page" refers to the page the target is on.
+        pub form: Option<RefForm>,
+    }
+    flatten(style: StyleProps)
+    required(to)
+}
+
+object! {
+    /// A table of contents, or a list of figures or tables.
+    pub struct Outline {
+        /// The title above the list; by default "Contents" in the language of the document. An empty text leaves it out.
+        pub title: Option<Inline>,
+        /// What is listed: "heading" by default, or a kind of figure such as "figure" or "table".
+        pub target: Option<String>,
+        /// The deepest heading level listed.
+        pub depth: Option<u8>,
+        /// How far each level is indented. By default so that numbers and titles line up.
+        pub indent: Option<Length>,
+        /// What fills the line between title and page number: dots by default, an empty text for nothing.
+        pub fill: Option<Inline>,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// The heading that is current on a page, for headers and footers: the first heading that starts on the page, or else the last one before it.
+    pub struct RunningHeading {
+        /// The level of heading looked for.
+        pub level: u8 = 1,
+        /// Whether the number of the heading is shown with it.
+        pub numbered: bool = true,
+    }
+}
+
+object! {
+    /// A quotation, in the line or set apart as a block.
+    pub struct Quote {
+        /// What is quoted.
+        pub content: Content,
+        /// Whether the quotation is set apart as a block.
+        pub block: bool,
+        /// Who said it; shown under a block quotation.
+        pub attribution: Option<Inline>,
+        /// Whether quotation marks are added. By default in the line but not for a block.
+        pub quotes: Option<bool>,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
     /// The number of the current page, for headers and footers.
     pub struct PageNumber {
         /// The pattern, for example "1", "i" or "1 / 1" (page and page count).
@@ -1344,6 +1450,12 @@ pub enum Node {
     Rect(Rect),
     Ellipse(Ellipse),
     Image(Image),
+    Repeat(Repeat),
+    Figure(Figure),
+    Ref(Ref),
+    Outline(Outline),
+    RunningHeading(RunningHeading),
+    Quote(Quote),
     PageNumber(PageNumber),
     PageCount(PageCount),
     Pad(Pad),
@@ -1361,7 +1473,10 @@ impl Node {
                 | Self::InlineBox(_)
                 | Self::PageNumber(_)
                 | Self::PageCount(_)
-        )
+                | Self::Ref(_)
+                | Self::Repeat(_)
+                | Self::RunningHeading(_)
+        ) || matches!(self, Self::Quote(q) if !q.block)
     }
 }
 
@@ -1387,6 +1502,12 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("ellipse", "An ellipse."),
     ("circle", "A circle."),
     ("image", "A picture."),
+    ("repeat", "Content repeated across the rest of a line."),
+    ("figure", "A figure with a number and a caption."),
+    ("ref", "A reference to a labelled element."),
+    ("outline", "A table of contents or list of figures."),
+    ("running_heading", "The heading current on a page."),
+    ("quote", "A quotation."),
     ("page_number", "The number of the current page."),
     ("page_count", "The number of pages."),
     ("pad", "Space around content."),
@@ -1415,6 +1536,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("bullet_list", "list"),
     ("rectangle", "rect"),
     ("img", "image"),
+    ("toc", "outline"),
+    ("table_of_contents", "outline"),
+    ("contents", "outline"),
+    ("reference", "ref"),
+    ("blockquote", "quote"),
     ("picture", "image"),
     ("figure-image", "image"),
     ("hr", "divider"),
@@ -1582,6 +1708,12 @@ impl Node {
             "divider" => Self::Line(decode_map(m, cx)),
             "rect" => Self::Rect(decode_map(m, cx)),
             "image" => Self::Image(decode_map(m, cx)),
+            "repeat" => Self::Repeat(decode_map(m, cx)),
+            "figure" => Self::Figure(decode_map(m, cx)),
+            "ref" => Self::Ref(decode_map(m, cx)),
+            "outline" => Self::Outline(decode_map(m, cx)),
+            "running_heading" => Self::RunningHeading(decode_map(m, cx)),
+            "quote" => Self::Quote(decode_map(m, cx)),
             "ellipse" | "circle" => {
                 let mut e: Ellipse = decode_map(m, cx);
                 e.circle = tag == "circle";
@@ -1682,6 +1814,12 @@ impl Decode for Node {
             el!("ellipse", Ellipse);
             el!("circle", Ellipse);
             el!("image", Image);
+            el!("repeat", Repeat);
+            el!("figure", Figure);
+            el!("ref", Ref);
+            el!("outline", Outline);
+            el!("running_heading", RunningHeading);
+            el!("quote", Quote);
             el!("page_number", PageNumber);
             el!("page_count", PageCount);
             el!("pad", Pad);

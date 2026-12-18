@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::grid::{Body, GCell, GridInput, GridLines, layout_grid};
 use super::inline::{halign_factor, layout_par};
 use super::{Engine, Error, Regions, Result};
-use crate::frame::{Frame, Item, PathItem, Shape, ellipse_path};
+use crate::frame::{Destination, Frame, Item, PathItem, Shape, ellipse_path};
 use crate::geom::{Abs, HAlign, Length, Point, Sides, Size, Sizing, Spacing, Stroke, VAlign};
 use crate::model::{self, Node};
 use crate::numbering::Numbering;
@@ -394,6 +394,29 @@ impl Flow<'_, '_> {
                     }));
                 }
                 nodes.extend(h.text.0.iter().cloned());
+                // Lines after the first begin where the title begins.
+                let st = match nodes.first() {
+                    Some(number @ Node::Text(_))
+                        if nodes.len() > 1
+                            && self.engine.heading_number(h).is_some()
+                            && st.hanging_indent.is_zero()
+                            && halign_factor(&st) == 0.0 =>
+                    {
+                        let unbounded = Regions {
+                            expand: false,
+                            ..Regions::unbounded(f64::INFINITY)
+                        };
+                        let frame = layout_inline_block(
+                            self.engine,
+                            std::slice::from_ref(number),
+                            &st,
+                            unbounded,
+                        )?;
+                        let hang = frame.size.w + st.abs(Length::em(0.3));
+                        st.with(|s| s.hanging_indent = Length::pt(hang))
+                    }
+                    _ => st,
+                };
                 let mut lines = layout_par(
                     self.engine,
                     &nodes,
@@ -459,17 +482,8 @@ impl Flow<'_, '_> {
             }
             Node::Pad(p) => {
                 let st = style.apply(&p.style);
-                self.space(st.abs(Length::em(1.2)), PAR);
-                let regions = self.child_regions();
-                let pad = p
-                    .padding
-                    .resolve(st.size, Size::new(regions.width, regions.full));
-                let frames = self.engine.nested(|e| {
-                    let inner = shrink_regions(regions, pad);
-                    let frames = layout_flow(e, &p.content.0, &st, inner)?;
-                    Ok(frames.into_iter().map(|f| pad_frame(f, pad)).collect())
-                })?;
-                self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx);
+                let sp = (st.abs(Length::em(1.2)), PAR);
+                self.pad(p, &st, sp, sp, idx)?;
             }
             Node::Table(t) => {
                 let st = style.apply(&t.style);
@@ -539,6 +553,60 @@ impl Flow<'_, '_> {
                 let below = spacing_of(img.below, style);
                 self.single(frame, &st, above, below, false, idx);
             }
+            Node::Figure(fig) => self.figure(fig, style, idx)?,
+            Node::Outline(o) => self.outline(o, style, idx)?,
+            Node::Quote(q) => {
+                // Quotes in a line were taken as text above.
+                let mut content = q.content.0.clone();
+                if q.quotes == Some(true) {
+                    if let Some(Node::Par(p)) = content.first_mut() {
+                        p.text.0.insert(0, Node::Text("\"".into()));
+                    }
+                    if let Some(Node::Par(p)) = content.last_mut() {
+                        p.text.0.push(Node::Text("\"".into()));
+                    }
+                }
+                let mut inner = vec![Node::Block(model::Block {
+                    content: model::Content(content),
+                    ..Default::default()
+                })];
+                if let Some(attribution) = &q.attribution {
+                    inner.push(Node::Space(model::Space {
+                        amount: Spacing::Rel(crate::geom::Rel::em(0.9)),
+                        weak: true,
+                    }));
+                    let mut text = vec![Node::Text("\u{2014} ".into())];
+                    text.extend(attribution.0.iter().cloned());
+                    inner.push(Node::Block(model::Block {
+                        content: model::Content(vec![Node::Par(model::Par {
+                            text: model::Inline(text),
+                            ..Default::default()
+                        })]),
+                        style: model::StyleProps {
+                            align: Some(crate::geom::Align {
+                                h: Some(crate::geom::HAlign::End),
+                                v: None,
+                            }),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }));
+                }
+                let pad = model::Pad {
+                    content: model::Content(inner),
+                    padding: Sides {
+                        left: crate::geom::Rel::em(1.0),
+                        right: crate::geom::Rel::em(1.0),
+                        top: crate::geom::Rel::ZERO,
+                        bottom: crate::geom::Rel::ZERO,
+                    },
+                    style: model::StyleProps::default(),
+                };
+                let st = style.apply(&q.style);
+                let above = (st.abs(Length::em(2.4)), BLOCK);
+                let below = (st.abs(Length::em(1.8)), BLOCK);
+                self.pad(&pad, &st, above, below, idx)?;
+            }
             Node::Rect(_) | Node::Ellipse(_) => {
                 let regions = self.child_regions();
                 let frame = self
@@ -548,6 +616,235 @@ impl Flow<'_, '_> {
                 self.single(frame, style, sp, sp, false, idx);
             }
             _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Flow<'_, '_> {
+    /// Content with space around it; `st` is the style inside.
+    fn pad(
+        &mut self,
+        p: &model::Pad,
+        st: &Rc<Style>,
+        above: (Abs, u8),
+        below: (Abs, u8),
+        idx: usize,
+    ) -> Result<()> {
+        self.space(above.0, above.1);
+        let regions = self.child_regions();
+        let pad = p
+            .padding
+            .resolve(st.size, Size::new(regions.width, regions.full));
+        let frames = self.engine.nested(|e| {
+            let inner = shrink_regions(regions, pad);
+            let frames = layout_flow(e, &p.content.0, st, inner)?;
+            Ok(frames.into_iter().map(|f| pad_frame(f, pad)).collect())
+        })?;
+        self.multi(frames, st, below, false, idx);
+        Ok(())
+    }
+
+    /// A figure: content and caption, centred, kept together.
+    fn figure(&mut self, fig: &model::Figure, style: &Rc<Style>, idx: usize) -> Result<()> {
+        let st = style.apply(&fig.style);
+        let st = if fig.style.align.is_none() {
+            st.apply(&model::StyleProps {
+                align: Some(crate::geom::Align {
+                    h: Some(crate::geom::HAlign::Center),
+                    v: None,
+                }),
+                ..Default::default()
+            })
+        } else {
+            st
+        };
+        let known = self.engine.info.figures.get(&super::pages::node_id(fig));
+        let mut nodes: Vec<Node> = fig.content.0.clone();
+        if let Some(caption) = &fig.caption {
+            let mut text: Vec<Node> = Vec::new();
+            if let Some(prefix) = known.and_then(|k| k.prefix.as_ref()) {
+                let separator = match st.lang.get(..2) {
+                    Some("fr") => ".\u{a0}\u{2013} ",
+                    Some("ru") => ". ",
+                    _ => ": ",
+                };
+                text.push(Node::Text(format!("{prefix}{separator}")));
+            }
+            text.extend(caption.0.iter().cloned());
+            let par = Node::Par(model::Par {
+                text: model::Inline(text),
+                ..Default::default()
+            });
+            let gap = Node::Space(model::Space {
+                amount: Spacing::Rel(crate::geom::Rel {
+                    ratio: 0.0,
+                    length: fig.gap.unwrap_or(Length::em(0.65)),
+                }),
+                weak: true,
+            });
+            if fig.caption_position == Some(model::CaptionPosition::Top) {
+                nodes.insert(0, gap);
+                nodes.insert(0, par);
+            } else {
+                nodes.push(gap);
+                nodes.push(par);
+            }
+        }
+        let above = spacing_of(fig.above, style);
+        let below = spacing_of(fig.below, style);
+        let mut regions = self.child_regions();
+        regions.can_break = false;
+        regions.height = f64::INFINITY;
+        regions.expand = true;
+        let anchor = known.map(|k| k.anchor.clone());
+        let frames = self
+            .engine
+            .nested(|e| layout_flow(e, &nodes, &st, regions))?;
+        if let Some(mut frame) = frames.into_iter().next() {
+            if let Some(anchor) = anchor {
+                frame.prepend(Point::ZERO, Item::Anchor(anchor));
+            }
+            self.single(frame, &st, above, below, false, idx);
+        }
+        Ok(())
+    }
+
+    /// A table of contents or a list of figures.
+    fn outline(&mut self, o: &model::Outline, style: &Rc<Style>, idx: usize) -> Result<()> {
+        let st = style.apply(&o.style);
+        let info = self.engine.info;
+        let title = match &o.title {
+            Some(title) => title.0.clone(),
+            None => vec![Node::Text(
+                super::pages::word(&st.lang, "contents").to_owned(),
+            )],
+        };
+        let has_title = title
+            .iter()
+            .any(|n| !matches!(n, Node::Text(t) if t.is_empty()));
+        if has_title {
+            let heading = Node::Heading(model::Heading {
+                text: model::Inline(title),
+                outlined: false,
+                ..Default::default()
+            });
+            self.node(&heading, style, idx)?;
+        }
+        let target = o.target.as_deref().unwrap_or("heading");
+        let depth = o.depth.unwrap_or(u8::MAX);
+        let entries: Vec<&super::pages::OutlineEntry> = info
+            .outline
+            .iter()
+            .filter(|e| e.outlined && e.kind == target && e.level <= depth)
+            .collect();
+        let gap = st.abs(Length::em(0.5));
+        let unbounded = Regions {
+            expand: false,
+            ..Regions::unbounded(f64::INFINITY)
+        };
+        // The numbers of a level share one column, as wide as the widest.
+        let mut prefixes: Vec<Option<Frame>> = Vec::with_capacity(entries.len());
+        let mut widths: Vec<Option<Abs>> = Vec::new();
+        for entry in &entries {
+            self.engine.tick()?;
+            let frame = match &entry.number {
+                Some(number) => Some(layout_inline_block(
+                    self.engine,
+                    &[Node::Text(number.clone())],
+                    &st,
+                    unbounded,
+                )?),
+                None => None,
+            };
+            let level = usize::from(entry.level.max(1)) - 1;
+            if widths.len() <= level {
+                widths.resize(level + 1, None);
+            }
+            if let Some(frame) = &frame {
+                let inset = frame.size.w + gap;
+                widths[level] = Some(widths[level].map_or(inset, |w: Abs| w.max(inset)));
+            }
+            prefixes.push(frame);
+        }
+        let fallback = st.abs(Length::em(1.2));
+        let column = |level: usize| widths.get(level).copied().flatten().unwrap_or(fallback);
+        let fill: Vec<Node> = match &o.fill {
+            Some(fill)
+                if fill
+                    .0
+                    .iter()
+                    .all(|n| matches!(n, Node::Text(t) if t.is_empty())) =>
+            {
+                vec![Node::Space(model::Space {
+                    amount: Spacing::Fr(1.0),
+                    weak: false,
+                })]
+            }
+            fill => {
+                let content = match fill {
+                    Some(fill) => fill.clone(),
+                    None => model::Inline(vec![Node::Text(".".into())]),
+                };
+                vec![
+                    Node::Text(" ".into()),
+                    Node::Repeat(model::Repeat {
+                        content,
+                        gap: Length::em(0.15),
+                        ..Default::default()
+                    }),
+                    Node::Text(" ".into()),
+                ]
+            }
+        };
+        let leading = st.abs(st.leading);
+        let width = self.regions.width;
+        let plain = st.with(|s| {
+            s.justify = false;
+            s.first_line_indent = Length::ZERO;
+            s.hanging_indent = Length::ZERO;
+            s.align = HAlign::Start;
+        });
+        for (entry, prefix) in entries.into_iter().zip(prefixes) {
+            let level = usize::from(entry.level.max(1)) - 1;
+            let base: Abs = match o.indent {
+                Some(indent) => level as f64 * st.abs(indent),
+                None => (0..level).map(column).sum(),
+            };
+            let hang = match (&prefix, o.indent) {
+                (Some(p), Some(_)) => p.size.w + gap,
+                (Some(p), None) => (p.size.w + gap).max(column(level)),
+                (None, _) => 0.0,
+            };
+            let inset = (base + hang).min(width * 0.8).max(0.0);
+            let page = self
+                .engine
+                .page_of(&entry.anchor)
+                .unwrap_or_else(|| "0".into());
+            let mut nodes = entry.body.clone();
+            nodes.extend(fill.iter().cloned());
+            nodes.push(Node::Text(format!("\u{2060}{page}")));
+            let linked = plain.with(|s| s.link = Some(Destination::Label(entry.anchor.clone())));
+            let lines = layout_par(self.engine, &nodes, &linked, width - inset, true, false)?;
+            self.space(leading, BLOCK);
+            let mut prefix = prefix;
+            for (i, line) in lines.into_iter().enumerate() {
+                if i > 0 {
+                    self.space(leading, LEADING);
+                }
+                let mut row = Frame::new(Size::new(width, line.size.h));
+                row.baseline = Some(line.baseline());
+                if let Some(p) = prefix.take() {
+                    let y = line.baseline() - p.baseline();
+                    row.push_frame(Point::new(inset - hang, y), p);
+                }
+                row.push_frame(Point::new(inset, 0.0), line);
+                if !self.make_room(row.size.h, row.size.h) {
+                    return Ok(());
+                }
+                self.push_frame(row, 0.0, plain.valign, false, idx);
+            }
+            self.space(leading, BLOCK);
         }
         Ok(())
     }
