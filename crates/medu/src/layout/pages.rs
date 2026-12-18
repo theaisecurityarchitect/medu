@@ -233,6 +233,7 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             | Node::Polygon(_)
             | Node::Curve(_)
             | Node::Image(_)
+            | Node::Barcode(..)
             | Node::Ref(_)
             | Node::Outline(_)
             | Node::RunningHeading(_)

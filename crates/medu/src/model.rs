@@ -1250,6 +1250,66 @@ object! {
     required(src)
 }
 
+keyword! {
+    /// The kind of a code to scan.
+    pub enum BarcodeKind { Qr = "qr", Code128 = "code128", Ean13 = "ean13", Ean8 = "ean8" }
+}
+
+keyword! {
+    /// How much of a QR code may be damaged: about 7, 15, 25 or 30 percent.
+    pub enum BarcodeLevel { Medium = "medium", Low = "low", Quartile = "quartile", High = "high" }
+}
+
+object! {
+    /// A QR code or bar code.
+    pub struct Barcode {
+        /// What it says. For "ean13" and "ean8" the number, with or without its check digit; for "code128" letters, digits and simple signs; a "qr" code holds any text.
+        pub value: String,
+        /// The kind: "qr", "code128", "ean13" or "ean8".
+        pub kind: BarcodeKind,
+        /// How much of a QR code may be damaged or covered: "low", "medium", "quartile" or "high". More is taken if it fits into the same size.
+        pub level: BarcodeLevel,
+        /// The width, with the free space around. By default large enough to be scanned from close by.
+        pub width: Option<Rel>,
+        /// The length of the bars, 2 cm by default. A QR code is as high as it is wide.
+        pub height: Option<Rel>,
+        /// The colour of the dark parts, black by default. Scanners need it dark on light.
+        pub color: Option<Paint>,
+        /// What is behind the code and its free space. By default nothing.
+        pub background: Option<Paint>,
+        /// Whether the free space that scanners need is kept around the code.
+        pub quiet: bool = true,
+        /// A description for those who cannot see it. By default what the code says.
+        pub alt: Option<String>,
+        /// Where the code stands across the width.
+        pub align: Option<Align>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    required(value)
+}
+
+impl Barcode {
+    fn symbol(&self) -> Result<crate::barcode::Symbol, String> {
+        use crate::barcode::{Kind, Level};
+        let kind = match self.kind {
+            BarcodeKind::Qr => Kind::Qr,
+            BarcodeKind::Code128 => Kind::Code128,
+            BarcodeKind::Ean13 => Kind::Ean13,
+            BarcodeKind::Ean8 => Kind::Ean8,
+        };
+        let level = match self.level {
+            BarcodeLevel::Low => Level::Low,
+            BarcodeLevel::Medium => Level::Medium,
+            BarcodeLevel::Quartile => Level::Quartile,
+            BarcodeLevel::High => Level::High,
+        };
+        crate::barcode::Symbol::new(kind, level, &self.value)
+    }
+}
+
 object! {
     /// A rectangle, optionally with content.
     pub struct Rect {
@@ -1641,6 +1701,7 @@ pub enum Node {
     Polygon(Polygon),
     Curve(Curve),
     Image(Image),
+    Barcode(Barcode, std::sync::Arc<crate::barcode::Symbol>),
     Repeat(Repeat),
     Figure(Figure),
     Ref(Ref),
@@ -1704,6 +1765,7 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("polygon", "A shape with straight sides."),
     ("curve", "A free shape of lines and curves."),
     ("image", "A picture."),
+    ("barcode", "A QR code or bar code."),
     ("repeat", "Content repeated across the rest of a line."),
     ("figure", "A figure with a number and a caption."),
     ("ref", "A reference to a labelled element."),
@@ -1979,6 +2041,29 @@ impl Node {
             "divider" => Self::Line(decode_map(m, cx)),
             "rect" => Self::Rect(decode_map(m, cx)),
             "image" => Self::Image(decode_map(m, cx)),
+            "barcode" => {
+                let b: Barcode = decode_map(m, cx);
+                // A value that is missing or no text was reported already.
+                if !m.get("value").is_some_and(Value::is_string) {
+                    return None;
+                }
+                let symbol = match b.symbol() {
+                    Ok(symbol) => symbol,
+                    Err(message) => {
+                        cx.key("value", |cx| cx.error(message, None));
+                        return None;
+                    }
+                };
+                if symbol.cost() > cx.barcode_room {
+                    if cx.barcode_room > 0 {
+                        cx.barcode_room = 0;
+                        cx.error("the document has too many codes to scan", None);
+                    }
+                    return None;
+                }
+                cx.barcode_room -= symbol.cost();
+                Self::Barcode(b, std::sync::Arc::new(symbol))
+            }
             "repeat" => Self::Repeat(decode_map(m, cx)),
             "figure" => Self::Figure(decode_map(m, cx)),
             "ref" => Self::Ref(decode_map(m, cx)),
@@ -2156,6 +2241,7 @@ impl Decode for Node {
             el!("polygon", Polygon);
             el!("curve", Curve);
             el!("image", Image);
+            el!("barcode", Barcode);
             el!("repeat", Repeat);
             el!("figure", Figure);
             el!("ref", Ref);

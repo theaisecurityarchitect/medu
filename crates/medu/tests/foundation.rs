@@ -2113,3 +2113,50 @@ fn an_electronic_invoice() {
         assert!(err.to_string().contains(word), "{err}");
     }
 }
+
+// ---- codes to scan ----
+
+#[test]
+fn codes_are_drawn_and_described() {
+    let limits = Limits::default();
+    let json = r##"{"medu":1,"info":{"title":"Codes","date":"2026-01-31"},"pdf":{"standard":["a-2a","ua-1"]},"content":[
+        {"type":"barcode","value":"https://example.org"},
+        {"type":"barcode","value":"MEDU","width":"3cm","quiet":false,"color":"navy","background":"#eee","align":"center"},
+        {"type":"barcode","kind":"ean13","value":"4006381333931","height":"1cm"},
+        {"type":"figure","caption":"Scan me","content":[{"type":"barcode","kind":"code128","value":"A-1","alt":"Shelf A-1"}]}
+    ]}"##;
+    let out = medu::render_pdf(json, &FontBook::new(), &limits).expect("codes");
+    assert_eq!(out.pages, 1);
+    for words in [
+        "QR code: https://example.org",
+        "EAN-13: 4006381333931",
+        "Shelf A-1",
+    ] {
+        assert!(has(&out.pdf, words), "{words}");
+    }
+    for (bad, path) in [
+        (r#"{"type":"barcode"}"#, "/content/0"),
+        (r#"{"type":"barcode","value":""}"#, "/content/0/value"),
+        (
+            r#"{"type":"barcode","kind":"ean13","value":"4006381333932"}"#,
+            "/content/0/value",
+        ),
+        (
+            r#"{"type":"barcode","kind":"pdf417","value":"1"}"#,
+            "/content/0/kind",
+        ),
+    ] {
+        match medu::parse(&format!(r#"{{"medu":1,"content":[{bad}]}}"#), &limits) {
+            Err(medu::Error::Invalid(p)) => assert_eq!(p[0].path, path, "{bad}: {p:?}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    // Many large codes from little text are stopped early.
+    let json = format!(
+        r#"{{"medu":1,"data":{{"t":"{}"}},"content":[{}]}}"#,
+        "x".repeat(2900),
+        vec![r#"{"type":"barcode","level":"low","value":"{{ t }}"}"#; 150].join(",")
+    );
+    let err = medu::parse(&json, &limits).expect_err("too many");
+    assert!(err.to_string().contains("too many codes"), "{err}");
+}

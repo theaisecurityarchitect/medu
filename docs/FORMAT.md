@@ -295,6 +295,27 @@ curve takes the room from its origin to its furthest points.
 }
 ```
 
+A `barcode` is a code to scan. `kind` is `"qr"` (the default, for any text),
+`"code128"`, `"ean13"` or `"ean8"`. The check digit of an EAN may be left out;
+if it is there, it has to be right. `width` counts with the free space around
+that scanners need; `"quiet": false` leaves that space to you. `level` says how
+much of a QR code may be covered (`"low"`, `"medium"`, `"quartile"`,
+`"high"`). Digits under the bars are not written; put them there as text.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "barcode", "value": "https://example.org/invoice/2026-0001", "width": "3cm" },
+    { "type": "barcode", "kind": "ean13", "value": "4006381333931", "height": "1.5cm" },
+    { "type": "barcode", "kind": "code128", "value": "PARCEL-0042", "align": "center" }
+  ]
+}
+```
+
+A QR code for a bank transfer (EPC, "GiroCode") is an ordinary one whose
+`value` holds the lines the banks agreed on, with `"level": "medium"`.
+
 Wherever a fill, a text colour or the `paint` of a stroke is asked for, an
 object may stand instead of a colour.
 

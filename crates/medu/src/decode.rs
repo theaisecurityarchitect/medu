@@ -64,6 +64,8 @@ pub struct Cx<'a> {
     /// How many more colours the gradients may be made of. A gradient takes
     /// far more room in a PDF than in the document.
     pub gradient_room: usize,
+    /// How many more modules the codes to scan may have, for the same reason.
+    pub barcode_room: usize,
     serial: u32,
 }
 
@@ -79,6 +81,7 @@ impl<'a> Cx<'a> {
             depth: 0,
             style_room: 64 << 20,
             gradient_room: 1 << 20,
+            barcode_room: 3 << 20,
             serial: 0,
         }
     }

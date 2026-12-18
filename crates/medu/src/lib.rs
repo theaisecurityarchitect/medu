@@ -12,6 +12,7 @@
 
 #![warn(missing_docs)]
 
+pub mod barcode;
 pub mod curve;
 pub mod decode;
 pub mod export;

@@ -59,7 +59,8 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Tilings: stripes, grid, dots and checks work; tiles with content of their own are missing
 - [ ] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
 - [ ] Diagrams of nodes and connections
-- [ ] QR codes and bar codes
+- [x] QR codes; bar codes Code 128, EAN-13 and EAN-8
+- [ ] Data Matrix, Aztec, PDF417, Code 39, ITF and GS1-128; digits under the bars
 
 ## 6. Mathematics
 - [ ] A formula notation in a string, and formulas as structured JSON

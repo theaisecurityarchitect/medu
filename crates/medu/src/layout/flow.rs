@@ -915,6 +915,20 @@ impl Flow<'_, '_> {
                 let below = spacing_of(img.below, style);
                 self.single(frame, &st, above, below, false, idx);
             }
+            Node::Barcode(b, symbol) => {
+                let width = self.child_regions().width;
+                let frame = layout_barcode(self.engine, b, symbol, style, width);
+                let st = match b.align {
+                    Some(align) => style.apply(&model::StyleProps {
+                        align: Some(align),
+                        ..Default::default()
+                    }),
+                    None => style.clone(),
+                };
+                let above = spacing_of(b.above, style);
+                let below = spacing_of(b.below, style);
+                self.single(frame, &st, above, below, false, idx);
+            }
             Node::Figure(fig) => self.figure(fig, style, idx)?,
             Node::Outline(o) => self.outline(o, style, idx)?,
             Node::Quote(q) => {
@@ -1357,6 +1371,60 @@ fn tag_all(frames: &mut [Frame], tags: &[Tag]) {
     }
 }
 
+/// Lays out a code to scan.
+fn layout_barcode(
+    engine: &mut Engine,
+    b: &model::Barcode,
+    symbol: &crate::barcode::Symbol,
+    style: &Style,
+    region: Abs,
+) -> Frame {
+    const MAX: Abs = 1.0e5;
+    // Sizes usual for reading from close by: 0.42 mm for the squares of a QR
+    // code, 0.33 mm for the thinnest bar.
+    let natural = if symbol.height.is_some() { 1.2 } else { 0.935 };
+    let base = if region.is_finite() { region } else { 0.0 };
+    let given =
+        |r: Option<crate::geom::Rel>| r.map(|r| r.resolve(style.size, base).clamp(0.0, MAX));
+    let (left, right, above) = if b.quiet { symbol.quiet } else { (0, 0, 0) };
+    let across = (symbol.width + left + right) as f64;
+    let width = given(b.width)
+        // The height of a square code gives its width as well.
+        .or_else(|| given(b.height).filter(|_| symbol.height.is_some()))
+        .unwrap_or_else(|| (across * natural).min(region));
+    let module = width / across;
+    let height = match symbol.height {
+        Some(h) => (h + 2 * above) as f64 * module,
+        None => given(b.height).unwrap_or(2.0 * 72.0 / 2.54),
+    };
+    let mut frame = Frame::new(Size::new(width, height));
+    if width > 0.0 && height > 0.0 {
+        if let Some(paint) = &b.background {
+            let back = Shape::rect(frame.size, paint.clone());
+            frame.push(Point::ZERO, Item::Shape(back));
+        }
+        let at = Point::new(left as f64 * module, above as f64 * module);
+        let black = crate::paint::Paint::Solid(crate::geom::Color::BLACK);
+        frame.push(
+            Point::ZERO,
+            Item::Shape(Shape {
+                path: symbol.path(at, module, height),
+                fill: Some(b.color.clone().unwrap_or(black)),
+                even_odd: false,
+                stroke: None,
+            }),
+        );
+    }
+    if !engine.in_figure {
+        let tags = engine.tag(match b.alt.as_deref().map(str::trim) {
+            Some("") => Role::Artifact(ArtifactKind::Decoration),
+            alt => Role::Figure(Some(alt.unwrap_or(&symbol.words).into())),
+        });
+        frame.tag(tags);
+    }
+    frame
+}
+
 /// Whether the content of a figure is a drawing, and how its pictures are
 /// described.
 fn describe(nodes: &[Node]) -> (bool, Option<String>) {
@@ -1366,6 +1434,10 @@ fn describe(nodes: &[Node]) -> (bool, Option<String>) {
         Node::Image(i) => {
             drawn = true;
             words.extend(i.alt.as_deref());
+        }
+        Node::Barcode(b, symbol) => {
+            drawn = true;
+            words.push(b.alt.as_deref().unwrap_or(&symbol.words));
         }
         Node::Line(_) | Node::Rect(_) | Node::Ellipse(_) | Node::Polygon(_) | Node::Curve(_) => {
             drawn = true;
