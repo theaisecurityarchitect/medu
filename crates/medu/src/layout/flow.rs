@@ -1794,6 +1794,13 @@ impl Flow<'_, '_, '_> {
                 }
                 let width = self.child_regions().width;
                 let frame = layout_equation(self.engine, e, formula, &st, width)?;
+                let full = self.regions.full;
+                if full.is_finite() && frame.size.h > full + 0.5 {
+                    self.engine.warn(format!(
+                        "a formula is {:.0} pt higher than its page, and the rest is cut off; divide it into several equations",
+                        frame.size.h - full
+                    ));
+                }
                 let above = spacing_of(e.above, style);
                 let below = spacing_of(e.below, style);
                 self.single(frame, &st, above, below, false, idx)?;

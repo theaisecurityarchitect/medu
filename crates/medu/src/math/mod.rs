@@ -87,6 +87,14 @@ pub enum ColumnAlign {
     Right,
 }
 
+/// The first or the last row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Edge {
+    First,
+    Last,
+}
+
 /// Rows and columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Table {
@@ -101,6 +109,12 @@ pub struct Table {
     /// Whether these are lines of a formula that are aligned with each
     /// other, rather than a matrix.
     pub lines: bool,
+    /// Room added below the rows with these numbers: a multiple of the font
+    /// size, or points.
+    pub extra: Vec<(usize, f64, bool)>,
+    /// Whether the first row or the last one is on the line, instead of the
+    /// middle of the whole.
+    pub on_line: Option<Edge>,
     /// The size of the cells, if it is not that of a matrix.
     pub size: Option<Size>,
     /// The brackets around it.
@@ -215,6 +229,8 @@ pub enum Math {
     Boxed(Box<Math>),
     /// The room of something: its width, its height or both.
     Phantom(Box<Math>, bool, bool),
+    /// Something whose height, depth or both take no room.
+    Smash(Box<Math>, bool, bool),
 }
 
 /// How ordinary text in a formula is set.
@@ -269,9 +285,7 @@ pub fn class_of(c: char) -> Class {
         | '▷'
         | '◁'
         | '◦'
-        | '⨝'..='⩥'
-        | '⊲'
-        | '⊳' => Binary,
+        | '⨝'..='⩥' => Binary,
         '∈'..='∍'
         | '∝'
         | '∣'..='∦'
@@ -281,8 +295,7 @@ pub fn class_of(c: char) -> Class {
         | '⊏'..='⊒'
         | '⊢'
         | '⊣'
-        | '⊦'..='⊱'
-        | '⊴'..='⊸'
+        | '⊦'..='⊸'
         | '⋈'
         | '⋍'
         | '⋐'
@@ -315,7 +328,7 @@ fn is_variable(c: char) -> bool {
     c.is_ascii_alphabetic()
         || matches!(
             c,
-            'α'..='ω' | '∂' | 'ϵ' | 'ϑ' | 'ϰ' | 'ϕ' | 'ϱ' | 'ϖ' | 'ı' | 'ȷ' | 'ħ'
+            'α'..='ω' | '∂' | 'ϵ' | 'ϑ' | 'ϰ' | 'ϕ' | 'ϱ' | 'ϖ' | 'ı' | 'ȷ'
         )
 }
 
@@ -396,6 +409,9 @@ pub fn styled(c: char, v: Variant) -> (char, Option<char>) {
     if italic && !v.bold && matches!(c, 'ı' | 'ȷ') {
         return (if c == 'ı' { '𝚤' } else { '𝚥' }, None);
     }
+    if italic && c == 'ħ' {
+        return ('ℏ', None);
+    }
     let i = match c {
         'Α'..='Ρ' | 'Σ'..='Ω' => c as u32 - 0x391,
         'ϴ' => 17,
@@ -424,18 +440,54 @@ pub fn styled(c: char, v: Variant) -> (char, Option<char>) {
 /// The longest description of a formula in plain characters.
 const MAX_WORDS: usize = 4000;
 
+/// The name of a mark in the notation formulas are written in.
+fn name_of(mark: char) -> &'static str {
+    symbols::ACCENTS
+        .iter()
+        .find(|(_, m, ..)| *m == mark)
+        .map_or("mark", |(n, ..)| n)
+}
+
+/// Whether a part is one thing, also without brackets around it.
+fn is_single(m: &Math) -> bool {
+    match m {
+        Math::Row(parts) => match &parts[..] {
+            [] => true,
+            [one] => is_single(one),
+            parts => parts
+                .iter()
+                .all(|p| matches!(p, Math::Symbol(c, ..) if c.is_ascii_digit())),
+        },
+        Math::Group(b) | Math::Class(b, ..) | Math::Size(b, _) | Math::Color(b, _) => is_single(b),
+        Math::Smash(b, ..) => is_single(b),
+        Math::Symbol(..)
+        | Math::Operator(..)
+        | Math::Text(..)
+        | Math::Accent { .. }
+        | Math::Line(..)
+        | Math::Cancel(..)
+        | Math::Sized(..) => true,
+        Math::Fenced { open, close, .. } => open.is_some() && close.is_some(),
+        Math::Table(t) => t.open.is_some() && t.close.is_some(),
+        Math::Root { index, .. } => index.is_some(),
+        Math::Fraction { brackets, .. } => *brackets,
+        _ => false,
+    }
+}
+
 /// Writes a formula in plain characters, for those who cannot see it and
-/// for bookmarks.
+/// for bookmarks. What brackets or the place of a sign say on paper is said
+/// with brackets and spaces; spaces that are too many go in the end.
 fn write_words(m: &Math, out: &mut String) {
     if out.len() > MAX_WORDS {
         return;
     }
-    // In brackets, unless it is a single letter.
+    // In brackets, unless it is one thing anyway.
     fn tight(m: &Math, out: &mut String) {
         let mut part = String::new();
         write_words(m, &mut part);
         let part = part.trim();
-        if part.chars().count() <= 1 || part.chars().all(|c| c.is_ascii_digit()) {
+        if is_single(m) {
             out.push_str(part);
         } else {
             out.push('(');
@@ -443,21 +495,47 @@ fn write_words(m: &Math, out: &mut String) {
             out.push(')');
         }
     }
-    let spaced = |s: &str, out: &mut String| {
-        if !out.ends_with([' ', '(']) && !out.is_empty() {
+    fn called(name: &str, parts: &[&Math], out: &mut String) {
+        out.push_str(name);
+        out.push('(');
+        for (i, m) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_words(m, out);
+        }
+        out.push_str(") ");
+    }
+    // What is one thing with the sign before it would change its meaning.
+    let apart = |out: &mut String| {
+        if out.ends_with(|c: char| c.is_alphanumeric() || c == ')') {
             out.push(' ');
         }
+    };
+    let spaced = |s: &str, out: &mut String| {
+        out.push(' ');
         out.push_str(s);
         out.push(' ');
     };
     match m {
         Math::Row(parts) => parts.iter().for_each(|p| write_words(p, out)),
+        Math::Class(b, class, _) => match b.as_ref() {
+            // A sign struck out by \not.
+            Math::Cancel(inner, ..)
+                if matches!(class, Class::Relation | Class::Binary)
+                    && matches!(inner.as_ref(), Math::Symbol(..)) =>
+            {
+                out.push_str(" not");
+                write_words(inner, out);
+            }
+            _ => write_words(b, out),
+        },
         Math::Group(b)
-        | Math::Class(b, ..)
         | Math::Size(b, _)
         | Math::Color(b, _)
-        | Math::Cancel(b, ..)
-        | Math::Boxed(b) => write_words(b, out),
+        | Math::Boxed(b)
+        | Math::Smash(b, ..) => write_words(b, out),
+        Math::Cancel(b, ..) => called("cancel", &[b], out),
         Math::Symbol(c, class, ..) => match class {
             Class::Relation | Class::Binary => spaced(c.encode_utf8(&mut [0; 4]), out),
             Class::Punctuation => {
@@ -469,7 +547,7 @@ fn write_words(m: &Math, out: &mut String) {
         Math::Text(s, _) => out.push_str(s),
         Math::Operator(s, ..) => spaced(s, out),
         Math::Space(w, _) => {
-            if *w >= 0.15 && !out.ends_with(' ') {
+            if *w >= 0.15 {
                 out.push(' ');
             }
         }
@@ -480,25 +558,28 @@ fn write_words(m: &Math, out: &mut String) {
             brackets,
             ..
         } => {
+            apart(out);
             if *brackets {
                 out.push('(');
             }
             tight(above, out);
             out.push_str(if *line { "/" } else { " over " });
             tight(below, out);
-            if *brackets {
-                out.push(')');
-            }
+            out.push_str(if *brackets { ") " } else { " " });
         }
         Math::Root { body, index } => {
-            if let Some(index) = index {
-                tight(index, out);
+            apart(out);
+            match index {
+                Some(index) => called("root", &[index, body], out),
+                None => {
+                    out.push('√');
+                    tight(body, out);
+                    out.push(' ');
+                }
             }
-            out.push('√');
-            tight(body, out);
         }
         Math::Scripts { base, below, above } => {
-            write_words(base, out);
+            tight(base, out);
             if let Some(below) = below {
                 out.push('_');
                 tight(below, out);
@@ -515,8 +596,16 @@ fn write_words(m: &Math, out: &mut String) {
                 }
                 None => {}
             }
+            out.push(' ');
         }
-        Math::Accent { base, .. } | Math::Line(base, _) => write_words(base, out),
+        Math::Accent { base, mark, .. } => {
+            apart(out);
+            called(name_of(*mark), &[base], out);
+        }
+        Math::Line(base, over) => {
+            apart(out);
+            called(if *over { "overline" } else { "underline" }, &[base], out);
+        }
         Math::Fenced {
             open,
             parts,
@@ -526,7 +615,9 @@ fn write_words(m: &Math, out: &mut String) {
             out.extend(open);
             for (i, part) in parts.iter().enumerate() {
                 if i > 0 {
+                    out.push(' ');
                     out.extend(bars.get(i - 1).copied().flatten());
+                    out.push(' ');
                 }
                 write_words(part, out);
             }
@@ -536,16 +627,23 @@ fn write_words(m: &Math, out: &mut String) {
         Math::Arrow { mark, above, below } => {
             spaced(mark.encode_utf8(&mut [0; 4]), out);
             for m in std::iter::once(above).chain(below) {
-                tight(m, out);
-                out.push(' ');
+                let mut part = String::new();
+                write_words(m, &mut part);
+                if !part.trim().is_empty() {
+                    out.push('(');
+                    out.push_str(part.trim());
+                    out.push_str(") ");
+                }
             }
         }
         Math::Stack {
             base, above, below, ..
         } => {
-            write_words(base, out);
-            for m in above.iter().chain(below) {
-                tight(m, out);
+            apart(out);
+            if let Some(above) = above {
+                called("overset", &[above, base], out);
+            } else if let Some(below) = below {
+                called("underset", &[below, base], out);
             }
         }
         Math::Table(t) => {
@@ -573,7 +671,11 @@ fn words(m: &Math) -> String {
     write_words(m, &mut raw);
     let mut out = String::with_capacity(raw.len());
     for word in raw.split_whitespace() {
-        if !out.is_empty() {
+        // No space before what closes or goes on, and none after what opens.
+        if !out.is_empty()
+            && !word.starts_with([')', ']', '}', ',', ';'])
+            && !out.ends_with(['(', '[', '{'])
+        {
             out.push(' ');
         }
         out.push_str(word);

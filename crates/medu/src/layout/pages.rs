@@ -374,6 +374,21 @@ fn claim(info: &mut DocInfo, label: &Option<String>) -> Option<String> {
     Some(label.clone())
 }
 
+/// Reads a numbering pattern, and notes one that cannot count.
+fn counting(info: &mut DocInfo, pattern: &str) -> Option<Numbering> {
+    let found = Numbering::parse(pattern);
+    if found.is_none() && pattern != "none" && info.notes.len() < 100 {
+        let shown: String = pattern.chars().take(40).collect();
+        let note = format!(
+            "the numbering \"{shown}\" has no sign that counts, such as 1, a, A, i or I, as in \"(1)\""
+        );
+        if !info.notes.contains(&note) {
+            info.notes.push(note);
+        }
+    }
+    found
+}
+
 /// What a piece of content is known by while it is laid out: where it lives.
 /// Only for content that stays there meanwhile.
 pub fn node_id<T>(node: &T) -> usize {
@@ -394,7 +409,8 @@ pub fn analyze(doc: &Document) -> DocInfo {
     walk(&doc.content.0, &mut |node| match node {
         Node::Heading(h) => {
             let level = usize::from(h.level.clamp(1, 6));
-            let number = h.numbering.as_deref().and_then(Numbering::parse).map(|n| {
+            let pattern = h.numbering.as_deref();
+            let number = pattern.and_then(|p| counting(&mut info, p)).map(|n| {
                 counters.resize(level.max(counters.len()), 0);
                 counters.truncate(level);
                 counters[level - 1] += 1;
@@ -464,7 +480,7 @@ pub fn analyze(doc: &Document) -> DocInfo {
             let pattern = e.numbering.as_deref().or(usual);
             let number = pattern.filter(|p| *p != "none").map(|pattern| {
                 equations += 1;
-                match Numbering::parse(pattern) {
+                match counting(&mut info, pattern) {
                     Some(n) => n.apply(&[equations]),
                     None => equations.to_string(),
                 }
@@ -480,8 +496,13 @@ pub fn analyze(doc: &Document) -> DocInfo {
                     .clone()
                     .unwrap_or_else(|| word(&lang, "equation").to_owned());
                 let bare = number.as_ref().map(|n| {
-                    let inner = n.trim_matches(|c: char| "()[]".contains(c));
-                    inner.to_owned()
+                    // "(1)" beside the equation is "Equation 1" in the text.
+                    let inner = n
+                        .strip_prefix('(')
+                        .and_then(|n| n.strip_suffix(')'))
+                        .or_else(|| n.strip_prefix('[').and_then(|n| n.strip_suffix(']')))
+                        .filter(|n| !n.contains(['(', ')', '[', ']']));
+                    inner.unwrap_or(n).to_owned()
                 });
                 info.targets.insert(
                     label,
@@ -502,7 +523,8 @@ pub fn analyze(doc: &Document) -> DocInfo {
                 && !info.footnote_ids.contains_key(&n.serial.0)
             {
                 let count = at as u64 + 1;
-                let number = match Numbering::parse(n.numbering.as_deref().unwrap_or("1")) {
+                let pattern = n.numbering.as_deref().unwrap_or("1");
+                let number = match counting(&mut info, pattern) {
                     Some(pattern) => pattern.apply(&[count]),
                     None => count.to_string(),
                 };
@@ -529,8 +551,9 @@ pub fn analyze(doc: &Document) -> DocInfo {
             } else {
                 let count = figure_counts.entry(kind.clone()).or_insert(0);
                 *count += 1;
-                Some(match Numbering::parse(pattern) {
-                    Some(n) => n.apply(&[*count]),
+                let count = *count;
+                Some(match counting(&mut info, pattern) {
+                    Some(n) => n.apply(&[count]),
                     None => count.to_string(),
                 })
             };

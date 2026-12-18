@@ -473,3 +473,173 @@ fn large_formulas_take_time_in_proportion() {
         started.elapsed()
     );
 }
+
+/// What a formula says in plain characters.
+fn said(tex: &str) -> String {
+    medu::math::parse(tex)
+        .unwrap_or_else(|e| panic!("{tex}: {e:?}"))
+        .words
+}
+
+#[test]
+fn words_say_the_same_as_the_signs() {
+    for (tex, words) in [
+        (r"A\not\perp B", "A not ⟂ B"),
+        (r"a\not= b", "a ≠ b"),
+        (r"1\frac{1}{2}", "1 1/2"),
+        (r"\frac{11}{2}", "11/2"),
+        (r"{a+b}^2", "(a + b)^2"),
+        (r"(a+b)^2", "(a + b)^2"),
+        (r"\left(a+b\right)^2", "(a + b)^2"),
+        (r"\frac{a}{b}^2", "(a/b)^2"),
+        (r"\sqrt[3]{x}", "root(3, x)"),
+        (r"3\sqrt{x}", "3 √x"),
+        (r"\sqrt{x+1}y", "√(x + 1) y"),
+        ("x_{12}", "x_12"),
+        ("x_1 2", "x_1 2"),
+        (r"\sum_{i=1}^n i", "∑_(i = 1)^n i"),
+        (r"\hat{x}=\bar{x}", "hat(x) = bar(x)"),
+        (r"\overline{ab}", "overline(ab)"),
+        (r"\underbrace{a+b}_{n}", "underbrace(a + b)_n"),
+        (r"\cancel{x}", "cancel(x)"),
+        ("f'(x)", "f′ (x)"),
+        (r"\begin{pmatrix}1&2\\3&4\end{pmatrix}", "(1, 2; 3, 4)"),
+    ] {
+        assert_eq!(said(tex), words, "{tex}");
+    }
+}
+
+#[test]
+fn old_letter_commands_hold_to_the_end_of_the_group() {
+    let same = |a: &str, b: &str| {
+        let (a, b) = (
+            medu::math::parse(a).expect(a),
+            medu::math::parse(b).expect(b),
+        );
+        assert_eq!(a.words, b.words);
+        assert_eq!(
+            format!("{a:?}").matches("bold: true").count(),
+            format!("{b:?}").matches("bold: true").count()
+        );
+        assert_eq!(
+            format!("{a:?}").matches("Calligraphic").count(),
+            format!("{b:?}").matches("Calligraphic").count()
+        );
+    };
+    same(r"{\bf xyz}+a", r"\mathbf{xyz}+a");
+    same(r"{\cal LM}+a", r"\mathcal{LM}+a");
+    same(r"{\rm abc}+a", r"\mathrm{abc}+a");
+}
+
+#[test]
+fn nothing_vanishes_after_a_new_line() {
+    assert_eq!(said(r"a\\[1]b"), "a; [1]b");
+    assert_eq!(said(r"a\\[2mm]b"), "a; b");
+    let height = |tex: &str| {
+        let doc = document(json!([{ "type": "equation", "tex": tex }, "end"]));
+        find(&runs(&layout_of(&doc)), "end").at.y
+    };
+    let more = height(r"a\\[20pt]b") - height(r"a\\b");
+    assert!((more - 20.0).abs() < 0.01, "{more}");
+}
+
+#[test]
+fn places_in_brackets_are_read() {
+    for tex in [
+        r"\begin{aligned}[t]a&=b\end{aligned}",
+        r"\begin{array}[b]{c}a\end{array}",
+        r"\begin{gathered}[c]a\end{gathered}",
+        r"\begin{pmatrix*}[r]a\end{pmatrix*}",
+        r"\smash[b]{a}",
+    ] {
+        assert!(!said(tex).contains(['t', '[', 'r']), "{tex}: {}", said(tex));
+    }
+}
+
+#[test]
+fn messages_do_not_suggest_what_was_written() {
+    for (tex, part) in [
+        (r"a \hline b", "not possible at this place"),
+        (r"x^\displaystyle y", "not possible at this place"),
+        (r"\begin{aligned}\hline a\end{aligned}", "no lines between"),
+        (r"\textsf{a}", "\\mathsf"),
+    ] {
+        let (message, hint) = medu::math::parse(tex).expect_err(tex);
+        let all = format!("{message} {}", hint.unwrap_or_default());
+        assert!(all.contains(part), "{tex}: {all}");
+        assert!(!all.contains("did you mean"), "{tex}: {all}");
+    }
+    assert_eq!(said(r"\not{=}"), "≠");
+}
+
+#[test]
+fn formulas_run_from_left_to_right_in_any_text() {
+    for dir in ["rtl", "ltr"] {
+        let layout = layout_of(&document(json!([
+            { "type": "paragraph", "dir": dir,
+              "text": ["שלום ", { "type": "math", "tex": "x-y=1" }, " שלום"] }
+        ])));
+        let runs = runs(&layout);
+        let at = |t: &str| find(&runs, t).at.x;
+        let order = [at("𝑥"), at("−"), at("𝑦"), at("="), at("1")];
+        assert!(order.is_sorted(), "{dir}: {order:?}");
+    }
+}
+
+#[test]
+fn formulas_without_room_are_reported() {
+    let long = vec!["a_{i}&=b"; 120].join(r"\\");
+    let layout = layout_of(&document(json!([{ "type": "equation", "tex": long }])));
+    assert!(
+        layout
+            .warnings
+            .iter()
+            .any(|w| w.contains("higher than its page"))
+    );
+    let wide = (0..90).map(|_| "a").collect::<Vec<_>>().join(",");
+    let layout = layout_of(&document(json!([["x ", { "type": "math", "tex": wide }]])));
+    assert!(
+        layout
+            .warnings
+            .iter()
+            .any(|w| w.contains("wider than its column"))
+    );
+}
+
+#[test]
+fn tall_formulas_in_lines_do_not_meet() {
+    let tall = r"\underbrace{x}_{g}";
+    let high = r"\overbrace{x}^{g}";
+    let layout = layout_of(&document(json!([[
+        "a ", { "type": "math", "tex": tall }, { "type": "linebreak" },
+        "a ", { "type": "math", "tex": high }
+    ]])));
+    let runs = runs(&layout);
+    let g: Vec<f64> = runs
+        .iter()
+        .filter(|r| r.text == "𝑔")
+        .map(|r| r.at.y)
+        .collect();
+    assert_eq!(g.len(), 2);
+    assert!(g[1] - g[0] > 5.0, "{g:?}");
+}
+
+#[test]
+fn references_and_patterns_of_equations() {
+    let layout = layout_of(&document(json!([
+        { "type": "equation", "tex": "a", "label": "e", "numbering": "Gl. (I)" },
+        { "type": "equation", "tex": "b", "label": "f", "numbering": "x" },
+        [{ "type": "ref", "to": "e" }]
+    ])));
+    let all: String = runs(&layout).iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        all.contains("Gl. (I)") && all.matches("(I)").count() == 2,
+        "{all}"
+    );
+    assert!(
+        layout
+            .warnings
+            .iter()
+            .any(|w| w.contains("no sign that counts"))
+    );
+}

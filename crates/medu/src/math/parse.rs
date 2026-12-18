@@ -6,8 +6,8 @@
 
 use super::symbols::{ACCENTS, ARROWS, COMMANDS, ENVIRONMENTS, NEGATED, OPERATORS, SYMBOLS};
 use super::{
-    Alphabet, Class, ColumnAlign, Formula, Limits, Math, Size, Table, TextStyle, Variant, class_of,
-    limits_of, words,
+    Alphabet, Class, ColumnAlign, Edge, Formula, Limits, Math, Size, Table, TextStyle, Variant,
+    class_of, limits_of, words,
 };
 
 /// The longest formula, in bytes.
@@ -50,7 +50,9 @@ pub fn parse(tex: &str) -> Result<Formula> {
         variant: Variant::default(),
         in_brackets: false,
     };
-    let (mut rows, _) = p.cells(true)?;
+    let Cells {
+        mut rows, extra, ..
+    } = p.cells(Some("a formula"))?;
     if p.at < p.chars.len() {
         return p.stray();
     }
@@ -61,14 +63,14 @@ pub fn parse(tex: &str) -> Result<Formula> {
             .unwrap_or(Math::Row(Vec::new()))
     } else {
         let aligned = rows.iter().any(|row| row.len() > 1);
-        Math::Table(lines(rows, aligned))
+        Math::Table(lines(rows, extra, aligned))
     };
     let words = words(&body);
     Ok(Formula { body, words })
 }
 
 /// Lines of a formula below each other.
-fn lines(mut rows: Vec<Vec<Math>>, aligned: bool) -> Table {
+fn lines(mut rows: Vec<Vec<Math>>, extra: Extra, aligned: bool) -> Table {
     if aligned {
         for row in &mut rows {
             for cell in row.iter_mut().skip(1).step_by(2) {
@@ -94,9 +96,45 @@ fn lines(mut rows: Vec<Vec<Math>>, aligned: bool) -> Table {
         vertical: Vec::new(),
         horizontal: Vec::new(),
         lines: true,
+        extra,
+        on_line: None,
         size: None,
         open: None,
         close: None,
+    }
+}
+
+/// Room below rows; see [`Table::extra`].
+type Extra = Vec<(usize, f64, bool)>;
+
+/// Rows and columns as they were read.
+struct Cells {
+    rows: Vec<Vec<Math>>,
+    /// The rows that have a line above.
+    ruled: Vec<usize>,
+    extra: Extra,
+}
+
+/// Commands that say where a line may end or a number goes, which the
+/// document decides.
+const NOTHING: &[&str] = &[
+    "nonumber",
+    "notag",
+    "strut",
+    "mathstrut",
+    "allowbreak",
+    "nobreak",
+    "relax",
+    "null",
+];
+
+/// What an operator, a sign or a group around it does.
+fn class_of_part(m: &Math) -> Class {
+    match m {
+        Math::Symbol(_, class, ..) | Math::Class(_, class, _) => *class,
+        Math::Operator(..) => Class::Large,
+        Math::Group(g) => class_of_part(g),
+        _ => Class::Normal,
     }
 }
 
@@ -200,16 +238,20 @@ impl Parser {
         out
     }
 
-    /// Rows and columns up to what ends them, and the rows that have a line
-    /// above. `top` is whether this is the formula itself.
-    fn cells(&mut self, top: bool) -> Result<(Vec<Vec<Math>>, Vec<usize>)> {
+    /// Rows and columns up to what ends them. `plain` names what is read if
+    /// there can be no lines between its rows.
+    fn cells(&mut self, plain: Option<&str>) -> Result<Cells> {
         let mut rows: Vec<Vec<Math>> = vec![Vec::new()];
         let mut ruled = Vec::new();
+        let mut extra = Extra::new();
         loop {
             self.skip_space();
             while self.take_command("hline") {
-                if top {
-                    return wrong("\\hline belongs into a matrix or an array");
+                if let Some(what) = plain {
+                    return wrong_hint(
+                        format!("there are no lines between the rows of {what}"),
+                        "\\hline belongs into an array or a matrix",
+                    );
                 }
                 if ruled.last() != Some(&(rows.len() - 1)) {
                     ruled.push(rows.len() - 1);
@@ -225,18 +267,18 @@ impl Parser {
                 if self.peek() == Some('*') {
                     self.at += 1;
                 }
-                // Extra room between lines is left out.
+                // More room, or less. Other square brackets are content.
                 if self.peek() == Some('[')
                     && let Some(end) = self.chars[self.at..]
                         .iter()
-                        .take(16)
+                        .take(24)
                         .position(|c| *c == ']')
-                    && self.chars[self.at + 1..self.at + end]
-                        .iter()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ' '))
-                    && end > 1
                 {
-                    self.at += end + 1;
+                    let inner: String = self.chars[self.at + 1..self.at + end].iter().collect();
+                    if let Some((room, points)) = length(inner.trim()) {
+                        extra.push((rows.len() - 1, room, points));
+                        self.at += end + 1;
+                    }
                 }
                 rows.push(Vec::new());
             } else {
@@ -253,7 +295,7 @@ impl Parser {
         if rows.len() > 1 && rows.last().is_some_and(empty) {
             rows.pop();
         }
-        Ok((rows, ruled))
+        Ok(Cells { rows, ruled, extra })
     }
 
     /// The parts up to what ends them, which is not taken.
@@ -289,12 +331,35 @@ impl Parser {
                         parts.push(Math::Color(Box::new(rest), color));
                         break;
                     }
-                    "limits" | "nolimits" => {
+                    // So do the old names of letters.
+                    "rm" | "bf" | "it" | "cal" | "sf" | "tt" => {
                         self.at = after;
-                        let to = if name == "limits" {
-                            Limits::Always
-                        } else {
-                            Limits::Never
+                        let letters = Variant {
+                            alphabet: match name.as_str() {
+                                "cal" => Alphabet::Calligraphic,
+                                "sf" => Alphabet::Sans,
+                                "tt" => Alphabet::Mono,
+                                _ => Alphabet::Plain,
+                            },
+                            bold: name == "bf",
+                            italic: match name.as_str() {
+                                "it" => Some(true),
+                                "cal" => None,
+                                _ => Some(false),
+                            },
+                        };
+                        let outer = std::mem::replace(&mut self.variant, letters);
+                        let rest = self.deeper(Self::row);
+                        self.variant = outer;
+                        parts.push(rest?);
+                        break;
+                    }
+                    "limits" | "nolimits" | "displaylimits" => {
+                        self.at = after;
+                        let to = match name.as_str() {
+                            "limits" => Limits::Always,
+                            "nolimits" => Limits::Never,
+                            _ => Limits::Display,
                         };
                         let set = match parts.last_mut() {
                             Some(
@@ -328,9 +393,16 @@ impl Parser {
             if let Some(atom) = self.atom()? {
                 // Where limits go may still be said before they come.
                 self.skip_space();
-                let waits = self
+                while let Some((_, after)) = self
                     .command()
-                    .is_some_and(|(n, _)| n == "limits" || n == "nolimits");
+                    .filter(|(n, _)| NOTHING.contains(&n.as_str()))
+                {
+                    self.at = after;
+                    self.skip_space();
+                }
+                let waits = self.command().is_some_and(|(n, _)| {
+                    matches!(n.as_str(), "limits" | "nolimits" | "displaylimits")
+                });
                 parts.push(if waits { atom } else { self.scripts(atom)? });
             }
         }
@@ -430,6 +502,31 @@ impl Parser {
             Some(m) => Ok(m),
             None => missing(p),
         })
+    }
+
+    /// The letters of the name of a function: upright whatever surrounds it,
+    /// and bold only if all signs are.
+    fn name_letters(&self) -> Variant {
+        Variant {
+            bold: self.variant.bold && self.variant.italic.is_none(),
+            italic: Some(false),
+            ..Variant::default()
+        }
+    }
+
+    /// Whether a letter stands here alone in square brackets. Takes it, if so.
+    fn take_option(&mut self, letter: &str) -> bool {
+        let start = self.at;
+        self.skip_space();
+        let wanted = ['['].into_iter().chain(letter.chars()).chain([']']);
+        for c in wanted {
+            if self.peek() != Some(c) {
+                self.at = start;
+                return false;
+            }
+            self.at += 1;
+        }
+        true
     }
 
     /// What stands in square brackets, if anything does.
@@ -711,8 +808,46 @@ impl Parser {
                 return Ok(Some(normal(c, self.variant)));
             }
             // Numbers are set by the document, not in the formula.
-            "nonumber" | "notag" | "strut" | "mathstrut" | "displaylimits" | "allowbreak"
-            | "nobreak" | "relax" | "null" => return Ok(None),
+            name if NOTHING.contains(&name) => return Ok(None),
+            "lvert" | "lVert" | "rvert" | "rVert" => {
+                let c = if name.ends_with("Vert") { '‖' } else { '|' };
+                let class = if name.starts_with('l') {
+                    Class::Opening
+                } else {
+                    Class::Closing
+                };
+                return Ok(Some(Math::Symbol(c, class, self.variant, Limits::Never)));
+            }
+            "lhd" | "rhd" | "unlhd" | "unrhd" | "bigcirc" => {
+                let c = match name {
+                    "lhd" => '⊲',
+                    "rhd" => '⊳',
+                    "unlhd" => '⊴',
+                    "unrhd" => '⊵',
+                    _ => '◯',
+                };
+                return Ok(Some(Math::Symbol(
+                    c,
+                    Class::Binary,
+                    self.variant,
+                    Limits::Never,
+                )));
+            }
+            "varlimsup" | "varliminf" => {
+                let lim = Math::Operator(
+                    "lim".into(),
+                    Limits::Never,
+                    Variant {
+                        italic: Some(false),
+                        ..Variant::default()
+                    },
+                );
+                return Ok(Some(Math::Class(
+                    Box::new(Math::Line(Box::new(lim), name == "varlimsup")),
+                    Class::Large,
+                    Limits::Display,
+                )));
+            }
             "tag" | "label" | "ref" | "eqref" => {
                 return wrong_hint(
                     format!("\\{name} is not used in Medu"),
@@ -745,7 +880,11 @@ impl Parser {
             } else {
                 Limits::Never
             };
-            return Ok(Some(Math::Operator((*text).into(), limits, upright)));
+            return Ok(Some(Math::Operator(
+                (*text).into(),
+                limits,
+                self.name_letters(),
+            )));
         }
         let known = SYMBOLS
             .iter()
@@ -755,6 +894,15 @@ impl Parser {
             .chain(ARROWS.iter().map(|(n, _)| *n))
             .chain(COMMANDS.iter().copied());
         let shown: String = name.chars().take(40).collect();
+        if COMMANDS.contains(&name) {
+            return wrong_hint(
+                format!(
+                    "\\{shown} is not possible at this place, {}",
+                    self.place(start)
+                ),
+                "put what it is about in braces together with it: {\\… x}",
+            );
+        }
         Err((
             format!("\\{shown} is not known, {}", self.place(start)),
             crate::decode::closest(name, known).map(|n| format!("did you mean \\{n}?")),
@@ -848,8 +996,14 @@ impl Parser {
                     index,
                 }
             }
-            "text" | "textrm" | "textnormal" | "mbox" | "textup" | "textsf" => {
+            "text" | "textrm" | "textnormal" | "mbox" | "textup" => {
                 self.text(name, TextStyle::default())?
+            }
+            "textsf" => {
+                return wrong_hint(
+                    "\\textsf is not possible: text in a formula has the font of the text around it",
+                    "write \\mathsf{…} for letters without serifs",
+                );
             }
             "textbf" => self.text(
                 name,
@@ -872,7 +1026,7 @@ impl Parser {
                     ..TextStyle::default()
                 },
             )?,
-            "mathrm" | "mathup" | "rm" => self.with_variant(name, |v| {
+            "mathrm" | "mathup" => self.with_variant(name, |v| {
                 *v = Variant {
                     italic: Some(false),
                     ..Variant::default()
@@ -880,15 +1034,13 @@ impl Parser {
             })?,
             "mathnormal" => self.with_variant(name, |v| *v = Variant::default())?,
             "mathit" => self.with_variant(name, |v| v.italic = Some(true))?,
-            "mathbf" | "bf" => self.with_variant(name, |v| {
+            "mathbf" => self.with_variant(name, |v| {
                 v.bold = true;
                 v.italic = Some(false);
             })?,
             "boldsymbol" | "bm" | "mathbold" => self.with_variant(name, |v| v.bold = true)?,
             "mathbb" | "Bbb" => self.with_variant(name, |v| v.alphabet = Alphabet::Double)?,
-            "mathcal" | "cal" => {
-                self.with_variant(name, |v| v.alphabet = Alphabet::Calligraphic)?
-            }
+            "mathcal" => self.with_variant(name, |v| v.alphabet = Alphabet::Calligraphic)?,
             "mathscr" => self.with_variant(name, |v| v.alphabet = Alphabet::Script)?,
             "mathfrak" | "frak" => self.with_variant(name, |v| v.alphabet = Alphabet::Fraktur)?,
             "mathsf" => self.with_variant(name, |v| v.alphabet = Alphabet::Sans)?,
@@ -910,11 +1062,7 @@ impl Parser {
                 if text.trim().is_empty() {
                     return wrong("the name of a function is empty");
                 }
-                let v = Variant {
-                    italic: Some(false),
-                    ..self.variant
-                };
-                Math::Operator(text.trim().into(), limits, v)
+                Math::Operator(text.trim().into(), limits, self.name_letters())
             }
             "bmod" => Math::Class(
                 boxed(Math::Operator("mod".into(), Limits::Never, upright)),
@@ -939,14 +1087,10 @@ impl Parser {
             "overset" | "underset" | "stackrel" => {
                 let small = boxed(self.argument(name)?);
                 let base = self.argument(name)?;
-                let class = match (&base, name) {
-                    (_, "stackrel") => Class::Relation,
-                    (Math::Symbol(_, class, ..), _) => *class,
-                    (Math::Group(g), _) => match g.as_ref() {
-                        Math::Symbol(_, class, ..) => *class,
-                        _ => Class::Normal,
-                    },
-                    _ => Class::Normal,
+                let class = if name == "stackrel" {
+                    Class::Relation
+                } else {
+                    class_of_part(&base)
                 };
                 let (above, below) = if name == "underset" {
                     (None, Some(small))
@@ -966,12 +1110,12 @@ impl Parser {
                     return wrong("\\substack needs its lines in braces");
                 }
                 self.at += 1;
-                let (rows, _) = self.deeper(|p| p.cells(false))?;
+                let cells = self.deeper(|p| p.cells(Some("\\substack")))?;
                 if self.peek() != Some('}') {
                     return self.unclosed("a brace");
                 }
                 self.at += 1;
-                Math::Table(lines(rows, false))
+                Math::Table(lines(cells.rows, cells.extra, false))
             }
             "begin" => self.environment()?,
             "phantom" => Math::Phantom(boxed(self.argument(name)?), true, true),
@@ -980,13 +1124,32 @@ impl Parser {
             "cancel" => Math::Cancel(boxed(self.argument(name)?), true, false),
             "bcancel" => Math::Cancel(boxed(self.argument(name)?), false, true),
             "xcancel" => Math::Cancel(boxed(self.argument(name)?), true, true),
-            "boxed" | "fbox" => Math::Boxed(boxed(self.argument(name)?)),
+            "boxed" => Math::Boxed(boxed(self.argument(name)?)),
+            "fbox" => Math::Boxed(boxed(self.text(name, TextStyle::default())?)),
+            "mod" => Math::Row(vec![
+                Math::Space(1.0, false),
+                Math::Operator("mod".into(), Limits::Never, upright),
+                Math::Space(1.0 / 6.0, false),
+            ]),
+            "smash" => {
+                let (top, bottom) = if self.take_option("t") {
+                    (true, false)
+                } else if self.take_option("b") {
+                    (false, true)
+                } else {
+                    (true, true)
+                };
+                Math::Smash(boxed(self.argument(name)?), top, bottom)
+            }
             "textcolor" => {
                 let color = self.color()?;
                 Math::Color(boxed(self.argument(name)?), color)
             }
             "not" => {
-                let inner = self.argument(name)?;
+                let mut inner = self.argument(name)?;
+                while let Math::Group(g) = inner {
+                    inner = *g;
+                }
                 let Math::Symbol(c, class, v, limits) = inner else {
                     return wrong(format!(
                         "\\not strikes out a single sign, {}",
@@ -1056,6 +1219,28 @@ impl Parser {
         }
         let mut align = vec![ColumnAlign::Center];
         let mut vertical = Vec::new();
+        let mut on_line = None;
+        if matches!(name, "aligned" | "alignedat" | "gathered" | "array") {
+            on_line = if self.take_option("t") {
+                Some(Edge::First)
+            } else if self.take_option("b") {
+                Some(Edge::Last)
+            } else {
+                self.take_option("c");
+                None
+            };
+        }
+        if name.starts_with(|c: char| "pbBvVm".contains(c)) && name.ends_with('*') {
+            for (letter, to) in [
+                ("l", ColumnAlign::Left),
+                ("c", ColumnAlign::Center),
+                ("r", ColumnAlign::Right),
+            ] {
+                if self.take_option(letter) {
+                    align = vec![to];
+                }
+            }
+        }
         if name == "alignedat" {
             self.raw(name)?;
         }
@@ -1085,9 +1270,15 @@ impl Parser {
             }
         }
         let brackets = std::mem::replace(&mut self.in_brackets, false);
-        let read = self.deeper(|p| p.cells(false));
+        let has_columns = name == "array" || name.contains("matrix") || name.ends_with("cases");
+        let plain = format!("\"{name}\"");
+        let read = self.deeper(|p| p.cells((!has_columns).then_some(plain.as_str())));
         self.in_brackets = brackets;
-        let (rows, horizontal) = read?;
+        let Cells {
+            rows,
+            ruled: horizontal,
+            extra,
+        } = read?;
         if !self.take_command("end") {
             if self.at >= self.chars.len() {
                 return wrong(format!("\\begin{{{name}}} has no \\end{{{name}}}"));
@@ -1101,7 +1292,10 @@ impl Parser {
         }
         match name {
             "aligned" | "align" | "align*" | "alignedat" | "split" => {
-                return Ok(Math::Table(lines(rows, true)));
+                return Ok(Math::Table(Table {
+                    on_line,
+                    ..lines(rows, extra, true)
+                }));
             }
             "gathered" | "gather" | "gather*" | "equation" | "equation*" => {
                 if rows.iter().any(|row| row.len() > 1) {
@@ -1110,11 +1304,14 @@ impl Parser {
                         "use \"aligned\"",
                     );
                 }
-                return Ok(Math::Table(lines(rows, false)));
+                return Ok(Math::Table(Table {
+                    on_line,
+                    ..lines(rows, extra, false)
+                }));
             }
             _ => {}
         }
-        let (open, close) = match name {
+        let (open, close) = match name.trim_end_matches('*') {
             "pmatrix" => (Some('('), Some(')')),
             "bmatrix" => (Some('['), Some(']')),
             "Bmatrix" => (Some('{'), Some('}')),
@@ -1140,6 +1337,8 @@ impl Parser {
             vertical,
             horizontal,
             lines: false,
+            extra,
+            on_line,
             size: match name {
                 "smallmatrix" => Some(Size::Script),
                 "dcases" => Some(Size::Display),

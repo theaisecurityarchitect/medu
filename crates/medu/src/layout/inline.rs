@@ -182,11 +182,20 @@ impl Collector {
         {
             self.push_text("\u{2060}", style);
         }
+        // A formula runs from left to right in any text. The joiner keeps
+        // the line from ending after the sign that says so.
+        let several = parts.len() > 1;
+        if several {
+            self.push_text("\u{2066}\u{2060}", style);
+        }
         for part in parts {
             let start = self.text.len();
             self.text.push(OBJ);
             self.segs
                 .push((start..self.text.len(), Seg::Object(part.frame, part.after)));
+        }
+        if several {
+            self.push_text("\u{2060}\u{2069}", style);
         }
         self.after_formula = true;
     }
@@ -348,6 +357,13 @@ fn collect(
                 let words = m.alt.as_deref().unwrap_or(&formula.words);
                 // All parts are one formula, also on two lines.
                 let tags = engine.tag(crate::frame::Role::Formula(words.into()));
+                let widest = parts.iter().map(|p| p.frame.size.w).fold(0.0, f64::max);
+                if width.is_finite() && width > 0.0 && widest > width + 0.5 {
+                    engine.warn(format!(
+                        "a formula in a line is {:.0} pt wider than its column; a line may end after a sign such as + or =, or use \"equation\"",
+                        widest - width
+                    ));
+                }
                 for part in &mut parts {
                     part.frame.tag(tags.clone());
                 }

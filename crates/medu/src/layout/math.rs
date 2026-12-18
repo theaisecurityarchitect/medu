@@ -279,16 +279,23 @@ pub fn inline(
     let em = s.em(place);
     let text = s.engine.font(style)?;
     // A formula a little higher than the line does not push the lines apart.
-    let slack = style.abs(style.leading).max(0.0) * 0.7;
+    // Less than half the space between them, so that two never meet.
+    let slack = style.abs(style.leading).max(0.0) * 0.45;
     let top = super::inline::top_edge(style, &text);
     let bottom = super::inline::bottom_edge(style, &text);
     let mut out = Vec::new();
     let mut part: Vec<(f64, Piece)> = Vec::new();
     let count = list.len();
+    // A line may end after a sign, but not between two relations.
+    let next: Vec<Option<Class>> = (1..=count)
+        .map(|i| list[i..].iter().find(|p| !p.space).map(|p| p.class))
+        .collect();
     let mut after = gaps.iter().skip(1).copied().chain(std::iter::once(0.0));
     for (i, (piece, gap)) in list.into_iter().zip(gaps.iter()).enumerate() {
-        let next = after.next().unwrap_or(0.0);
-        let ends = matches!(piece.class, Class::Binary | Class::Relation) && !piece.space;
+        let room = after.next().unwrap_or(0.0);
+        let ends = matches!(piece.class, Class::Binary | Class::Relation)
+            && !piece.space
+            && next[i] != Some(Class::Relation);
         let gap = if part.is_empty() { 0.0 } else { *gap };
         part.push((gap, piece));
         if i + 1 == count || ends {
@@ -300,7 +307,7 @@ pub fn inline(
             frame.baseline = Some(na);
             out.push(Part {
                 frame,
-                after: next * em,
+                after: room * em,
             });
         }
     }
@@ -702,7 +709,8 @@ impl<'e, 'a> Setter<'e, 'a> {
         self.engine.tick()?;
         self.engine.spend(
             std::mem::size_of::<(Point, Item)>()
-                + sign.glyphs.len() * std::mem::size_of::<Glyph>()
+                // Once here and more than once in the file.
+                + sign.glyphs.len() * 4 * std::mem::size_of::<Glyph>()
                 + sign.text.len(),
         )?;
         let glyphs: Vec<Glyph> = sign
@@ -932,6 +940,16 @@ impl<'e, 'a> Setter<'e, 'a> {
                 piece.take(inner.items, Point::new(pad, 0.0));
                 piece
             }
+            Math::Smash(body, top, bottom) => {
+                let mut piece = self.one(body, place)?;
+                if *top {
+                    piece.ascent = 0.0;
+                }
+                if *bottom {
+                    piece.descent = 0.0;
+                }
+                piece
+            }
             Math::Phantom(body, wide, high) => {
                 let inner = self.one(body, place)?;
                 let width = if *wide { inner.width } else { 0.0 };
@@ -968,6 +986,7 @@ impl<'e, 'a> Setter<'e, 'a> {
         place: Place,
     ) -> Result<Piece> {
         let em = self.em(place);
+        let before = c;
         let (c, kind) = styled(c, variant);
         let mut sign = self.sign(c, kind, place, false);
         let large = class == Class::Large;
@@ -977,11 +996,26 @@ impl<'e, 'a> Setter<'e, 'a> {
             sign = Rc::new(self.grown(&sign, true, height, 0.0));
         }
         let mut piece = self.piece(&sign, em, class)?;
-        if large {
+        if variant.bold && c == before {
+            self.embolden(&mut piece, em);
+        }
+        // A root sign hangs below the line by nature.
+        if large || c == '√' {
             piece.centre_at(self.axis(place));
         }
         piece.limits = limits;
         Ok(piece)
+    }
+
+    /// Makes signs bold that the font has only once, by a line around them.
+    fn embolden(&self, piece: &mut Piece, em: Abs) {
+        for (_, item) in &mut piece.items {
+            if let Item::Text(run) = item
+                && run.stroke.is_none()
+            {
+                run.stroke = Some(Stroke::new(run.fill.clone(), 0.03 * em));
+            }
+        }
     }
 
     /// Ordinary words, in the font of the text around the formula.
@@ -1444,7 +1478,8 @@ impl<'e, 'a> Setter<'e, 'a> {
         let cell = match t.size {
             Some(level) => place.at(level),
             None if t.lines => place,
-            None => place.part().cramped(),
+            None if place.small() => place.cramped(),
+            None => place.at(Level::Text).cramped(),
         };
         let columns = t.rows.iter().map(Vec::len).max().unwrap_or(0);
         // Every row is at least as high as a bracket.
@@ -1525,14 +1560,21 @@ impl<'e, 'a> Setter<'e, 'a> {
         if t.horizontal.contains(&0) {
             flat.push(0.0);
         }
+        let mut baselines = Vec::with_capacity(count);
+        let mut above: Abs = 0.0;
         for (r, (a, d, cells)) in rows.into_iter().enumerate() {
             if r > 0 {
-                y += row_gap;
+                let more = t.extra.iter().find(|(row, ..)| row + 1 == r);
+                let more = more.map_or(0.0, |(_, v, points)| if *points { *v } else { v * em });
+                // Rows may come closer, but not change places.
+                y += (row_gap + more).max(-above);
                 if t.horizontal.contains(&r) {
                     flat.push(y - row_gap / 2.0);
                 }
             }
             y += a;
+            above = a + d;
+            baselines.push(y);
             for (i, piece) in cells.into_iter().enumerate() {
                 let rest = widths[i] - piece.width;
                 let dx = match align(i) {
@@ -1562,7 +1604,15 @@ impl<'e, 'a> Setter<'e, 'a> {
             ));
         }
         let mut piece = Piece::new(items, width, 0.0, y);
-        piece.centre_at(self.axis(place));
+        let line = match t.on_line {
+            Some(crate::math::Edge::First) => baselines.first(),
+            Some(crate::math::Edge::Last) => baselines.last(),
+            None => None,
+        };
+        match line {
+            Some(line) => piece.lower(-*line),
+            None => piece.centre_at(self.axis(place)),
+        }
         if t.open.is_none() && t.close.is_none() {
             out.push(piece);
             return Ok(());

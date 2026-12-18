@@ -466,8 +466,12 @@ a formula becomes four.
 - `&` aligns several lines at a sign, also in more than one pair of columns.
 - In a line of text a formula may go on in the next line after a sign such as
   `+` or `=`.
+- `\\\\[2mm]` adds room below a line or row, as in LaTeX.
+- An equation stays on one page. One that is higher than its page, or wider
+  than its column, is reported as a warning.
 - `alt` says in words what the formula means, for those who cannot see it.
-  Without one it is told in plain characters, such as "a^2 + b^2 = c^2".
+  Without one it is told in plain characters, such as "a^2 + b^2 = c^2",
+  "root(3, x)" or "hat(x)".
 - `font` is another font for the signs. It needs the measures that fonts for
   formulas have (an OpenType `MATH` table). Words in `\text{}` are in the font
   of the text around.
@@ -479,8 +483,11 @@ lines, braces and arrows above and below, `\overset`, `\underset`, `\substack`,
 `\mathfrak`, `\mathsf`, `\mathtt`, `\mathrm` and `\boldsymbol`, `\text`,
 `\operatorname`, `\textcolor`, `\cancel`, `\boxed`, `\phantom`, the sizes
 `\displaystyle` to `\scriptscriptstyle`, the environments `matrix` and its
-kinds, `cases`, `array`, `aligned`, `gathered` and `split`, and the usual signs
-and functions. A name that is not known is an error with a suggestion. There
+kinds (with a star also `[r]` for the alignment), `cases`, `array`, `aligned`,
+`gathered` and `split`, and the usual signs and functions. Letters and matrices
+have the size LaTeX gives them; `\emptyset` and `\varnothing` are the same
+sign, and signs that the font does not have in bold are made bold with a line
+around them. A name that is not known is an error with a suggestion. There
 are no definitions of your own (`\newcommand`); a template repeats things
 instead. `{{` begins a placeholder of a template, also in a formula; write
 `{ {` where two braces are meant.
