@@ -726,6 +726,16 @@ data.json`, or `render_pdf_with_data` in the library. It is laid over the
 document's own `data`. `medu expand` prints the filled document; the places
 named in problems of a filled document refer to that.
 
+Tables from a spreadsheet come in as CSV: `--csv items=items.csv` makes the
+file the list `items`, with one object for each line. The first line names the
+columns; characters that a path cannot hold become `_`, so "Unit price" is
+`Unit_price`. Comma, semicolon, tab and bar are told apart by the first line,
+and the text has to be UTF-8. A column is a column of numbers if every cell
+can be nothing else. `1.234` could be a thousand and more, so it stays a text
+until `--decimal ,` (or `.`) says how the numbers are written; `007` is always
+a text. An empty cell is a value that does not exist. The library offers the
+same as `medu::csv::read`.
+
 A template cannot run away: there is no loop without a list and no
 recursion, and the filled document, its text and the calculation are
 limited (`Limits::template`).

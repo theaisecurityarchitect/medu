@@ -7,15 +7,18 @@ const USAGE: &str = "\
 medu - typeset documents from JSON
 
 Usage:
-  medu render <input.json> -o <output.pdf> [--data <data.json>] [--file [name=]<file>]...
-              [--font <file>]... [--json]
-  medu check  <input.json> [--data <data.json>] [--json]
-  medu expand <input.json> [--data <data.json>]
+  medu render <input.json> -o <output.pdf> [--data <data.json>] [--csv <name>=<table.csv>]...
+              [--decimal <. or ,>] [--file [name=]<file>]... [--font <file>]... [--json]
+  medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--json]
+  medu expand <input.json> [--data <data.json>] [--csv <name>=<table.csv>]...
   medu schema
   medu fonts  [--font <file>]...
 
 <input.json> may be - to read standard input; -o - writes to standard output.
 --data fills the values of a JSON file into the placeholders of a template.
+--csv hands over a table as a list under a name; its first line names the columns.
+--decimal says whether numbers in these tables have a point or a comma before their
+decimal places; without it, numbers that could be read in two ways stay texts.
 expand prints the document with its data filled in, without setting it.
 --file hands over a picture or attachment the document may name, under its file
 name or under the name in front of \"=\". Medu reads no other files and never uses the network.
@@ -52,6 +55,8 @@ struct Args {
     output: Option<String>,
     fonts: Vec<String>,
     data: Option<String>,
+    tables: Vec<String>,
+    decimal: Option<char>,
     files: Vec<String>,
     json: bool,
 }
@@ -65,6 +70,8 @@ fn parse_args() -> Result<Args, String> {
         output: None,
         fonts: Vec::new(),
         data: None,
+        tables: Vec::new(),
+        decimal: None,
         files: Vec::new(),
         json: false,
     };
@@ -75,6 +82,16 @@ fn parse_args() -> Result<Args, String> {
                 .fonts
                 .push(args.next().ok_or("--font needs a file name")?),
             "--data" => out.data = Some(args.next().ok_or("--data needs a file name")?),
+            "--csv" => out
+                .tables
+                .push(args.next().ok_or("--csv needs a name and a file")?),
+            "--decimal" => {
+                out.decimal = match args.next().as_deref() {
+                    Some(".") => Some('.'),
+                    Some(",") => Some(','),
+                    _ => return Err("--decimal is followed by . or ,".into()),
+                }
+            }
             "--file" => out
                 .files
                 .push(args.next().ok_or("--file needs a file name")?),
@@ -122,6 +139,34 @@ fn load_files(specs: &[String]) -> Result<medu::Files, String> {
     Ok(files)
 }
 
+/// Adds tables to the data, each as a list under its name.
+fn load_tables(
+    args: &Args,
+    data: Option<serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    if args.tables.is_empty() {
+        return Ok(data);
+    }
+    let mut data = data.unwrap_or_else(|| serde_json::json!({}));
+    let Some(map) = data.as_object_mut() else {
+        return Err("the data is not an object, so no table can be added to it".into());
+    };
+    let options = medu::csv::CsvOptions {
+        decimal: args.decimal,
+        delimiter: None,
+    };
+    for table in &args.tables {
+        let (name, path) = table
+            .split_once('=')
+            .filter(|(name, path)| !name.is_empty() && !path.is_empty())
+            .ok_or_else(|| format!("--csv {table} should be written as name=file.csv"))?;
+        let rows =
+            medu::csv::read(&read_input(path)?, options).map_err(|e| format!("{path}: {e}"))?;
+        map.insert(name.to_owned(), rows);
+    }
+    Ok(Some(data))
+}
+
 fn report(err: &medu::Error, json: bool) {
     if json {
         println!("{}", err.to_json());
@@ -161,6 +206,7 @@ fn run() -> Result<ExitCode, String> {
                     )
                 }
             };
+            let data = load_tables(&args, data)?;
             if args.command == "expand" {
                 return Ok(match medu::expand(&text, data.as_ref(), &limits) {
                     Ok(filled) => {

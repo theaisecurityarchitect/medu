@@ -158,6 +158,37 @@ fn data_fills_a_template() {
 }
 
 #[test]
+fn tables_become_data() {
+    let input = write(
+        "csv.json",
+        r#"{"medu":1,"lang":"de","data":{"currency":"EUR"},"let":{"net":"sum(items.*.Menge * items.*.Preis)"},
+        "content":[{"type":"each","in":"items","content":["{{item.Artikel}}"]},"{{net | currency:EUR}}"]}"#,
+    );
+    let table = write(
+        "items.csv",
+        "Artikel;Menge;Preis\r\nStift;2;1.234,50\r\n\"A; B\";1;0,50\r\n",
+    );
+    let named = format!("items={table}");
+    let out = medu(&["expand", &input, "--csv", &named, "--decimal", ","]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let filled: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(
+        filled["content"],
+        serde_json::json!(["Stift", "A; B", "2.469,50\u{a0}\u{20ac}"])
+    );
+    // An amount that could be read in two ways is never guessed.
+    let out = medu(&["check", &input, "--csv", &named]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    for wrong in [
+        &["check", &input, "--csv", &table][..],
+        &["check", &input, "--csv", &named, "--decimal", ";"],
+        &["check", &input, "--csv", "items=/does/not/exist.csv"],
+    ] {
+        assert_eq!(medu(wrong).status.code(), Some(2), "{wrong:?}");
+    }
+}
+
+#[test]
 fn files_are_handed_over_by_name() {
     let logo = format!("{}/../medu/tests/data/logo.png", env!("CARGO_MANIFEST_DIR"));
     let input = write(

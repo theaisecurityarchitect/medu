@@ -72,7 +72,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 ## 7. Templates and data
 - [x] Reusable components with parameters
 - [x] Bounded repetition and conditions over supplied data; no general programming language
-- [ ] Data from CSV and JSON handed over by the caller; formats for numbers, dates and currencies by language
+- [x] Data from CSV and JSON handed over by the caller; formats for numbers, dates and currencies by language
 - [x] Calculated totals
 - [ ] Company templates: logo, colours, fonts, letterhead; a set of good ones for invoice, offer, contract, report, letter, minutes, CV and slides
 

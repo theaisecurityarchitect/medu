@@ -133,7 +133,7 @@ fn number_of(n: &serde_json::Number) -> Option<Decimal> {
     }
 }
 
-fn json_number(n: Decimal) -> Value {
+pub(crate) fn json_number(n: Decimal) -> Value {
     let text = n.to_string();
     if let Ok(i) = text.parse::<i64>() {
         return Value::from(i);
