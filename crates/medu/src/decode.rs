@@ -463,6 +463,8 @@ macro_rules! object {
             const NAME: &'static str = stringify!($name);
 
             fn field_names(out: &mut Vec<&'static str>) {
+                // An element may have no properties.
+                let _ = &out;
                 $( out.push(stringify!($field)); )*
                 $($( <$flatty as $crate::decode::Object>::field_names(out); )*)?
             }

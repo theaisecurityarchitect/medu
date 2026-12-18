@@ -42,9 +42,77 @@ impl std::fmt::Display for Error {
 /// The result of a layout step.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The heights of regions to come, shared by all who look ahead.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Ahead {
+    heights: Option<std::rc::Rc<[Abs]>>,
+    /// How many of them are done.
+    done: usize,
+    /// What margins around the content take from each.
+    less: Abs,
+}
+
+impl Ahead {
+    /// The most regions that are told apart.
+    const MAX: usize = 1 << 15;
+
+    /// These heights, as far as they can be told apart.
+    pub fn new(heights: impl Iterator<Item = Abs>) -> Self {
+        let heights: Vec<Abs> = heights.take(Self::MAX).collect();
+        Self {
+            heights: (!heights.is_empty()).then(|| heights.into()),
+            ..Self::default()
+        }
+    }
+
+    /// The heights one after the other.
+    pub fn iter(&self) -> impl Iterator<Item = Abs> {
+        self.heights
+            .iter()
+            .flat_map(|h| h.iter())
+            .skip(self.done)
+            .map(|h| (h - self.less).max(1.0))
+    }
+
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.heights
+            .as_ref()
+            .map_or(0, |h| h.len().saturating_sub(self.done))
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn first(&self) -> Option<Abs> {
+        let height = self.heights.as_ref()?.get(self.done)?;
+        Some((height - self.less).max(1.0))
+    }
+
+    fn after_first(&self) -> Self {
+        if self.len() <= 1 {
+            return Self::default();
+        }
+        Self {
+            done: self.done + 1,
+            ..self.clone()
+        }
+    }
+
+    /// The same regions with margins of this height in each.
+    pub fn less(&self, by: Abs) -> Self {
+        Self {
+            less: self.less + by,
+            ..self.clone()
+        }
+    }
+}
+
 /// The space a block is laid out into: a first region and any number of
 /// further regions of equal height.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Regions {
     /// The available width.
     pub width: Abs,
@@ -52,15 +120,9 @@ pub struct Regions {
     pub height: Abs,
     /// The full height of the first region, the base for relative heights.
     pub full: Abs,
-    /// How many regions of height `again_height` come next, before those of
-    /// height `rest`: the other columns beside this one.
-    pub again: usize,
-    /// The height of those regions.
-    pub again_height: Abs,
-    /// How many regions of height `later_height` come after those.
-    pub later: usize,
-    /// The height of those regions.
-    pub later_height: Abs,
+    /// The heights of the regions that come next, before those of height
+    /// `rest`: other columns beside this one, and pages with less room.
+    pub ahead: Ahead,
     /// Whether regions of height `rest` follow after them.
     pub more: bool,
     /// The height of every further region.
@@ -82,10 +144,7 @@ impl Regions {
             width,
             height: f64::INFINITY,
             full: f64::INFINITY,
-            again: 0,
-            again_height: 0.0,
-            later: 0,
-            later_height: 0.0,
+            ahead: Ahead::default(),
             more: false,
             rest: f64::INFINITY,
             can_break: false,
@@ -100,10 +159,7 @@ impl Regions {
             width,
             height,
             full: height,
-            again: 0,
-            again_height: 0.0,
-            later: 0,
-            later_height: 0.0,
+            ahead: Ahead::default(),
             more: false,
             rest: height,
             can_break: false,
@@ -114,28 +170,48 @@ impl Regions {
 
     /// The height of the region after this one.
     pub fn next_height(&self) -> Abs {
-        if self.again > 0 {
-            self.again_height
-        } else if self.later > 0 {
-            self.later_height
-        } else {
-            self.rest
-        }
+        self.ahead.first().unwrap_or(self.rest)
     }
 
     /// The regions that are left once this one is done.
     pub fn next(&self) -> Self {
         let height = self.next_height();
-        let again = self.again.saturating_sub(1);
-        let later = self.later.saturating_sub(usize::from(self.again == 0));
+        let ahead = self.ahead.after_first();
         Self {
             height,
             full: height,
-            again,
-            later,
-            can_break: self.can_break && (again + later > 0 || self.more),
+            can_break: self.can_break && (!ahead.is_empty() || self.more),
             fresh: true,
+            ahead,
             ..*self
+        }
+    }
+
+    /// The same regions, of which `count` are lower by `by`, starting with
+    /// the one `skip` regions after the first.
+    pub fn cut(&self, skip: usize, count: usize, by: Abs) -> Self {
+        let lower = |h: Abs| (h - by).max(0.0);
+        let cut = skip..skip + count;
+        let known = if self.more {
+            self.ahead.len().max(cut.end - 1)
+        } else {
+            self.ahead.len()
+        };
+        let ahead = self
+            .ahead
+            .iter()
+            .chain(std::iter::repeat(self.rest))
+            .take(known)
+            .enumerate()
+            .map(|(i, h)| if cut.contains(&(i + 1)) { lower(h) } else { h });
+        Self {
+            height: if skip == 0 {
+                lower(self.height)
+            } else {
+                self.height
+            },
+            ahead: Ahead::new(ahead),
+            ..self.clone()
         }
     }
 

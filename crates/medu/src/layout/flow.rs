@@ -31,6 +31,7 @@ const PAR: u8 = 4;
 /// Spacing between the lines of a paragraph.
 const LEADING: u8 = 5;
 
+#[derive(Clone)]
 enum FItem {
     Space {
         amount: Abs,
@@ -54,13 +55,30 @@ enum FItem {
     },
 }
 
+#[derive(Clone)]
 struct Sticky {
     item_idx: usize,
     used: Abs,
     node_idx: usize,
 }
 
-struct Flow<'e, 'a> {
+struct Flow<'e, 'a, 'n> {
+    nodes: &'n [&'n Node],
+    style: Rc<Style>,
+    /// How many regions stand side by side, and the width of all together.
+    columns: usize,
+    full_width: Abs,
+    floats: Floats,
+    /// Content that floats over all columns.
+    wide: Vec<Wide>,
+    /// Content that floats, as it was laid out.
+    float_frames: std::collections::HashMap<usize, Rc<Float>>,
+    /// Where the flow can be taken up again.
+    snapshots: Vec<Snapshot>,
+    /// The page that has to be laid out again.
+    again: Option<usize>,
+    /// The lines of notes that were laid out already.
+    ready: std::collections::HashMap<u32, Rc<Vec<Frame>>>,
     /// How many of the items are frames.
     frames: usize,
     engine: &'e mut Engine<'a>,
@@ -85,6 +103,7 @@ struct Flow<'e, 'a> {
 }
 
 /// The footnotes at the foot of a region.
+#[derive(Clone)]
 struct NoteArea {
     /// The style of the notes.
     style: Rc<Style>,
@@ -101,11 +120,142 @@ struct NoteArea {
     /// Room that notes leave for lines that must stay with the one that
     /// calls them.
     hold: Abs,
-    /// The lines of notes that were laid out already.
-    ready: std::collections::HashMap<u32, Rc<Vec<Frame>>>,
+}
+
+/// Content that floats to the top or bottom of a region.
+#[derive(Clone)]
+struct Float {
+    frame: Frame,
+    /// Where it stands across the region, from 0 to 1.
+    x: f64,
+    dx: crate::geom::Rel,
+    dy: crate::geom::Rel,
+    size: Abs,
+    clearance: Abs,
+    /// Top or bottom, if the document says so.
+    side: Option<bool>,
+    /// Whether it spans all columns.
+    wide: bool,
+}
+
+/// The floating content of a region.
+#[derive(Clone, Default)]
+struct Floats {
+    top: Vec<Rc<Float>>,
+    bottom: Vec<Rc<Float>>,
+    /// The height both take, with the space next to the text.
+    height: Abs,
+    /// Nodes whose content waits for the next region.
+    queue: Vec<usize>,
+    /// Nodes whose content has its place, here or in a region before.
+    done: std::collections::HashSet<usize>,
+}
+
+impl Floats {
+    fn is_empty(&self) -> bool {
+        self.top.is_empty() && self.bottom.is_empty()
+    }
+}
+
+/// Floating content over all columns of a page.
+pub struct Wide {
+    /// The page, counted from the first of the flow.
+    pub page: usize,
+    /// Whether it stands below the columns.
+    bottom: bool,
+    node: usize,
+    float: Rc<Float>,
+}
+
+impl Wide {
+    fn height(&self) -> Abs {
+        self.float.frame.size.h + self.float.clearance
+    }
+
+    /// The heights that content above and below the columns takes.
+    pub fn heights<'a>(all: impl Iterator<Item = &'a Self>) -> (Abs, Abs) {
+        all.fold((0.0, 0.0), |(top, bottom), w| {
+            if w.bottom {
+                (top, bottom + w.height())
+            } else {
+                (top + w.height(), bottom)
+            }
+        })
+    }
+
+    /// Draws the content around columns that have this size with it.
+    pub fn draw<'a>(all: impl Iterator<Item = &'a Self>, size: Size, at: Point, into: &mut Frame) {
+        let all: Vec<&Self> = all.collect();
+        let (_, below) = Self::heights(all.iter().copied());
+        let side = |bottom: bool| {
+            all.iter()
+                .filter(move |w| w.bottom == bottom)
+                .map(|w| &w.float)
+        };
+        draw_floats(side(false), size, at, false, into);
+        let at = Point::new(at.x, at.y + size.h - below);
+        draw_floats(side(true), size, at, true, into);
+    }
+}
+
+/// Draws floating content one below the other.
+fn draw_floats<'a>(
+    floats: impl Iterator<Item = &'a Rc<Float>>,
+    size: Size,
+    at: Point,
+    bottom: bool,
+    into: &mut Frame,
+) {
+    let mut y = at.y;
+    for f in floats {
+        if bottom {
+            y += f.clearance;
+        }
+        let x = (size.w - f.frame.size.w) * f.x + f.dx.resolve(f.size, size.w);
+        let dy = f.dy.resolve(f.size, size.h);
+        into.push_frame(Point::new(at.x + x, y + dy), f.frame.clone());
+        y += f.frame.size.h;
+        if !bottom {
+            y += f.clearance;
+        }
+    }
+}
+
+/// Whether a node floats over all columns.
+fn floats_wide(node: &Node) -> bool {
+    let wide = Some(model::FloatScope::Page);
+    match node {
+        Node::Place(p) => p.float && p.scope == wide,
+        Node::Figure(f) => f.placement.is_some() && f.scope == wide,
+        _ => false,
+    }
+}
+
+/// The state of a flow before one of its nodes. Content that spans all
+/// columns makes them lower from the start of its page, so the page is laid
+/// out again from here.
+struct Snapshot {
+    node: usize,
+    /// How many regions were done.
+    region: usize,
+    /// Whether nothing was in the region yet.
+    clean: bool,
+    regions: Regions,
+    used: Abs,
+    items: Vec<FItem>,
+    frames: usize,
+    sticky: Option<Sticky>,
+    no_migrate: bool,
+    after_par: bool,
+    max_width: Abs,
+    notes: Option<NoteArea>,
+    floats: Floats,
+    notes_placed: std::collections::HashSet<u32>,
+    drawing_room: usize,
 }
 
 /// A note, or a part of one, at the foot of a region.
+#[derive(Clone)]
 struct Placed {
     /// The item that called it.
     item: usize,
@@ -114,6 +264,7 @@ struct Placed {
 }
 
 /// A note that goes on in the next region.
+#[derive(Clone)]
 struct Pending {
     item: usize,
     id: u32,
@@ -135,17 +286,20 @@ fn note_marks(frame: &Frame, out: &mut Vec<u32>, depth: usize) {
     }
 }
 
-impl Flow<'_, '_> {
+impl Flow<'_, '_, '_> {
     fn has_frames(&self) -> bool {
         self.frames > 0
     }
 
     fn fresh(&self) -> bool {
-        self.regions.fresh && !self.has_frames()
+        self.regions.fresh && !self.has_frames() && self.floats.is_empty()
     }
 
     fn remaining(&self) -> Abs {
-        self.regions.height - self.used - self.notes.as_ref().map_or(0.0, |n| n.height)
+        self.regions.height
+            - self.used
+            - self.floats.height
+            - self.notes.as_ref().map_or(0.0, |n| n.height)
     }
 
     /// The lines of a footnote: indent, number, text.
@@ -153,7 +307,7 @@ impl Flow<'_, '_> {
         let Some(area) = &self.notes else {
             return Ok(Rc::default());
         };
-        if let Some(lines) = area.ready.get(&id) {
+        if let Some(lines) = self.ready.get(&id) {
             return Ok(lines.clone());
         }
         let style = area.style.clone();
@@ -187,10 +341,8 @@ impl Flow<'_, '_> {
         let tags = self.engine.tag(Role::Note);
         tag_all(&mut lines, &tags);
         let lines = Rc::new(lines);
-        if let Some(area) = &mut self.notes
-            && area.ready.len() < 100_000
-        {
-            area.ready.insert(id, lines.clone());
+        if self.ready.len() < 100_000 {
+            self.ready.insert(id, lines.clone());
         }
         Ok(lines)
     }
@@ -406,7 +558,7 @@ impl Flow<'_, '_> {
         lay: &dyn Fn(&mut Engine, Regions) -> Result<Vec<Frame>>,
     ) -> Result<Vec<Frame>> {
         let regions = self.child_regions();
-        let mut frames = self.engine.nested(|e| lay(e, regions))?;
+        let mut frames = self.engine.nested(|e| lay(e, regions.clone()))?;
         if self.notes.is_none() || !regions.can_break {
             return Ok(frames);
         }
@@ -418,10 +570,9 @@ impl Flow<'_, '_> {
             let less = |h: Abs| (h - by).max(h * 0.1);
             Regions {
                 height: less(regions.height),
-                again_height: less(regions.again_height),
-                later_height: less(regions.later_height),
+                ahead: regions.ahead.less(by),
                 rest: less(regions.rest),
-                ..regions
+                ..regions.clone()
             }
         };
         // The least that has to be kept free lies between these two.
@@ -453,7 +604,7 @@ impl Flow<'_, '_> {
     fn may_progress(&self) -> bool {
         Regions {
             fresh: self.fresh(),
-            ..self.regions
+            ..self.regions.clone()
         }
         .may_progress()
     }
@@ -512,9 +663,281 @@ impl Flow<'_, '_> {
         let frame = self.build_region();
         self.out.push(frame);
         self.regions = self.regions.next();
+        if self.body {
+            // Shares of the height mean the page, whatever floats on it.
+            self.regions.full = self.regions.rest;
+        }
         self.used = 0.0;
         self.sticky = None;
-        self.carry_notes()
+        if self.again.is_some() {
+            // This part is laid out again anyway.
+            return Ok(());
+        }
+        self.carry_notes()?;
+        self.wide_notes()?;
+        for node in std::mem::take(&mut self.floats.queue) {
+            self.float(node)?;
+        }
+        Ok(())
+    }
+
+    /// The notes called from content over all columns stand in the first.
+    fn wide_notes(&mut self) -> Result<()> {
+        if self.notes.is_none() || !self.out.len().is_multiple_of(self.columns) {
+            return Ok(());
+        }
+        let page = self.out.len() / self.columns;
+        let mut marks = Vec::new();
+        for wide in self.wide.iter().filter(|w| w.page == page) {
+            note_marks(&wide.float.frame, &mut marks, 0);
+        }
+        self.take_notes(marks, 0)
+    }
+
+    /// The space at the end of the region that vanishes if nothing follows.
+    fn trailing_weak(&self) -> Abs {
+        match self.items.last() {
+            Some(FItem::Space { amount, weakness }) if *weakness > STRONG => *amount,
+            _ => 0.0,
+        }
+    }
+
+    /// Lays out content that floats.
+    fn float_frame(&mut self, node: usize) -> Result<Rc<Float>> {
+        if let Some(float) = self.float_frames.get(&node) {
+            return Ok(float.clone());
+        }
+        let nodes = self.nodes;
+        let style = self.style.clone();
+        let wide = floats_wide(nodes[node]);
+        let width = if wide {
+            self.full_width
+        } else {
+            self.regions.width
+        };
+        let float = match nodes[node] {
+            Node::Place(p) => {
+                let align = p.align.unwrap_or(crate::geom::Align {
+                    h: Some(HAlign::Center),
+                    v: None,
+                });
+                let st = style.apply(&p.style);
+                let st = match (p.style.align, align.h) {
+                    (None, Some(h)) => st.with(|s| s.align = h),
+                    _ => st,
+                };
+                let side = match align.v {
+                    Some(VAlign::Top) => Some(false),
+                    Some(VAlign::Bottom) => Some(true),
+                    Some(_) => {
+                        self.engine.warn(
+                            "floating content stands at the top or the bottom; another vertical alignment is ignored".into(),
+                        );
+                        None
+                    }
+                    None => None,
+                };
+                let regions = Regions {
+                    expand: false,
+                    ..Regions::one(width, self.regions.full)
+                };
+                let frame = self
+                    .engine
+                    .nested(|e| layout_flow(e, &p.content.0, &st, regions))?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                Float {
+                    frame,
+                    x: align.h.unwrap_or_default().factor(st.rtl()),
+                    dx: p.dx,
+                    dy: p.dy,
+                    size: st.size,
+                    clearance: st.abs(p.clearance.unwrap_or(Length::em(1.5))).max(0.0),
+                    side,
+                    wide,
+                }
+            }
+            Node::Figure(fig) => {
+                let (frame, st) = self.figure_frame(fig, &style, width)?;
+                Float {
+                    x: halign_factor(&st),
+                    frame,
+                    dx: crate::geom::Rel::default(),
+                    dy: crate::geom::Rel::default(),
+                    size: st.size,
+                    clearance: style.abs(fig.clearance.unwrap_or(Length::em(1.5))).max(0.0),
+                    side: match fig.placement {
+                        Some(model::FloatPlace::Top) => Some(false),
+                        Some(model::FloatPlace::Bottom) => Some(true),
+                        _ => None,
+                    },
+                    wide,
+                }
+            }
+            _ => return Err(Error::Limit("this content cannot float".into())),
+        };
+        let float = Rc::new(float);
+        self.float_frames.insert(node, float.clone());
+        Ok(float)
+    }
+
+    /// Gives floating content its place at the top or bottom of this region,
+    /// or of the page. If there is no room, it waits for the next one.
+    fn float(&mut self, node: usize) -> Result<()> {
+        if self.again.is_some()
+            || self.floats.done.contains(&node)
+            || self.wide.iter().any(|w| w.node == node)
+            || self.floats.queue.contains(&node)
+        {
+            return Ok(());
+        }
+        // What was named first comes first.
+        if !self.floats.queue.is_empty() {
+            self.floats.queue.push(node);
+            return Ok(());
+        }
+        self.engine.tick()?;
+        let float = self.float_frame(node)?;
+        let wide = float.wide && self.columns > 1;
+        let (page, column) = (self.out.len() / self.columns, self.out.len() % self.columns);
+        let mut remaining = self.remaining() + self.trailing_weak();
+        if wide {
+            // The columns of the page share what is left.
+            let others: Abs = self
+                .regions
+                .ahead
+                .iter()
+                .chain(std::iter::repeat(self.regions.rest))
+                .take(self.columns - 1 - column)
+                .sum();
+            remaining = (remaining.max(0.0) + others) / self.columns as f64;
+        }
+        let gap = if self.has_frames() {
+            float.clearance
+        } else {
+            0.0
+        };
+        let need = float.frame.size.h + gap;
+        let notes = self.note_need(&float.frame)?;
+        let touched = self.has_frames()
+            || !self.floats.is_empty()
+            || self.notes.as_ref().is_some_and(|n| !n.placed.is_empty())
+            || (wide && (column > 0 || self.wide.iter().any(|w| w.page == page)));
+        let progress = Regions {
+            fresh: !touched,
+            ..self.regions.clone()
+        }
+        .may_progress();
+        if need + notes > remaining + 1e-6 && progress {
+            self.floats.queue.push(node);
+            return Ok(());
+        }
+        let bottom = float.side.unwrap_or_else(|| {
+            // The half of the region it would be in without floating.
+            let full = self.regions.full;
+            let middle = (full - remaining + need / 2.0) / full;
+            !middle.is_finite() || middle > 0.5
+        });
+        if wide {
+            self.wide.push(Wide {
+                page,
+                bottom,
+                node,
+                float,
+            });
+            self.again = Some(page);
+            return Ok(());
+        }
+        self.floats.done.insert(node);
+        self.floats.height += float.frame.size.h + float.clearance;
+        self.max_width = self.max_width.max(float.frame.size.w);
+        let mut marks = Vec::new();
+        if self.notes.is_some() {
+            note_marks(&float.frame, &mut marks, 0);
+        }
+        if bottom {
+            self.floats.bottom.push(float);
+        } else {
+            self.floats.top.push(float);
+        }
+        self.take_notes(marks, 0)
+    }
+
+    /// Whether floating content named so far has its place only in a region
+    /// after this one.
+    fn floats_wait(&self) -> bool {
+        let page = self.out.len() / self.columns;
+        !self.floats.queue.is_empty() || self.wide.iter().any(|w| w.page > page)
+    }
+
+    /// Remembers the state before a node, once for each region.
+    fn snapshot(&mut self, node: usize) {
+        let region = self.out.len();
+        if self.snapshots.last().is_some_and(|s| s.region == region) {
+            return;
+        }
+        // Only the last one before this page can still be of use.
+        let start = region / self.columns * self.columns;
+        if let Some(k) = self.snapshots.iter().rposition(|s| s.region < start) {
+            self.snapshots.drain(..k);
+        }
+        self.snapshots.push(Snapshot {
+            node,
+            region,
+            clean: self.items.is_empty()
+                && self.floats.is_empty()
+                && self.notes.as_ref().is_none_or(|n| n.placed.is_empty()),
+            regions: self.regions.clone(),
+            used: self.used,
+            items: self.items.clone(),
+            frames: self.frames,
+            sticky: self.sticky.clone(),
+            no_migrate: self.no_migrate,
+            after_par: self.after_par,
+            max_width: self.max_width,
+            notes: self.notes.clone(),
+            floats: self.floats.clone(),
+            notes_placed: self.engine.notes_placed.clone(),
+            drawing_room: self.engine.drawing_room,
+        });
+    }
+
+    /// Goes back to before a page, which is lower now by the content that
+    /// was the last to get its place over the columns. Returns the node to
+    /// go on with.
+    fn resume(&mut self, page: usize) -> Result<usize> {
+        let start = page * self.columns;
+        let k = self
+            .snapshots
+            .iter()
+            .rposition(|s| s.region < start || (s.region == start && s.clean));
+        let (Some(k), Some(by)) = (k, self.wide.last().map(Wide::height)) else {
+            return Err(Error::Limit("layout does not settle".into()));
+        };
+        self.snapshots.truncate(k + 1);
+        self.snapshots.drain(..k);
+        let s = &mut self.snapshots[0];
+        s.regions = s.regions.cut(start - s.region, self.columns, by);
+        self.out.truncate(s.region);
+        self.regions = s.regions.clone();
+        self.used = s.used;
+        self.items = s.items.clone();
+        self.frames = s.frames;
+        self.sticky = s.sticky.clone();
+        self.no_migrate = s.no_migrate;
+        self.after_par = s.after_par;
+        self.max_width = s.max_width;
+        self.notes = s.notes.clone();
+        self.floats = s.floats.clone();
+        self.engine.notes_placed = s.notes_placed.clone();
+        self.engine.drawing_room = s.drawing_room;
+        self.rollback = None;
+        let (node, at_start) = (s.node, s.region == start);
+        if at_start {
+            self.wide_notes()?;
+        }
+        Ok(node)
     }
 
     fn build_region(&mut self) -> Frame {
@@ -536,17 +959,26 @@ impl Flow<'_, '_> {
             }
             None => (Vec::new(), 0.0),
         };
+        let floats = std::mem::take(&mut self.floats.top);
+        let low_floats = std::mem::take(&mut self.floats.bottom);
+        self.floats.height = 0.0;
+        let tall = |f: &Rc<Float>| f.frame.size.h + f.clearance;
+        let above: Abs = floats.iter().map(tall).sum();
+        let below: Abs = low_floats.iter().map(tall).sum();
+        // What is not for the text.
+        let taken = above + below + reserve;
         let anchored = items
             .iter()
             .any(|i| matches!(i, FItem::Placed { y: Some(_), .. }))
-            && (self.body || !self.regions.can_break);
+            || !low_floats.is_empty();
+        let anchored = anchored && (self.body || !self.regions.can_break);
         // Footnotes stand at the foot of the region.
         let height = if finite && (fr_total > 0.0 || aligned || anchored || !notes.is_empty()) {
-            self.regions.height.max(self.used + reserve)
+            self.regions.height.max(self.used + taken)
         } else {
-            self.used + reserve
+            self.used + taken
         };
-        let free = (height - self.used - reserve).max(0.0);
+        let free = (height - self.used - taken).max(0.0);
         let width = if self.regions.expand && self.regions.width.is_finite() {
             self.regions.width
         } else {
@@ -557,7 +989,10 @@ impl Flow<'_, '_> {
             })
         };
         let mut frame = Frame::new(Size::new(width, height));
-        let mut y = 0.0;
+        let inner = height - taken;
+        let size = Size::new(width, height);
+        draw_floats(floats.iter(), size, Point::ZERO, false, &mut frame);
+        let mut y = above;
         // Once a block is aligned lower, the blocks after it are too.
         let mut ruler = VAlign::Top;
         let fr_free = if fr_total > 0.0 { free } else { 0.0 };
@@ -576,9 +1011,9 @@ impl Flow<'_, '_> {
                 } => {
                     let px = (width - f.size.w) * x + dx.resolve(size, width);
                     let py = match at {
-                        Some(factor) => (height - f.size.h) * factor,
+                        Some(factor) => above + (inner - f.size.h) * factor,
                         None => y + align_free * ruler.factor(),
-                    } + dy.resolve(size, height);
+                    } + dy.resolve(size, inner);
                     frame.push_frame(Point::new(px, py), f);
                 }
                 FItem::Frame {
@@ -597,6 +1032,8 @@ impl Flow<'_, '_> {
                 }
             }
         }
+        let at = Point::new(0.0, height - reserve - below);
+        draw_floats(low_floats.iter(), size, at, true, &mut frame);
         if let Some(area) = &self.notes
             && !notes.is_empty()
         {
@@ -704,7 +1141,7 @@ impl Flow<'_, '_> {
             width: self.regions.width,
             height: self.remaining().max(0.0),
             fresh: self.fresh(),
-            ..self.regions
+            ..self.regions.clone()
         }
     }
 
@@ -1114,7 +1551,24 @@ impl Flow<'_, '_> {
                 let frames = self.broken(&|e, regions| layout_columns(e, c, &st, regions))?;
                 self.multi(frames, &st, below, false, idx)?;
             }
+            Node::Flush(_) => {
+                self.after_par = was_par;
+                while self.floats_wait() && self.regions.can_break && self.again.is_none() {
+                    self.engine.tick()?;
+                    self.finish_region()?;
+                }
+            }
+            Node::Place(p) if p.float => {
+                self.after_par = was_par;
+                self.float(idx)?;
+            }
             Node::Place(p) => {
+                if p.scope.is_some() || p.clearance.is_some() {
+                    self.engine.warn(
+                        "`scope` and `clearance` only matter for content with \"float\": true"
+                            .into(),
+                    );
+                }
                 // The paragraph before and after are neighbours as before.
                 self.after_par = was_par;
                 let st = style.apply(&p.style);
@@ -1350,7 +1804,7 @@ impl Flow<'_, '_> {
     }
 }
 
-impl Flow<'_, '_> {
+impl Flow<'_, '_, '_> {
     /// Content with space around it; `st` is the style inside.
     fn pad(
         &mut self,
@@ -1378,6 +1832,26 @@ impl Flow<'_, '_> {
 
     /// A figure: content and caption, centred, kept together.
     fn figure(&mut self, fig: &model::Figure, style: &Rc<Style>, idx: usize) -> Result<()> {
+        if fig.placement.is_some() {
+            return self.float(idx);
+        }
+        if fig.scope.is_some() || fig.clearance.is_some() {
+            self.engine
+                .warn("`scope` and `clearance` only matter for figures with a `placement`".into());
+        }
+        let above = spacing_of(fig.above, style);
+        let below = spacing_of(fig.below, style);
+        let (frame, st) = self.figure_frame(fig, style, self.regions.width)?;
+        self.single(frame, &st, above, below, false, idx)
+    }
+
+    /// A figure with its caption, and the style it is aligned by.
+    fn figure_frame(
+        &mut self,
+        fig: &model::Figure,
+        style: &Rc<Style>,
+        width: Abs,
+    ) -> Result<(Frame, Rc<Style>)> {
         let st = style.apply(&fig.style);
         let st = if fig.style.align.is_none() {
             st.apply(&model::StyleProps {
@@ -1423,9 +1897,8 @@ impl Flow<'_, '_> {
                 nodes.extend(caption_nodes.iter());
             }
         }
-        let above = spacing_of(fig.above, style);
-        let below = spacing_of(fig.below, style);
         let mut regions = self.child_regions();
+        regions.width = width;
         regions.can_break = false;
         regions.height = f64::INFINITY;
         regions.expand = true;
@@ -1465,14 +1938,12 @@ impl Flow<'_, '_> {
             .nested(|e| layout_flow_refs(e, &nodes, &st, regions, false));
         (self.engine.caption, self.engine.in_figure) = before;
         let tags = self.engine.tag(role);
-        if let Some(mut frame) = frames?.into_iter().next() {
-            frame.tag(tags);
-            if let Some(anchor) = anchor {
-                frame.prepend(Point::ZERO, Item::Anchor(anchor));
-            }
-            self.single(frame, &st, above, below, false, idx)?;
+        let mut frame = frames?.into_iter().next().unwrap_or_default();
+        frame.tag(tags);
+        if let Some(anchor) = anchor {
+            frame.prepend(Point::ZERO, Item::Anchor(anchor));
         }
-        Ok(())
+        Ok((frame, st))
     }
 
     /// A table of contents or a list of figures.
@@ -1524,7 +1995,7 @@ impl Flow<'_, '_> {
                     self.engine,
                     &[Node::Text(number.clone())],
                     &st,
-                    unbounded,
+                    unbounded.clone(),
                 )?),
                 None => None,
             };
@@ -1898,7 +2369,8 @@ pub fn layout_body_flow(
     nodes: &[Node],
     style: &Rc<Style>,
     regions: Regions,
-) -> Result<Vec<Frame>> {
+    columns: (usize, Abs),
+) -> Result<(Vec<Frame>, Vec<Wide>)> {
     let refs: Vec<&Node> = nodes.iter().collect();
     let notes = (!engine.info.footnotes.is_empty()).then(|| NoteArea {
         style: style.with(|s| {
@@ -1914,9 +2386,13 @@ pub fn layout_body_flow(
         pending: Vec::new(),
         height: 0.0,
         hold: 0.0,
-        ready: std::collections::HashMap::new(),
     });
-    run_flow(engine, &refs, style, regions, false, true, notes)
+    let kind = Kind {
+        attach: false,
+        body: true,
+        columns,
+    };
+    run_flow(engine, &refs, style, regions, kind, notes)
 }
 
 /// Lays out blocks that live in different places. Headings and figures
@@ -1928,7 +2404,22 @@ pub fn layout_flow_refs(
     regions: Regions,
     attach: bool,
 ) -> Result<Vec<Frame>> {
-    run_flow(engine, nodes, style, regions, attach, false, None)
+    let kind = Kind {
+        attach,
+        body: false,
+        columns: (1, regions.width),
+    };
+    run_flow(engine, nodes, style, regions, kind, None).map(|(frames, _)| frames)
+}
+
+/// What a flow is the content of.
+struct Kind {
+    /// The body of a list item.
+    attach: bool,
+    /// The body of pages.
+    body: bool,
+    /// How many regions stand side by side, and how wide they are together.
+    columns: (usize, Abs),
 }
 
 fn run_flow(
@@ -1936,14 +2427,24 @@ fn run_flow(
     nodes: &[&Node],
     style: &Rc<Style>,
     regions: Regions,
-    attach: bool,
-    body: bool,
+    kind: Kind,
     notes: Option<NoteArea>,
-) -> Result<Vec<Frame>> {
+) -> Result<(Vec<Frame>, Vec<Wide>)> {
+    let columns = kind.columns.0.max(1);
     let mut flow = Flow {
-        body,
+        nodes,
+        style: style.clone(),
+        columns,
+        full_width: kind.columns.1,
+        floats: Floats::default(),
+        wide: Vec::new(),
+        float_frames: std::collections::HashMap::new(),
+        snapshots: Vec::new(),
+        again: None,
+        ready: std::collections::HashMap::new(),
+        body: kind.body,
         notes,
-        attach,
+        attach: kind.attach,
         engine,
         regions,
         used: 0.0,
@@ -1956,11 +2457,39 @@ fn run_flow(
         after_par: false,
         max_width: 0.0,
     };
+    let has_wide = columns > 1 && nodes.iter().any(|n| floats_wide(n));
     let mut i = 0;
     let mut rollbacks = 0usize;
-    while i < nodes.len() {
+    loop {
+        if let Some(page) = flow.again.take() {
+            i = flow.resume(page)?;
+            rollbacks = 0;
+        }
+        if has_wide {
+            flow.snapshot(i);
+        }
+        if i >= nodes.len() {
+            // Notes and floating content that found no room on the last page
+            // get further ones.
+            let waiting =
+                flow.floats_wait() || flow.notes.as_ref().is_some_and(|n| !n.pending.is_empty());
+            if !waiting {
+                break;
+            }
+            flow.engine.tick()?;
+            if flow.out.len() > flow.engine.limits.max_pages * 16 + 64 {
+                return Err(Error::Limit(
+                    "the footnotes and floating content need too many pages".into(),
+                ));
+            }
+            flow.finish_region()?;
+            continue;
+        }
         flow.engine.tick()?;
         flow.node(nodes[i], style, i)?;
+        if flow.again.is_some() {
+            continue;
+        }
         if let Some(j) = flow.rollback.take() {
             rollbacks += 1;
             if rollbacks > nodes.len() * 2 + 8 {
@@ -1977,17 +2506,9 @@ fn run_flow(
         }
         i += 1;
     }
-    // Notes that found no room on the last page get further ones.
-    while flow.notes.as_ref().is_some_and(|n| !n.pending.is_empty()) {
-        flow.engine.tick()?;
-        if flow.out.len() > flow.engine.limits.max_pages * 16 + 64 {
-            return Err(Error::Limit("the footnotes need too many pages".into()));
-        }
-        flow.finish_region()?;
-    }
     let frame = flow.build_region();
     flow.out.push(frame);
-    Ok(flow.out)
+    Ok((flow.out, flow.wide))
 }
 
 /// Lays out text as one block: its lines stacked with leading.
@@ -2026,8 +2547,7 @@ fn shrink_regions(r: Regions, inset: Sides<Abs>) -> Regions {
         width: (r.width - inset.horizontal()).max(0.0),
         height: (r.height - inset.vertical()).max(0.0),
         full: (r.full - inset.vertical()).max(0.0),
-        again_height: (r.again_height - inset.vertical()).max(1.0),
-        later_height: (r.later_height - inset.vertical()).max(1.0),
+        ahead: r.ahead.less(inset.vertical()),
         rest: (r.rest - inset.vertical()).max(1.0),
         ..r
     }
@@ -2059,10 +2579,7 @@ fn layout_columns(
         width,
         height,
         full: height,
-        again: count - 1,
-        again_height: height,
-        later: 0,
-        later_height: 0.0,
+        ahead: super::Ahead::new(std::iter::repeat_n(height, count - 1)),
         more: regions.can_break,
         rest,
         can_break: count > 1 || regions.can_break,
@@ -2073,14 +2590,15 @@ fn layout_columns(
     let rest = regions.next_height();
     let mut chosen = if finite {
         Regions {
-            later: regions.again * count,
-            later_height: regions.again_height,
-            rest: if regions.again > 0 {
-                regions.rest
-            } else {
-                rest
-            },
-            ..columns(regions.height, rest)
+            ahead: super::Ahead::new(
+                std::iter::repeat_n(regions.height, count - 1).chain(
+                    regions
+                        .ahead
+                        .iter()
+                        .flat_map(|h| std::iter::repeat_n(h, count)),
+                ),
+            ),
+            ..columns(regions.height, regions.rest)
         }
     } else {
         Regions {
@@ -2099,32 +2617,48 @@ fn layout_columns(
         });
         found
     };
+    let refs: Vec<&Node> = c.content.0.iter().collect();
+    let lay = |engine: &mut Engine, r: Regions| {
+        let kind = Kind {
+            attach: false,
+            body: false,
+            columns: (count, regions.width),
+        };
+        run_flow(engine, &refs, style, r, kind, None)
+    };
     let trial = |engine: &mut Engine, r: Regions| {
         let before = std::mem::replace(&mut engine.balancing, true);
-        let out = layout_flow(engine, &c.content.0, style, r);
+        let out = lay(engine, r);
         engine.balancing = before;
         out
     };
-    let mut frames = if nested {
-        trial(engine, chosen)?
+    let (mut frames, mut wide) = if nested {
+        trial(engine, chosen.clone())?
     } else {
-        layout_flow(engine, &c.content.0, style, chosen)?
+        lay(engine, chosen.clone())?
+    };
+    // The height of what spans the columns of a set.
+    let around = |wide: &[Wide], set: usize| {
+        let (top, bottom) = Wide::heights(wide.iter().filter(|w| w.page == set));
+        top + bottom
     };
 
     // Look for the smallest height at which the content still fits into
     // the same sets of columns.
     let sets = frames.len().div_ceil(count);
-    let fits = |tried: &[Frame], middle: Abs| {
+    let fits = |tried: &[Frame], wide: &[Wide], middle: Abs| {
+        let around = around(wide, sets - 1);
         tried.len() <= sets * count
             && tried
                 .iter()
                 .skip((sets - 1) * count)
-                .all(|f| f.size.h <= middle + 0.01)
+                .all(|f| f.size.h + around <= middle + 0.01)
     };
     let mut high = f64::INFINITY;
     if balance && sets <= 2 {
         let last = &frames[(sets - 1) * count..];
-        let total: Abs = last.iter().map(|f| f.size.h).sum();
+        let total: Abs =
+            last.iter().map(|f| f.size.h).sum::<Abs>() + around(&wide, sets - 1) * count as f64;
         high = if !finite {
             total
         } else if sets == 1 {
@@ -2150,9 +2684,9 @@ fn layout_columns(
                 can_break: true,
                 ..r
             };
-            let tried = trial(engine, r)?;
-            if fits(&tried, middle) {
-                frames = tried;
+            let (tried, around) = trial(engine, r.clone())?;
+            if fits(&tried, &around, middle) {
+                (frames, wide) = (tried, around);
                 chosen = r;
                 high = middle;
             } else {
@@ -2161,9 +2695,9 @@ fn layout_columns(
         }
     }
     if nested {
-        let last = layout_flow(engine, &c.content.0, style, chosen)?;
-        if sets > 2 || fits(&last, high) {
-            frames = last;
+        let (last, around) = lay(engine, chosen)?;
+        if sets > 2 || fits(&last, &around, high) {
+            (frames, wide) = (last, around);
         }
     }
     let sets = frames.len().div_ceil(count);
@@ -2172,11 +2706,16 @@ fn layout_columns(
     let mut out = Vec::with_capacity(sets);
     let mut frames = frames.into_iter().peekable();
     while frames.peek().is_some() {
-        let mut set = Frame::new(Size::new(regions.width, 0.0));
-        for (i, frame) in frames.by_ref().take(count).enumerate() {
+        let columns: Vec<Frame> = frames.by_ref().take(count).collect();
+        let wide = || wide.iter().filter(|w| w.page == out.len());
+        let (above, below) = Wide::heights(wide());
+        let tallest = columns.iter().map(|f| f.size.h).fold(0.0, f64::max);
+        let size = Size::new(regions.width, above + tallest + below);
+        let mut set = Frame::new(size);
+        Wide::draw(wide(), size, Point::ZERO, &mut set);
+        for (i, frame) in columns.into_iter().enumerate() {
             let place = if rtl { count - 1 - i } else { i };
-            set.size.h = set.size.h.max(frame.size.h);
-            set.push_frame(Point::new(place as f64 * (width + gutter), 0.0), frame);
+            set.push_frame(Point::new(place as f64 * (width + gutter), above), frame);
         }
         out.push(set);
     }
@@ -2390,10 +2929,7 @@ pub fn layout_block(
             width: (width - inset.horizontal()).max(0.0),
             height: h,
             full: h,
-            again: 0,
-            again_height: 0.0,
-            later: 0,
-            later_height: 0.0,
+            ahead: super::Ahead::default(),
             more: false,
             rest: h,
             can_break: false,

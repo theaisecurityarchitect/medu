@@ -611,8 +611,6 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         let first_h = (capacity - y - reserve_footer(g.repeat)).max(0.0);
         let taken = if g.repeat { header_block } else { 0.0 } + reserve_footer(g.repeat);
         let rest_h = (cur.rest - taken).max(1.0);
-        let again_h = (cur.again_height - taken).max(1.0);
-        let later_h = (cur.later_height - taken).max(1.0);
         let mut cell_parts: Vec<(usize, Vec<Frame>)> = Vec::new();
         let mut seen = Vec::new();
         for x in 0..ncols {
@@ -628,10 +626,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                 width,
                 height: (first_h - inset_v).max(0.0),
                 full: (first_h - inset_v).max(0.0),
-                again: cur.again,
-                again_height: (again_h - inset_v).max(1.0),
-                later: cur.later,
-                later_height: (later_h - inset_v).max(1.0),
+                ahead: cur.ahead.less(taken + inset_v),
                 more: cur.more,
                 rest: (rest_h - inset_v).max(1.0),
                 can_break: true,

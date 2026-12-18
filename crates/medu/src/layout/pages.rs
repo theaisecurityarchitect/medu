@@ -260,6 +260,7 @@ macro_rules! inside {
             | Node::Space(_)
             | Node::Pagebreak(_)
             | Node::Colbreak(_)
+            | Node::Flush(_)
             | Node::Line(_)
             | Node::Polygon(_)
             | Node::Curve(_)
@@ -790,8 +791,8 @@ impl Geometry {
     fn new(setup: &Setup, base: &Style, engine: &mut Engine) -> Self {
         let rp = resolve_page(setup, base, engine);
         let columns = (*setup.columns).clamp(1, 16);
-        let gutter = setup.column_gutter.resolve(base.size, rp.size.w).max(0.0);
         let body_w = rp.size.w - rp.margin.horizontal();
+        let gutter = setup.column_gutter.resolve(base.size, body_w).max(0.0);
         let col_w = ((body_w - gutter * (columns - 1) as f64) / columns as f64).max(1.0);
         let body_h = if rp.auto_height {
             f64::INFINITY
@@ -812,6 +813,8 @@ impl Geometry {
 /// A page whose text is set: its columns and the setup it follows.
 struct Sheet<'a> {
     columns: Vec<Frame>,
+    /// Content that floats over all columns.
+    wide: Vec<super::flow::Wide>,
     setup: Setup<'a>,
     geometry: Rc<Geometry>,
     /// The number it gets instead of counting on.
@@ -850,20 +853,24 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 width: g.col_w,
                 height: g.body_h,
                 full: g.body_h,
-                again: 0,
-                again_height: 0.0,
-                later: 0,
-                later_height: 0.0,
+                ahead: super::Ahead::default(),
                 more: !g.rp.auto_height,
                 rest: g.body_h,
                 can_break: !g.rp.auto_height,
                 fresh: true,
                 expand: true,
             };
-            let frames = super::flow::layout_body_flow(engine, run, &base, regions)?;
-            for chunk in frames.chunks(g.columns) {
+            let columns = (g.columns, g.body_w);
+            let (frames, mut wide) =
+                super::flow::layout_body_flow(engine, run, &base, regions, columns)?;
+            let mut frames = frames.into_iter().peekable();
+            let mut page = 0;
+            while frames.peek().is_some() {
+                let here = wide.extract_if(.., |w| w.page == page).collect();
+                page += 1;
                 page_columns.push(Sheet {
-                    columns: chunk.to_vec(),
+                    columns: frames.by_ref().take(g.columns).collect(),
+                    wide: here,
                     setup,
                     geometry: geometry.clone(),
                     restart: restart.take(),
@@ -887,6 +894,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             if need_blank && !page_columns.is_empty() {
                 page_columns.push(Sheet {
                     columns: Vec::new(),
+                    wide: Vec::new(),
                     setup,
                     geometry: geometry.clone(),
                     restart: None,
@@ -904,6 +912,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     if page_columns.is_empty() {
         page_columns.push(Sheet {
             columns: Vec::new(),
+            wide: Vec::new(),
             setup,
             geometry,
             restart,
@@ -917,6 +926,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         engine.tick()?;
         let Sheet {
             columns: cols,
+            wide,
             setup,
             geometry,
             restart,
@@ -946,7 +956,8 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 std::mem::swap(&mut margin.left, &mut margin.right);
             }
         }
-        let content_h = cols.iter().map(|f| f.size.h).fold(0.0, f64::max);
+        let (above, below) = super::flow::Wide::heights(wide.iter());
+        let content_h = cols.iter().map(|f| f.size.h).fold(0.0, f64::max) + above + below;
         let page_h = if rp.auto_height {
             (content_h + margin.vertical()).clamp(1.0, MAX_PAGE_SIDE)
         } else {
@@ -959,13 +970,16 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             let f = layout_marginal(engine, &bg.0, &base, size, VAlign::Top, ArtifactKind::Page)?;
             frame.push_frame(Point::ZERO, f);
         }
+        let body = Size::new(body_w, page_h - margin.vertical());
+        let corner = Point::new(margin.left, margin.top);
+        super::flow::Wide::draw(wide.iter(), body, corner, &mut frame);
         for (c, col) in cols.into_iter().enumerate() {
             let x = if base.rtl() {
                 margin.left + (columns - 1 - c) as f64 * (col_w + gutter)
             } else {
                 margin.left + c as f64 * (col_w + gutter)
             };
-            frame.push_frame(Point::new(x, margin.top), col);
+            frame.push_frame(Point::new(x, margin.top + above), col);
         }
         if let Some(header) = setup.header {
             let ascent = setup.header_ascent.resolve(base.size, margin.top);

@@ -188,6 +188,7 @@ over pages it shows the number of the first one.
 | `table`, `grid` | See below |
 | `list`, `enum`, `terms` | See below |
 | `space` | Vertical space: `amount`, `weak` |
+| `flush` | Floating content so far comes before what follows |
 | `pagebreak`, `colbreak` | A new page (`to`: `odd` or `even`; `page` and `number`, see [The page](#the-page)) or column; `weak` |
 | `line`, `divider` | A line: `length`, `angle`, `start`, `end`, `stroke` |
 | `image` | A picture, see below |
@@ -245,6 +246,33 @@ pages in columns use `columns` in `page`.
 - `skew` slants by the angles `ax` and `ay`.
 - `hide` keeps the room of its content but shows nothing. The content is not
   in the PDF at all, so it cannot be found there either.
+
+With `"float": true` a `place` takes room after all: it goes to the top or
+bottom of the column, whichever `align` names or is nearer, and the text flows
+on around it. A `figure` floats when it has a `placement` (`"top"`, `"bottom"`
+or `"auto"`). `"scope": "page"` lets both span all columns of the page or of the
+`columns` they stand in; `clearance` is the space next to the text. Floating
+content keeps its order, and what finds no room waits for the next column or
+page. `flush` puts all that still waits before what follows.
+
+```json
+{
+  "medu": 1,
+  "page": { "columns": 2 },
+  "content": [
+    "The text goes on while the figure stands at the top of the page.",
+    {
+      "type": "figure",
+      "placement": "top",
+      "scope": "page",
+      "caption": "Over both columns.",
+      "content": [{ "type": "rect", "width": "100%", "height": "3cm", "fill": "#dddddd" }]
+    },
+    { "type": "flush" },
+    "This comes after the figure."
+  ]
+}
+```
 
 Turned, scaled and slanted content keeps the room it had before; with
 `"reflow": true` it takes the room it covers.

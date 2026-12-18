@@ -33,7 +33,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Blocks and boxes: size, inset, outset, radius, stroke, fill, clipping, keeping together, sticky
 - [x] Columns, also within blocks, and balancing
 - [ ] Stack, grid, alignment, padding, horizontal and vertical space, repeat
-- [ ] Placement and floating elements, page-wide floats in columns
+- [x] Placement and floating elements, page-wide floats in columns
 - [x] Move, rotate, scale, skew, hide
 - [ ] Sizes that depend on the available space
 

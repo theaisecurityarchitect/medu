@@ -1463,6 +1463,16 @@ keyword! {
     pub enum CaptionPosition { Bottom = "bottom", Top = "top" }
 }
 
+keyword! {
+    /// Where floating content goes.
+    pub enum FloatPlace { Auto = "auto", Top = "top", Bottom = "bottom" }
+}
+
+keyword! {
+    /// What floating content floats in: its column, or the page with all its columns.
+    pub enum FloatScope { Column = "column", Page = "page" }
+}
+
 object! {
     /// A figure: a picture, table or other content with a number and a caption.
     pub struct Figure {
@@ -1482,6 +1492,12 @@ object! {
         pub caption_position: Option<CaptionPosition>,
         /// The space between content and caption.
         pub gap: Option<Length>,
+        /// Lets the figure float to the top or bottom of the page while the text goes on. "auto" takes the nearer one. Without it the figure stays where it is in the text.
+        pub placement: Option<FloatPlace>,
+        /// Whether a floating figure is as wide as its column or as the page with all its columns.
+        pub scope: Option<FloatScope>,
+        /// The space between a floating figure and the text, "1.5em" by default.
+        pub clearance: Option<Length>,
         /// Whether the figure appears in lists of figures.
         pub outlined: bool = true,
         /// The space above.
@@ -1636,8 +1652,20 @@ object! {
         pub dx: Rel,
         /// How far it is moved down.
         pub dy: Rel,
+        /// Whether the text makes room for it: it floats to the top or bottom, whichever `align` names or is nearer.
+        pub float: bool = false,
+        /// Whether floating content floats in its column or in the page with all its columns.
+        pub scope: Option<FloatScope>,
+        /// The space between floating content and the text, "1.5em" by default.
+        pub clearance: Option<Length>,
     }
     flatten(style: StyleProps)
+}
+
+object! {
+    /// Floating content that was named so far is placed before what follows.
+    pub struct Flush {
+    }
 }
 
 object! {
@@ -1731,6 +1759,7 @@ pub enum Node {
     Space(Space),
     Pagebreak(Pagebreak),
     Colbreak(Colbreak),
+    Flush(Flush),
     Block(Block),
     InlineBox(InlineBox),
     Stack(Stack),
@@ -1796,6 +1825,10 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("space", "Vertical space between blocks."),
     ("pagebreak", "A page break."),
     ("colbreak", "A column break."),
+    (
+        "flush",
+        "Floating content so far comes before what follows.",
+    ),
     ("block", "A container for blocks."),
     ("box", "A container within a line of text."),
     ("stack", "Items one after another."),
@@ -2076,6 +2109,7 @@ impl Node {
             "space" => Self::Space(decode_map(m, cx)),
             "pagebreak" => Self::Pagebreak(decode_map(m, cx)),
             "colbreak" => Self::Colbreak(decode_map(m, cx)),
+            "flush" => Self::Flush(decode_map(m, cx)),
             "block" => Self::Block(decode_map(m, cx)),
             "box" => Self::InlineBox(decode_map(m, cx)),
             "stack" => Self::Stack(decode_map(m, cx)),
@@ -2301,6 +2335,7 @@ impl Decode for Node {
             el!("space", Space);
             el!("pagebreak", Pagebreak);
             el!("colbreak", Colbreak);
+            el!("flush", Flush);
             el!("block", Block);
             el!("box", InlineBox);
             el!("stack", Stack);
