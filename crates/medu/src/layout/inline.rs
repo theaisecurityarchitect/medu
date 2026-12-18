@@ -1471,17 +1471,30 @@ impl Prepared {
                         if !out.is_empty() {
                             let lo = (lo as usize).clamp(range.start, range.end);
                             let hi = (hi as usize).clamp(lo, range.end);
-                            let text = self.text[lo..hi].to_owned();
+                            let mut text = self.text[lo..hi].to_owned();
                             let tlen = text.len() as u32;
                             let glyphs = out
                                 .iter()
-                                .map(|(g, adv)| Glyph {
-                                    id: g.id,
-                                    x_advance: *adv,
-                                    x_offset: g.x_off,
-                                    y_offset: g.y_off,
-                                    range: (g.start.saturating_sub(lo as u32)).min(tlen)
-                                        ..(g.end.saturating_sub(lo as u32)).min(tlen),
+                                .map(|(g, adv)| {
+                                    // The hyphen of a word broken at the end
+                                    // of a line is not in the text of the
+                                    // paragraph; it gets its own, so that
+                                    // every glyph can be traced to a character.
+                                    let range = if g.start == g.end && g.c == '-' {
+                                        let at = text.len() as u32;
+                                        text.push('-');
+                                        at..at + 1
+                                    } else {
+                                        (g.start.saturating_sub(lo as u32)).min(tlen)
+                                            ..(g.end.saturating_sub(lo as u32)).min(tlen)
+                                    };
+                                    Glyph {
+                                        id: g.id,
+                                        x_advance: *adv,
+                                        x_offset: g.x_off,
+                                        y_offset: g.y_off,
+                                        range,
+                                    }
                                 })
                                 .collect();
                             placed.push((

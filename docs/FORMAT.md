@@ -491,6 +491,23 @@ A template cannot run away: there is no loop without a list and no
 recursion, and the filled document, its text and the calculation are
 limited (`Limits::template`).
 
+## The PDF file
+
+`pdf` says how the file is written. `version` is `"1.4"` to `"2.0"` (1.7 by
+default). `standard` asks for an archive format: `"a-1b"`, `"a-2b"`, `"a-2u"`,
+`"a-3b"`, `"a-3u"` or `"a-4"`. These need a date in `info`. A document that
+cannot meet the standard, for example because PDF/A-1 knows no transparency,
+is not written, and the error says why.
+
+```json
+{
+  "medu": 1,
+  "info": { "title": "Annual report", "date": "2026-01-31" },
+  "pdf": { "standard": "a-2b" },
+  "content": ["Kept for the long term."]
+}
+```
+
 ## Errors
 
 A document that is not valid is not rendered. Every problem is reported at

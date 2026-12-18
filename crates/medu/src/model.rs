@@ -2069,6 +2069,28 @@ object! {
     }
 }
 
+keyword! {
+    /// A standard the PDF is written to.
+    pub enum PdfStandard {
+        A1b = "a-1b", A2b = "a-2b", A2u = "a-2u", A3b = "a-3b", A3u = "a-3u", A4 = "a-4"
+    }
+}
+
+keyword! {
+    /// A version of PDF.
+    pub enum PdfVersion { V14 = "1.4", V15 = "1.5", V16 = "1.6", V17 = "1.7", V20 = "2.0" }
+}
+
+object! {
+    /// How the PDF file is written.
+    pub struct PdfSetup {
+        /// A standard for archiving the file has to meet: "a-1b", "a-2b", "a-2u", "a-3b", "a-3u" or "a-4". A document that cannot meet it is not written, and the reasons are given.
+        pub standard: Option<PdfStandard>,
+        /// The version of PDF, "1.4" to "2.0". By default 1.7, or what the standard asks for.
+        pub version: Option<PdfVersion>,
+    }
+}
+
 object! {
     /// A document.
     pub struct Document {
@@ -2078,6 +2100,8 @@ object! {
         pub info: Info,
         /// The page setup.
         pub page: PageSetup,
+        /// How the PDF file is written.
+        pub pdf: PdfSetup,
         /// Styles by name. A style is an object of properties. A style named
         /// like an element type ("heading", "table", "heading2") sets the
         /// defaults of that element; other styles are used with "style" on an

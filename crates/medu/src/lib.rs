@@ -397,7 +397,7 @@ fn render_here(input: &Input) -> Result<Rendered, Error> {
     let doc = parse_with_data(input.json, input.data, input.limits)?;
     let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
     let lang = doc.style.lang.as_deref().unwrap_or("en");
-    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang)
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf)
         .map_err(|e| Error::Output(e.to_string()))?;
     Ok(Rendered {
         pdf,
@@ -439,7 +439,7 @@ fn render_document_here(
 ) -> Result<Rendered, Error> {
     let layout = layout(doc, fonts, limits)?;
     let lang = doc.style.lang.as_deref().unwrap_or("en");
-    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang)
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf)
         .map_err(|e| Error::Output(e.to_string()))?;
     Ok(Rendered {
         pdf,

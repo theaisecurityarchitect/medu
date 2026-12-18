@@ -343,8 +343,41 @@ fn parse_date(s: &str) -> Option<DateTime> {
 }
 
 /// Writes the layout as a PDF file.
-pub fn export_pdf(layout: &Layout, info: &Info, lang: &str) -> Result<Vec<u8>, PdfError> {
-    let mut document = krilla::Document::new();
+pub fn export_pdf(
+    layout: &Layout,
+    info: &Info,
+    lang: &str,
+    setup: &crate::model::PdfSetup,
+) -> Result<Vec<u8>, PdfError> {
+    use crate::model::{PdfStandard, PdfVersion as V};
+    use krilla::configure::{Archival, ConfigurationBuilder, PdfVersion};
+    let mut builder = ConfigurationBuilder::new();
+    if let Some(standard) = setup.standard {
+        builder = builder.with_archival_validator(match standard {
+            PdfStandard::A1b => Archival::A1_B,
+            PdfStandard::A2b => Archival::A2_B,
+            PdfStandard::A2u => Archival::A2_U,
+            PdfStandard::A3b => Archival::A3_B,
+            PdfStandard::A3u => Archival::A3_U,
+            PdfStandard::A4 => Archival::A4,
+        });
+    }
+    if let Some(version) = setup.version {
+        builder = builder.with_version(match version {
+            V::V14 => PdfVersion::Pdf14,
+            V::V15 => PdfVersion::Pdf15,
+            V::V16 => PdfVersion::Pdf16,
+            V::V17 => PdfVersion::Pdf17,
+            V::V20 => PdfVersion::Pdf20,
+        });
+    }
+    let configuration = builder.finish().map_err(|_| {
+        PdfError("the PDF version and the PDF standard asked for do not go together".into())
+    })?;
+    let mut document = krilla::Document::new_with(krilla::SerializeSettings {
+        configuration,
+        ..Default::default()
+    });
     let mut ex = Exporter {
         fonts: HashMap::new(),
         images: HashMap::new(),
@@ -452,7 +485,40 @@ pub fn export_pdf(layout: &Layout, info: &Info, lang: &str) -> Result<Vec<u8>, P
     }
     document.set_metadata(meta);
 
-    document
-        .finish()
-        .map_err(|e| PdfError(format!("{e:?}").chars().take(300).collect()))
+    document.finish().map_err(|e| match e {
+        krilla::error::KrillaError::Validation(errors) => {
+            use krilla::configure::ValidationError as E;
+            let mut reasons: Vec<&str> = Vec::new();
+            for (error, _) in &errors {
+                let reason = match error {
+                    E::Transparency(_) => "it uses transparency, which the standard does not allow",
+                    E::ContainsNotDefGlyph(..) => "a character has no glyph in any font",
+                    E::NoCodepointMapping(..)
+                    | E::InvalidCodepointMapping(..)
+                    | E::UnicodePrivateArea(..) => "a glyph cannot be traced back to its text",
+                    E::MissingDocumentDate => "it has no date; set info.date",
+                    E::NoDocumentTitle => "it has no title; set info.title",
+                    E::NoDocumentLanguage => "it has no language; set lang",
+                    E::MissingCMYKProfile => "it uses CMYK colours without a colour profile",
+                    E::RestrictedLicense(_) => "a font does not allow embedding",
+                    E::ImageInterpolation(_) => {
+                        "a picture is smoothed, which the standard does not allow"
+                    }
+                    E::TooLongString | E::TooLongName | E::TooLongArray | E::TooLongDictionary => {
+                        "a text or list in it is longer than the standard allows"
+                    }
+                    E::MissingTagging => "the standard needs a tagged document",
+                    _ => "it breaks a rule of the standard",
+                };
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
+            PdfError(format!(
+                "the document cannot be written to the PDF standard asked for: {}",
+                reasons.join("; ")
+            ))
+        }
+        other => PdfError(format!("{other:?}").chars().take(300).collect()),
+    })
 }

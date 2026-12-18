@@ -1285,3 +1285,91 @@ fn footnotes_are_numbered_by_pattern() {
     assert!(text.contains("afirst"), "{text}");
     assert!(text.contains("bsecond"), "{text}");
 }
+
+// ---- the PDF file ----
+
+fn with_pdf(name: &str, pdf: &str) -> String {
+    let mut doc: serde_json::Value = serde_json::from_str(&example(name)).expect("example");
+    doc["pdf"] = serde_json::from_str(pdf).expect("pdf settings");
+    doc["info"]["date"] = "2026-12-18".into();
+    doc.to_string()
+}
+
+fn has(bytes: &[u8], needle: &str) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// The examples can be written to every archive standard on offer, and the
+/// file says which one it follows.
+#[test]
+fn examples_as_pdf_a() {
+    let fonts = FontBook::new();
+    let limits = Limits::default();
+    for (standard, part, level) in [
+        ("a-1b", "1", Some("B")),
+        ("a-2b", "2", Some("B")),
+        ("a-2u", "2", Some("U")),
+        ("a-3b", "3", Some("B")),
+        ("a-3u", "3", Some("U")),
+        ("a-4", "4", None),
+    ] {
+        for name in ["invoice", "report", "contract"] {
+            let json = with_pdf(name, &format!(r#"{{"standard":"{standard}"}}"#));
+            let out = medu::render_pdf(&json, &fonts, &limits)
+                .unwrap_or_else(|e| panic!("{name} as {standard}: {e}"));
+            assert!(
+                has(&out.pdf, &format!("<pdfaid:part>{part}</pdfaid:part>")),
+                "{name} as {standard}"
+            );
+            if let Some(level) = level {
+                assert!(
+                    has(
+                        &out.pdf,
+                        &format!("<pdfaid:conformance>{level}</pdfaid:conformance>")
+                    ),
+                    "{name} as {standard}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pdf_standards_refuse_what_they_cannot_hold() {
+    let fonts = FontBook::new();
+    let limits = Limits::default();
+    // No date.
+    let err = medu::render_pdf(
+        r#"{"medu":1,"pdf":{"standard":"a-2b"},"content":["x"]}"#,
+        &fonts,
+        &limits,
+    )
+    .expect_err("no date");
+    assert!(err.to_string().contains("info.date"), "{err}");
+    // Transparency in PDF/A-1.
+    let err = medu::render_pdf(
+        r##"{"medu":1,"info":{"date":"2026-01-31"},"pdf":{"standard":"a-1b"},
+            "content":[{"type":"rect","width":"1cm","height":"1cm","fill":"#ff000080"}]}"##,
+        &fonts,
+        &limits,
+    )
+    .expect_err("transparency");
+    assert!(err.to_string().contains("transparency"), "{err}");
+    // A version the standard does not allow.
+    let err = medu::render_pdf(
+        r#"{"medu":1,"info":{"date":"2026-01-31"},"pdf":{"standard":"a-1b","version":"2.0"},"content":["x"]}"#,
+        &fonts,
+        &limits,
+    )
+    .expect_err("version");
+    assert!(err.to_string().contains("do not go together"), "{err}");
+    // The version alone is honoured.
+    for version in ["1.4", "1.5", "1.6", "1.7", "2.0"] {
+        let json = format!(r#"{{"medu":1,"pdf":{{"version":"{version}"}},"content":["x"]}}"#);
+        let out = medu::render_pdf(&json, &fonts, &limits).expect("render");
+        assert!(
+            out.pdf.starts_with(format!("%PDF-{version}").as_bytes()),
+            "{version}"
+        );
+    }
+}
