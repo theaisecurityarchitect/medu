@@ -30,4 +30,9 @@ ICU4X (icu_segmenter, Unicode License v3), in crates/medu/src/layout/words.rs.
 
 Diagrams are drawn by the sister project Iteru, which has a NOTICE of its own.
 
+Pages of PDF files are read with hayro (Apache-2.0 or MIT), which brings along
+fonts from PDFium (Copyright 2014 PDFium Authors and Foxit Software Inc.,
+BSD licence, crates/medu/fonts/LICENSE-FoxitFonts.txt) and tables of letters
+from Adobe (BSD licence, crates/medu/fonts/LICENSE-AdobeCMaps.txt).
+
 The bundled fonts have their own licences; see crates/medu/fonts/README.md.

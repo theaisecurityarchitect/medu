@@ -81,6 +81,13 @@ impl Files {
     }
 }
 
+/// Whether a file is a PDF.
+pub fn is_pdf(data: &[u8]) -> bool {
+    data[..data.len().min(1024)]
+        .windows(5)
+        .any(|w| w == b"%PDF-")
+}
+
 /// The kind of a picture file, told from its first bytes, never from its
 /// name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -401,7 +408,7 @@ fn probe_jpeg(d: &[u8]) -> Option<(u32, u32, f64)> {
 }
 
 /// How many colours a JPEG file mixes: four are those of a printer.
-fn jpeg_colors(d: &[u8]) -> Option<u8> {
+pub(crate) fn jpeg_colors(d: &[u8]) -> Option<u8> {
     jpeg_frame(d).map(|f| f.3)
 }
 

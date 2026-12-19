@@ -514,6 +514,38 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
     })))
 }
 
+#[cfg(feature = "pdf-pages")]
+impl Font {
+    /// A font taken from another document. It has only glyphs, no letters, so
+    /// that nothing can be written with it.
+    pub(crate) fn from_document(data: Vec<u8>, id: usize, name: &str) -> Option<Self> {
+        let data: FontBytes = Arc::new(data);
+        // Some fonts can be read but not be written again.
+        krilla::text::Font::new(data.clone().into(), 0)?;
+        let parsed = harfrust::Font::new(data.clone(), 0)?;
+        let metrics = measure(&parsed)?;
+        Some(Self(Arc::new(FontInner {
+            data,
+            parsed,
+            index: 0,
+            id,
+            info: FontInfo {
+                family: name.to_owned(),
+                wider_family: name.to_owned(),
+                weight: 400,
+                italic: false,
+                stretch: 5,
+                monospaced: false,
+            },
+            metrics,
+            coverage: Arc::new([]),
+            axes: Arc::new([]),
+            place: Place::new(),
+            base: id,
+        })))
+    }
+}
+
 /// The fonts a document may use.
 #[derive(Clone, Default)]
 pub struct FontBook {

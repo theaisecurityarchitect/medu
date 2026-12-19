@@ -1250,6 +1250,8 @@ pub struct Layout {
     pub pages: Vec<Page>,
     /// The outline.
     pub outline: Vec<OutlineEntry>,
+    /// The labels of the document.
+    pub labels: BTreeSet<String>,
     /// Notes for the author.
     pub warnings: Vec<String>,
     /// How many times the document was laid out until page numbers settled.
@@ -1361,6 +1363,7 @@ pub fn layout_document(
             return Ok(Layout {
                 pages,
                 outline: info.outline,
+                labels: info.labels,
                 warnings,
                 rounds,
             });

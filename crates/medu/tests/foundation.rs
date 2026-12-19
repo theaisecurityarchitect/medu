@@ -1181,6 +1181,24 @@ fn styles_are_paid_for() {
     assert!(err.to_string().contains("styles add too much"), "{err}");
 }
 
+/// Labels are places that others can lead to.
+#[test]
+fn labels_are_named_destinations() {
+    let json = r#"{"medu":1,"content":[{"type":"heading","text":"A","label":"intro"},
+        {"type":"heading","text":"B"},{"type":"table","label":"tab","rows":[["a"]]}]}"#;
+    let pdf = medu::render_pdf(json, &FontBook::new(), &Limits::default())
+        .expect("a PDF")
+        .pdf;
+    let text = String::from_utf8_lossy(&pdf);
+    let from = text.find("/Dests<</Names[").expect("the names");
+    let names = text[from..].split(']').next().expect("an end");
+    assert_eq!(names.matches('(').count(), 2, "{names}");
+    assert!(
+        names.contains("(intro)") && names.contains("(tab)"),
+        "{names}"
+    );
+}
+
 /// Headings keep their number, bookmark and link target wherever they are,
 /// and tables can be linked to.
 #[test]

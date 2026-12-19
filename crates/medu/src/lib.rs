@@ -381,6 +381,9 @@ pub fn expand(
         }
         let rules = medu_template::Rules {
             guard: Some(&|at| {
+                if at.key == "tex" && at.whole && at.mixed {
+                    return Err("this text was put together from words of the document and of the data, so that it cannot be read as a formula; hand over the value alone and write the formula where it is used, as in \"x^2 + {{value}}\"".into());
+                }
                 Ok(match at.key {
                     "tex" if at.own => math::as_one(at.before, at.text),
                     "tex" if !at.whole => math::plain(at.before, at.text),

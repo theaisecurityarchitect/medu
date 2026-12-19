@@ -15,6 +15,8 @@ const SMALLEST: f64 = 1.0;
 const NOTES: usize = 4;
 /// How often text is compared with what lies under it, in a whole document.
 const COMPARISONS: usize = 3_000_000;
+/// The most things in drawings that are looked at, in a whole document.
+const DRAWN: usize = 2_000_000;
 /// How deep groups are followed.
 const DEPTH: usize = 256;
 
@@ -93,6 +95,8 @@ struct Search {
     /// Where something was painted on this page so far.
     painted: Vec<Area>,
     left: usize,
+    /// How many more things in drawings are looked at.
+    drawn: usize,
     /// What was found: the reason, the first page, the first words, and how
     /// many pieces there are.
     found: Vec<(Why, usize, String)>,
@@ -106,6 +110,7 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
         paper: None,
         painted: Vec::new(),
         left: COMPARISONS,
+        drawn: DRAWN,
         found: Vec::new(),
         counts: [0; Why::ALL.len()],
     };
@@ -205,8 +210,19 @@ impl Search {
                 }
                 Item::Image(image) => {
                     let Size { w, h } = image.size;
-                    self.painted
-                        .push(Area::of(Point::ZERO, Point::new(w, h), ts));
+                    let area = Area::of(Point::ZERO, Point::new(w, h), ts);
+                    // The letters of a drawing are text like any other.
+                    match &image.picture.drawing {
+                        Some(drawing) if self.drawn >= drawing.items => {
+                            self.drawn -= drawing.items;
+                            let own = drawing.frame.size;
+                            if own.w > 0.0 && own.h > 0.0 {
+                                let ts = ts.pre_concat(Transform::scale(w / own.w, h / own.h));
+                                self.frame(&drawing.frame, ts, page, seen.cut(area), depth + 1);
+                            }
+                        }
+                        _ => self.painted.push(area),
+                    }
                 }
                 _ => {}
             }

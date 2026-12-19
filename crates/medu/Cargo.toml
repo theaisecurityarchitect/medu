@@ -9,13 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["bundled-fonts", "diagrams"]
+default = ["bundled-fonts", "diagrams", "pdf-pages"]
 # Ship Libertinus Serif, DejaVu Sans Mono and New Computer Modern Math
 # inside the library (about 4.4 MB).
 bundled-fonts = []
 # Diagrams of nodes and connections, drawn by the sister project iteru, with
 # Liberation Sans, the font it measures them with (about 820 KB).
 diagrams = ["dep:iteru"]
+# Pages of PDF files as pictures.
+pdf-pages = ["dep:hayro-interpret", "dep:hayro-jbig2", "dep:subsetter"]
 
 [dependencies]
 medu-template = { path = "../medu-template", version = "0.0.1" }
@@ -36,6 +38,11 @@ unicode-linebreak = "0.1.5"
 # Finds the words of Thai, Lao, Khmer and Burmese, which are written without
 # spaces. Pure Rust; its models add about 300 KB.
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data", "lstm"] }
+# Reads what pages of PDF files draw. Pure Rust; its fonts for files that bring
+# none and its tables for Chinese, Japanese and Korean add about 500 KB.
+hayro-interpret = { version = "0.10", optional = true }
+subsetter = { version = "0.2.6", optional = true }
+hayro-jbig2 = { version = "0.5", optional = true, default-features = false }
 roxmltree = { version = "0.21.3", default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 

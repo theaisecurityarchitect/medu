@@ -6,7 +6,7 @@ use std::sync::Arc;
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::blend::BlendMode;
-use krilla::destination::{Destination as KDest, XyzDestination};
+use krilla::destination::{Destination as KDest, NamedDestination, XyzDestination};
 use krilla::embed::{AssociationKind, EmbedError, EmbeddedFile, MimeType};
 use krilla::geom::{PathBuilder, Point as KPoint, Rect, Transform as KTransform};
 use krilla::mask::MaskType;
@@ -1448,6 +1448,15 @@ pub fn export_pdf(
             }
         }
         kpage.finish();
+    }
+
+    // Places that others can lead to, as with `report.pdf#results`.
+    for label in &layout.labels {
+        if let Some((index, pos)) = ex.anchors.get(label.as_str()) {
+            let dest = XyzDestination::new(*index, KPoint::from_xy(pos.x as f32, pos.y as f32));
+            // All labels differ, so that each of them finds room.
+            let _ = document.register_named_destination(NamedDestination::new(label.clone(), dest));
+        }
     }
 
     // Bookmarks, nested by heading level.

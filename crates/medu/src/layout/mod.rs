@@ -287,10 +287,13 @@ pub struct Engine<'a> {
     pub files: &'a crate::image::Files,
     /// Pictures already looked at, by their source.
     pictures: HashMap<String, std::sync::Arc<crate::image::Picture>>,
+    /// The PDF files that were opened.
+    #[cfg(feature = "pdf-pages")]
+    pdfs: HashMap<String, std::rc::Rc<crate::drawing::pdf::Source>>,
     /// How many drawings are being read right now, one within the other.
     pub drawings: usize,
     /// The pixels of all different pictures so far.
-    picture_pixels: u64,
+    pub picture_pixels: u64,
     /// The limits.
     pub limits: &'a Limits,
     /// Notes for the author of the document; layout went on.
@@ -388,6 +391,8 @@ impl<'a> Engine<'a> {
             fonts,
             files,
             pictures: HashMap::new(),
+            #[cfg(feature = "pdf-pages")]
+            pdfs: HashMap::new(),
             drawings: 0,
             picture_pixels: 0,
             limits,
@@ -688,6 +693,67 @@ impl<'a> Engine<'a> {
         Ok(name)
     }
 
+    /// A number for a font that comes from another document.
+    #[cfg(feature = "pdf-pages")]
+    pub fn font_number(&mut self) -> Option<usize> {
+        (self.instances.len() < MAX_INSTANCES)
+            .then(|| self.fonts.fonts().len() + self.instances.len())
+    }
+
+    /// Keeps the number of such a font from being given out again.
+    #[cfg(feature = "pdf-pages")]
+    pub fn keep_font(&mut self, font: &Font) {
+        self.instances
+            .insert(vec![u64::MAX, font.id() as u64], font.clone());
+    }
+
+    /// Draws a page of a PDF file.
+    #[cfg(feature = "pdf-pages")]
+    fn pdf_page(
+        &mut self,
+        src: &str,
+        shown: String,
+        data: crate::image::FileBytes,
+        page: u32,
+    ) -> Result<crate::image::Picture> {
+        let source = match self.pdfs.get(src) {
+            Some(source) => source.clone(),
+            None => {
+                let source = crate::drawing::pdf::open(&data).map_err(|e| {
+                    Error::Image(format!("the PDF \"{shown}\" cannot be read: {e}"))
+                })?;
+                let source = std::rc::Rc::new(source);
+                self.pdfs.insert(src.to_owned(), source.clone());
+                source
+            }
+        };
+        let drawing = crate::drawing::pdf::read(self, &source, page, &shown)?;
+        let size = drawing.frame.size;
+        Ok(crate::image::Picture {
+            name: shown,
+            data,
+            format: crate::image::ImageFormat::Svg,
+            width: size.w.round().max(1.0) as u32,
+            height: size.h.round().max(1.0) as u32,
+            dpi: 72.0,
+            turn: 1,
+            drawing: Some(drawing),
+        })
+    }
+
+    #[cfg(not(feature = "pdf-pages"))]
+    fn pdf_page(
+        &mut self,
+        _: &str,
+        shown: String,
+        _: crate::image::FileBytes,
+        _: u32,
+    ) -> Result<crate::image::Picture> {
+        Err(Error::Image(format!(
+            "\"{shown}\" is a PDF; this build of Medu needs the feature \"pdf-pages\" for it"
+        )))
+    }
+
     /// Reads a drawing and remembers it as a picture under a key.
     fn drawn(
         &mut self,
@@ -714,13 +780,37 @@ impl<'a> Engine<'a> {
     /// The picture a source names: a file handed over, or a `data:`
     /// address.
     pub fn picture(&mut self, src: &str) -> Result<std::sync::Arc<crate::image::Picture>> {
-        if let Some(p) = self.pictures.get(src) {
+        self.picture_page(src, None)
+    }
+
+    /// The same, or a page of a PDF file, counted from 1.
+    pub fn picture_page(
+        &mut self,
+        src: &str,
+        page: Option<u32>,
+    ) -> Result<std::sync::Arc<crate::image::Picture>> {
+        let key = match page {
+            Some(n) => format!("\u{1}page {n} {src}"),
+            None => src.to_owned(),
+        };
+        if let Some(p) = self.pictures.get(&key) {
             return Ok(p.clone());
         }
         let shown: String = src.chars().take(60).collect();
         let data = self.files.resolve(src).map_err(Error::Image)?;
+        if crate::image::is_pdf(&data) {
+            let picture = self.pdf_page(src, shown, data, page.unwrap_or(1))?;
+            let picture = std::sync::Arc::new(picture);
+            self.pictures.insert(key, picture.clone());
+            return Ok(picture);
+        }
+        if page.is_some() {
+            return Err(Error::Image(format!(
+                "\"{shown}\" has no pages; `page` is for PDF files"
+            )));
+        }
         if crate::drawing::is_svg(&data) {
-            return self.drawn(src.to_owned(), shown, data);
+            return self.drawn(key, shown, data);
         }
         let (format, width, height, dpi) =
             crate::image::probe(&data).map_err(|e| Error::Image(format!("\"{shown}\": {e}")))?;

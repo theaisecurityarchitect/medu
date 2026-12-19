@@ -1889,6 +1889,8 @@ object! {
     pub struct Image {
         /// The name of a file handed over by the caller, or a `data:` address with base64 content. Medu opens no files and no web addresses on its own.
         pub src: String,
+        /// The page of a PDF file that is shown, counted from 1. By default the first.
+        pub page: Option<u32>,
         /// The width. By default the picture's own, at most the width available.
         pub width: Sizing,
         /// The height. By default it follows from the width.

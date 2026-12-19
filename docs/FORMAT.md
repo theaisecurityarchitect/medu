@@ -167,7 +167,9 @@ letters or digits; `cjk-latin-spacing` switches it off. Text runs in rows, not
 in columns from top to bottom.
 
 A link leads to a label in the document, or to an `http`, `https`, `mailto`
-or `tel` address. Nothing else leaves the document.
+or `tel` address. Nothing else leaves the document. From outside, the place of
+a label is reached by its name, as in `report.pdf#intro`, in readers that know
+this.
 
 ## Styles
 
@@ -807,6 +809,25 @@ used, so that a logo on every page costs little.
 }
 ```
 
+A **PDF** is shown one page at a time: `page` says which, counted from 1 (the
+first, if it is left out). Here the second page of a file `offer.pdf` that the
+caller handed over:
+
+```jsonc
+{ "type": "image", "src": "offer.pdf", "page": 2, "width": "100%", "alt": "Page 2 of our offer" }
+```
+
+It stays a drawing, sharp at every size, and its letters stay text that can be
+searched and copied, as far as the file says which letters they are. Nothing
+is copied from the file as it is; what the page shows is drawn anew. So links,
+forms, notes, scripts, hidden layers and words that cannot be seen (such as
+those a scanner puts under its picture) are left behind; the last with a
+warning. Their description for people who cannot see it is gone as well:
+`alt` has to say what matters. Shown is the part of the page a reader shows,
+turned as it turns it. Fonts that the file does not bring along are replaced
+by similar ones. Encrypted files are refused, even those that open without a
+password.
+
 Without a size a picture has its own, by the resolution the file states (72
 dpi if it states none), and is made smaller if it does not fit. With `width`
 or `height` the other follows. With both, `fit` decides: `cover` (the
@@ -818,7 +839,9 @@ A picture may have 40 million pixels, all pictures of a document together
 250 million (`Limits::max_image_pixels`, `max_total_image_pixels`). An SVG may
 have 32 MB (unpacked), a million nodes, 500 000 drawn things, 10 million
 pieces of outlines and 5000 rules of style. With many or large filters they are
-drawn coarser and in the end left out, with a warning. All different drawings
+drawn coarser and in the end left out, with a warning. A PDF may have 512 MB
+once it is unpacked, and a page may draw 32 MB, 500 000 things and 10 million
+pieces of outlines; pictures in it count like others. All different drawings
 of a PDF together may have 3 million parts.
 
 ## Figures, references and contents

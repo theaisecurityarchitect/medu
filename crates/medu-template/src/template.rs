@@ -810,6 +810,10 @@ pub struct Insertion<'i> {
     /// of the document itself, such as what it hands to a component.
     /// These are shown only where [`Rules::every`] asks for them.
     pub own: bool,
+    /// Whether the text was put together from words of the document and of the
+    /// data before it was handed to a component. If the place has a language
+    /// of its own, nobody can tell any more which words are whose.
+    pub mixed: bool,
 }
 
 /// Looks at the texts that data puts into a document, for places that have a
@@ -855,26 +859,100 @@ pub struct Rules<'r> {
     pub every: Option<&'r Asked<'r>>,
 }
 
-/// Where a value comes from.
+/// Who made a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Origin {
+enum Maker {
     /// The document itself says what it is.
-    Own,
-    /// The document says what it is, but texts in it hold data that no guard
-    /// has seen, as nobody knew yet where they would stand. Those inside
-    /// objects have been seen.
-    Mixed,
+    Document,
+    /// The document put it together and handed it over, and data is in it.
+    /// Objects of the data have been looked at then.
+    Both,
     /// It comes from the data, so it may not hold elements.
     Data,
+}
+
+/// Where a value comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Origin {
+    maker: Maker,
+    /// Whether a text in it was put together from words of the document and
+    /// of the data, where it was not known yet what it will be used for.
+    mixed: bool,
+}
+
+impl Origin {
+    const OWN: Self = Self {
+        maker: Maker::Document,
+        mixed: false,
+    };
+    const DATA: Self = Self {
+        maker: Maker::Data,
+        mixed: false,
+    };
+    const MIXED: Self = Self {
+        maker: Maker::Both,
+        mixed: true,
+    };
+
+    /// Of two values that become one.
+    fn and(self, other: Self) -> Self {
+        Self {
+            maker: self.maker.max(other.maker),
+            mixed: self.mixed || other.mixed,
+        }
+    }
+}
+
+/// Where data lies within a value that the document hands over: names of
+/// properties down to it, or to the list or directive that holds it.
+type Traces = Vec<(Vec<String>, Origin)>;
+
+/// More than these are taken together, so that looking for one stays quick.
+const MAX_TRACES: usize = 64;
+
+/// What is known of a value while it is being put together.
+#[derive(Default)]
+struct Handing {
+    at: Vec<String>,
+    /// How many lists and directives are around. Places in them shift.
+    within: usize,
+    traces: Traces,
 }
 
 /// A name that is known in a part of the document.
 struct Var<'a> {
     name: String,
     value: Held<'a>,
-    origin: Origin,
+    /// Where data lies in it. One with an empty path counts for all of it.
+    traces: Rc<Traces>,
     /// What it holds that was calculated and is kept in memory.
     kept: usize,
+}
+
+impl Var<'_> {
+    /// Where the part comes from that a path leads to.
+    fn origin(&self, rest: &[Seg]) -> Origin {
+        let mut origin = Origin::OWN;
+        for (path, from) in self.traces.iter() {
+            let same = |(seg, key): (&Seg, &String)| match seg {
+                Seg::Key(name) => name == key,
+                _ => true,
+            };
+            if rest.iter().zip(path).all(same) {
+                origin = origin.and(*from);
+            }
+        }
+        origin
+    }
+}
+
+/// The traces of a value that comes from one place as a whole.
+fn whole(origin: Origin) -> Traces {
+    if origin == Origin::OWN {
+        Vec::new()
+    } else {
+        vec![(Vec::new(), origin)]
+    }
 }
 
 struct Expander<'a> {
@@ -910,8 +988,8 @@ struct Expander<'a> {
     /// Whether texts are being handed to a component, so that it is not known
     /// yet where they will stand.
     handing: bool,
-    /// Whether such a text holds data.
-    loose: bool,
+    /// What is being put together to be handed over.
+    handed: Option<Handing>,
 }
 
 impl<'a> Expander<'a> {
@@ -944,7 +1022,7 @@ impl<'a> Expander<'a> {
             quiet: 0,
             flat: false,
             handing: false,
-            loose: false,
+            handed: None,
         }
     }
 
@@ -1020,7 +1098,7 @@ impl<'a> Expander<'a> {
 
     /// Gives a value a name. Those that were calculated stay in memory, and
     /// together they hold no more than the filled document may.
-    fn keep(&mut self, name: &str, value: Held<'a>, origin: Origin) -> Result<(), Fail> {
+    fn keep(&mut self, name: &str, value: Held<'a>, traces: Traces) -> Result<(), Fail> {
         let kept = match &value {
             // What others hold as well is counted there.
             Held::Own(v) if Rc::strong_count(v) == 1 => weight(v),
@@ -1031,7 +1109,7 @@ impl<'a> Expander<'a> {
         self.scope.push(Var {
             name: name.to_owned(),
             value,
-            origin,
+            traces: Rc::new(traces),
             kept,
         });
         self.check_kept()
@@ -1103,13 +1181,66 @@ impl<'a> Expander<'a> {
 
     /// Where the value of an expression comes from.
     fn origin(&self, expr: &Expr) -> Origin {
-        let mut origin = Origin::Own;
+        let mut origin = Origin::OWN;
         paths(expr, &mut |segs| {
             if let Some(Seg::Key(name)) = segs.first() {
-                origin = origin.max(self.var(name).map_or(Origin::Data, |v| v.origin));
+                let of = self.var(name).map(|v| v.origin(&segs[1..]));
+                origin = origin.and(of.unwrap_or(Origin::DATA));
             }
         });
         origin
+    }
+
+    /// Remembers that data is in what is being handed over.
+    fn trace(&mut self, origin: Origin) {
+        if let Some(handing) = &mut self.handed
+            && origin != Origin::OWN
+        {
+            // Objects of the data have just been looked at.
+            let origin = Origin {
+                maker: Maker::Both,
+                ..origin
+            };
+            let found = (handing.at.clone(), origin);
+            if handing.traces.len() < MAX_TRACES {
+                if !handing.traces.contains(&found) {
+                    handing.traces.push(found);
+                }
+            } else {
+                let all = handing
+                    .traces
+                    .iter()
+                    .fold(origin, |all, (_, one)| all.and(*one));
+                handing.traces = whole(all);
+            }
+        }
+    }
+
+    /// Goes into a part of what is being handed over.
+    fn traced<T>(&mut self, key: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        let named = self.handed.as_mut().is_some_and(|h| {
+            if h.within == 0 {
+                h.at.push(key.to_owned());
+            }
+            h.within == 0
+        });
+        let out = self.at(key, f);
+        if named && let Some(h) = &mut self.handed {
+            h.at.pop();
+        }
+        out
+    }
+
+    /// Goes into a list or a directive of what is being handed over.
+    fn shifted<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if let Some(h) = &mut self.handed {
+            h.within += 1;
+        }
+        let out = f(self);
+        if let Some(h) = &mut self.handed {
+            h.within -= 1;
+        }
+        out
     }
 
     /// The property that is being filled in.
@@ -1144,6 +1275,7 @@ impl<'a> Expander<'a> {
         key: &str,
         kind: Option<&str>,
         [inside, outside]: [bool; 2],
+        mixed: bool,
     ) {
         match value {
             Value::String(text) if outside => {
@@ -1155,6 +1287,7 @@ impl<'a> Expander<'a> {
                     kind,
                     whole: true,
                     own: false,
+                    mixed,
                 };
                 if let Some(safe) = self.guarded(&insertion) {
                     *text = safe;
@@ -1162,13 +1295,13 @@ impl<'a> Expander<'a> {
             }
             Value::Array(items) => {
                 for item in items {
-                    self.screen(item, key, kind, [inside, outside]);
+                    self.screen(item, key, kind, [inside, outside], mixed);
                 }
             }
             Value::Object(map) if inside => {
                 let kind = map.get("type").and_then(Value::as_str).map(str::to_owned);
                 for (key, value) in map {
-                    self.screen(value, key, kind.as_deref(), [true, true]);
+                    self.screen(value, key, kind.as_deref(), [true, true], mixed);
                 }
             }
             _ => {}
@@ -1849,7 +1982,8 @@ impl<'a> Expander<'a> {
             if let ("currency", Some(Tok::Ident(word))) = (&*filter.name, filter.args.first())
                 && self.named_currency(word).is_some()
             {
-                origin = origin.max(self.var(word).map_or(Origin::Data, |v| v.origin));
+                let of = self.var(word).map(|v| v.origin(&[]));
+                origin = origin.and(of.unwrap_or(Origin::DATA));
             }
         }
         let has_default = filters.iter().any(|f| f.name == "default");
@@ -1902,17 +2036,17 @@ impl<'a> Expander<'a> {
                         Ok((value, origin)) => {
                             if let Val::Json(found) = &value
                                 && (self.spend(weight(found)).is_err()
-                                    || origin == Origin::Data && !self.admit(found))
+                                    || origin.maker == Maker::Data && !self.admit(found))
                             {
                                 return Value::Null;
                             }
                             let mut value = value.into_json();
-                            self.loose |= self.handing && origin != Origin::Own;
-                            if self.rules.guard.is_some() && origin != Origin::Own {
+                            self.trace(origin);
+                            if self.rules.guard.is_some() && origin != Origin::OWN {
                                 let key = self.key();
-                                let inside = origin == Origin::Data;
+                                let inside = origin.maker == Maker::Data;
                                 let parts = [inside, !self.handing];
-                                self.screen(&mut value, &key, self.kind, parts);
+                                self.screen(&mut value, &key, self.kind, parts, origin.mixed);
                             }
                             value
                         }
@@ -1925,22 +2059,22 @@ impl<'a> Expander<'a> {
                 Piece::Placeholder(_, inner) => {
                     let found = self.evaluate(inner).and_then(|(value, origin)| {
                         // Only a text can be more than it seems.
-                        let own = origin == Origin::Own || !matches!(value, Val::Str(_));
-                        Ok((self.display(&value)?, own))
+                        let own = origin == Origin::OWN || !matches!(value, Val::Str(_));
+                        if !own {
+                            self.trace(Origin::MIXED);
+                        }
+                        Ok((self.display(&value)?, own, origin.mixed))
                     });
                     match found {
-                        Ok((text, true))
+                        Ok((text, true, _))
                             if self.handing
                                 || self.rules.guard.is_none()
                                 || !self.rules.every.is_some_and(|every| self.ask(every)) =>
                         {
                             out.push_str(&text);
                         }
-                        Ok((text, false)) if self.handing => {
-                            self.loose = true;
-                            out.push_str(&text);
-                        }
-                        Ok((text, own)) => {
+                        Ok((text, false, _)) if self.handing => out.push_str(&text),
+                        Ok((text, own, mixed)) => {
                             let insertion = Insertion {
                                 key: &self.key(),
                                 before: &out,
@@ -1949,6 +2083,7 @@ impl<'a> Expander<'a> {
                                 kind: self.kind,
                                 whole: false,
                                 own,
+                                mixed,
                             };
                             if let Some(safe) = self.guarded(&insertion) {
                                 out.push_str(&safe);
@@ -1969,29 +2104,31 @@ impl<'a> Expander<'a> {
     /// Fills a value that is handed to a component. One that is a single
     /// placeholder is no part of the document yet, so it may hold anything;
     /// where it comes from is remembered.
-    fn handed(&mut self, v: &'a Value) -> (Held<'a>, Origin) {
+    fn handed(&mut self, v: &'a Value) -> (Held<'a>, Traces) {
         if let Value::String(s) = v
             && let Some(Piece::Placeholder(range, inner)) = Pieces::of(s).next()
             && range == (0..s.len())
         {
             return match self.evaluate(inner) {
-                Ok((value, origin)) => (value.into_held(), origin),
+                Ok((value, origin)) => (value.into_held(), whole(origin)),
                 Err(fail) => {
                     self.report(fail);
-                    (Held::Ref(&Value::Null), Origin::Own)
+                    (Held::Ref(&Value::Null), Vec::new())
                 }
             };
         }
-        let outer = (self.handing, self.loose);
-        (self.handing, self.loose) = (true, false);
+        let handing = std::mem::replace(&mut self.handing, true);
+        let outer = self.handed.replace(Handing::default());
         let value = self.value(v);
-        let origin = if self.loose {
-            Origin::Mixed
-        } else {
-            Origin::Own
-        };
-        (self.handing, self.loose) = outer;
-        (Held::Own(Rc::new(value)), origin)
+        self.handing = handing;
+        let traces = std::mem::replace(&mut self.handed, outer)
+            .map(|h| h.traces)
+            .unwrap_or_default();
+        // What is put together here may be a part of something larger.
+        if let Some(all) = traces.iter().map(|t| t.1).reduce(Origin::and) {
+            self.trace(all);
+        }
+        (Held::Own(Rc::new(value)), traces)
     }
 
     fn value(&mut self, v: &'a Value) -> Value {
@@ -2017,12 +2154,12 @@ impl<'a> Expander<'a> {
             }
             Value::Array(items) => {
                 self.nodes += 1;
-                Value::Array(self.items(items))
+                Value::Array(self.shifted(|e| e.items(items)))
             }
             Value::Object(map) if is_directive(map) => {
                 // A directive that is not inside a list gives a list.
                 let mut out = Vec::new();
-                self.directive(map, &mut out);
+                self.shifted(|e| e.directive(map, &mut out));
                 self.nodes += 1;
                 Value::Array(out)
             }
@@ -2039,7 +2176,7 @@ impl<'a> Expander<'a> {
                     if self.stopped {
                         break;
                     }
-                    let filled = self.at(key, |e| e.value(value));
+                    let filled = self.traced(key, |e| e.value(value));
                     out.insert(key.clone(), filled);
                 }
                 self.kind = kind;
@@ -2235,12 +2372,12 @@ impl<'a> Expander<'a> {
             };
             let Some(entry) = entry else { return };
             let before = self.scope.len();
-            let mut named = self.keep(name, entry, origin);
+            let mut named = self.keep(name, entry, whole(origin));
             if let Some(index) = index
                 && named.is_ok()
             {
                 let number = Held::Own(Rc::new(Value::from(i as u64 + 1)));
-                named = self.keep(index, number, Origin::Own);
+                named = self.keep(index, number, Vec::new());
             }
             if named.is_err() {
                 self.forget(before);
@@ -2251,7 +2388,7 @@ impl<'a> Expander<'a> {
                 let done = self.at("let", |e| {
                     e.at(key, |e| {
                         let (value, origin) = e.evaluate(expr)?;
-                        e.keep(key, value.into_held(), origin)
+                        e.keep(key, value.into_held(), whole(origin))
                     })
                 });
                 if let Err(fail) = done {
@@ -2350,7 +2487,7 @@ impl<'a> Expander<'a> {
         }
         let has_param = |key: &str| params.is_some_and(|p| p.contains_key(key));
         // What the caller hands over is filled in where the caller stands.
-        let mut given: Vec<(&'a String, Held<'a>, Origin)> = Vec::new();
+        let mut given: Vec<(&'a String, Held<'a>, Traces)> = Vec::new();
         match map.get("with") {
             None | Some(Value::Null) => {}
             Some(Value::Object(with)) => {
@@ -2370,8 +2507,8 @@ impl<'a> Expander<'a> {
                         });
                         continue;
                     }
-                    let (filled, origin) = self.at("with", |e| e.at(key, |e| e.handed(value)));
-                    given.push((key, filled, origin));
+                    let (filled, traces) = self.at("with", |e| e.at(key, |e| e.handed(value)));
+                    given.push((key, filled, traces));
                 }
             }
             Some(_) => {
@@ -2392,17 +2529,17 @@ impl<'a> Expander<'a> {
                 break;
             }
             // A default may use the data, as the content of the component may.
-            let (value, origin) = if holds_braces(default) {
+            let (value, traces) = if holds_braces(default) {
                 self.path_of_component(name, |e| {
                     e.at("params", |e| e.at(key, |e| e.handed(default)))
                 })
             } else {
-                (Held::Ref(default), Origin::Own)
+                (Held::Ref(default), Vec::new())
             };
-            given.push((key, value, origin));
+            given.push((key, value, traces));
         }
-        for (key, value, origin) in given {
-            if self.keep(key, value, origin).is_err() {
+        for (key, value, traces) in given {
+            if self.keep(key, value, traces).is_err() {
                 self.forget(before);
                 self.scope_floor = floor;
                 return;
@@ -3056,7 +3193,7 @@ impl Filler {
             .map(|(name, value)| Var {
                 name: (*name).to_owned(),
                 value: Held::Ref(value),
-                origin: Origin::Data,
+                traces: Rc::new(whole(Origin::DATA)),
                 kept: 0,
             })
             .collect();

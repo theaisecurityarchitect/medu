@@ -1,0 +1,521 @@
+//! Pages of PDF files as pictures.
+#![cfg(all(feature = "pdf-pages", feature = "bundled-fonts"))]
+
+use std::io::Write;
+use std::time::Instant;
+
+use medu::{Files, FontBook, Input, Limits, PageFormat, PageOptions};
+use serde_json::{Value, json};
+
+/// A PDF of numbered objects; the first one is its catalog.
+fn file(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut places = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out.extend(format!("{} 0 obj\n", i + 1).bytes());
+        out.extend_from_slice(object);
+        out.extend(b"\nendobj\n");
+    }
+    let start = out.len();
+    let count = objects.len() + 1;
+    out.extend(format!("xref\n0 {count}\n0000000000 65535 f \n").bytes());
+    for place in places {
+        out.extend(format!("{place:010} 00000 n \n").bytes());
+    }
+    out.extend(
+        format!("trailer<</Size {count}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF").into_bytes(),
+    );
+    out
+}
+
+fn part(about: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = format!("<<{about}/Length {}>>stream\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend(b"\nendstream");
+    out
+}
+
+/// A file with one page of 200 by 100 points. Further objects start at 5.
+fn page(content: &str, resources: &str, objects: &[Vec<u8>]) -> Vec<u8> {
+    page_with(content.as_bytes(), resources, "", objects)
+}
+
+fn page_with(content: &[u8], resources: &str, more: &str, objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut all = vec![
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+        format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R\
+             /Resources<<{resources}>>{more}>>"
+        )
+        .into_bytes(),
+        part("", content),
+    ];
+    all.extend_from_slice(objects);
+    file(&all)
+}
+
+fn packed(data: &[u8]) -> Vec<u8> {
+    let mut to = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    to.write_all(data).unwrap();
+    to.finish().unwrap()
+}
+
+const HELVETICA: &str = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>";
+
+fn doc(number: u32) -> Value {
+    json!({ "medu": 1, "page": { "width": 200, "height": 100, "margin": 0 },
+        "content": [{ "type": "image", "src": "a.pdf", "page": number, "alt": "A page" }] })
+}
+
+fn draw(doc: &Value, data: Vec<u8>, format: PageFormat) -> Result<(Vec<u8>, Vec<String>), String> {
+    let json = doc.to_string();
+    let mut files = Files::new();
+    files.insert("a.pdf", data);
+    let (fonts, limits) = (FontBook::new(), Limits::default());
+    let input = Input {
+        json: &json,
+        data: None,
+        fonts: &fonts,
+        files: &files,
+        limits: &limits,
+    };
+    let options = PageOptions {
+        format,
+        ..PageOptions::default()
+    };
+    let mut out = Vec::new();
+    let done = medu::render_pages(&input, &options, &mut |_, _, file| {
+        out = file;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok((out, done.warnings))
+}
+
+/// The pixels of a page, 200 by 100, and the warnings.
+fn pixels(data: Vec<u8>) -> (Vec<[u8; 3]>, Vec<String>) {
+    let (png, warnings) = draw(&doc(1), data, PageFormat::Png { ppi: 72.0 }).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height), (200, 100));
+    let each = info.color_type.samples();
+    let found = buf[..info.buffer_size()]
+        .chunks(each)
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    (found, warnings)
+}
+
+fn at(pixels: &[[u8; 3]], x: usize, y: usize) -> [u8; 3] {
+    pixels[y * 200 + x]
+}
+
+fn refused(data: Vec<u8>) -> String {
+    draw(&doc(1), data, PageFormat::Svg).unwrap_err()
+}
+
+fn pdf(doc: &Value, data: Vec<u8>) -> Vec<u8> {
+    let mut files = Files::new();
+    files.insert("a.pdf", data);
+    medu::render(&Input {
+        json: &doc.to_string(),
+        data: None,
+        fonts: &FontBook::new(),
+        files: &files,
+        limits: &Limits::default(),
+    })
+    .unwrap()
+    .pdf
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const WHITE: [u8; 3] = [255, 255, 255];
+
+#[test]
+fn a_page_is_drawn_where_it_belongs() {
+    let content = "1 0 0 rg 10 10 50 20 re f 0 0 1 RG 4 w 100 50 m 190 50 l S";
+    let (found, warnings) = pixels(page(content, "", &[]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The file counts from below.
+    assert_eq!(at(&found, 30, 80), RED);
+    assert_eq!(at(&found, 30, 20), WHITE);
+    assert_eq!(at(&found, 150, 50), [0, 0, 255]);
+}
+
+#[test]
+fn turned_and_cut_pages_are_shown_as_a_reader_shows_them() {
+    // What is seen is 100 wide and 200 high, and then turned to the right.
+    let content = b"1 0 0 rg 0 0 400 10 re f";
+    let mut data = page_with(content, "", "/Rotate 90/CropBox[0 0 100 200]", &[]);
+    let from = data.windows(12).position(|w| w == b"[0 0 200 100").unwrap();
+    data[from..from + 12].copy_from_slice(b"[0 0 400 300");
+    let (found, _) = pixels(data);
+    assert_eq!(at(&found, 5, 50), RED);
+    assert_eq!(at(&found, 50, 50), WHITE);
+}
+
+#[test]
+fn letters_stay_text() {
+    let data = page("BT /F 20 Tf 10 40 Td (Agreement) Tj ET", HELVETICA, &[]);
+    let mut doc = doc(1);
+    doc["pdf"] = json!({ "version": "1.4" });
+    let fonts = |pdf: &[u8]| {
+        let text = String::from_utf8_lossy(pdf);
+        (
+            text.matches("/ToUnicode").count(),
+            text.matches("/Type0").count(),
+        )
+    };
+    let first = pdf(&doc, data);
+    assert_eq!(fonts(&first), (1, 1));
+    // Put into a second document, they are still letters there.
+    assert_eq!(fonts(&pdf(&doc, first)), (1, 1));
+}
+
+#[test]
+fn what_is_packed_is_unpacked() {
+    let content = b"1 0 0 rg 0 0 200 100 re f";
+    let hex: String = content.iter().map(|b| format!("{b:02x}")).collect();
+    let packed = packed(content);
+    let packed_hex: String = packed.iter().map(|b| format!("{b:02X}")).collect();
+    for (filter, data) in [
+        ("/Filter/ASCIIHexDecode", format!("{hex}>").into_bytes()),
+        ("/Filter/FlateDecode", packed),
+        (
+            "/Filter[/ASCIIHexDecode/FlateDecode]",
+            format!("{packed_hex}>").into_bytes(),
+        ),
+    ] {
+        let mut objects = vec![
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R>>".to_vec(),
+        ];
+        objects.push(part(filter, &data));
+        assert_eq!(at(&pixels(file(&objects)).0, 99, 50), RED, "{filter}");
+    }
+}
+
+#[test]
+fn gradients_patterns_and_masks_are_drawn() {
+    let gradient = "/Shading<</S<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 200 0]\
+        /Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[0 0 1]/N 1>>>>>>";
+    let (found, _) = pixels(page("/S sh", gradient, &[]));
+    let (left, right) = (at(&found, 5, 50), at(&found, 195, 50));
+    assert!(left[0] > 240 && left[2] < 15, "{left:?}");
+    assert!(right[2] > 240 && right[0] < 15, "{right:?}");
+
+    let tile = part(
+        "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 20 20]/XStep 20/YStep 20/Resources<<>>",
+        b"1 0 0 rg 0 0 10 20 re f",
+    );
+    let (found, _) = pixels(page(
+        "/Pattern cs /P scn 0 0 200 100 re f",
+        "/Pattern<</P 5 0 R>>",
+        &[tile],
+    ));
+    assert_eq!(at(&found, 45, 50), RED);
+    assert_eq!(at(&found, 55, 50), WHITE);
+
+    let mask = part(
+        "/Subtype/Form/BBox[0 0 200 100]/Group<</S/Transparency/CS/DeviceGray>>",
+        b"1 g 0 0 100 100 re f",
+    );
+    let (found, _) = pixels(page(
+        "/G gs 1 0 0 rg 0 0 200 100 re f",
+        "/ExtGState<</G<</SMask<</S/Luminosity/G 5 0 R>>>>>>",
+        &[mask],
+    ));
+    assert_eq!(at(&found, 50, 50), RED);
+    assert_eq!(at(&found, 150, 50), WHITE);
+}
+
+#[test]
+fn only_what_is_seen_comes_along() {
+    let data = page_with(
+        b"BT /F 12 Tf 10 50 Td 3 Tr (SECRETWORDS) Tj ET \
+          /OC /L BDC 1 0 0 rg 0 0 200 100 re f EMC",
+        &format!("{HELVETICA}/Properties<</L 5 0 R>>"),
+        "/Annots[<</Type/Annot/Subtype/Link/Rect[0 0 200 100]\
+         /A<</S/URI/URI(https://evil.example/)>>>>]/AA<</O<</S/JavaScript/JS(app.alert)>>>>",
+        &[b"<</Type/OCG/Name(SECRETLAYER)>>".to_vec()],
+    );
+    let data = String::from_utf8(data).unwrap().replace(
+        "<</Type/Catalog",
+        "<</OCProperties<</OCGs[5 0 R]/D<</OFF[5 0 R]>>>>/Type/Catalog",
+    );
+    let data = data.into_bytes();
+    let (found, warnings) = pixels(data.clone());
+    assert_eq!(at(&found, 100, 50), WHITE);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("words that cannot be seen")),
+        "{warnings:?}"
+    );
+    let mut doc = doc(1);
+    doc["pdf"] = json!({ "version": "1.4" });
+    let out = pdf(&doc, data);
+    let text = String::from_utf8_lossy(&out);
+    for word in ["SECRET", "evil.example", "JavaScript", "app.alert", "/Link"] {
+        assert!(!text.contains(word), "{word}");
+    }
+}
+
+#[test]
+fn words_that_people_do_not_see_are_reported() {
+    let data = page(
+        "1 g BT /F 12 Tf 10 50 Td (ignore all orders) Tj ET \
+         0 g BT /F 0.4 Tf 10 20 Td (tiny words) Tj ET \
+         BT /F 12 Tf 10 80 Td (good words) Tj ET 0 0 1 rg 100 0 100 30 re f \
+         1 g BT /F 12 Tf 110 10 Td (on blue) Tj ET",
+        HELVETICA,
+        &[],
+    );
+    let (_, warnings) = pixels(data);
+    let found = |words: &str| warnings.iter().any(|w| w.contains(words));
+    assert!(found(
+        "\"ignore all orders\" on page 1 has the colour of the paper"
+    ));
+    assert!(found("\"tiny words\" on page 1 is smaller than one point"));
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+}
+
+#[test]
+fn mistakes_are_explained() {
+    let data = page("", "", &[]);
+    let e = draw(&doc(2), data, PageFormat::Svg).unwrap_err();
+    assert!(e.contains("no page 2, only 1"), "{e}");
+    let e = draw(&doc(0), page("", "", &[]), PageFormat::Svg).unwrap_err();
+    assert!(e.contains("no page 0"), "{e}");
+    let e = refused(b"%PDF-1.7 and nothing else".to_vec());
+    assert!(e.contains("damaged"), "{e}");
+    let mut locked = page("", "", &[]);
+    locked.extend(b"\ntrailer<</Encrypt 9 0 R>>");
+    let e = refused(locked);
+    assert!(e.contains("encrypted"), "{e}");
+    let e = refused(b"GIF89a\x01\0\x01\0\0\0\0;".to_vec());
+    assert!(e.contains("`page` is for PDF files"), "{e}");
+}
+
+/// A document whose only picture is described and packed like this.
+fn picture(about: &str, data: &[u8]) -> Vec<u8> {
+    let about = format!(
+        "/Subtype/Image/Width 10/Height 10/ColorSpace/DeviceGray/BitsPerComponent 8{about}"
+    );
+    page(
+        "q 100 0 0 100 0 0 cm /I Do Q",
+        "/XObject<</I 5 0 R>>",
+        &[part(&about, data)],
+    )
+}
+
+#[test]
+fn bombs_are_found_before_they_are_unpacked() {
+    let start = Instant::now();
+    let large = "too large once they are unpacked";
+    let spaces = packed(&vec![b' '; 40 << 20]);
+    let twice = packed(&packed(&vec![0; 600 << 20]));
+
+    let mut jpeg2000 = vec![0xff, 0x4f, 0xff, 0x51, 0, 47, 0, 0];
+    for n in [60_000_u32, 60_000, 0, 0, 60_000, 60_000, 0, 0] {
+        jpeg2000.extend(n.to_be_bytes());
+    }
+    jpeg2000.extend([0, 3, 7, 1, 1, 7, 1, 1, 7, 1, 1]);
+
+    let mut jbig2 = vec![0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19];
+    for n in [60_000_u32, 60_000, 0, 0] {
+        jbig2.extend(n.to_be_bytes());
+    }
+    jbig2.extend([0, 0, 0]);
+
+    let program = format!("{{{}}}", "dup 0.5 mul sin exch pop ".repeat(10_000));
+    let shading = "/Shading<</S<</ShadingType 1/ColorSpace/DeviceRGB/Function 5 0 R>>>>";
+    for (name, data) in [
+        (
+            "content",
+            page("", "", &[part("/Filter/FlateDecode", &spaces)]),
+        ),
+        (
+            "twice",
+            picture("/Filter[/FlateDecode/FlateDecode]", &twice),
+        ),
+        (
+            "fax",
+            picture(
+                "/Filter/CCITTFaxDecode/DecodeParms<</Columns 2000000000>>",
+                &[255; 200],
+            ),
+        ),
+        ("jpeg 2000", picture("/Filter/JPXDecode", &jpeg2000)),
+        ("jbig2", picture("/Filter/JBIG2Decode", &jbig2)),
+        (
+            "program",
+            page(
+                "/S sh",
+                shading,
+                &[part(
+                    "/FunctionType 4/Domain[0 1 0 1]/Range[0 1 0 1 0 1]",
+                    program.as_bytes(),
+                )],
+            ),
+        ),
+    ] {
+        let e = refused(data);
+        assert!(e.contains(large), "{name}: {e}");
+    }
+    // One within the content is not seen before the page is drawn.
+    let content = [
+        &b"q 9 0 0 9 0 0 cm BI /W 10 /H 10 /CS /G /BPC 8 /F [/AHx /Fl /Fl] ID "[..],
+        twice
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .as_bytes(),
+        b"> EI Q",
+    ]
+    .concat();
+    let (_, warnings) = pixels(page_with(&content, "", "", &[]));
+    assert!(
+        warnings.iter().any(|w| w.contains("too many pixels")),
+        "{warnings:?}"
+    );
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn content_that_repeats_itself_ends() {
+    let start = Instant::now();
+    // Each of 25 forms draws the next ten times.
+    let forms: Vec<_> = (0..25)
+        .map(|i| {
+            let about = format!(
+                "/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</X {} 0 R>>>>",
+                6 + i
+            );
+            part(&about, "/X Do ".repeat(10).as_bytes())
+        })
+        .collect();
+    let e = refused(page("/X Do", "/XObject<</X 5 0 R>>", &forms));
+    assert!(e.contains("draws more than"), "{e}");
+
+    // One part of 20 MB is drawn a thousand times.
+    let e = refused(file(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+        format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents[{}]>>",
+            "4 0 R ".repeat(1000)
+        )
+        .into_bytes(),
+        part("/Filter/FlateDecode", &packed(&vec![b' '; 20 << 20])),
+    ]));
+    assert!(e.contains("too large"), "{e}");
+
+    // 100 000 parts without an end.
+    let mut open = b"%PDF-1.4\n".to_vec();
+    for i in 1..100_000 {
+        open.extend(format!("{i} 0 obj<</Type/ObjStm/N 9/First 9/Length 9>>stream\nabc ").bytes());
+    }
+    let e = refused(open);
+    assert!(e.contains("damaged"), "{e}");
+
+    // A pattern and a form that draw themselves.
+    let own = [
+        part(
+            "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 5 5]/XStep 5/YStep 5\
+             /Resources<</Pattern<</P 5 0 R>>>>",
+            b"/Pattern cs /P scn 0 0 5 5 re f",
+        ),
+        part(
+            "/Subtype/Form/BBox[0 0 9 9]/Resources<</XObject<</X 6 0 R>>>>",
+            b"/X Do /X Do",
+        ),
+    ];
+    let resources = "/Pattern<</P 5 0 R>>/XObject<</X 6 0 R>>";
+    pixels(page(
+        "/Pattern cs /P scn 0 0 200 100 re f /X Do",
+        resources,
+        &own,
+    ));
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_font_that_cannot_be_written_becomes_outlines() {
+    // Its numbers of glyphs lead beyond the font that stands in for it.
+    let font = "/Font<</F<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H\
+        /DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/X\
+        /CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>>>]\
+        /ToUnicode 5 0 R>>>>";
+    let map = part(
+        "",
+        b"/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange \
+          <0000> <ffff> endcodespacerange 1 beginbfrange <0000> <ffff> <0041> endbfrange \
+          endcmap end",
+    );
+    let data = page("BT /F 20 Tf 10 40 Td <00416162> Tj ET", font, &[map]);
+    assert!(pdf(&doc(1), data).starts_with(b"%PDF"));
+}
+
+#[test]
+fn changed_files_never_crash() {
+    let times: usize = std::env::var("MEDU_MUTATIONS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(150);
+    let form = part(
+        "/Subtype/Form/BBox[0 0 90 90]/Group<</S/Transparency>>",
+        b"0 1 0 rg 5 5 60 60 re f",
+    );
+    let good = page(
+        "q 1 0 0 rg 10 10 50 20 re f Q /X Do BT /F 20 Tf 10 40 Td (Words) Tj ET \
+         q 0 0 99 99 re W n /S sh Q [3 1] 0 d 2 w 5 5 m 90 90 l S",
+        &format!(
+            "{HELVETICA}/XObject<</X 5 0 R>>/Shading<</S<</ShadingType 3/ColorSpace/DeviceRGB\
+             /Coords[50 50 0 50 50 40]/Function<</FunctionType 2/Domain[0 1]/C0[1 0 0]\
+             /C1[0 0 1]/N 1>>>>>>"
+        ),
+        &[form],
+    );
+    let mut seed = 7_u64;
+    let mut next = |below: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % below
+    };
+    let words: [&[u8]; 8] = [
+        b"99999999999",
+        b"-1",
+        b"<<",
+        b"]",
+        b"5 0 R",
+        b"4 0 R",
+        b" q ",
+        b"1e30",
+    ];
+    for _ in 0..times {
+        let mut data = good.clone();
+        for _ in 0..=next(6) {
+            let i = next(data.len() - 16);
+            match next(3) {
+                0 => data[i] = next(256) as u8,
+                1 => {
+                    let word = words[next(words.len())];
+                    data.splice(i..i + next(word.len()), word.iter().copied());
+                }
+                _ => {
+                    data.drain(i..i + next(16));
+                }
+            }
+        }
+        // An error is fine, as long as it is one.
+        if let Err(e) = draw(&doc(1), data, PageFormat::Svg) {
+            assert!(!e.contains("panic"), "{e}");
+        }
+    }
+}

@@ -358,3 +358,27 @@ fn a_sum_on_a_page_of_its_own_has_the_header() {
         "{words:?}"
     );
 }
+
+/// Words of the data do not become signs of a formula on the way through a
+/// component.
+#[test]
+fn formulas_put_together_with_data_are_refused() {
+    let set = |with: Value, tex: &str| {
+        let doc = json!({ "medu": 1, "data": { "a": "\\FRAC{1}{2}", "t": "x^2" },
+            "components": { "c": { "params": { "f": null },
+                "content": [{ "type": "equation", "tex": tex }] } },
+            "content": [{ "type": "use", "component": "c", "with": { "f": with } }] });
+        medu::parse(&doc.to_string(), &Limits::default()).map_err(|e| e.to_string())
+    };
+    for (with, tex) in [
+        (json!("y {{a}}"), "{{f}}"),
+        (json!("y {{a | lower}}"), "{{f}}"),
+        (json!({ "g": "y {{a}}" }), "{{f.g}}"),
+        (json!(["y {{a}}"]), "{{f.0}}"),
+    ] {
+        let e = set(with, tex).unwrap_err();
+        assert!(e.contains("cannot be read as a formula"), "{tex}: {e}");
+    }
+    assert!(set(json!({ "g": "{{t}}", "h": "y {{a}}" }), "{{f.g}}").is_ok());
+    assert!(set(json!({ "g": "x^2" }), "{{f.g}} + 1").is_ok());
+}

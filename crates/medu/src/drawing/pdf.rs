@@ -1,0 +1,1956 @@
+//! Reads pages of PDF files, so that they can stand in a document like
+//! pictures.
+//!
+//! Nothing of the file is copied as it is. What its page draws is read and
+//! drawn anew, so that scripts, links, forms, hidden layers, hidden words and
+//! whatever else is in the file stay behind. Letters stay text where the file
+//! brings a font that can be embedded again, and become outlines elsewhere.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Mutex};
+
+use hayro_interpret::encode::EncodedShadingType;
+use hayro_interpret::font::{Glyph as PdfGlyph, GlyphRun, OutlineGlyph};
+use hayro_interpret::gradient::SvgGradientKind;
+use hayro_interpret::hayro_cmap::BfString;
+use hayro_interpret::hayro_syntax::Pdf;
+use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, Stream};
+use hayro_interpret::kurbo::{self, Affine, BezPath, PathEl, Rect};
+use hayro_interpret::pattern::{Pattern, ShadingPattern, TilingPattern};
+use hayro_interpret::shading::ShadingType;
+use hayro_interpret::{
+    BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image,
+    ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, InterpreterWarning, LumaData,
+    MaskType, Paint as PdfPaint, SoftMask, StrokeProps, TransformExt, interpret_page,
+};
+
+use super::{MAX_DEPTH, MAX_DRAWN, MAX_PIECES, put};
+use crate::font::Font;
+use crate::frame::{
+    Effect, Frame, Glyph, ImageItem, Item, Mask, Mix, PathItem, Shape, TextRun, rect_path,
+};
+use crate::geom::{Angle, Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
+use crate::image::{Drawing, FileBytes, ImageFormat, Picture};
+use crate::layout::{Engine, Error, Result};
+use crate::paint::{Paint, PaintBase, Placed, PlacedKind, Spread, Tile};
+
+/// The most bytes all parts of a file may have once they are unpacked.
+const MAX_UNPACKED: usize = 512 << 20;
+/// The most bytes a part may have that is no picture.
+const MAX_PART: usize = 32 << 20;
+/// Parts packed in ways whose result is not measured may be this large; they
+/// grow to a thousand times their size at most.
+const MAX_ODD: usize = 256 << 10;
+/// The most bytes of a program that computes colours. It runs once for each
+/// pixel of a gradient.
+const MAX_PROGRAM: usize = 16 << 10;
+/// The most pixels of a gradient that has to be drawn as a picture.
+const MAX_SHADE: f64 = 4.0e6;
+/// The most corners of patches and triangles in such a gradient.
+const MAX_MESH: usize = 50_000;
+
+const TOO_MANY: &str = "has a picture with too many pixels, which is left out";
+
+/// How a part of a file is packed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    Flate,
+    RunLength,
+    Lzw,
+    Hex,
+    Ascii85,
+    Jpeg,
+    Jpeg2000,
+    Fax,
+    Jbig2,
+    Other,
+}
+
+/// The filters of a part, as the reader understood them. It does not give
+/// them a name that could be used here, only one that can be written.
+fn filters(stream: &Stream<'_>) -> Vec<Filter> {
+    let names = stream.filters();
+    let names = names.iter().map(|f| match format!("{f:?}").as_str() {
+        "FlateDecode" => Filter::Flate,
+        "RunLengthDecode" => Filter::RunLength,
+        "LzwDecode" => Filter::Lzw,
+        "AsciiHexDecode" => Filter::Hex,
+        "Ascii85Decode" => Filter::Ascii85,
+        "DctDecode" => Filter::Jpeg,
+        "JpxDecode" => Filter::Jpeg2000,
+        "CcittFaxDecode" => Filter::Fax,
+        "Jbig2Decode" => Filter::Jbig2,
+        _ => Filter::Other,
+    });
+    names.collect()
+}
+
+/// A PDF file that was opened.
+pub struct Source(Pdf);
+
+fn find(data: &[u8], what: &[u8], from: usize) -> Option<usize> {
+    let rest = data.get(from..)?;
+    rest.windows(what.len())
+        .position(|w| w == what)
+        .map(|i| from + i)
+}
+
+/// What text of 85 letters, or of digits to the base of 16, stands for.
+fn from_letters(data: &[u8], base85: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let each = if base85 { 5 } else { 2 };
+    let (mut value, mut n) = (0_u32, 0);
+    for b in data {
+        let digit = match (base85, b) {
+            (true, b'z') if n == 0 => {
+                out.extend([0; 4]);
+                continue;
+            }
+            (true, b'!'..=b'u') => u32::from(b - b'!'),
+            (false, _) if b.is_ascii_hexdigit() => char::from(*b).to_digit(16).unwrap_or(0),
+            _ if b.is_ascii_whitespace() => continue,
+            _ => break,
+        };
+        value = value
+            .wrapping_mul(if base85 { 85 } else { 16 })
+            .wrapping_add(digit);
+        n += 1;
+        if n == each {
+            let bytes = value.to_be_bytes();
+            out.extend_from_slice(if base85 { &bytes } else { &bytes[3..] });
+            (value, n) = (0, 0);
+        }
+    }
+    // What is left at the end stands for a few bytes less.
+    if base85 && n > 1 {
+        for _ in n..5 {
+            value = value.wrapping_mul(85).wrapping_add(84);
+        }
+        out.extend_from_slice(&value.to_be_bytes()[..n - 1]);
+    } else if !base85 && n == 1 {
+        out.push((value << 4) as u8);
+    }
+    out
+}
+
+/// How many bytes LZW makes of something.
+fn lzw_length(data: &[u8], early: bool, limit: usize) -> Option<usize> {
+    let mut lengths = vec![1_usize; 258];
+    let (mut all, mut last) = (0_usize, None);
+    let (mut bits, mut held) = (0_u32, 0_u32);
+    let mut data = data.iter();
+    loop {
+        let wide = match lengths.len() + usize::from(early) {
+            2048.. => 12,
+            1024.. => 11,
+            512.. => 10,
+            _ => 9,
+        };
+        while held < wide {
+            let Some(b) = data.next() else {
+                return Some(all);
+            };
+            bits = bits << 8 | u32::from(*b);
+            held += 8;
+        }
+        held -= wide;
+        let code = (bits >> held) as usize & ((1 << wide) - 1);
+        match (code, last) {
+            (256, _) => {
+                lengths.truncate(258);
+                last = None;
+                continue;
+            }
+            (257, _) => return Some(all),
+            _ => {}
+        }
+        let grown = last.map(|n| n + 1);
+        let n = match lengths.get(code) {
+            Some(n) => *n,
+            None => match grown {
+                Some(n) if code == lengths.len() => n,
+                _ => return Some(all),
+            },
+        };
+        if let Some(n) = grown
+            && lengths.len() < 4096
+        {
+            lengths.push(n);
+        }
+        last = Some(n);
+        all += n;
+        if all > limit {
+            return None;
+        }
+    }
+}
+
+/// All values a setting has for the filters of a part.
+fn settings(stream: &Stream<'_>, name: &str) -> Vec<u32> {
+    let mut found = Vec::new();
+    for key in ["DP", "DecodeParms"] {
+        if let Some(one) = stream.dict().get::<Dict<'_>>(key) {
+            found.extend(one.get::<u32>(name));
+        } else if let Some(all) = stream.dict().get::<Array<'_>>(key) {
+            found.extend(
+                all.iter::<Object<'_>>()
+                    .filter_map(|o| o.into_dict()?.get::<u32>(name)),
+            );
+        }
+    }
+    found
+}
+
+/// A number from the description of a picture.
+fn side(stream: &Stream<'_>, long: &str, short: &str) -> u64 {
+    let get = |key| stream.dict().get::<u32>(key).unwrap_or(0);
+    u64::from(get(long).max(get(short)))
+}
+
+/// How many pixels a picture says to have within itself, whatever the
+/// document says about it, and how many values each of them has.
+fn inner_pixels(stream: &Stream<'_>, data: &[u8], filter: Filter) -> (u64, u64) {
+    match filter {
+        Filter::Fax => {
+            let most = |name| settings(stream, name).into_iter().max();
+            let columns = u64::from(most("Columns").unwrap_or(0).max(1728));
+            let rows = match side(stream, "Height", "H") {
+                0 => most("Rows").map_or(0, u64::from),
+                rows => rows,
+            };
+            // Without a number there are as many rows as the data has, and
+            // each of them has a bit at least.
+            let rows = if rows == 0 {
+                data.len() as u64 * 8
+            } else {
+                rows
+            };
+            (columns.saturating_mul(rows), 1)
+        }
+        Filter::Jbig2 => {
+            let settings = hayro_jbig2::DecodeSettings::default();
+            let page = hayro_jbig2::Page::new_embedded(data, None, &settings);
+            page.map_or((0, 1), |p| {
+                (u64::from(p.width()) * u64::from(p.height()), 1)
+            })
+        }
+        Filter::Jpeg2000 => {
+            // Looks at all that could be a beginning.
+            let (mut most, mut at) = ((0, 1), 0);
+            while let Some(i) = find(data, &[0xff, 0x4f, 0xff, 0x51], at) {
+                at = i + 4;
+                let Some(head) = data.get(i..i + 42) else {
+                    break;
+                };
+                let number = |i: usize| {
+                    u64::from(u32::from_be_bytes([
+                        head[i],
+                        head[i + 1],
+                        head[i + 2],
+                        head[i + 3],
+                    ]))
+                };
+                let found = (
+                    number(8) * number(12),
+                    u64::from(u16::from_be_bytes([head[40], head[41]])).max(1),
+                );
+                if u128::from(found.0) * u128::from(found.1) > u128::from(most.0) * most.1 as u128 {
+                    most = found;
+                }
+            }
+            most
+        }
+        Filter::Jpeg => match crate::image::probe(data) {
+            Ok((_, w, h, _)) => (u64::from(w) * u64::from(h), 4),
+            Err(_) => (0, 4),
+        },
+        _ => (0, 1),
+    }
+}
+
+/// What a part becomes.
+#[derive(Debug, Clone, Copy, Default)]
+struct Unpacked {
+    bytes: usize,
+    /// The pixels of a picture that was packed as one.
+    pixels: u64,
+}
+
+/// How large a part is once it is unpacked, up to a limit.
+fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
+    let data = stream.raw_data();
+    let filters = filters(stream);
+    let bytes = |bytes| (bytes <= limit).then_some(Unpacked { bytes, pixels: 0 });
+    let mut now = data;
+    for (i, filter) in filters.iter().enumerate() {
+        let last = i + 1 == filters.len();
+        match filter {
+            Filter::Flate if last => return bytes(inflated(&now, limit, None)?),
+            Filter::Flate => {
+                let mut keep = Vec::new();
+                inflated(&now, limit, Some(&mut keep))?;
+                now = keep.into();
+            }
+            Filter::Lzw if last => {
+                let mut early: Vec<bool> = settings(stream, "EarlyChange")
+                    .into_iter()
+                    .map(|e| e != 0)
+                    .collect();
+                early.push(true);
+                early.dedup();
+                let mut most = 0;
+                for early in early {
+                    most = most.max(lzw_length(&now, early, limit)?);
+                }
+                return bytes(most);
+            }
+            // Two bytes become 128 at most.
+            Filter::RunLength if last => return bytes(now.len().saturating_mul(64)),
+            Filter::Hex => now = from_letters(&now, false).into(),
+            Filter::Ascii85 => now = from_letters(&now, true).into(),
+            Filter::Fax | Filter::Jbig2 | Filter::Jpeg | Filter::Jpeg2000 => {
+                let (pixels, each) = inner_pixels(stream, &now, *filter);
+                let bytes = usize::try_from(pixels.saturating_mul(each)).ok()?;
+                return (bytes <= limit).then_some(Unpacked { bytes, pixels });
+            }
+            _ if now.len() <= MAX_ODD => return bytes(now.len()),
+            _ => return None,
+        }
+    }
+    bytes(now.len())
+}
+
+/// How many bytes come out of a deflated part, up to a limit.
+fn inflated(data: &[u8], limit: usize, mut keep: Option<&mut Vec<u8>>) -> Option<usize> {
+    let mut all = 0;
+    let mut buf = vec![0; 1 << 16];
+    // Some files lack the two bytes at the front.
+    let mut from: Box<dyn Read + '_> = match data {
+        [a, b, ..]
+            if a & 0x0f == 8
+                && (u16::from(*a) << 8 | u16::from(*b)).is_multiple_of(31)
+                && b & 0x20 == 0 =>
+        {
+            Box::new(flate2::read::DeflateDecoder::new(&data[2..]))
+        }
+        _ => Box::new(flate2::read::DeflateDecoder::new(data)),
+    };
+    // What is damaged counts up to the mistake.
+    while let Ok(n @ 1..) = from.read(&mut buf) {
+        all += n;
+        if all > limit {
+            return None;
+        }
+        if let Some(keep) = &mut keep {
+            keep.extend_from_slice(&buf[..n]);
+        }
+    }
+    Some(all)
+}
+
+/// Opens a file after looking whether it can be unpacked without harm.
+pub fn open(data: &FileBytes) -> std::result::Result<Source, String> {
+    if find(data, b"/Encrypt", 0).is_some() {
+        return Err("it is encrypted; save it without protection first".into());
+    }
+    let large = || "its parts are too large once they are unpacked".to_owned();
+    // The parts that hold other parts are unpacked as soon as it is opened.
+    // They are found without the reader, in one go from front to back.
+    let (mut at, mut end, mut all, mut searched) = (0, 0, 0_usize, 0_usize);
+    let mut limit = None;
+    while let Some(b) = data.get(at) {
+        let rest = &data[at..];
+        at += 1;
+        match b {
+            b'O' if rest.starts_with(b"ObjStm") => limit = Some(MAX_PART),
+            b'X' if rest.starts_with(b"XRef") => limit = Some(MAX_PART),
+            // A name may be written so that it cannot be recognised.
+            b'#' if limit.is_none() => limit = Some(MAX_UNPACKED),
+            b's' if rest.starts_with(b"stream") && !data[..at - 1].ends_with(b"end") => {
+                at += 5;
+                if end < at {
+                    end = find(data, b"endstream", at).unwrap_or(data.len());
+                }
+                // The reader looks for the end of each part anew.
+                searched = searched.saturating_add(end.saturating_sub(at));
+                if searched / 64 > data.len() {
+                    return Err("it is damaged".into());
+                }
+                let Some(limit) = limit.take() else {
+                    continue;
+                };
+                let blank = |b: &&u8| matches!(b, b'\r' | b'\n' | b' ' | b'\t');
+                let skip = data[at..].iter().take(16).take_while(blank).count();
+                let packed = data.get(at + skip..end).unwrap_or_default();
+                all += inflated(packed, limit, None).ok_or_else(large)?;
+                if all > MAX_UNPACKED {
+                    return Err(large());
+                }
+            }
+            _ => {}
+        }
+    }
+    // A mistake within the reader must not take the program with it.
+    let pdf = catch_unwind(AssertUnwindSafe(|| {
+        let pdf = Pdf::new(data.clone()).ok()?;
+        let mut fits = true;
+        for object in pdf.objects() {
+            let Object::Stream(stream) = object else {
+                continue;
+            };
+            // Pictures are measured again when they are drawn, so that a
+            // file may have many of them.
+            let picture = is_picture(&stream);
+            let limit = if picture { MAX_UNPACKED } else { MAX_PART };
+            match unpacked(&stream, limit) {
+                Some(_) if picture => {}
+                Some(n) if all.saturating_add(n.bytes) <= MAX_UNPACKED => all += n.bytes,
+                _ => {
+                    fits = false;
+                    break;
+                }
+            }
+            if stream.dict().get::<u32>(b"FunctionType") == Some(4)
+                && unpacked(&stream, MAX_PROGRAM).is_none()
+            {
+                fits = false;
+                break;
+            }
+        }
+        Some((pdf, fits))
+    }));
+    match pdf {
+        Ok(Some((pdf, true))) => Ok(Source(pdf)),
+        Ok(Some((_, false))) => Err(large()),
+        _ => Err("it is damaged".into()),
+    }
+}
+
+fn is_picture(stream: &Stream<'_>) -> bool {
+    stream
+        .dict()
+        .get::<Name<'_>>(b"Subtype")
+        .is_some_and(|n| *n == *b"Image")
+}
+
+/// Draws a page, counted from 1. `name` is what messages call the file.
+pub fn read(engine: &mut Engine, source: &Source, number: u32, name: &str) -> Result<Drawing> {
+    let mut ways = HashMap::new();
+    let mut drawn = draw(engine, source, number, name, &mut ways)?;
+    // Fonts that turn out to be damaged are used in another way.
+    while drawn.again {
+        drawn = draw(engine, source, number, name, &mut ways)?;
+    }
+    for note in drawn.notes {
+        engine.warn(format!("page {number} of the PDF \"{name}\" {note}"));
+    }
+    Ok(drawn.drawing)
+}
+
+/// A page that was drawn.
+struct Drawn {
+    drawing: Drawing,
+    notes: BTreeSet<&'static str>,
+    /// Whether a font was damaged, so that the page has to be drawn again.
+    again: bool,
+}
+
+/// Draws a page, with each font in the way that `ways` says. It puts the
+/// next way there if one does not work.
+fn draw(
+    engine: &mut Engine,
+    source: &Source,
+    number: u32,
+    name: &str,
+    ways: &mut HashMap<u128, Way>,
+) -> Result<Drawn> {
+    let bad = |e: String| Error::Image(format!("the PDF \"{name}\" cannot be shown: {e}"));
+    let pages = source.0.pages();
+    let count = pages.len();
+    let page = (number as usize)
+        .checked_sub(1)
+        .and_then(|i| pages.get(i))
+        .ok_or_else(|| bad(format!("it has no page {number}, only {count}")))?;
+    let (w, h) = page.render_dimensions();
+    let size = Size::new(f64::from(w), f64::from(h));
+    if !(size.w >= 1.0 && size.h >= 1.0 && size.w <= 100_000.0 && size.h <= 100_000.0) {
+        return Err(bad("its page has no usable size".into()));
+    }
+    // The same part may be named many times.
+    let parts = page.raw().get::<Array<'_>>(b"Contents");
+    let mut all = 0_usize;
+    for part in parts.iter().flat_map(|p| p.iter::<Stream<'_>>()) {
+        let n = unpacked(&part, MAX_PART).map_or(usize::MAX, |n| n.bytes);
+        all = all.saturating_add(n).saturating_add(1);
+        if all > MAX_PART {
+            return Err(bad("what it draws is too large".into()));
+        }
+    }
+    let told: Arc<Mutex<BTreeSet<&'static str>>> = Arc::default();
+    let sink = told.clone();
+    let settings = InterpreterSettings {
+        warning_sink: Arc::new(move |w| {
+            let note = match w {
+                InterpreterWarning::UnsupportedFont => "has letters of a font that cannot be read",
+                InterpreterWarning::ImageDecodeFailure => "has a picture that cannot be read",
+                _ => return,
+            };
+            if let Ok(mut told) = sink.lock() {
+                told.insert(note);
+            }
+        }),
+        ..InterpreterSettings::default()
+    };
+    let cache = InterpreterCache::new();
+    let mut context = Context::new(
+        page.initial_transform(true).to_kurbo(),
+        Rect::new(0.0, 0.0, size.w, size.h),
+        &cache,
+        page.xref(),
+        settings,
+    );
+    let mut painter = Painter {
+        engine,
+        size,
+        layers: vec![Layer::new(size)],
+        error: None,
+        notes: BTreeSet::new(),
+        drawn: 0,
+        pieces: 0,
+        fonts: Vec::new(),
+        known: HashMap::new(),
+        ways: ways.clone(),
+        masks: HashMap::new(),
+        tiles: HashMap::new(),
+        pictures: HashMap::new(),
+    };
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        interpret_page(page, &mut context, &mut painter);
+    }));
+    if let Some(e) = painter.error.take() {
+        return Err(e);
+    }
+    if done.is_err() {
+        return Err(bad("it is damaged".into()));
+    }
+    while painter.layers.len() > 1 {
+        painter.close();
+    }
+    let frame = painter.layers.pop().map(|l| l.frame).unwrap_or_default();
+    let (mut notes, drawn) = (painter.notes, painter.drawn);
+    let mut fonts = HashMap::new();
+    let mut again = false;
+    for made in painter.fonts {
+        let finished = made.finished();
+        let is_built = made.built.is_some();
+        let font = finished.unwrap_or(made.font);
+        if !is_usable(&font, made.widths.keys().copied()) {
+            let next = if is_built { Way::Outlines } else { Way::Built };
+            ways.insert(made.key, next);
+            again = true;
+        }
+        if is_built {
+            fonts.insert(font.id(), font);
+        }
+    }
+    let mut inner = frame;
+    set_fonts(&mut inner, &fonts);
+    let mut frame = Frame::new(size);
+    put(
+        &mut frame,
+        inner,
+        Transform::IDENTITY,
+        Some(rect_path(size)),
+        None,
+    );
+    if let Ok(told) = told.lock() {
+        notes.extend(told.iter().copied());
+    }
+    Ok(Drawn {
+        drawing: Drawing {
+            frame: Arc::new(frame),
+            items: drawn,
+        },
+        notes,
+        again,
+    })
+}
+
+/// Gives text the fonts that were finished last.
+fn set_fonts(frame: &mut Frame, fonts: &HashMap<usize, Font>) {
+    if fonts.is_empty() {
+        return;
+    }
+    for (_, item) in &mut frame.items {
+        match item {
+            Item::Text(run) => {
+                if let Some(font) = fonts.get(&run.font.id()) {
+                    run.font = font.clone();
+                }
+            }
+            Item::Group(g) => {
+                set_fonts(&mut g.frame, fonts);
+                if let Some(mask) = g.effect.as_mut().and_then(|e| e.mask.as_mut()) {
+                    set_fonts(Arc::make_mut(&mut mask.frame), fonts);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Content that is cut off or laid over the rest as one.
+struct Layer {
+    frame: Frame,
+    clip: Option<Vec<PathItem>>,
+    effect: Option<Effect>,
+}
+
+impl Layer {
+    fn new(size: Size) -> Self {
+        Self {
+            frame: Frame::new(size),
+            clip: None,
+            effect: None,
+        }
+    }
+}
+
+/// How the letters of a font get into the document. Each way is tried if
+/// the one before it turns out not to work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Way {
+    /// With the font of the file.
+    File,
+    /// With a font that is built from the outlines.
+    Built,
+    /// As outlines, which are no text any more.
+    Outlines,
+}
+
+/// Glyphs as programs, and the number of each glyph of the file among them.
+type Glyphs = (Vec<Vec<u8>>, HashMap<u32, Option<u16>>);
+
+/// A font made ready to be embedded.
+struct Made {
+    font: Font,
+    key: u128,
+    /// The outlines of a font that is built, and which glyph of the file
+    /// each of them is.
+    built: Option<Glyphs>,
+    /// The widths of all glyphs that were used.
+    widths: BTreeMap<u16, f32>,
+}
+
+impl Made {
+    /// The font with all glyphs that were used. `None` if it is as it was.
+    fn finished(&self) -> Option<Font> {
+        let data = built(&self.built.as_ref()?.0, &self.widths, self.font.id())?;
+        Font::from_document(data, self.font.id(), &self.font.info().family)
+    }
+
+    /// The number of a glyph in the font that is embedded.
+    fn glyph(&mut self, glyph: &OutlineGlyph, wide: f32) -> Option<u16> {
+        let old = glyph.glyph_id().to_u32();
+        let id = match &mut self.built {
+            None => u16::try_from(old).ok(),
+            Some((programs, numbers)) => *numbers.entry(old).or_insert_with(|| {
+                let id = u16::try_from(programs.len())
+                    .ok()
+                    .filter(|n| *n < u16::MAX)?;
+                programs.push(glyph_program(&glyph.outline(), wide)?);
+                Some(id)
+            }),
+        }?;
+        self.widths.entry(id).or_insert(wide);
+        Some(id)
+    }
+}
+
+/// Whether some glyphs of a font can be written to a document. Only trying
+/// shows whether one of them is damaged.
+fn is_usable(font: &Font, used: impl Iterator<Item = u16>) -> bool {
+    let mut glyphs = subsetter::GlyphRemapper::new();
+    for id in used {
+        glyphs.remap(id);
+    }
+    let data: &[u8] = (**font.data()).as_ref();
+    catch_unwind(|| subsetter::subset(data, 0, &glyphs).is_ok()).unwrap_or(false)
+}
+
+struct Painter<'e, 'f> {
+    engine: &'e mut Engine<'f>,
+    size: Size,
+    layers: Vec<Layer>,
+    error: Option<Error>,
+    notes: BTreeSet<&'static str>,
+    drawn: usize,
+    pieces: usize,
+    fonts: Vec<Made>,
+    known: HashMap<u128, Option<usize>>,
+    ways: HashMap<u128, Way>,
+    masks: HashMap<u128, Arc<Frame>>,
+    tiles: HashMap<u128, Arc<Tile>>,
+    pictures: HashMap<u128, Option<Arc<Picture>>>,
+}
+
+fn point(p: kurbo::Point) -> Point {
+    Point::new(p.x, p.y)
+}
+
+fn transform(a: Affine) -> Transform {
+    let [sx, ky, kx, sy, tx, ty] = a.as_coeffs();
+    Transform {
+        sx,
+        ky,
+        kx,
+        sy,
+        tx,
+        ty,
+    }
+}
+
+fn outline(path: &BezPath, by: Affine) -> Vec<PathItem> {
+    let mut out = Vec::with_capacity(path.elements().len());
+    let mut last = kurbo::Point::ZERO;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                out.push(PathItem::Move(point(by * p)));
+                last = p;
+            }
+            PathEl::LineTo(p) => {
+                out.push(PathItem::Line(point(by * p)));
+                last = p;
+            }
+            PathEl::QuadTo(a, b) => {
+                let (c, d) = (last + (a - last) * (2.0 / 3.0), b + (a - b) * (2.0 / 3.0));
+                out.push(PathItem::Cubic(point(by * c), point(by * d), point(by * b)));
+                last = b;
+            }
+            PathEl::CurveTo(a, b, c) => {
+                out.push(PathItem::Cubic(point(by * a), point(by * b), point(by * c)));
+                last = c;
+            }
+            PathEl::ClosePath => out.push(PathItem::Close),
+        }
+    }
+    out
+}
+
+fn rgba([r, g, b, a]: [f32; 4]) -> Color {
+    let c = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    Color::Rgb(c(r), c(g), c(b), c(a))
+}
+
+fn mix(mode: BlendMode) -> Mix {
+    match mode {
+        BlendMode::Normal => Mix::Normal,
+        BlendMode::Multiply => Mix::Multiply,
+        BlendMode::Screen => Mix::Screen,
+        BlendMode::Overlay => Mix::Overlay,
+        BlendMode::Darken => Mix::Darken,
+        BlendMode::Lighten => Mix::Lighten,
+        BlendMode::ColorDodge => Mix::ColorDodge,
+        BlendMode::ColorBurn => Mix::ColorBurn,
+        BlendMode::HardLight => Mix::HardLight,
+        BlendMode::SoftLight => Mix::SoftLight,
+        BlendMode::Difference => Mix::Difference,
+        BlendMode::Exclusion => Mix::Exclusion,
+        BlendMode::Hue => Mix::Hue,
+        BlendMode::Saturation => Mix::Saturation,
+        BlendMode::Color => Mix::Color,
+        BlendMode::Luminosity => Mix::Luminosity,
+    }
+}
+
+/// How much longer things become, if it is the same in all directions.
+fn even_scale(a: Affine) -> Option<f64> {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    let (x, y) = (a.hypot(b), c.hypot(d));
+    ((x - y).abs() <= 1e-3 * x.max(y) && (a * c + b * d).abs() <= 1e-3 * x * y).then_some(x)
+}
+
+fn stroke(props: &StrokeProps, scale: f64, paint: Paint) -> Stroke {
+    let sound = |v: f32| f64::from(if v.is_finite() { v } else { 0.0 });
+    let dash: Vec<f64> = props
+        .dash_array
+        .iter()
+        .take(64)
+        .map(|v| sound(*v).max(0.0) * scale)
+        .collect();
+    Stroke {
+        paint,
+        // A line without width is as thin as can be.
+        thickness: (sound(props.line_width).abs() * scale).max(0.05),
+        cap: match props.line_cap {
+            kurbo::Cap::Butt => LineCap::Butt,
+            kurbo::Cap::Round => LineCap::Round,
+            kurbo::Cap::Square => LineCap::Square,
+        },
+        join: match props.line_join {
+            kurbo::Join::Miter => LineJoin::Miter,
+            kurbo::Join::Round => LineJoin::Round,
+            kurbo::Join::Bevel => LineJoin::Bevel,
+        },
+        dash: (dash.iter().sum::<f64>() > 1e-3).then(|| (dash, sound(props.dash_offset) * scale)),
+        miter_limit: sound(props.miter_limit).clamp(1.0, 1000.0),
+    }
+}
+
+impl<'a> Painter<'_, '_> {
+    /// Ends the reading of the page. The reader of PDF files cannot be told
+    /// to stop, so that the way out is that of a panic, without its message.
+    fn stop(&mut self, e: Error) -> ! {
+        self.error = Some(e);
+        resume_unwind(Box::new(()))
+    }
+
+    /// Looks at the clock before something that takes long.
+    fn look_at_clock(&mut self) {
+        if let Err(e) = self.engine.ticks(64) {
+            self.stop(e);
+        }
+    }
+
+    /// Counts something that is drawn.
+    fn count(&mut self, pieces: usize) {
+        self.drawn += 1;
+        self.pieces += pieces;
+        if let Err(e) = self.engine.ticks(1 + pieces / 256) {
+            self.stop(e);
+        }
+        if self.drawn > MAX_DRAWN || self.pieces > MAX_PIECES {
+            self.stop(Error::Limit(format!(
+                "a page of a PDF draws more than {MAX_DRAWN} things or {MAX_PIECES} pieces of outlines"
+            )));
+        }
+    }
+
+    fn top(&mut self) -> &mut Frame {
+        if self.layers.is_empty() {
+            self.layers.push(Layer::new(self.size));
+        }
+        let last = self.layers.len() - 1;
+        &mut self.layers[last].frame
+    }
+
+    fn open(&mut self, layer: Layer) {
+        self.count(0);
+        if self.layers.len() >= MAX_DEPTH {
+            self.stop(Error::Limit(format!(
+                "a page of a PDF has more than {MAX_DEPTH} parts in each other"
+            )));
+        }
+        self.layers.push(layer);
+    }
+
+    fn close(&mut self) {
+        if self.layers.len() > 1
+            && let Some(layer) = self.layers.pop()
+        {
+            put(
+                self.top(),
+                layer.frame,
+                Transform::IDENTITY,
+                layer.clip,
+                layer.effect,
+            );
+        }
+    }
+
+    /// Lets something be drawn on its own.
+    fn apart(&mut self, size: Size, f: impl FnOnce(&mut Self)) -> Frame {
+        if self.engine.drawings >= MAX_DEPTH {
+            self.stop(Error::Limit("a page of a PDF is nested too deeply".into()));
+        }
+        self.engine.drawings += 1;
+        let before = std::mem::replace(&mut self.layers, vec![Layer::new(size)]);
+        f(self);
+        while self.layers.len() > 1 {
+            self.close();
+        }
+        let inner = std::mem::replace(&mut self.layers, before);
+        self.engine.drawings -= 1;
+        inner
+            .into_iter()
+            .next()
+            .map(|l| l.frame)
+            .unwrap_or_default()
+    }
+
+    fn mask(&mut self, mask: &SoftMask<'a>) -> Mask {
+        let key = mask.cache_key();
+        let alpha = mask.mask_type() == MaskType::Alpha;
+        if mask.transfer_function().is_some() {
+            self.notes
+                .insert("has a mask with a curve of its own, which is left out");
+        }
+        let frame = match self.masks.get(&key) {
+            Some(frame) => frame.clone(),
+            None => {
+                let size = self.size;
+                let frame = Arc::new(self.apart(size, |this| {
+                    let ground = rgba(mask.background_color().to_rgba().components());
+                    if !alpha && ground != Color::Rgb(0.0, 0.0, 0.0, 1.0) {
+                        this.top()
+                            .push(Point::ZERO, Item::Shape(Shape::rect(size, ground.into())));
+                    }
+                    mask.interpret(this);
+                }));
+                self.masks.insert(key, frame.clone());
+                frame
+            }
+        };
+        Mask { frame, alpha }
+    }
+
+    /// Draws with what the state of the page says about how it is laid over
+    /// what is below.
+    fn over(&mut self, mask: Option<&SoftMask<'a>>, mode: BlendMode, f: impl FnOnce(&mut Self)) {
+        if mask.is_none() && mode == BlendMode::Normal {
+            return f(self);
+        }
+        let mask = mask.map(|m| self.mask(m));
+        let mut layer = Layer::new(self.size);
+        layer.effect = Some(Effect {
+            mix: mix(mode),
+            mask,
+            ..Effect::default()
+        });
+        self.open(layer);
+        f(self);
+        self.close();
+    }
+
+    /// The paint for an area. `None` if it has to be drawn as a picture.
+    fn paint(&mut self, paint: &PdfPaint<'a>) -> Option<Paint> {
+        match paint {
+            PdfPaint::Color(c) => Some(rgba(c.to_rgba().components()).into()),
+            PdfPaint::Pattern(p) => match &**p {
+                Pattern::Shading(s) => self.gradient(s),
+                Pattern::Tiling(t) => Some(self.tile(t)),
+            },
+        }
+    }
+
+    fn gradient(&mut self, pattern: &ShadingPattern) -> Option<Paint> {
+        if pattern.shading.clip_path.is_some() {
+            return None;
+        }
+        let encoded = pattern.encode();
+        let EncodedShadingType::RadialAxial(shading) = &encoded.shading_type else {
+            return None;
+        };
+        let found = shading.as_svg_gradient(&encoded, 0.01)?;
+        let ts = transform(found.transform);
+        if !ts.is_drawable() || found.stops.is_empty() {
+            return None;
+        }
+        let mut stops: Vec<(f64, Color)> = found
+            .stops
+            .iter()
+            .take(1024)
+            .map(|s| (f64::from(s.offset).clamp(0.0, 1.0), rgba(s.color)))
+            .collect();
+        if stops[0].0 > 0.0 {
+            stops.insert(0, (0.0, stops[0].1));
+        }
+        let last = stops[stops.len() - 1];
+        if last.0 < 1.0 {
+            stops.push((1.0, last.1));
+        }
+        let spread = Spread::Pad;
+        let kind = match found.kind {
+            SvgGradientKind::Linear { start, end } => PlacedKind::Linear {
+                from: point(start),
+                to: point(end),
+                stops,
+                spread,
+            },
+            SvgGradientKind::Radial {
+                start_center,
+                start_radius,
+                end_center,
+                end_radius,
+            } => PlacedKind::Radial {
+                from: (point(start_center), f64::from(start_radius)),
+                to: (point(end_center), f64::from(end_radius)),
+                stops,
+                spread,
+            },
+        };
+        Some(Paint::Placed(Arc::new(Placed { ts, kind })))
+    }
+
+    fn tile(&mut self, pattern: &TilingPattern<'a>) -> Paint {
+        let clear = Paint::Solid(Color::Rgb(0.0, 0.0, 0.0, 0.0));
+        let step = Size::new(
+            f64::from(pattern.x_step.abs()),
+            f64::from(pattern.y_step.abs()),
+        );
+        let bbox = pattern.bbox;
+        let ts = transform(pattern.matrix).pre_concat(Transform::translate(bbox.x0, bbox.y0));
+        if !ts.is_drawable() || !(step.w > 1e-3 && step.h > 1e-3) {
+            return clear;
+        }
+        let key = pattern.cache_key() ^ u128::from(pattern.opacity.to_bits());
+        let tile = match self.tiles.get(&key) {
+            Some(tile) => tile.clone(),
+            None => {
+                let inner = self.apart(step, |this| {
+                    pattern.interpret(this, Affine::translate((-bbox.x0, -bbox.y0)));
+                });
+                // A drawing larger than the step runs into its neighbours.
+                let times = |whole: f64, step: f64| ((whole / step) - 0.01).ceil().clamp(1.0, 4.0);
+                let (nx, ny) = (times(bbox.width(), step.w), times(bbox.height(), step.h));
+                let mut frame = Frame::new(step);
+                for j in 0..ny as usize {
+                    for i in 0..nx as usize {
+                        let at = Transform::translate(-(i as f64) * step.w, -(j as f64) * step.h);
+                        let mut moved = Frame::new(step);
+                        put(&mut moved, inner.clone(), at, None, None);
+                        let effect = (pattern.opacity < 1.0).then(|| Effect {
+                            opacity: f64::from(pattern.opacity.max(0.0)),
+                            ..Effect::default()
+                        });
+                        put(
+                            &mut frame,
+                            moved,
+                            Transform::IDENTITY,
+                            Some(rect_path(step)),
+                            effect,
+                        );
+                    }
+                }
+                let weight = frame.weight();
+                if let Err(e) = self.engine.spend(weight) {
+                    self.stop(e);
+                }
+                let tile = Arc::new(Tile {
+                    content: crate::model::Content(Vec::new()),
+                    size: (None, None),
+                    gap: 0.0,
+                    angle: Angle(0.0),
+                    base: PaintBase::Own,
+                    frame: Some(frame),
+                });
+                self.tiles.insert(key, tile.clone());
+                tile
+            }
+        };
+        Paint::Placed(Arc::new(Placed {
+            ts,
+            kind: PlacedKind::Tile(tile),
+        }))
+    }
+
+    /// Draws an outline with a gradient no file format has, as a picture.
+    fn shade(&mut self, path: Vec<PathItem>, even_odd: bool, paint: &PdfPaint<'a>) {
+        let PdfPaint::Pattern(p) = paint else {
+            return;
+        };
+        let Pattern::Shading(pattern) = &**p else {
+            return;
+        };
+        let Some((from, to)) = crate::curve::bounds(&path) else {
+            return;
+        };
+        let area = Rect::new(
+            from.x.max(0.0),
+            from.y.max(0.0),
+            to.x.min(self.size.w),
+            to.y.min(self.size.h),
+        );
+        if !(area.width() > 0.0 && area.height() > 0.0) {
+            return;
+        }
+        let parts = match &*pattern.shading.shading_type {
+            ShadingType::TriangleMesh { triangles, .. } => triangles.len(),
+            ShadingType::PatchMesh { patches, .. } => patches.len().saturating_mul(16),
+            _ => 0,
+        };
+        if parts > MAX_MESH {
+            self.notes
+                .insert("has a gradient of too many pieces, which is left out");
+            return;
+        }
+        // Coarser if many pieces may lie over each other.
+        let room = (MAX_SHADE * 200.0 / (200.0 + parts as f64)).max(1.0e4);
+        let scale = (room / area.area()).sqrt().min(2.0);
+        self.look_at_clock();
+        let made = pattern.encode().render_texture(area, scale as f32);
+        let Some(picture) = self.picture(made.data, 4, made.width, made.height) else {
+            return;
+        };
+        let mut inner = Frame::new(self.size);
+        let size = Size::new(
+            f64::from(made.width) / scale,
+            f64::from(made.height) / scale,
+        );
+        inner.push(
+            Point::new(area.x0, area.y0),
+            Item::picture(ImageItem {
+                picture,
+                size,
+                smooth: true,
+                alt: None,
+            }),
+        );
+        let mut inner = {
+            let mut cut = Frame::new(self.size);
+            put(
+                &mut cut,
+                inner,
+                Transform::IDENTITY,
+                Some(path),
+                even_odd.then(|| Effect {
+                    even_odd: true,
+                    ..Effect::default()
+                }),
+            );
+            cut
+        };
+        if let Some(clip) = &pattern.shading.clip_path {
+            let mut cut = Frame::new(self.size);
+            let clip = outline(clip, Affine::IDENTITY);
+            put(&mut cut, inner, Transform::IDENTITY, Some(clip), None);
+            inner = cut;
+        }
+        put(self.top(), inner, Transform::IDENTITY, None, None);
+    }
+
+    /// Draws an outline. `by` leads to the page.
+    fn shape(&mut self, path: &BezPath, by: Affine, paint: &PdfPaint<'a>, mode: &DrawMode) {
+        let (fill, line) = match mode {
+            DrawMode::Fill(rule) => (Some(*rule), None),
+            DrawMode::Stroke(s) => (None, Some(s)),
+            DrawMode::FillAndStroke(rule, s) => (Some(*rule), Some(s)),
+            DrawMode::Invisible => return,
+        };
+        self.count(path.elements().len());
+        if !transform(by).is_drawable() {
+            // Lines drawn flat are still seen; areas are not.
+            return;
+        }
+        let items = outline(path, by);
+        if !items.iter().all(is_sound) {
+            return;
+        }
+        let Some((from, to)) = crate::curve::bounds(&items) else {
+            return;
+        };
+        let wide = line.map_or(0.0, |s| {
+            f64::from(s.line_width) * by.determinant().abs().sqrt() * 2.0 + 1.0
+        });
+        // What lies beside the page does not come along.
+        if to.x < -wide
+            || to.y < -wide
+            || from.x > self.size.w + wide
+            || from.y > self.size.h + wide
+        {
+            return;
+        }
+        let even_odd = fill == Some(FillRule::EvenOdd);
+        let ready = self.paint(paint);
+        if fill.is_some() && ready.is_none() {
+            self.shade(items.clone(), even_odd, paint);
+        }
+        let middle = || Paint::Solid(Color::Luma(0.5, 1.0));
+        let Some(line) = line else {
+            if ready.is_some() {
+                self.top().push(
+                    Point::ZERO,
+                    Item::Shape(Shape {
+                        path: items,
+                        fill: ready,
+                        even_odd,
+                        stroke: None,
+                    }),
+                );
+            }
+            return;
+        };
+        if let Some(scale) = even_scale(by) {
+            let stroke = stroke(line, scale, ready.clone().unwrap_or_else(middle));
+            self.top().push(
+                Point::ZERO,
+                Item::Shape(Shape {
+                    path: items,
+                    fill: ready.filter(|_| fill.is_some()),
+                    even_odd,
+                    stroke: Some(stroke),
+                }),
+            );
+            return;
+        }
+        // The line is wider in one direction than in the other.
+        let back = transform(by.inverse());
+        let seen = |paint: Paint| match paint {
+            Paint::Placed(p) => Paint::Placed(Arc::new(Placed {
+                ts: back.pre_concat(p.ts),
+                kind: p.kind.clone(),
+            })),
+            other => other,
+        };
+        let ready = ready.map(seen);
+        let mut inner = Frame::new(self.size);
+        inner.push(
+            Point::ZERO,
+            Item::Shape(Shape {
+                path: outline(path, Affine::IDENTITY),
+                fill: ready.clone().filter(|_| fill.is_some()),
+                even_odd,
+                stroke: Some(stroke(line, 1.0, ready.unwrap_or_else(middle))),
+            }),
+        );
+        put(self.top(), inner, transform(by), None, None);
+    }
+
+    /// A picture made from bytes with one, three or four to a pixel.
+    fn picture(&mut self, data: Vec<u8>, each: usize, w: u32, h: u32) -> Option<Arc<Picture>> {
+        if data.len() != w as usize * h as usize * each {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(match each {
+            1 => png::ColorType::Grayscale,
+            3 => png::ColorType::Rgb,
+            _ => png::ColorType::Rgba,
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&data))
+            .ok()?;
+        Some(file(out, ImageFormat::Png, w, h))
+    }
+
+    /// Looks whether a picture and its masks can be read without harm.
+    fn fits(&mut self, stream: &Stream<'_>, w: u32, h: u32, new: bool) -> bool {
+        let masks = ["SMask", "Mask"].map(|name| stream.dict().get::<Stream<'_>>(name));
+        let masks = masks.iter().flatten().map(|m| {
+            let pixels = side(m, "Width", "W").saturating_mul(side(m, "Height", "H"));
+            (m, pixels)
+        });
+        let all = std::iter::once((stream, u64::from(w) * u64::from(h))).chain(masks);
+        for (part, mut pixels) in all {
+            if new {
+                let Some(inner) = unpacked(part, MAX_UNPACKED) else {
+                    self.notes.insert(TOO_MANY);
+                    return false;
+                };
+                pixels = pixels.max(inner.pixels);
+            }
+            if !self.pixels(pixels) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Counts the pixels of a picture before it is read.
+    fn pixels(&mut self, pixels: u64) -> bool {
+        if pixels > self.engine.limits.max_image_pixels {
+            self.notes.insert(TOO_MANY);
+            return false;
+        }
+        self.engine.picture_pixels = self.engine.picture_pixels.saturating_add(pixels);
+        if self.engine.picture_pixels > self.engine.limits.max_total_image_pixels {
+            let max = self.engine.limits.max_total_image_pixels;
+            self.stop(Error::Limit(format!(
+                "the pictures of the document have more than {max} pixels together"
+            )));
+        }
+        true
+    }
+
+    fn raster(
+        &mut self,
+        image: &hayro_interpret::RasterImage<'_>,
+    ) -> Option<(Arc<Picture>, f64, f64)> {
+        let (w, h) = (image.width(), image.height());
+        if let Some(jpeg) = plain_jpeg(image.stream(), w, h) {
+            return Some((file(jpeg, ImageFormat::Jpeg, w, h), 1.0, 1.0));
+        }
+        let mut found = None;
+        image.with_rgba(|image, alpha| found = Some((image, alpha)), None);
+        let (image, alpha) = found?;
+        let (w, h) = (image.width(), image.height());
+        let (sx, sy) = image.scale_factors();
+        let (data, each) = match image {
+            ImageData::Rgb(d) => (d.data, 3),
+            ImageData::Luma(d) => (d.data, 1),
+        };
+        let picture = match alpha {
+            Some(alpha) => {
+                let data = with_alpha(&data, each, w, h, &alpha)?;
+                self.picture(data, 4, w, h)?
+            }
+            None => self.picture(data, each, w, h)?,
+        };
+        Some((picture, f64::from(sx), f64::from(sy)))
+    }
+
+    /// The letters of a run as text, if their font can be embedded. Says
+    /// which of them were not written.
+    fn letters(&mut self, run: &GlyphRun<'_, 'a>, by: Affine, paint: &Paint) -> Vec<bool> {
+        let mut left = vec![true; run.glyphs().len()];
+        // The text that is being written: its font, the way from its
+        // coordinates to the page, and where its last glyph stands.
+        let mut open: Option<(usize, Affine, f64, TextRun)> = None;
+        for (i, positioned) in run.glyphs().iter().enumerate() {
+            let PdfGlyph::Outline(glyph) = &**positioned else {
+                continue;
+            };
+            let Some(text) = glyph.as_unicode().map(|t| match t {
+                BfString::Char(c) => c.to_string(),
+                BfString::String(s) => s,
+            }) else {
+                continue;
+            };
+            if text.is_empty() || text.len() > 64 || text.contains(['\0', '\u{fffd}']) {
+                continue;
+            }
+            let Some(font) = self.made(glyph) else {
+                continue;
+            };
+            let at = by * positioned.transform();
+            let [a, b, c, d, x, y] = at.as_coeffs();
+            let size = c.hypot(d) * 1000.0;
+            if !(size > 1e-3 && size < 1.0e5 && a.hypot(b) > 1e-9)
+                || !transform(at * Affine::scale(1000.0)).is_drawable()
+            {
+                continue;
+            }
+            let wide = glyph.advance_width().filter(|w| w.is_finite());
+            let wide = wide.unwrap_or(500.0);
+            let Some(id) = self.fonts[font].glyph(glyph, wide) else {
+                continue;
+            };
+            let wide = f64::from(wide);
+            left[i] = false;
+            // What lies beside the page does not come along.
+            let reach = size * 2.0 + wide.abs() * a.hypot(b);
+            if x < -reach || y < -reach || x > self.size.w + reach || y > self.size.h + reach {
+                continue;
+            }
+            self.count(1);
+            let place = at * Affine::scale_non_uniform(1000.0 / size, -1000.0 / size);
+            let next = open.as_ref().and_then(|(f, first, _, t)| {
+                let same = first
+                    .as_coeffs()
+                    .iter()
+                    .zip(place.as_coeffs())
+                    .take(4)
+                    .all(|(a, b)| (a - b).abs() < 1e-4);
+                let here = first.inverse() * kurbo::Point::new(x, y);
+                (*f == font
+                    && same
+                    && (t.size - size).abs() < 1e-4 * size
+                    && here.y.abs() < 1e-3 * size
+                    && t.text.len() < 4096)
+                    .then_some(here.x)
+            });
+            if next.is_none()
+                && let Some((_, first, _, t)) = open.take()
+            {
+                self.write(first, t);
+            }
+            let (_, _, pen, t) = open.get_or_insert_with(|| {
+                let run = TextRun {
+                    font: self.fonts[font].font.clone(),
+                    size,
+                    fill: Paint::default(),
+                    stroke: None,
+                    lang: "".into(),
+                    text: String::new(),
+                    glyphs: Vec::new(),
+                    link: None,
+                };
+                (font, place, 0.0, run)
+            });
+            let here = next.unwrap_or(0.0);
+            if let Some(last) = t.glyphs.last_mut() {
+                last.x_advance = here - *pen;
+            }
+            *pen = here;
+            let from = t.text.len() as u32;
+            t.text.push_str(&text);
+            t.glyphs.push(Glyph {
+                id,
+                x_advance: wide / 1000.0 * size,
+                x_offset: 0.0,
+                y_offset: 0.0,
+                range: from..t.text.len() as u32,
+            });
+            t.fill = paint.clone();
+        }
+        if let Some((_, first, _, t)) = open {
+            self.write(first, t);
+        }
+        left
+    }
+
+    fn write(&mut self, place: Affine, mut run: TextRun) {
+        if let Paint::Placed(p) = &run.fill {
+            run.fill = Paint::Placed(Arc::new(Placed {
+                ts: transform(place.inverse()).pre_concat(p.ts),
+                kind: p.kind.clone(),
+            }));
+        }
+        let mut inner = Frame::new(self.size);
+        inner.push(Point::ZERO, Item::Text(run));
+        put(self.top(), inner, transform(place), None, None);
+    }
+
+    /// The font of a glyph, as one that can be embedded.
+    fn made(&mut self, glyph: &OutlineGlyph) -> Option<usize> {
+        let key = glyph.identifier().font_key();
+        if let Some(known) = self.known.get(&key) {
+            return *known;
+        }
+        let made = self.make(glyph, key);
+        let index = made.map(|made| {
+            self.fonts.push(made);
+            self.fonts.len() - 1
+        });
+        self.known.insert(key, index);
+        index
+    }
+
+    fn make(&mut self, glyph: &OutlineGlyph, key: u128) -> Option<Made> {
+        let mut way = self.ways.get(&key).copied().unwrap_or(Way::File);
+        if way == Way::Outlines {
+            return None;
+        }
+        let source = glyph.font_data();
+        let name: String = source
+            .as_ref()
+            .and_then(|s| s.postscript_name.as_deref())
+            .unwrap_or("Embedded")
+            .chars()
+            .filter(|c| c.is_ascii_graphic())
+            .take(60)
+            .collect();
+        let id = self.engine.font_number()?;
+        let widths = BTreeMap::new();
+        let file = source
+            .filter(|_| way == Way::File)
+            .and_then(|s| renewed((*s.data).as_ref(), id))
+            .and_then(|data| Font::from_document(data, id, &name));
+        let (font, built) = if let Some(font) = file {
+            (font, None)
+        } else {
+            way = Way::Built;
+            let glyphs = vec![glyph_program(&BezPath::new(), 0.0)?];
+            let font = Font::from_document(built(&glyphs, &widths, id)?, id, &name)?;
+            (font, Some((glyphs, HashMap::new())))
+        };
+        self.ways.insert(key, way);
+        self.engine.keep_font(&font);
+        Some(Made {
+            font,
+            key,
+            built,
+            widths,
+        })
+    }
+}
+
+fn is_sound(item: &PathItem) -> bool {
+    let ok = |p: &Point| p.x.abs() < 1.0e7 && p.y.abs() < 1.0e7;
+    match item {
+        PathItem::Move(p) | PathItem::Line(p) => ok(p),
+        PathItem::Cubic(a, b, c) => ok(a) && ok(b) && ok(c),
+        PathItem::Close => true,
+    }
+}
+
+fn file(data: Vec<u8>, format: ImageFormat, width: u32, height: u32) -> Arc<Picture> {
+    Arc::new(Picture {
+        name: "a picture of a PDF".into(),
+        data: Arc::new(data),
+        format,
+        width,
+        height,
+        dpi: 72.0,
+        turn: 1,
+        drawing: None,
+    })
+}
+
+/// A photo that can go into the document as it is, without what it says
+/// about its making.
+fn plain_jpeg(stream: &Stream<'_>, w: u32, h: u32) -> Option<Vec<u8>> {
+    let dict = stream.dict();
+    if filters(stream).as_slice() != [Filter::Jpeg]
+        || ["Decode", "SMask", "Mask", "SMaskInData", "DecodeParms"]
+            .iter()
+            .any(|key| dict.contains_key(key))
+    {
+        return None;
+    }
+    let space = dict.get::<Name<'_>>(b"ColorSpace");
+    let n = if let Some(name) = &space {
+        match &**name {
+            b"DeviceRGB" => 3,
+            b"DeviceGray" => 1,
+            _ => return None,
+        }
+    } else {
+        let mut items = dict
+            .get::<Array<'_>>(b"ColorSpace")?
+            .iter::<Object<'_>>()
+            .collect::<Vec<_>>()
+            .into_iter();
+        match (items.next(), items.next()) {
+            (Some(Object::Name(kind)), Some(Object::Stream(profile))) if *kind == *b"ICCBased" => {
+                profile.dict().get::<u32>(b"N")?
+            }
+            _ => return None,
+        }
+    };
+    let data = stream.raw_data();
+    let (format, jw, jh, _) = crate::image::probe(&data).ok()?;
+    if format != ImageFormat::Jpeg
+        || (jw, jh) != (w, h)
+        || crate::image::jpeg_colors(&data).map(u32::from) != Some(n)
+    {
+        return None;
+    }
+    let (_, clean) = crate::image::cleaned(&data, ImageFormat::Jpeg);
+    Some(clean.unwrap_or_else(|| data.into_owned()))
+}
+
+/// Puts how opaque each pixel is to its colour. The two may differ in size.
+fn with_alpha(data: &[u8], each: usize, w: u32, h: u32, alpha: &LumaData) -> Option<Vec<u8>> {
+    let (w, h) = (w as usize, h as usize);
+    let (aw, ah) = (alpha.width as usize, alpha.height as usize);
+    if aw == 0 || ah == 0 || data.len() != w * h * each || alpha.data.len() != aw * ah {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for (i, pixel) in data.chunks_exact(each).enumerate() {
+        let (x, y) = (i % w, i / w);
+        let a = alpha.data[(y * ah / h) * aw + x * aw / w];
+        match pixel {
+            [r, g, b] => out.extend([*r, *g, *b, a]),
+            _ => out.extend([pixel[0], pixel[0], pixel[0], a]),
+        }
+    }
+    Some(out)
+}
+
+/// A font file from its tables.
+fn font_file(kind: [u8; 4], mut tables: Vec<([u8; 4], Vec<u8>)>, id: usize) -> Option<Vec<u8>> {
+    tables.sort_by_key(|t| t.0);
+    let n = u16::try_from(tables.len()).ok().filter(|n| *n > 0)?;
+    let power = n.ilog2();
+    let range = (1_u16 << power) * 16;
+    let mut out = kind.to_vec();
+    for v in [n, range, power as u16, n * 16 - range] {
+        out.extend(v.to_be_bytes());
+    }
+    let mut at = 12 + tables.len() * 16;
+    for (tag, data) in &mut tables {
+        if tag == b"head" {
+            // Makes the file different from every other one, also from one
+            // that was built to be mistaken for it.
+            data.get_mut(8..12)?
+                .copy_from_slice(&(0x4d45_4400_u32 ^ u32::try_from(id).ok()?).to_be_bytes());
+        }
+        out.extend(*tag);
+        out.extend([0; 4]);
+        out.extend(u32::try_from(at).ok()?.to_be_bytes());
+        out.extend(u32::try_from(data.len()).ok()?.to_be_bytes());
+        at += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    Some(out)
+}
+
+/// A TrueType or OpenType font with only the tables that draw its glyphs.
+fn renewed(data: &[u8], id: usize) -> Option<Vec<u8>> {
+    const KEEP: [&[u8; 4]; 11] = [
+        b"CFF ", b"cvt ", b"fpgm", b"gasp", b"glyf", b"head", b"hhea", b"hmtx", b"loca", b"maxp",
+        b"prep",
+    ];
+    let kind: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    if !matches!(&kind, [0, 1, 0, 0] | b"true" | b"OTTO") {
+        return None;
+    }
+    let n = u16::from_be_bytes([*data.get(4)?, *data.get(5)?]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    for i in 0..n.min(64) {
+        let entry = data.get(12 + i * 16..28 + i * 16)?;
+        let tag: [u8; 4] = entry[..4].try_into().ok()?;
+        if !KEEP.contains(&&tag) || tables.iter().any(|t| t.0 == tag) {
+            continue;
+        }
+        let number = |i: usize| {
+            u32::from_be_bytes([entry[i], entry[i + 1], entry[i + 2], entry[i + 3]]) as usize
+        };
+        let from = number(8);
+        let to = from.checked_add(number(12))?.min(data.len());
+        tables.push((tag, data.get(from..to)?.to_vec()));
+    }
+    let kind = if &kind == b"OTTO" { kind } else { [0, 1, 0, 0] };
+    font_file(kind, tables, id)
+}
+
+/// A number in an outline of a compact font, in units of 65536 to one.
+fn number(out: &mut Vec<u8>, v: i32) {
+    if v & 0xffff != 0 {
+        out.push(255);
+        out.extend(v.to_be_bytes());
+        return;
+    }
+    let v = v >> 16;
+    match v {
+        -107..=107 => out.push((v + 139) as u8),
+        _ => {
+            out.push(28);
+            out.extend((v as i16).to_be_bytes());
+        }
+    }
+}
+
+/// A glyph of a compact font, from its outline and its width.
+fn glyph_program(path: &BezPath, wide: f32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let fixed = |v: f64| {
+        // A 64th of a thousandth of the size of the letters is fine enough.
+        (v.abs() < 8000.0).then(|| (v * 64.0).round() as i32 * 1024)
+    };
+    number(&mut out, fixed(f64::from(wide))?);
+    let (mut x, mut y) = (0, 0);
+    let mut go = |out: &mut Vec<u8>, p: &Point| {
+        let (nx, ny) = (fixed(p.x)?, fixed(p.y)?);
+        number(out, nx - x);
+        number(out, ny - y);
+        (x, y) = (nx, ny);
+        Some(())
+    };
+    let mut open = false;
+    for item in outline(path, Affine::IDENTITY) {
+        match item {
+            PathItem::Move(p) => {
+                go(&mut out, &p)?;
+                out.push(21);
+                open = true;
+            }
+            PathItem::Close => open = false,
+            _ if !open => return None,
+            PathItem::Line(p) => {
+                go(&mut out, &p)?;
+                out.push(5);
+            }
+            PathItem::Cubic(a, b, c) => {
+                for p in [a, b, c] {
+                    go(&mut out, &p)?;
+                }
+                out.push(8);
+            }
+        }
+    }
+    out.push(14);
+    (out.len() <= 65_535).then_some(out)
+}
+
+/// Writes the index of a compact font.
+fn index(out: &mut Vec<u8>, entries: &[&[u8]]) {
+    out.extend((entries.len() as u16).to_be_bytes());
+    if entries.is_empty() {
+        return;
+    }
+    out.push(4);
+    let mut at = 1_u32;
+    out.extend(at.to_be_bytes());
+    for entry in entries {
+        at += entry.len() as u32;
+        out.extend(at.to_be_bytes());
+    }
+    for entry in entries {
+        out.extend_from_slice(entry);
+    }
+}
+
+/// An OpenType font of glyphs that were drawn from their outlines.
+fn built(glyphs: &[Vec<u8>], widths: &BTreeMap<u16, f32>, id: usize) -> Option<Vec<u8>> {
+    let n = u16::try_from(glyphs.len()).ok().filter(|n| *n > 0)?;
+    let mut front = vec![1, 0, 4, 4];
+    index(&mut front, &[b"Embedded"]);
+    // All numbers in the dictionary have the same length, so that it is
+    // known where the parts come to lie.
+    let whole = |v: usize| {
+        let mut b = vec![29];
+        b.extend((v as u32).to_be_bytes());
+        b
+    };
+    let top = |chars: usize, set: usize, private: usize| {
+        let mut top = [whole(set), vec![15], whole(chars), vec![17]].concat();
+        top.extend([whole(4), whole(private), vec![18]].concat());
+        top
+    };
+    let parts = |chars, set, private| {
+        let mut data = front.clone();
+        index(&mut data, &[&top(chars, set, private)]);
+        // No strings and no shared outlines.
+        data.extend([0; 4]);
+        data
+    };
+    let set = parts(0, 0, 0).len();
+    let private = set + if n > 1 { 5 } else { 1 };
+    let chars = private + 4;
+    let mut data = parts(chars, set, private);
+    // The glyphs are named one after the other.
+    if n > 1 {
+        data.extend([2, 0, 1]);
+        data.extend((n - 2).to_be_bytes());
+    } else {
+        data.push(0);
+    }
+    // Widths are written as they are.
+    data.extend([139, 20, 139, 21]);
+    index(
+        &mut data,
+        &glyphs.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    );
+
+    let mut head = vec![0; 54];
+    head[..4].copy_from_slice(&[0, 1, 0, 0]);
+    head[12..16].copy_from_slice(&0x5f0f_3cf5_u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+    // The box around all glyphs.
+    for (at, v) in [(36, -500_i16), (38, -500), (40, 1500), (42, 1500)] {
+        head[at..at + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    let mut hhea = vec![0; 36];
+    hhea[..4].copy_from_slice(&[0, 1, 0, 0]);
+    hhea[4..6].copy_from_slice(&800_i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200_i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&n.to_be_bytes());
+    let mut hmtx = Vec::with_capacity(n as usize * 4);
+    for glyph in 0..n {
+        let wide = widths
+            .get(&glyph)
+            .map_or(0.0, |w| w.round().clamp(0.0, 65535.0));
+        hmtx.extend((wide as u16).to_be_bytes());
+        hmtx.extend([0; 2]);
+    }
+    let mut maxp = vec![0, 0, 0x50, 0];
+    maxp.extend(n.to_be_bytes());
+    font_file(
+        *b"OTTO",
+        vec![
+            (*b"CFF ", data),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"maxp", maxp),
+        ],
+        id,
+    )
+}
+
+impl<'a> Device<'a> for Painter<'_, '_> {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
+            this.shape(path, props.transform, &props.paint, mode);
+        });
+    }
+
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        self.count(clip.path.elements().len());
+        let mut layer = Layer::new(self.size);
+        let path = outline(&clip.path, Affine::IDENTITY);
+        // An area without an outline shows nothing.
+        let sound = path.iter().all(is_sound) && !path.is_empty();
+        layer.clip = Some(if sound { path } else { rect_path(Size::ZERO) });
+        if clip.fill == FillRule::EvenOdd {
+            layer.effect = Some(Effect {
+                even_odd: true,
+                ..Effect::default()
+            });
+        }
+        self.open(layer);
+    }
+
+    fn push_transparency_group(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        mode: BlendMode,
+        isolated: bool,
+        _: bool,
+    ) {
+        let mask = mask.map(|m| self.mask(&m));
+        let mut layer = Layer::new(self.size);
+        let effect = Effect {
+            opacity: f64::from(opacity).clamp(0.0, 1.0),
+            isolated,
+            mix: mix(mode),
+            mask,
+            even_odd: false,
+        };
+        // By itself, being isolated changes nothing that can be seen here.
+        let plain = effect.opacity >= 1.0 && effect.mix == Mix::Normal && effect.mask.is_none();
+        layer.effect = (!plain).then_some(effect);
+        self.open(layer);
+    }
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if matches!(mode, DrawMode::Invisible) {
+            self.notes
+                .insert("has words that cannot be seen, which are left out");
+            return;
+        }
+        self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
+            let mut left = vec![true; run.glyphs().len()];
+            if matches!(mode, DrawMode::Fill(_))
+                && let Some(paint) = this.paint(&props.paint)
+            {
+                left = this.letters(run, props.transform, &paint);
+            }
+            for (positioned, left) in run.glyphs().iter().zip(left) {
+                match &**positioned {
+                    PdfGlyph::Outline(glyph) if left => {
+                        this.outline_glyph(
+                            &glyph.outline(),
+                            props.transform,
+                            positioned.transform(),
+                            &props.paint,
+                            mode,
+                        );
+                    }
+                    PdfGlyph::Outline(_) => {}
+                    PdfGlyph::Type3(glyph) => {
+                        this.count(0);
+                        glyph.interpret(
+                            this,
+                            props.transform,
+                            positioned.transform(),
+                            &props.paint,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        self.count(0);
+        let key = image.cache_key();
+        let (w, h) = (image.width(), image.height());
+        let stream = match &image {
+            Image::Stencil(s) => s.stream(),
+            Image::Raster(r) => r.stream(),
+        };
+        if !self.fits(stream, w, h, !self.pictures.contains_key(&key)) {
+            return;
+        }
+        self.look_at_clock();
+        let mut scale = (1.0, 1.0);
+        let picture = match &image {
+            Image::Raster(raster) => match self.pictures.get(&key) {
+                Some(known) => known.clone().inspect(|p| {
+                    scale = (
+                        f64::from(w) / f64::from(p.width),
+                        f64::from(h) / f64::from(p.height),
+                    );
+                }),
+                None => {
+                    let made = self.raster(raster).map(|(p, sx, sy)| {
+                        scale = (sx, sy);
+                        p
+                    });
+                    self.pictures.insert(key, made.clone());
+                    made
+                }
+            },
+            Image::Stencil(stencil) => {
+                let mut found = None;
+                stencil.with_stencil(|mask, paint| found = Some((mask, paint.clone())), None);
+                found.and_then(|(mask, paint)| {
+                    scale = (
+                        f64::from(mask.scale_factors.0),
+                        f64::from(mask.scale_factors.1),
+                    );
+                    let [r, g, b, a] = match &paint {
+                        PdfPaint::Color(c) => c.to_rgba().to_rgba8(),
+                        PdfPaint::Pattern(_) => {
+                            self.notes.insert(
+                                "has a stencil filled with a pattern, which is drawn in grey",
+                            );
+                            [128, 128, 128, 255]
+                        }
+                    };
+                    let data = mask
+                        .data
+                        .iter()
+                        .flat_map(|m| [r, g, b, (u16::from(*m) * u16::from(a) / 255) as u8])
+                        .collect();
+                    self.picture(data, 4, mask.width, mask.height)
+                })
+            }
+        };
+        let Some(picture) = picture else {
+            self.notes.insert("has a picture that cannot be read");
+            return;
+        };
+        let at = transform(props.transform * Affine::scale_non_uniform(scale.0, scale.1));
+        if !at.is_drawable() {
+            return;
+        }
+        let size = picture.natural();
+        self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
+            let mut inner = Frame::new(size);
+            inner.push(
+                Point::ZERO,
+                Item::picture(ImageItem {
+                    picture,
+                    size,
+                    smooth: size.w * size.h > 1024.0,
+                    alt: None,
+                }),
+            );
+            put(this.top(), inner, at, None, None);
+        });
+    }
+
+    fn pop_clip(&mut self) {
+        self.close();
+    }
+
+    fn pop_transparency_group(&mut self) {
+        self.close();
+    }
+}
+
+impl<'a> Painter<'_, '_> {
+    /// Draws a glyph by its outline. The width of a line around it is that of
+    /// the text, not of the glyph.
+    fn outline_glyph(
+        &mut self,
+        path: &BezPath,
+        by: Affine,
+        place: Affine,
+        paint: &PdfPaint<'a>,
+        mode: &DrawMode,
+    ) {
+        self.shape(&(place * path.clone()), by, paint, mode);
+    }
+}

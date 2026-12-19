@@ -261,6 +261,77 @@ fn the_guard_sees_every_value_where_it_is_asked() {
     assert_eq!(own, [true, false, false, true, true]);
 }
 
+/// Data stays known as data on every way into a component.
+#[test]
+fn what_was_mixed_is_known_wherever_it_ends() {
+    let seen = |with: serde_json::Value, used: &str| {
+        let found = std::cell::RefCell::new(Vec::new());
+        let doc = json!({ "data": { "a": "DATA", "l": ["DATA"] },
+            "components": {
+                "c": { "params": { "f": null }, "content": [{ "equation": used }] },
+                "d": { "params": { "h": null }, "content": [
+                    { "type": "use", "component": "c", "with": { "f": "{{h}}" } }] } },
+            "content": [{ "type": "use", "component": if with.get("h").is_some() { "d" } else { "c" },
+                "with": with }] });
+        let rules = Rules {
+            guard: Some(&|at| {
+                if at.key == "equation" {
+                    found.borrow_mut().push((at.own, at.mixed));
+                }
+                Ok(at.text.into())
+            }),
+            ..Rules::default()
+        };
+        expand_by(&doc, None, &Limits::default(), rules).expect("fills");
+        found.into_inner()
+    };
+    let (mixed, data) = (vec![(false, true)], vec![(false, false)]);
+    for (with, used, expected) in [
+        (json!({ "f": "y {{a}}" }), "{{f}}", &mixed),
+        (json!({ "f": "y {{a}}" }), "{{f}} + 1", &mixed),
+        (json!({ "f": "y {{a | lower}}" }), "{{f | upper}}", &mixed),
+        (json!({ "f": { "g": "y {{a}}" } }), "{{f.g}}", &mixed),
+        (
+            json!({ "f": { "g": "y {{a}}" } }),
+            "{{f.g | default:a}}",
+            &mixed,
+        ),
+        (
+            json!({ "f": { "g": { "h": "y {{a}}" } } }),
+            "{{f.g.h}}!",
+            &mixed,
+        ),
+        (json!({ "f": ["x", "y {{a}}"] }), "{{f.1}}", &mixed),
+        (
+            json!({ "f": { "g": ["x", { "h": "y {{a}}" }] } }),
+            "{{f.g.1.h}}",
+            &mixed,
+        ),
+        (
+            json!({ "f": { "g": { "type": "each", "in": "l", "content": [{ "h": "y {{item}}" }] } } }),
+            "{{f.g.0.h}}",
+            &mixed,
+        ),
+        (json!({ "h": "y {{a}}" }), "{{f}}", &mixed),
+        (json!({ "h": { "g": "y {{a}}" } }), "{{f.g}}", &mixed),
+        // Data alone, beside something that was mixed.
+        (
+            json!({ "f": { "g": "y {{a}}", "h": "{{a}}" } }),
+            "{{f.h}}",
+            &data,
+        ),
+        (json!({ "f": "{{a}}" }), "{{f}}", &data),
+        // Words of the document alone.
+        (
+            json!({ "f": { "g": "y {{a}}", "h": "x" } }),
+            "{{f.h}}",
+            &vec![],
+        ),
+    ] {
+        assert_eq!(seen(with.clone(), used), *expected, "{with} {used}");
+    }
+}
+
 fn filled(doc: serde_json::Value) -> Result<serde_json::Value, String> {
     let filled = medu_template::expand(&doc, None, &Limits::default());
     filled

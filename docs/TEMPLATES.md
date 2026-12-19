@@ -43,6 +43,9 @@ In a place with a language of its own, such as a formula, a text from the data
 stays a text: each program sees to that for its own places. In Medu's formulas
 signs like `\` and `_` in the data are shown as they are. Only where the
 placeholder is the whole formula (`"tex": "{{formula}}"`) is the data read as one.
+A text with data in it, such as `"y {{a}}"`, that is handed to a component and
+is the whole formula there, is an error: hand over the value and write the
+formula where it is used.
 
 **Calculating.** `+ - * /`, brackets, comparisons (`== != < <= > >=`), `and`,
 `or`, `not`. Numbers are decimal: `0.1 + 0.2` is `0.3`, and rounding is

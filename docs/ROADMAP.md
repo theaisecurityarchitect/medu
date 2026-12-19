@@ -54,7 +54,8 @@ compared page by page with Typst's output where Typst has it, and is documented.
 
 ## 5. Drawing and pictures
 - [x] PNG, JPEG, GIF, WebP and SVG as pictures; fit, scaling, alternative text
-- [ ] Pages of PDF files as pictures; colour profiles of pictures
+- [x] Pages of PDF files as pictures, drawn anew, with their letters as text; 280 files of many programs were compared with their originals, and the results pass veraPDF
+- [ ] Colour profiles of pictures
 - [x] Line, rectangle, square, circle, ellipse, polygon, curves
 - [x] Strokes: dashes, caps, joins
 - [x] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB
@@ -81,8 +82,8 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Company templates: logo, colours, fonts, letterhead; ready-made ones for invoice, electronic invoice, offer, contract, report, letter, minutes, CV and slides, in German and English
 
 ## 8. Output
-- [ ] PDF 1.4 to 2.0 with subset fonts, bookmarks, named destinations, page labels
-- [ ] PDF/A-1 to PDF/A-4 in all levels: all work; the examples pass veraPDF in 1b, 1a, 2b, 2u, 2a, 3b, 3a and 4; 3u, 4e and 4f are not yet checked with it
+- [x] PDF 1.4 to 2.0 with subset fonts, bookmarks, named destinations, page labels
+- [x] PDF/A-1 to PDF/A-4 in all levels; the examples pass veraPDF in each of them
 - [x] PDF/UA-1 and tagged PDF: structure, table headers, alternative text, artifacts and language; the examples pass veraPDF, which cannot judge what only a person can
 - [x] File attachments
 - [x] Electronic invoices (ZUGFeRD, Factur-X, XRechnung): from data, calculated and checked, or from XML handed over; samples of every kind of tax pass the validator of KoSIT (XRechnung 3.0.2, EN 16931) and the PDFs pass veraPDF

@@ -2575,7 +2575,7 @@ fn layout_image(
 ) -> Result<Frame> {
     use model::ImageFit;
     const MAX: Abs = 1.0e6;
-    let picture = engine.picture(&img.src)?;
+    let picture = engine.picture_page(&img.src, img.page)?;
     let Size { w: pw, h: ph } = picture.natural();
     let ratio = pw / ph;
     let fs = style.size;

@@ -71,5 +71,7 @@ Medu carries Libertinus Serif (SIL Open Font License), DejaVu Sans Mono
 License), about 4.4 MB together; see `crates/medu/fonts`. Building without
 the `bundled-fonts` feature leaves them out. Diagrams bring Liberation Sans
 along (SIL Open Font License, about 820 KB); it belongs to the feature
-`diagrams`. Further fonts are handed over as
+`diagrams`. Pages of PDF files whose
+fonts are missing are shown with fonts from PDFium (BSD licence); they belong
+to the feature `pdf-pages`, which can be left out like the others. Further fonts are handed over as
 files; Medu never looks for fonts on the system.

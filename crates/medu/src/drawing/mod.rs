@@ -8,6 +8,8 @@
 mod css;
 mod filter;
 mod paint;
+#[cfg(feature = "pdf-pages")]
+pub mod pdf;
 mod text;
 
 use std::borrow::Cow;
