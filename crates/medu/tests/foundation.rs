@@ -684,8 +684,11 @@ fn broken_bytes_never_crash() {
 /// Every JSON example in the format guide is valid and renders.
 #[test]
 fn docs_examples_render() {
-    let path = format!("{}/../../docs/FORMAT.md", env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(path).expect("format guide");
+    let read = |name: &str| {
+        let path = format!("{}/../../docs/{name}.md", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path).expect("format guide")
+    };
+    let text = read("FORMAT") + &read("CORE");
     let fonts = FontBook::new();
     let mut count = 0;
     for block in text.split("```json\n").skip(1) {
@@ -696,6 +699,69 @@ fn docs_examples_render() {
         count += 1;
     }
     assert!(count >= 8, "found only {count} examples");
+}
+
+/// Other programs rely on the names in docs/CORE.md. If this test fails, the
+/// change has to go, not the test.
+#[test]
+fn core_is_stable() {
+    let schema = medu::schema();
+    let defs = &schema["$defs"];
+    let has = |def: &str, names: &str| {
+        for name in names.split_whitespace() {
+            let found = &defs[def]["properties"][name];
+            assert!(found.is_object(), "{def} has lost {name}");
+        }
+    };
+    let text = "font size weight italic color lang align justify underline strike highlight";
+    let elements = [
+        ("paragraph", "Par", "text"),
+        ("heading", "Heading", "text level numbering label outlined"),
+        ("list", "List", "items marker tight"),
+        ("enum", "Enum", "items numbering start tight"),
+        (
+            "table",
+            "Table",
+            "columns column_align header rows footer fill stroke inset width label",
+        ),
+        ("image", "Image", "src alt width height fit"),
+        ("figure", "Figure", "content caption label kind"),
+        ("footnote", "Footnote", "content"),
+        ("link", "Link", "to text"),
+        ("ref", "Ref", "to"),
+        ("pagebreak", "Pagebreak", ""),
+        ("linebreak", "Linebreak", ""),
+        ("span", "Span", "text"),
+        ("strong", "Span", "text"),
+        ("emph", "Span", "text"),
+        ("underline", "Span", "text"),
+        ("strike", "Span", "text"),
+        ("sub", "Span", "text"),
+        ("super", "Span", "text"),
+        ("code", "Code", "text"),
+    ];
+    let known = defs["Element"]["oneOf"].as_array().expect("elements");
+    for (kind, def, names) in elements {
+        let reference = format!("#/$defs/{def}");
+        let found = known.iter().any(|e| {
+            e["allOf"][0]["properties"]["type"]["const"] == kind
+                && e["allOf"][1]["$ref"] == reference.as_str()
+        });
+        assert!(found, "the element {kind} is gone");
+        has(def, names);
+        if !matches!(kind, "image" | "pagebreak" | "linebreak") {
+            has(def, text);
+        }
+    }
+    has("Cell", "content colspan rowspan align fill stroke inset");
+    has("Cell", text);
+    has("Document", "medu content styles info page data components");
+    has("Document", text);
+    has("Info", "title author subject keywords date");
+    has(
+        "PageSetup",
+        "paper width height landscape margin header footer",
+    );
 }
 
 // ---- templates ----

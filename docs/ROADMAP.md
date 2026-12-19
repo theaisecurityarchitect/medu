@@ -13,6 +13,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Lengths (absolute, em, percent, fractions), angles, alignment, directions
 - [ ] Styles: defaults by element type, named styles, inheritance, themes
 - [x] Comparison tool: the same document set by Medu and by Typst, as pictures and as numbers (development only)
+- [x] A stable core of the format that other programs can share ([CORE.md](CORE.md)), held by a test
 
 ## 2. Text
 - [ ] Font discovery from given files and bundled fonts, fallback per character, weights, widths, styles, variable fonts
@@ -58,7 +59,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Gradients: linear, radial, conic
 - [ ] Tilings: stripes, grid, dots and checks work; tiles with content of their own are missing
 - [x] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
-- [ ] Diagrams of nodes and connections
+- [ ] Diagrams of nodes and connections: not drawn by Medu; they are to come from the sister project iteru
 - [x] QR codes, Data Matrix, Aztec and PDF417; bar codes Code 128, Code 39, EAN-13, EAN-8, UPC-A, ITF, ITF-14 and GS1-128, with their digits; all kinds and sizes were read back by the scanner of macOS
 
 ## 6. Mathematics

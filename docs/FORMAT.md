@@ -5,7 +5,8 @@ elements and properties, with a description of each, is the JSON Schema that
 `medu schema` prints. Every example on this page is rendered by the tests.
 
 Only what is described here works today. The [roadmap](ROADMAP.md) says what
-is still to come.
+is still to come. The part that will not change any more is in
+[CORE.md](CORE.md).
 
 ## The smallest document
 
@@ -38,7 +39,7 @@ Content is an array of blocks. Inside it,
 ```
 
 A line break inside a string (`\n`) ends the line. Property names may be
-written with `-` or `_`: `par-spacing` and `par_spacing` are the same.
+written with `_` or `-`: `par_spacing` and `par-spacing` are the same.
 
 ## Values
 
