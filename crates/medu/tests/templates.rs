@@ -458,6 +458,36 @@ fn values_stay_one_part_of_a_formula() {
             json!(0),
             r"\left( y \right)",
         ),
+        (
+            r"\left{{a}} y \right{{b}}",
+            json!("{"),
+            json!("}"),
+            r"\left\{ y \right\}",
+        ),
+        (
+            r"\left{{a}} y \right{{b}}",
+            json!("‖"),
+            json!(""),
+            r"\left\| y \right.",
+        ),
+        (
+            r"\left{{a}} y \right{{b}}",
+            json!("⌊"),
+            json!("⌋"),
+            r"\left\lfloor y \right\rfloor",
+        ),
+        (
+            r"\left{{a}} y \right{{b}}",
+            json!("⌈"),
+            json!("⌉"),
+            r"\left\lceil y \right\rceil",
+        ),
+        (
+            r"\left{{a}} y \right{{b}}",
+            json!("⟨"),
+            json!("⟩"),
+            r"\left\langle y \right\rangle",
+        ),
         // Two backslashes are a new line, and what follows are letters.
         (r"x\\frac{{a}}y", json!("+"), json!(0), r"x\\frac+y"),
         (r"x\\\frac{{a}}y", json!("+"), json!(0), r"x\\\frac{+}y"),
@@ -902,6 +932,19 @@ fn ways_around_the_look_for_hidden_text_are_closed() {
         )))
         .is_empty()
     );
+}
+
+#[test]
+fn an_empty_table_of_contents_is_noticed() {
+    let warned =
+        |content: serde_json::Value| layout(&json!({ "medu": 1, "content": content })).warnings;
+    let found = warned(json!([{ "type": "outline" }, "Text"]));
+    assert!(
+        found.len() == 1 && found[0].contains("is empty"),
+        "{found:?}"
+    );
+    let heading = json!({ "type": "heading", "text": "A" });
+    assert!(warned(json!([{ "type": "outline" }, heading])).is_empty());
 }
 
 #[test]

@@ -2320,6 +2320,12 @@ impl Flow<'_, '_, '_> {
                     && e.figure == (target != "heading")
             })
             .collect();
+        if entries.is_empty() {
+            let what: String = target.chars().take(40).collect();
+            self.engine.warn(format!(
+                "a table of contents is empty: the document has no \"{what}\" for it"
+            ));
+        }
         let gap = st.abs(Length::em(0.5));
         let unbounded = Regions {
             expand: false,

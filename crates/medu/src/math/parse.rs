@@ -1459,9 +1459,6 @@ fn length(s: &str) -> Option<(f64, bool)> {
 /// letter would become a part of the command's name, and nothing at all would
 /// let what follows belong to what is in front.
 pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
-    if text.is_empty() {
-        return "{}".into();
-    }
     let before = before.trim_end();
     let start = before
         .trim_end_matches('*')
@@ -1471,8 +1468,11 @@ pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
     } else {
         ""
     };
-    if !command.is_empty() && is_bracket(command, text) {
-        return text.into();
+    if let Some(bracket) = bracket(command, text) {
+        return bracket.into();
+    }
+    if text.is_empty() {
+        return "{}".into();
     }
     // A sign between two parts keeps the room around it.
     let sign = |c: char| !c.is_alphanumeric();
@@ -1514,12 +1514,30 @@ fn begins_command(text: &str) -> bool {
     (text.len() - text.trim_end_matches('\\').len()) % 2 == 1
 }
 
-/// Whether a text is the bracket that a command such as `\left` asks for.
-fn is_bracket(command: &str, text: &str) -> bool {
+/// The bracket that a command such as `\left` asks for, if a text is one. The
+/// space ends the name of a command.
+fn bracket<'t>(command: &str, text: &'t str) -> Option<&'t str> {
     let sized = command.trim_end_matches(['l', 'r', 'm']);
-    (matches!(command, "left" | "right" | "middle")
-        || matches!(sized, "big" | "Big" | "bigg" | "Bigg"))
-        && matches!(text, "(" | ")" | "[" | "]" | "|" | "/" | "." | "<" | ">")
+    let asks = matches!(command, "left" | "right" | "middle")
+        || matches!(sized, "big" | "Big" | "bigg" | "Bigg");
+    if !asks {
+        return None;
+    }
+    Some(match text {
+        "(" | ")" | "[" | "]" | "|" | "/" | "." | "<" | ">" => text,
+        // A dot stands for none.
+        "" => ".",
+        "{" => "\\{",
+        "}" => "\\}",
+        "‖" => "\\|",
+        "⌊" => "\\lfloor ",
+        "⌋" => "\\rfloor ",
+        "⌈" => "\\lceil ",
+        "⌉" => "\\rceil ",
+        "⟨" => "\\langle ",
+        "⟩" => "\\rangle ",
+        _ => return None,
+    })
 }
 
 /// A text from the data as it stands in a formula after `before`, so that it
@@ -1579,8 +1597,11 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
         rest = &rest[len..];
     }
     let in_text = open.last().copied().unwrap_or(false);
-    if !in_text && !raw && is_bracket(command, text) {
-        return text.into();
+    if !in_text
+        && !raw
+        && let Some(bracket) = bracket(command, text)
+    {
+        return bracket.into();
     }
     // What takes text or plain characters takes them in braces.
     let is_safe = !text.contains(['{', '}', '\\']);
