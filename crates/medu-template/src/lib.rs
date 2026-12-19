@@ -27,5 +27,6 @@ mod template;
 
 pub use problem::{Problem, closest, suggest};
 pub use template::{
-    Filler, Guard, Insertion, Limits, Placeholder, expand, expand_with, is_template, placeholders,
+    Asked, Filler, Guard, Insertion, Limits, Place, Placeholder, Rules, expand, expand_by,
+    expand_with, is_name, is_template, locale_of, placeholders,
 };

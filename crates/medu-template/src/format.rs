@@ -90,7 +90,13 @@ impl Decimal {
         }
         // `{}` prints the shortest digits that round-trip, never with an
         // exponent.
-        Self::parse(&format!("{v}")).ok_or(MathError::Overflow)
+        let text = format!("{v}");
+        // Very small numbers have more digits than are kept anyway.
+        let text = match text.find('.') {
+            Some(dot) => text.get(..dot + 2 + MAX_SCALE as usize).unwrap_or(&text),
+            None => &text,
+        };
+        Self::parse(text).ok_or(MathError::Overflow)
     }
 
     /// Reads `-12.50`, `12`, `.5`; no exponent, no separators.
@@ -205,18 +211,39 @@ impl Decimal {
         if other.mantissa == 0 {
             return Err(MathError::DivisionByZero);
         }
-        // a/10^sa / (b/10^sb) = a * 10^(sb + MAX) / b / 10^(sa + MAX)
-        let numerator = self
+        self.long_division(other).ok_or(MathError::Overflow)
+    }
+
+    /// Divides digit by digit, as by hand, so that only a result that is
+    /// too large is too large, not a step on the way to it.
+    fn long_division(self, other: Self) -> Option<Self> {
+        let power = |n: u32| 10u128.checked_pow(n);
+        let common = self.scale.min(other.scale);
+        let above = self
             .mantissa
-            .checked_mul(pow10(other.scale + MAX_SCALE).ok_or(MathError::Overflow)?)
-            .ok_or(MathError::Overflow)?;
-        let mantissa = div_round(numerator, other.mantissa).ok_or(MathError::Overflow)?;
+            .unsigned_abs()
+            .checked_mul(power(other.scale - common)?)?;
+        let below = other
+            .mantissa
+            .unsigned_abs()
+            .checked_mul(power(self.scale - common)?)?;
+        let mut digits = above.checked_div(below)?;
+        let mut rest = above.checked_rem(below)?;
+        for _ in 0..MAX_SCALE {
+            rest = rest.checked_mul(10)?;
+            digits = digits.checked_mul(10)?.checked_add(rest / below)?;
+            rest %= below;
+        }
+        if rest >= below - rest {
+            digits = digits.checked_add(1)?;
+        }
+        let size = i128::try_from(digits).ok()?;
+        let negative = self.is_negative() != other.is_negative();
         Self {
-            mantissa,
-            scale: self.scale + MAX_SCALE,
+            mantissa: if negative { -size } else { size },
+            scale: MAX_SCALE,
         }
         .limited()
-        .ok_or(MathError::Overflow)
     }
 
     /// Rounded to a number of decimal places, half away from zero.
@@ -730,6 +757,16 @@ impl Locale {
         self.number(rounded, places)
     }
 
+    /// Whether a text can stand for a currency: a code such as `EUR`, or a
+    /// sign such as `€` or `Fr.`.
+    pub fn is_currency(text: &str) -> bool {
+        let sign = |c: char| {
+            c.is_alphabetic()
+                || matches!(c, '$' | '\u{a2}'..='\u{a5}' | '\u{e3f}' | '\u{20a0}'..='\u{20cf}')
+        };
+        text.len() <= 8 && text.starts_with(sign) && text.chars().all(|c| sign(c) || c == '.')
+    }
+
     /// The decimal places amounts of a currency have.
     pub fn currency_places(currency: &str) -> u32 {
         match currency.to_ascii_uppercase().as_str() {
@@ -750,6 +787,8 @@ impl Locale {
             "JPY" => "\u{a5}",
             "INR" => "\u{20b9}",
             "CHF" => "CHF",
+            // A code is written in capitals, however it was given.
+            _ if code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()) => &code,
             _ => currency,
         };
         let number = self.number(
@@ -757,7 +796,7 @@ impl Locale {
             places.unwrap_or_else(|| Self::currency_places(currency)),
         );
         // A sign of letters is always set apart from the number.
-        let letters = sign.chars().all(char::is_alphabetic);
+        let letters = sign.ends_with(|c: char| c.is_alphabetic() || c == '.');
         if self.currency_first {
             let (minus, digits) = match number.strip_prefix('\u{2212}') {
                 Some(rest) => ("\u{2212}", rest),
@@ -809,6 +848,23 @@ impl Locale {
             ),
             pattern => self.pattern(date, pattern),
         }
+    }
+
+    /// Whether a style says how a date is written: one of the names, or a
+    /// pattern with a part of a date in it.
+    pub fn is_date_style(style: &str) -> bool {
+        if matches!(style, "iso" | "short" | "medium" | "long" | "" | "full") {
+            return true;
+        }
+        let mut quoted = false;
+        let mut found = false;
+        for c in style.chars() {
+            if c == '\'' {
+                quoted = !quoted;
+            }
+            found |= !quoted && matches!(c, 'D' | 'M' | 'Y');
+        }
+        (found || style.contains("ddd")) && style.chars().count() <= 200
     }
 
     fn pattern(&self, date: Date, pattern: &str) -> String {
@@ -900,7 +956,9 @@ impl Date {
         let text = text.trim();
         let date = text.get(..10)?;
         let rest = &text[10..];
-        if !(rest.is_empty() || rest.starts_with('T') || rest.starts_with(' ')) {
+        if !(rest.is_empty()
+            || rest.starts_with(['T', ' ']) && Self::is_time(rest.get(1..).unwrap_or_default()))
+        {
             return None;
         }
         let bytes = date.as_bytes();
@@ -922,6 +980,39 @@ impl Date {
             u8::try_from(month).ok()?,
             u8::try_from(day).ok()?,
         )
+    }
+
+    /// Whether this is a time such as `09:30`, `09:30:00.5Z` or
+    /// `09:30:00+01:00`.
+    fn is_time(text: &str) -> bool {
+        let (time, zone) = match text.find(['Z', '+', '-']) {
+            Some(at) => text.split_at(at),
+            None => (text, ""),
+        };
+        let part = |s: &str, below: u8| {
+            s.len() == 2 && !s.starts_with('+') && s.parse::<u8>().is_ok_and(|n| n < below)
+        };
+        let zone_ok = match zone.strip_prefix(['+', '-']) {
+            None => zone.is_empty() || zone == "Z",
+            Some(offset) => match offset.split_once(':') {
+                Some((h, m)) => part(h, 15) && part(m, 60),
+                None if offset.len() == 4 && offset.is_ascii() => {
+                    part(&offset[..2], 15) && part(&offset[2..], 60)
+                }
+                None => part(offset, 15),
+            },
+        };
+        let mut parts = time.split(':');
+        let hour = parts.next().is_some_and(|h| part(h, 24));
+        let minute = parts.next().is_some_and(|m| part(m, 60));
+        let second = parts.next().is_none_or(|s| {
+            let (whole, frac) = s.split_once('.').unwrap_or((s, "0"));
+            part(whole, 61)
+                && !frac.is_empty()
+                && frac.len() <= 9
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        });
+        hour && minute && second && parts.next().is_none() && zone_ok
     }
 
     /// The day of the week: 0 for Monday to 6 for Sunday.

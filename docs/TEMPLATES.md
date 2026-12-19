@@ -35,7 +35,8 @@ placeholder counts. A value that
 does not exist is an error, unless a default stands in: `{{ note |
 default:'' }}`. What the data contains is never read as a placeholder,
 and it brings no elements: where an object with a `type` from the data would
-become part of the document, filling stops with an error. Elements are
+become part of the document, filling stops with an error. (Programs in which
+objects without a `type` are elements as well refuse every object.) Elements are
 written in the document; it may also hand them to a component by `with`.
 
 In a place with a language of its own, such as a formula, a text from the data
@@ -67,6 +68,13 @@ A pattern for dates is made of `D` `DD`, `M` `MM` `MMM` `MMMM`, `YY` `YYYY` and
 a number `number` writes as many as there are, at most six. Languages known for
 this are `de`, `en`, `fr`, `es`, `it`, `nl`, `pt`, `pl`, `sv`, `da` and `nb`, with
 the regions that differ (`de-CH`, `en-GB`, `en-CA`); others are written as in English.
+
+The language itself may come from the data, as one text: `"lang": "{{lang}}"`. It
+is known before anything is calculated, so nothing else may stand there.
+
+A number in the data with more than twelve decimal places is rounded to them
+where it is calculated with or written into a text, and one too large to
+calculate with is an error there. Alone in a placeholder each stays as it is.
 
 **`let`** names values that are calculated once, at the top of the document
 or for every round of an `each`. They may build on each other in any order.
@@ -112,9 +120,12 @@ themselves.
 
 A template cannot run away: there is no loop without a list and no recursion.
 `medu_template::Limits` bounds the values (2 million) and the text (64 MB) of
-the filled document, the steps of calculation (50 million) and the nesting
-(160); the caller may change them and set a deadline. An expression has at most 1000 bytes, a
-`let` at most 100 names.
+the filled document, the steps of work (50 million) and the nesting
+(160); the caller may change them and set a deadline. Repetitions, conditions and
+components cost steps also where they give nothing, and calculated values hold
+no more together than the document may. An expression has at most 1000 bytes and
+makes at most 1 MB of text, a `let` has at most 100 names, and after 100 problems
+the work ends.
 
 ## For programs
 
@@ -127,6 +138,14 @@ medu_template::expand(&document, Some(&data), &Limits::default())
 // whole text. It may change the text or refuse it:
 medu_template::expand_with(&document, Some(&data), &Limits::default(), &|at| ...)
 
+// The same with rules: the function above is `guard`; `raw` says where braces are
+// text, as in the source of a diagram; `objects` says where the data may put in
+// objects, for documents in which every object may be an element. They know the
+// path, the property and the type of the object it belongs to. Besides the
+// document it gives a filler with the same values and what is left of the limits.
+medu_template::expand_by(&document, Some(&data), &limits,
+    Rules { guard, raw, objects }) -> Result<(Value, Filler), Vec<Problem>>
+
 // Single texts, for documents that are not JSON:
 let mut filler = Filler::new(&words, Some(&data), &Limits::default())?;
 filler.text("{{ total }}", "/Sheet1/B2") -> Result<Value, Vec<Problem>>
@@ -134,6 +153,10 @@ filler.text("{{ total }}", "/Sheet1/B2") -> Result<Value, Vec<Problem>>
 filler.text_with("{{n}}. {{it.name}}", "/Sheet1/B2", &[("it", &row), ("n", &number)])
 // The value of an expression, as `in` reads it:
 filler.value("order.items", "/Sheet1/B2", &[]) -> Result<Value, Vec<Problem>>
+// Always a text, also for one placeholder alone, and whether a test holds:
+filler.sentence("{{ total }}", "/slide1", &[]) -> Result<String, Vec<Problem>>
+filler.test("total > 5", "/slide1", &[]) -> Result<bool, Vec<Problem>>
+filler.values(); filler.locale();
 
 // What a text asks for, without any data:
 placeholders("For {{ customer.name }}") -> Vec<Placeholder>
@@ -145,7 +168,8 @@ a text stays a number and `{{ day }}` the text `"2026-12-18"`, while
 
 A `Problem` has the `path` in the document as a JSON Pointer, the `message`
 and, where there is one, a `hint`. `medu_template::format` offers the numbers,
-money and dates on their own (`Decimal`, `Date`, `Locale`).
+money and dates on their own (`Decimal`, `Date`, `Locale`); `locale_of("de-CH", None)` reads a language,
+and `is_name` says whether a word can name a value.
 
 Within version 1 words are added, but none is taken away or given another
 meaning. Programs that share the crate agree on new ones first.

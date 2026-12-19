@@ -1,0 +1,238 @@
+//! What programs for different kinds of documents need: rules for what may
+//! stand where, texts outside the document, and the language.
+
+use medu_template::format::{Date, Decimal, Locale};
+use medu_template::{
+    Filler, Limits, Place, Problem, Rules, expand, expand_by, expand_with, is_name, locale_of,
+};
+use serde_json::{Map, Value, json};
+
+fn fill(doc: Value) -> Result<Value, Vec<Problem>> {
+    expand(&doc, None, &Limits::default())
+}
+
+fn fails(doc: Value) -> Problem {
+    fill(doc).expect_err("should be refused").remove(0)
+}
+
+/// In a presentation a slide and a chart are objects without a `type`.
+#[test]
+fn objects_can_be_refused_altogether() {
+    let by = |doc: Value| {
+        let objects = |at: &Place| at.key == "with" && at.path[0] == "changes";
+        let rules = Rules {
+            objects: Some(&objects),
+            ..Rules::default()
+        };
+        expand_by(&doc, None, &Limits::default(), rules).map(|(filled, _)| filled)
+    };
+    let data = json!({ "x": { "src": "secret.png" }, "list": [[{ "a": 1 }]], "n": [[1, "a"]] });
+    for at in [json!("{{x}}"), json!(["{{list}}"]), json!([["{{x}}"]])] {
+        let problems = by(json!({ "data": data, "slides": at })).expect_err("refused");
+        assert!(problems[0].message.contains("an object"), "{problems:?}");
+    }
+    let each = json!({ "type": "each", "in": "list.0", "content": ["{{item}}"] });
+    assert!(by(json!({ "data": data, "slides": [each] })).is_err());
+    // Lists of values pass, and so do objects where they are asked for.
+    let filled = by(json!({ "data": data, "rows": "{{n}}", "changes": [{ "with": "{{x}}" }] }));
+    assert_eq!(
+        filled.expect("fills"),
+        json!({ "rows": [[1, "a"]], "changes": [{ "with": { "src": "secret.png" } }] })
+    );
+    // A component takes an object and can use its parts, not put it in. What
+    // the author writes goes in as it is.
+    let component = |content: &str, who: Value| {
+        by(json!({ "data": data,
+            "components": { "c": { "params": { "who": null }, "content": [content] } },
+            "slides": [{ "type": "use", "component": "c", "with": { "who": who } }] }))
+    };
+    let filled = component("{{who.src}}", json!("{{x}}")).expect("a part");
+    assert_eq!(filled["slides"], json!(["secret.png"]));
+    assert!(component("{{who}}", json!("{{x}}")).is_err());
+    let filled = component("{{who}}", json!({ "title": "{{x.src}}" })).expect("the author's");
+    assert_eq!(filled["slides"], json!([{ "title": "secret.png" }]));
+}
+
+#[test]
+fn some_texts_are_taken_as_they_are() {
+    let raw = |at: &Place| at.key == "source" && at.kind == Some("diagram");
+    let rules = Rules {
+        raw: Some(&raw),
+        ..Rules::default()
+    };
+    let source = "A{{Prepare}} --> B";
+    let doc = json!({ "data": { "d": source }, "content": [
+        { "source": source, "type": "diagram" }, { "source": "{{d}}", "type": "diagram" },
+        { "type": "other", "list": [{ "type": "diagram", "source": source }], "source": "{{d}}!" }] });
+    let (filled, _) = expand_by(&doc, None, &Limits::default(), rules).expect("fills");
+    assert_eq!(filled["content"][0]["source"], source);
+    assert_eq!(filled["content"][1]["source"], source);
+    assert_eq!(filled["content"][2]["list"][0]["source"], source);
+    assert_eq!(filled["content"][2]["source"], format!("{source}!"));
+}
+
+#[test]
+fn a_guard_knows_the_place() {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let doc = json!({ "data": { "s": "x", "l": ["y"] }, "content": [
+        { "type": "equation", "tex": "a{{s}}" }, { "tex": ["{{l}}"] }] });
+    expand_with(&doc, None, &Limits::default(), &|at| {
+        seen.borrow_mut()
+            .push((at.path.join("/"), at.kind.map(str::to_owned), at.whole));
+        Ok(at.text.into())
+    })
+    .expect("fills");
+    assert_eq!(
+        seen.into_inner(),
+        [
+            (
+                "content/0/tex".to_owned(),
+                Some("equation".to_owned()),
+                false
+            ),
+            ("content/1/tex/0".to_owned(), None, true),
+        ]
+    );
+}
+
+#[test]
+fn texts_outside_the_document_use_the_same_values() {
+    let doc = json!({ "lang": "de", "data": { "n": 1234.5, "l": [1, 2] }, "let": { "d": "n * 2" },
+        "content": ["{{d}}"] });
+    let (_, mut filler) = expand_by(&doc, None, &Limits::default(), Rules::default()).expect("ok");
+    assert_eq!(filler.values()["d"], 2469);
+    assert_eq!(filler.sentence("{{d}}", "/a", &[]), Ok("2469".into()));
+    let x = json!("{{n}}");
+    let own: [(&str, &Value); 1] = [("x", &x)];
+    assert_eq!(
+        filler.sentence("{{n | number:2}} {{x}}", "/a", &own),
+        Ok("1.234,50 {{n}}".into())
+    );
+    assert_eq!(filler.sentence("{{x}}", "/a", &own), Ok("{{n}}".into()));
+    let problems = filler
+        .sentence("{{l}}", "/a/b", &[])
+        .expect_err("a list is no text");
+    assert_eq!(problems[0].path, "/a/b");
+    assert_eq!(filler.test("count(l) == 2 and n > 5", "/t", &[]), Ok(true));
+    assert_eq!(filler.test("nope", "/t", &[]), Ok(false));
+    assert!(
+        filler.test("l +", "/t", &[]).is_err() && filler.test("n | number", "/t", &[]).is_err()
+    );
+    assert_eq!(filler.locale(), Locale::of("de", None));
+}
+
+/// The document and the texts beside it share one budget.
+#[test]
+fn what_the_document_cost_counts_for_the_rest() {
+    let limits = Limits {
+        max_bytes: 29,
+        ..Limits::default()
+    };
+    let doc = json!({ "data": { "s": "0123456789" }, "content": "{{s}}{{s}}" });
+    let (_, mut filler) = expand_by(&doc, None, &limits, Rules::default()).expect("fits");
+    let problems = filler.sentence("{{s}}", "/a", &[]).expect_err("too much");
+    assert!(problems[0].message.contains("29 bytes"), "{problems:?}");
+}
+
+#[test]
+fn calculated_values_do_not_fill_the_memory() {
+    let list: Vec<u32> = (0..50_000).collect();
+    let lets: Map<String, Value> = (0..100).map(|i| (format!("c{i}"), json!("list"))).collect();
+    let problem =
+        fails(json!({ "data": { "list": list }, "let": lets, "content": ["{{count(c9)}}"] }));
+    assert!(
+        problem.message.contains("more than a document may"),
+        "{problem:?}"
+    );
+    // Within a loop they are let go after each round.
+    let lets = json!({ "a": "list.* ", "b": "a", "c": "b" });
+    let rounds: Vec<u32> = (0..60).collect();
+    let filled = fill(
+        json!({ "data": { "list": list, "rounds": rounds }, "content": [
+        { "type": "each", "in": "rounds", "let": lets, "content": ["{{count(c)}}"] }] }),
+    );
+    assert_eq!(filled.expect("fits")["content"][59], 50_000);
+}
+
+#[test]
+fn problems_end_the_work() {
+    let many: Vec<u32> = (0..100_000).collect();
+    let problems = fill(json!({ "data": { "l": many }, "content": [
+        { "type": "each", "in": "l", "content": ["{{nope}}"] }] }))
+    .expect_err("missing");
+    assert_eq!(problems.len(), 100);
+}
+
+#[test]
+fn the_language_may_come_from_the_data() {
+    let filled = |lang: &str| {
+        fill(
+            json!({ "lang": lang, "data": { "l": "de", "n": 1, "nested": "{{l}}" },
+            "x": "{{ 1234.5 | number:1 }}" }),
+        )
+    };
+    let out = filled("{{ l }}").expect("known");
+    assert_eq!((&out["lang"], &out["x"]), (&json!("de"), &json!("1.234,5")));
+    assert_eq!(filled("de-Latn-CH").expect("known")["x"], "1’234.5");
+    for lang in ["{{ l + 'x' }}", "{{missing}}", "{{n}}", "{{l}}-CH"] {
+        assert_eq!(filled(lang).expect_err(lang)[0].path, "/lang", "{lang}");
+    }
+    assert_eq!(locale_of("de-DE", Some("CH")), Locale::of("de", Some("CH")));
+}
+
+#[test]
+fn formats_say_what_they_do_not_know() {
+    for source in [
+        "{{d | date:nope}}",
+        "{{d | date:long:short}}",
+        "{{d | upper:1}}",
+        "{{t | date}}",
+        "{{n | number:2:3}}",
+        "{{n | currency:'a b'}}",
+    ] {
+        let data = json!({ "d": "2026-12-18", "t": "2026-12-18T99:99", "n": 1 });
+        fails(json!({ "data": data, "content": [source] }));
+    }
+    let filled = fill(json!({ "data": { "d": "2026-12-18T09:30:00+0100", "n": 1 },
+        "content": ["{{d | date:'D MMMM'}}", "{{n | currency:sek}}", "{{n | currency:'Fr.'}}"] }));
+    assert_eq!(
+        filled.expect("fills")["content"],
+        json!(["18 December", "SEK\u{a0}1.00", "Fr.\u{a0}1.00"])
+    );
+    assert!(Date::parse("2026-12-18 09:30").is_some() && Date::parse("2026-12-18x").is_none());
+}
+
+#[test]
+fn large_numbers_are_divided() {
+    let n = |s: &str| Decimal::parse(s).expect("a number");
+    let over = |a: &str, b: &str| n(a).over(n(b)).map(|d| d.to_string());
+    assert_eq!(
+        over("100000000000000000000", "3").as_deref(),
+        Ok("33333333333333333333.333333333333")
+    );
+    assert_eq!(over("-2", "3").as_deref(), Ok("-0.666666666667"));
+    assert_eq!(over("0.000000000001", "8000000").as_deref(), Ok("0"));
+    assert_eq!(over("7", "0.5").as_deref(), Ok("14"));
+    assert!(over("1", "0").is_err());
+}
+
+#[test]
+fn rounded_numbers_calculate() {
+    let filled = fill(
+        json!({ "data": { "a": 0.123_456_789_012_345_6, "l": [0.1, 1e-40] },
+        "content": ["{{ a + 1 }}", "{{ a > 0.1 }}", "{{ sum(l) }}", "{{ a == a }}", "{{ a | number:2 }}", "{{ max(a, 0) }}"] }),
+    );
+    assert_eq!(
+        filled.expect("fills")["content"],
+        json!([
+            1.123_456_789_012,
+            true,
+            0.1,
+            true,
+            "0.12",
+            0.123_456_789_012
+        ])
+    );
+    assert!(is_name("größe_2") && !is_name("2x") && !is_name("a-b") && !is_name(""));
+    assert!(Filler::new(&json!([]), None, &Limits::default()).is_err());
+}

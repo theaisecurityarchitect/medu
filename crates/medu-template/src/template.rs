@@ -10,7 +10,8 @@
 //! document as it is.
 
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{Deref, Range};
+use std::rc::Rc;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -59,8 +60,48 @@ const MAX_EXPR_BYTES: usize = 1000;
 const MAX_EXPR_DEPTH: usize = 32;
 /// How deep components may use components.
 const MAX_COMPONENT_DEPTH: usize = 8;
+/// The longest text an expression may make.
+const MAX_TEXT: usize = 1024 * 1024;
+/// How many problems are listed. After that many the work ends.
+const MAX_PROBLEMS: usize = 100;
+
+// What things cost in steps besides calculating, about as long as they take:
+// a repetition, a condition or the use of a component, a round of a
+// repetition, and reading an expression.
+const DIRECTIVE_COST: usize = 20;
+const ROUND_COST: usize = 10;
+const READING_COST: usize = 8;
 
 // ---------------------------------------------------------------- values
+
+/// A value that stands in the data or the document, or one that was
+/// calculated and is shared by all who use it, so that looking at it copies
+/// nothing.
+#[derive(Debug, Clone)]
+enum Held<'a> {
+    Ref(&'a Value),
+    Own(Rc<Value>),
+}
+
+impl Held<'_> {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Ref(v) => v.clone(),
+            Self::Own(v) => Rc::try_unwrap(v).unwrap_or_else(|v| (*v).clone()),
+        }
+    }
+}
+
+impl Deref for Held<'_> {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        match self {
+            Self::Ref(v) => v,
+            Self::Own(v) => v,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum Val<'a> {
@@ -68,8 +109,9 @@ enum Val<'a> {
     Bool(bool),
     Num(Decimal),
     Str(Cow<'a, str>),
-    /// A list or an object.
-    Json(Cow<'a, Value>),
+    /// A list, an object, or a number that calculating would round or that
+    /// is too large for it.
+    Json(Held<'a>),
 }
 
 impl<'a> Val<'a> {
@@ -77,20 +119,17 @@ impl<'a> Val<'a> {
         match v {
             Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(*b),
-            Value::Number(n) => number_of(n).map_or(Self::Null, Self::Num),
+            Value::Number(n) => match number_of(n) {
+                Some(d) if d.to_json() == *v => Self::Num(d),
+                _ => Self::Json(Held::Ref(v)),
+            },
             Value::String(s) => Self::Str(Cow::Borrowed(s)),
-            other => Self::Json(Cow::Borrowed(other)),
+            other => Self::Json(Held::Ref(other)),
         }
     }
 
-    fn from_owned(v: Value) -> Val<'static> {
-        match v {
-            Value::Null => Val::Null,
-            Value::Bool(b) => Val::Bool(b),
-            Value::Number(n) => number_of(&n).map_or(Val::Null, Val::Num),
-            Value::String(s) => Val::Str(Cow::Owned(s)),
-            other => Val::Json(Cow::Owned(other)),
-        }
+    fn list(items: Vec<Value>) -> Self {
+        Self::Json(Held::Own(Rc::new(Value::Array(items))))
     }
 
     fn truthy(&self) -> bool {
@@ -99,7 +138,7 @@ impl<'a> Val<'a> {
             Self::Bool(b) => *b,
             Self::Num(n) => !n.is_zero(),
             Self::Str(s) => !s.is_empty(),
-            Self::Json(v) => match v.as_ref() {
+            Self::Json(v) => match &**v {
                 Value::Array(a) => !a.is_empty(),
                 Value::Object(o) => !o.is_empty(),
                 _ => true,
@@ -114,6 +153,7 @@ impl<'a> Val<'a> {
             Self::Num(_) => "a number",
             Self::Str(_) => "text",
             Self::Json(v) if v.is_array() => "a list",
+            Self::Json(v) if v.is_number() => "a number",
             Self::Json(_) => "an object",
         }
     }
@@ -123,6 +163,9 @@ impl<'a> Val<'a> {
             Self::Num(n) => Ok(*n),
             Self::Str(s) => {
                 Decimal::parse(s).ok_or_else(|| format!("\"{}\" is not a number", clip(s)))
+            }
+            Self::Json(v) if let Value::Number(n) = &**v => {
+                number_of(n).ok_or_else(|| format!("{n} is too large to calculate with"))
             }
             other => Err(format!("expected a number, found {}", other.kind())),
         }
@@ -134,14 +177,78 @@ impl<'a> Val<'a> {
             Self::Bool(b) => Value::Bool(b),
             Self::Num(n) => n.to_json(),
             Self::Str(s) => Value::String(s.into_owned()),
-            Self::Json(v) => v.into_owned(),
+            Self::Json(v) => v.into_value(),
         }
     }
+
+    fn into_held(self) -> Held<'a> {
+        match self {
+            Self::Json(v) => v,
+            other => Held::Own(Rc::new(other.into_json())),
+        }
+    }
+
+    /// The value on its own, no longer part of what it was found in.
+    fn detached(self) -> Val<'static> {
+        match self {
+            Self::Null => Val::Null,
+            Self::Bool(b) => Val::Bool(b),
+            Self::Num(n) => Val::Num(n),
+            Self::Str(s) => Val::Str(Cow::Owned(s.into_owned())),
+            Self::Json(v) => Val::Json(Held::Own(match v {
+                Held::Ref(v) => Rc::new(v.clone()),
+                Held::Own(v) => v,
+            })),
+        }
+    }
+
+    /// What copying the value costs in steps.
+    fn weight(&self) -> usize {
+        match self {
+            Self::Str(s) => text_cost(s),
+            Self::Json(v) => weight(v),
+            _ => 1,
+        }
+    }
+}
+
+/// What going through a text costs in steps.
+fn text_cost(s: &str) -> usize {
+    1 + s.len() / 16
+}
+
+/// How much there is to a value, in steps: its parts, and its text.
+fn weight(v: &Value) -> usize {
+    let mut total = 0;
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        total += match v {
+            Value::String(s) => text_cost(s),
+            Value::Array(a) => {
+                stack.extend(a);
+                1
+            }
+            Value::Object(o) => {
+                stack.extend(o.values());
+                o.keys().map(|k| text_cost(k)).sum::<usize>() + 1
+            }
+            _ => 1,
+        };
+    }
+    total
+}
+
+/// What it costs to go through the entries of a list and their texts.
+fn list_cost(items: &[Value]) -> usize {
+    let one = |v: &Value| v.as_str().map_or(1, text_cost);
+    items.iter().map(one).sum()
 }
 
 fn number_of(n: &serde_json::Number) -> Option<Decimal> {
     if let Some(i) = n.as_i64() {
         Some(Decimal::from_int(i))
+    } else if let Some(u) = n.as_u64() {
+        Decimal::parse(&u.to_string())
     } else {
         Decimal::from_f64(n.as_f64()?).ok()
     }
@@ -179,9 +286,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
             }
-            // A point belongs to the number only if a digit follows; after
-            // a path such as `items.0.name` it does not get here.
-            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            // A point belongs to the number only if a digit follows, and not
+            // in a path such as `items.1.0`, where each is a position.
+            let position = out.last() == Some(&Tok::Op("."));
+            if !position && i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit()
+            {
                 i += 1;
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
@@ -664,6 +773,8 @@ fn written(segs: &[Seg]) -> String {
 enum Fail {
     Missing(String, Option<String>),
     Other(String),
+    /// A limit was reached, which is reported already.
+    Stopped,
 }
 
 impl From<String> for Fail {
@@ -680,7 +791,13 @@ pub struct Insertion<'i> {
     pub key: &'i str,
     /// What stands in front of it in the same text, filled in already.
     pub before: &'i str,
+    /// The text itself.
     pub text: &'i str,
+    /// Where in the document the text belongs: names of properties, and
+    /// positions in lists. Within a component it begins with `components`.
+    pub path: &'i [String],
+    /// The `type` of the object the text is in.
+    pub kind: Option<&'i str>,
     /// Whether the placeholder is the whole text, or the text lies inside a
     /// list or an object that comes from the data.
     pub whole: bool,
@@ -690,6 +807,39 @@ pub struct Insertion<'i> {
 /// language of their own, such as formulas. It gives back what to put in, or
 /// says why the text is refused.
 pub type Guard<'g> = dyn for<'i> Fn(&Insertion<'i>) -> Result<Cow<'i, str>, String> + 'g;
+
+/// A place in a document that is being filled in.
+#[derive(Debug, Clone, Copy)]
+pub struct Place<'p> {
+    /// The name of the property. In a list it is the property that holds the
+    /// list.
+    pub key: &'p str,
+    /// Names of properties and positions in lists, down to this place. Within
+    /// a component it begins with `components`.
+    pub path: &'p [String],
+    /// The `type` of the object the property belongs to.
+    pub kind: Option<&'p str>,
+}
+
+/// Answers a question about a place.
+pub type Asked<'q> = dyn for<'p> Fn(&Place<'p>) -> bool + 'q;
+
+/// What a kind of document has to say about its filling.
+#[derive(Clone, Copy, Default)]
+pub struct Rules<'r> {
+    /// Sees the texts of the data before they are put in.
+    pub guard: Option<&'r Guard<'r>>,
+    /// Whether texts of the document are taken as they are, because braces
+    /// have a meaning of their own there, as in the source of a diagram. A text
+    /// that is nothing but one placeholder is filled in all the same.
+    pub raw: Option<&'r Asked<'r>>,
+    /// Whether the data may put an object in here, or a list that holds
+    /// objects. Without this question an object may stand anywhere, unless it
+    /// has a `type`, which only the properties in [`Limits::typed`] take. A
+    /// document in which objects without a `type` are elements as well has to
+    /// answer it.
+    pub objects: Option<&'r Asked<'r>>,
+}
 
 /// Where a value comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -707,8 +857,10 @@ enum Origin {
 /// A name that is known in a part of the document.
 struct Var<'a> {
     name: String,
-    value: Cow<'a, Value>,
+    value: Held<'a>,
     origin: Origin,
+    /// What it holds that was calculated and is kept in memory.
+    kept: usize,
 }
 
 struct Expander<'a> {
@@ -724,6 +876,8 @@ struct Expander<'a> {
     nodes: usize,
     bytes: usize,
     work: usize,
+    /// How much the calculated values that have a name hold together.
+    kept: usize,
     /// How often work was counted.
     ticks: u32,
     depth: usize,
@@ -732,7 +886,13 @@ struct Expander<'a> {
     path: Vec<String>,
     problems: Vec<Problem>,
     stopped: bool,
-    guard: Option<&'a Guard<'a>>,
+    rules: Rules<'a>,
+    /// The type of the object that is being filled in.
+    kind: Option<&'a str>,
+    /// Above zero where a value that is missing is no problem.
+    quiet: usize,
+    /// Whether one placeholder alone is a text like any other.
+    flat: bool,
     /// Whether texts are being handed to a component, so that it is not known
     /// yet where they will stand.
     handing: bool,
@@ -758,25 +918,31 @@ impl<'a> Expander<'a> {
             nodes: 0,
             bytes: 0,
             work: 0,
+            kept: 0,
             ticks: 0,
             depth: 0,
             base: "",
             path: Vec::new(),
             problems: Vec::new(),
             stopped: false,
-            guard: None,
+            rules: Rules::default(),
+            kind: None,
+            quiet: 0,
+            flat: false,
             handing: false,
             loose: false,
         }
     }
 
     fn error(&mut self, message: impl Into<String>, hint: Option<String>) {
-        if self.problems.len() < 100 {
+        if self.problems.len() < MAX_PROBLEMS {
             self.problems.push(Problem {
                 path: self.pointer(),
                 message: message.into(),
                 hint,
             });
+        } else {
+            self.stopped = true;
         }
     }
 
@@ -803,6 +969,14 @@ impl<'a> Expander<'a> {
         }
     }
 
+    fn spent(&self) -> Spent {
+        Spent {
+            nodes: self.nodes,
+            bytes: self.bytes,
+            work: self.work,
+        }
+    }
+
     fn too_much_text(&mut self) {
         self.stop(format!(
             "the filled document holds more than {} bytes of text",
@@ -811,22 +985,69 @@ impl<'a> Expander<'a> {
     }
 
     fn spend(&mut self, steps: usize) -> Result<(), Fail> {
+        if self.stopped {
+            return Err(Fail::Stopped);
+        }
         self.work = self.work.saturating_add(steps);
         if self.work > self.limits.max_work {
-            return Err(Fail::Other(
-                "the template needs too much calculation".into(),
-            ));
+            self.stop("the template needs too much calculation".into());
+            return Err(Fail::Stopped);
         }
         self.ticks = self.ticks.wrapping_add(1);
         if self.ticks.is_multiple_of(256)
             && let Some(deadline) = self.limits.deadline
             && Instant::now() > deadline
         {
-            return Err(Fail::Other(
-                "filling in the data took longer than allowed".into(),
-            ));
+            self.stop("filling in the data took longer than allowed".into());
+            return Err(Fail::Stopped);
         }
         Ok(())
+    }
+
+    /// Gives a value a name. Those that were calculated stay in memory, and
+    /// together they hold no more than the filled document may.
+    fn keep(&mut self, name: &str, value: Held<'a>, origin: Origin) -> Result<(), Fail> {
+        let kept = match &value {
+            // What others hold as well is counted there.
+            Held::Own(v) if Rc::strong_count(v) == 1 => weight(v),
+            _ => 0,
+        };
+        self.spend(kept)?;
+        self.kept = self.kept.saturating_add(kept);
+        self.scope.push(Var {
+            name: name.to_owned(),
+            value,
+            origin,
+            kept,
+        });
+        self.check_kept()
+    }
+
+    fn check_kept(&mut self) -> Result<(), Fail> {
+        if self.kept > self.limits.max_nodes {
+            self.stop("the calculated values hold more than a document may".into());
+            return Err(Fail::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Takes back the names given since there were `len` of them.
+    fn forget(&mut self, len: usize) {
+        for var in self.scope.drain(len..) {
+            self.kept = self.kept.saturating_sub(var.kept);
+        }
+    }
+
+    /// Stops when the filled document has grown beyond its limits.
+    fn check_size(&mut self) {
+        if self.nodes > self.limits.max_nodes {
+            self.stop(format!(
+                "the filled document has more than {} values",
+                self.limits.max_nodes
+            ));
+        } else if self.bytes > self.limits.max_bytes {
+            self.too_much_text();
+        }
     }
 
     /// Counts a value of the result against the budget.
@@ -845,15 +1066,8 @@ impl<'a> Expander<'a> {
                 }
                 _ => {}
             }
-            if self.nodes > self.limits.max_nodes {
-                self.stop(format!(
-                    "the filled document has more than {} values",
-                    self.limits.max_nodes
-                ));
-                return;
-            }
-            if self.bytes > self.limits.max_bytes {
-                self.too_much_text();
+            self.check_size();
+            if self.stopped {
                 return;
             }
         }
@@ -869,15 +1083,13 @@ impl<'a> Expander<'a> {
     }
 
     /// Where the value of an expression comes from.
-    fn origin(&self, src: &str) -> Origin {
+    fn origin(&self, expr: &Expr) -> Origin {
         let mut origin = Origin::Own;
-        if let Ok((expr, _)) = parse(src) {
-            paths(&expr, &mut |segs| {
-                if let Some(Seg::Key(name)) = segs.first() {
-                    origin = origin.max(self.var(name).map_or(Origin::Data, |v| v.origin));
-                }
-            });
-        }
+        paths(expr, &mut |segs| {
+            if let Some(Seg::Key(name)) = segs.first() {
+                origin = origin.max(self.var(name).map_or(Origin::Data, |v| v.origin));
+            }
+        });
         origin
     }
 
@@ -893,7 +1105,7 @@ impl<'a> Expander<'a> {
 
     /// Shows a text to the guard. `None` if it is refused.
     fn guarded(&mut self, insertion: &Insertion) -> Option<String> {
-        let Some(guard) = self.guard else {
+        let Some(guard) = self.rules.guard else {
             return Some(insertion.text.to_owned());
         };
         match guard(insertion) {
@@ -907,13 +1119,21 @@ impl<'a> Expander<'a> {
 
     /// Shows the texts in a value to the guard: those inside objects, those
     /// outside of them, or both.
-    fn screen(&mut self, value: &mut Value, key: &str, inside: bool, outside: bool) {
+    fn screen(
+        &mut self,
+        value: &mut Value,
+        key: &str,
+        kind: Option<&str>,
+        [inside, outside]: [bool; 2],
+    ) {
         match value {
             Value::String(text) if outside => {
                 let insertion = Insertion {
                     key,
                     before: "",
                     text,
+                    path: &self.path.clone(),
+                    kind,
                     whole: true,
                 };
                 if let Some(safe) = self.guarded(&insertion) {
@@ -922,40 +1142,63 @@ impl<'a> Expander<'a> {
             }
             Value::Array(items) => {
                 for item in items {
-                    self.screen(item, key, inside, outside);
+                    self.screen(item, key, kind, [inside, outside]);
                 }
             }
             Value::Object(map) if inside => {
+                let kind = map.get("type").and_then(Value::as_str).map(str::to_owned);
                 for (key, value) in map {
-                    self.screen(value, key, true, true);
+                    self.screen(value, key, kind.as_deref(), [true, true]);
                 }
             }
             _ => {}
         }
     }
 
-    /// Whether a value may become part of the document.
-    fn admit(&mut self, value: &Value, src: &str) -> bool {
-        let Some(kind) = element_in(value) else {
-            return true;
+    /// Asks about the place that is being filled in.
+    fn ask(&self, question: &Asked) -> bool {
+        question(&Place {
+            key: &self.key(),
+            path: &self.path,
+            kind: self.kind,
+        })
+    }
+
+    /// Whether a value of the data may become part of the document.
+    fn admit(&mut self, value: &Value) -> bool {
+        let refused = match self.rules.objects {
+            Some(asked) => holds_object(value) && !self.ask(asked),
+            None => {
+                element_in(value).is_some()
+                    && !self.path.iter().any(|p| self.limits.typed.contains(p))
+            }
         };
-        if self.path.iter().any(|p| self.limits.typed.contains(p))
-            || self.origin(src) != Origin::Data
-        {
+        if !refused {
             return true;
         }
+        let what = match element_in(value) {
+            Some(kind) => format!("an element (\"type\": \"{}\")", clip(kind)),
+            None => "an object, which could be an element".to_owned(),
+        };
         self.error(
-            format!("the data holds an element (\"type\": \"{}\"), which data may not bring into a document", clip(kind)),
-            Some("write the element in the document and put only its texts and numbers into the data".into()),
+            format!("the data holds {what}, and data may not bring elements into a document"),
+            Some("write the element in the document and put only its texts and numbers into the data, or name one part, as in {{item.name}}".into()),
         );
         false
     }
 
-    fn root(&self, name: &str) -> Option<Cow<'a, Value>> {
-        if let Some(var) = self.var(name) {
-            return Some(var.value.clone());
+    fn root(&self, name: &str) -> Option<Held<'a>> {
+        match self.var(name) {
+            Some(var) => Some(var.value.clone()),
+            None => self.data.get(name).map(Held::Ref),
         }
-        self.data.get(name).map(Cow::Borrowed)
+    }
+
+    /// Looks for a name like one that does not exist, if somebody will read
+    /// the hint: not where a missing value counts as false or has a default.
+    fn hint(&mut self, name: &str, known: Vec<&str>) -> Result<Option<String>, Fail> {
+        self.spend(known.len())?;
+        Ok(suggest(name, &known))
     }
 
     fn known_names(&self) -> Vec<&str> {
@@ -974,22 +1217,37 @@ impl<'a> Expander<'a> {
             return Err(Fail::Other("a path starts with a name".into()));
         };
         let Some(start) = self.root(first) else {
-            let hint = suggest(first, &self.known_names());
+            let hint = if self.quiet == 0 {
+                self.spend(self.data.as_object().map_or(0, Map::len) + self.scope.len())?;
+                suggest(first, &self.known_names())
+            } else {
+                None
+            };
             return Err(Fail::Missing(
                 format!("there is no value named \"{first}\""),
                 hint,
             ));
         };
         self.spend(segs.len())?;
-        match start {
-            Cow::Borrowed(v) => self.walk(v, &segs[1..], first),
-            Cow::Owned(v) => {
-                // A loop variable that was itself calculated: its parts are
-                // copied out.
-                let found = self.walk(&v, &segs[1..], first)?;
-                Ok(Val::from_owned(found.into_json()))
+        let found = match start {
+            Held::Ref(v) => self.walk(v, &segs[1..], first)?,
+            // All of it is shared, a part of it is copied out.
+            Held::Own(v) if segs.len() == 1 && (v.is_array() || v.is_object()) => {
+                Val::Json(Held::Own(v))
             }
+            Held::Own(v) => {
+                let found = self.walk(&v, &segs[1..], first)?;
+                if let Val::Json(part) = &found {
+                    self.spend(weight(part))?;
+                }
+                found.detached()
+            }
+        };
+        // Whatever is done with a text, it is gone through once.
+        if let Val::Str(s) = &found {
+            self.spend(text_cost(s))?;
         }
+        Ok(found)
     }
 
     fn walk<'v>(&mut self, mut v: &'v Value, segs: &[Seg], name: &str) -> Result<Val<'v>, Fail> {
@@ -998,11 +1256,12 @@ impl<'a> Expander<'a> {
                 (Seg::Key(key), Value::Object(o)) => match o.get(key) {
                     Some(next) => v = next,
                     None => {
-                        let keys: Vec<&str> = o.keys().map(String::as_str).collect();
-                        return Err(Fail::Missing(
-                            format!("\"{name}\" has no \"{key}\""),
-                            suggest(key, &keys),
-                        ));
+                        let hint = if self.quiet == 0 {
+                            self.hint(key, o.keys().map(String::as_str).collect())?
+                        } else {
+                            None
+                        };
+                        return Err(Fail::Missing(format!("\"{name}\" has no \"{key}\""), hint));
                     }
                 },
                 (Seg::Index(index), Value::Array(a)) => match a.get(*index) {
@@ -1022,9 +1281,11 @@ impl<'a> Expander<'a> {
                     let rest = &segs[i + 1..];
                     let mut out = Vec::with_capacity(a.len().min(1024));
                     for item in a {
-                        out.push(self.walk(item, rest, name)?.into_json());
+                        let part = self.walk(item, rest, name)?;
+                        self.spend(part.weight())?;
+                        out.push(part.into_json());
                     }
-                    return Ok(Val::Json(Cow::Owned(Value::Array(out))));
+                    return Ok(Val::list(out));
                 }
                 (Seg::All, _) => {
                     return Err(Fail::Other(format!(
@@ -1060,26 +1321,66 @@ impl<'a> Expander<'a> {
             Expr::Path(segs) => self.lookup(segs)?,
             Expr::Not(inner) => Val::Bool(!self.truth(inner)?),
             Expr::Neg(inner) => Val::Num(self.eval(inner)?.number()?.negated()),
-            Expr::Binary("and", a, b) => Val::Bool(self.truth(a)? && self.truth(b)?),
-            Expr::Binary("or", a, b) => Val::Bool(self.truth(a)? || self.truth(b)?),
-            Expr::Binary(op, a, b) => {
-                let left = self.eval(a)?;
-                let right = self.eval(b)?;
-                match *op {
-                    "+" | "-" | "*" | "/" => {
-                        // Text can be joined with "+".
-                        if *op == "+"
-                            && let (Val::Str(x), Val::Str(y)) = (&left, &right)
-                        {
-                            return Ok(Val::Str(Cow::Owned(format!("{x}{y}"))));
-                        }
-                        self.arithmetic(op, &left, &right)?
-                    }
-                    _ => Val::Bool(compare(op, &left, &right)?),
-                }
-            }
+            Expr::Binary(..) => self.chain(expr)?,
             Expr::Call(name, args) => self.call(name, args)?,
         })
+    }
+
+    /// Calculates `a + b + c` and the like. Such a chain is read as
+    /// `(a + b) + c`, with the chain before on the left; it is gone along, not
+    /// into, so that a long one needs no deep stack.
+    fn chain(&mut self, expr: &Expr) -> Result<Val<'a>, Fail> {
+        let mut steps: Vec<(&'static str, &Expr)> = Vec::new();
+        let mut first = expr;
+        while let Expr::Binary(op, left, right) = first {
+            steps.push((op, right));
+            first = left;
+        }
+        self.spend(steps.len())?;
+        // Left of "and" and "or" a value that does not exist is false.
+        let last = steps.iter().position(|(op, _)| matches!(*op, "and" | "or"));
+        self.quiet += usize::from(last.is_some());
+        let mut left = self.eval(first);
+        while let Some((op, right)) = steps.pop() {
+            if last == Some(steps.len()) {
+                self.quiet -= 1;
+            }
+            left = match (op, left) {
+                (_, Err(fail @ (Fail::Other(_) | Fail::Stopped))) => Err(fail),
+                ("and" | "or", left) => {
+                    let truth = left.is_ok_and(|v| v.truthy());
+                    if truth == (op == "or") {
+                        Ok(Val::Bool(truth))
+                    } else {
+                        self.truth(right).map(Val::Bool)
+                    }
+                }
+                (_, Err(missing)) => Err(missing),
+                (op, Ok(left)) => self.binary(op, &left, right),
+            };
+        }
+        left
+    }
+
+    /// One step of a chain: the value so far, a sign, and what follows it.
+    fn binary(&mut self, op: &str, left: &Val<'a>, right: &Expr) -> Result<Val<'a>, Fail> {
+        let right = self.eval(right)?;
+        match op {
+            "+" | "-" | "*" | "/" => {
+                // Text can be joined with "+".
+                if op == "+"
+                    && let (Val::Str(x), Val::Str(y)) = (left, &right)
+                {
+                    if x.len() + y.len() > MAX_TEXT {
+                        return Err(Fail::Other("the text gets longer than 1 MB".into()));
+                    }
+                    self.spend(text_cost(x) + text_cost(y))?;
+                    return Ok(Val::Str(Cow::Owned(format!("{x}{y}"))));
+                }
+                self.arithmetic(op, left, &right)
+            }
+            _ => Ok(Val::Bool(compare(op, left, &right)?)),
+        }
     }
 
     /// Calculates with two numbers, or entry by entry with lists: a list
@@ -1094,29 +1395,29 @@ impl<'a> Expander<'a> {
             }
             .map_err(|e| Fail::Other(e.to_string()))
         };
-        let list = |v: &Val| -> Option<Vec<Value>> {
+        fn list<'v>(v: &'v Val) -> Option<&'v [Value]> {
             match v {
-                Val::Json(j) => j.as_array().cloned(),
+                Val::Json(j) => j.as_array().map(Vec::as_slice),
                 _ => None,
             }
-        };
+        }
         let entry = |v: &Value| -> Result<Decimal, Fail> { Ok(Val::from_json(v).number()?) };
         let out = match (list(left), list(right)) {
             (None, None) => return Ok(Val::Num(one(left.number()?, right.number()?)?)),
             (Some(xs), None) => {
-                self.spend(xs.len())?;
+                self.spend(list_cost(xs))?;
                 let y = right.number()?;
                 let mut out = Vec::with_capacity(xs.len());
-                for x in &xs {
+                for x in xs {
                     out.push(one(entry(x)?, y)?.to_json());
                 }
                 out
             }
             (None, Some(ys)) => {
-                self.spend(ys.len())?;
+                self.spend(list_cost(ys))?;
                 let x = left.number()?;
                 let mut out = Vec::with_capacity(ys.len());
-                for y in &ys {
+                for y in ys {
                     out.push(one(x, entry(y)?)?.to_json());
                 }
                 out
@@ -1129,20 +1430,23 @@ impl<'a> Expander<'a> {
                         ys.len()
                     )));
                 }
-                self.spend(xs.len())?;
+                self.spend(list_cost(xs) + list_cost(ys))?;
                 let mut out = Vec::with_capacity(xs.len());
-                for (x, y) in xs.iter().zip(&ys) {
+                for (x, y) in xs.iter().zip(ys) {
                     out.push(one(entry(x)?, entry(y)?)?.to_json());
                 }
                 out
             }
         };
-        Ok(Val::Json(Cow::Owned(Value::Array(out))))
+        Ok(Val::list(out))
     }
 
     /// The truth of an expression; a value that does not exist is false.
     fn truth(&mut self, expr: &Expr) -> Result<bool, Fail> {
-        match self.eval(expr) {
+        self.quiet += 1;
+        let found = self.eval(expr);
+        self.quiet -= 1;
+        match found {
             Ok(v) => Ok(v.truthy()),
             Err(Fail::Missing(..)) => Ok(false),
             Err(other) => Err(other),
@@ -1153,9 +1457,9 @@ impl<'a> Expander<'a> {
         let mut out = Vec::new();
         for arg in args {
             match self.eval(arg)? {
-                Val::Json(list) => match list.as_ref() {
+                Val::Json(list) => match &*list {
                     Value::Array(items) => {
-                        self.spend(items.len())?;
+                        self.spend(list_cost(items))?;
                         for item in items {
                             // Entries without a value do not count.
                             if !item.is_null() {
@@ -1163,6 +1467,7 @@ impl<'a> Expander<'a> {
                             }
                         }
                     }
+                    Value::Number(_) => out.push(Val::Json(list).number()?),
                     _ => {
                         return Err(Fail::Other(format!(
                             "{name}() needs numbers or a list of numbers"
@@ -1216,8 +1521,11 @@ impl<'a> Expander<'a> {
                 let [arg] = args else {
                     return Err(Fail::Other("count() takes one list".into()));
                 };
-                let n = match self.eval(arg) {
-                    Ok(Val::Json(v)) => match v.as_ref() {
+                self.quiet += 1;
+                let found = self.eval(arg);
+                self.quiet -= 1;
+                let n = match found {
+                    Ok(Val::Json(v)) => match &*v {
                         Value::Array(a) => a.len(),
                         Value::Object(o) => o.len(),
                         _ => 0,
@@ -1249,14 +1557,14 @@ impl<'a> Expander<'a> {
                     _ => return Err(Fail::Other("round() takes a number and places".into())),
                 };
                 if let Val::Json(list) = &value
-                    && let Value::Array(items) = list.as_ref()
+                    && let Value::Array(items) = &**list
                 {
-                    self.spend(items.len())?;
+                    self.spend(list_cost(items))?;
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
                         out.push(Val::from_json(item).number()?.round(places).to_json());
                     }
-                    return Ok(Val::Json(Cow::Owned(Value::Array(out))));
+                    return Ok(Val::list(out));
                 }
                 Ok(Val::Num(value.number()?.round(places)))
             }
@@ -1282,20 +1590,21 @@ impl<'a> Expander<'a> {
                 let Val::Json(list) = list else {
                     return Err(Fail::Other("join() needs a list".into()));
                 };
-                let Value::Array(items) = list.as_ref() else {
+                let Value::Array(items) = &*list else {
                     return Err(Fail::Other("join() needs a list".into()));
                 };
-                self.spend(items.len())?;
+                self.spend(list_cost(items))?;
                 let mut out = String::new();
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         out.push_str(&sep);
                     }
                     out.push_str(&self.display(&Val::from_json(item))?);
-                    if out.len() > 1024 * 1024 {
+                    if out.len() > MAX_TEXT {
                         return Err(Fail::Other("join() gives more than 1 MB of text".into()));
                     }
                 }
+                self.spend(text_cost(&out))?;
                 Ok(Val::Str(Cow::Owned(out)))
             }
             other => Err(Fail::Other(format!(
@@ -1316,6 +1625,11 @@ impl<'a> Expander<'a> {
             Val::Bool(b) => b.to_string(),
             Val::Num(n) => n.to_string(),
             Val::Str(s) => s.to_string(),
+            Val::Json(v) if let Value::Number(n) = &**v => match number_of(n) {
+                Some(n) => n.to_string(),
+                // As it was written.
+                None => n.to_string(),
+            },
             Val::Json(_) => {
                 return Err(Fail::Other(format!(
                     "{} cannot stand in a text; use join() for a list, or name one of its parts",
@@ -1354,6 +1668,22 @@ impl<'a> Expander<'a> {
             }
         };
         let text = |s: String| Val::Str(Cow::Owned(s));
+        let takes = match filter.name.as_str() {
+            "upper" | "lower" => 0,
+            "currency" => 2,
+            _ => 1,
+        };
+        if filter.args.len() > takes {
+            return Err(Fail::Other(format!(
+                "{} takes {}",
+                filter.name,
+                [
+                    "nothing after it",
+                    "one value after it",
+                    "two values after it"
+                ][takes]
+            )));
+        }
         Ok(match filter.name.as_str() {
             "default" => {
                 if matches!(value, Val::Null) || matches!(&value, Val::Str(s) if s.is_empty()) {
@@ -1380,8 +1710,11 @@ impl<'a> Expander<'a> {
                         "currency needs a code, as in \"| currency:EUR\"".into(),
                     ));
                 };
-                if code.len() > 8 {
-                    return Err(Fail::Other("that is not a currency code".into()));
+                if !Locale::is_currency(&code) {
+                    return Err(Fail::Other(format!(
+                        "\"{}\" is not a currency; write its code, as in \"| currency:EUR\"",
+                        clip(&code)
+                    )));
                 }
                 text(self.locale.currency(n, &code, arg_number(1)?))
             }
@@ -1407,6 +1740,12 @@ impl<'a> Expander<'a> {
                     )));
                 };
                 let style = arg_text(0).unwrap_or_else(|| "long".into());
+                if !Locale::is_date_style(&style) {
+                    return Err(Fail::Other(format!(
+                        "there is no way to write a date named \"{}\"; there are short, medium, long, full, iso, and patterns such as 'DD.MM.YYYY'",
+                        clip(&style)
+                    )));
+                }
                 text(self.locale.date(date, &style))
             }
             "upper" => text(self.display(&value)?.to_uppercase()),
@@ -1426,21 +1765,26 @@ impl<'a> Expander<'a> {
         })
     }
 
-    /// Evaluates `expr | filters` as written between `{{` and `}}`.
-    fn evaluate(&mut self, src: &str) -> Result<Val<'a>, Fail> {
+    /// Evaluates `expr | filters` as written between `{{` and `}}`, and says
+    /// where the value comes from.
+    fn evaluate(&mut self, src: &str) -> Result<(Val<'a>, Origin), Fail> {
+        self.spend(READING_COST + src.len() / 4)?;
         let (expr, filters) = parse(src)?;
-        let mut value = match self.eval(&expr) {
+        let origin = self.origin(&expr);
+        let has_default = filters.first().is_some_and(|f| f.name == "default");
+        self.quiet += usize::from(has_default);
+        let found = self.eval(&expr);
+        self.quiet -= usize::from(has_default);
+        let mut value = match found {
             Ok(v) => v,
             // A default stands in for a value that does not exist.
-            Err(Fail::Missing(..)) if filters.first().is_some_and(|f| f.name == "default") => {
-                Val::Null
-            }
+            Err(Fail::Missing(..)) if has_default => Val::Null,
             Err(e) => return Err(e),
         };
         for filter in &filters {
             value = self.filter(value, filter)?;
         }
-        Ok(value)
+        Ok((value, origin))
     }
 
     fn report(&mut self, fail: Fail) {
@@ -1451,6 +1795,7 @@ impl<'a> Expander<'a> {
                 self.error(message, hint);
             }
             Fail::Other(message) => self.error(message, None),
+            Fail::Stopped => {}
         }
     }
 
@@ -1471,19 +1816,22 @@ impl<'a> Expander<'a> {
                 // One placeholder and nothing else, not even a space, keeps
                 // the kind of its value: a number stays a number, a list a
                 // list.
-                Piece::Placeholder(range, inner) if range == (0..s.len()) => {
+                Piece::Placeholder(range, inner) if range == (0..s.len()) && !self.flat => {
                     return match self.evaluate(inner) {
-                        Ok(value) => {
-                            let mut value = value.into_json();
-                            if !self.admit(&value, inner) {
+                        Ok((value, origin)) => {
+                            if let Val::Json(found) = &value
+                                && (self.spend(weight(found)).is_err()
+                                    || origin == Origin::Data && !self.admit(found))
+                            {
                                 return Value::Null;
                             }
-                            let origin = self.origin(inner);
+                            let mut value = value.into_json();
                             self.loose |= self.handing && origin != Origin::Own;
-                            if self.guard.is_some() && origin != Origin::Own {
+                            if self.rules.guard.is_some() && origin != Origin::Own {
                                 let key = self.key();
                                 let inside = origin == Origin::Data;
-                                self.screen(&mut value, &key, inside, !self.handing);
+                                let parts = [inside, !self.handing];
+                                self.screen(&mut value, &key, self.kind, parts);
                             }
                             value
                         }
@@ -1494,21 +1842,24 @@ impl<'a> Expander<'a> {
                     };
                 }
                 Piece::Placeholder(_, inner) => {
-                    let value = self.evaluate(inner);
-                    let plain = matches!(value, Ok(Val::Null | Val::Bool(_) | Val::Num(_)));
-                    match value.and_then(|v| self.display(&v)) {
-                        Ok(text) if plain || self.origin(inner) == Origin::Own => {
-                            out.push_str(&text);
-                        }
-                        Ok(text) if self.handing => {
+                    let found = self.evaluate(inner).and_then(|(value, origin)| {
+                        // Only a text can be more than it seems.
+                        let own = origin == Origin::Own || !matches!(value, Val::Str(_));
+                        Ok((self.display(&value)?, own))
+                    });
+                    match found {
+                        Ok((text, true)) => out.push_str(&text),
+                        Ok((text, false)) if self.handing => {
                             self.loose = true;
                             out.push_str(&text);
                         }
-                        Ok(text) => {
+                        Ok((text, false)) => {
                             let insertion = Insertion {
                                 key: &self.key(),
                                 before: &out,
                                 text: &text,
+                                path: &self.path.clone(),
+                                kind: self.kind,
                                 whole: false,
                             };
                             if let Some(safe) = self.guarded(&insertion) {
@@ -1530,20 +1881,16 @@ impl<'a> Expander<'a> {
     /// Fills a value that is handed to a component. One that is a single
     /// placeholder is no part of the document yet, so it may hold anything;
     /// where it comes from is remembered.
-    fn handed(&mut self, v: &'a Value) -> (Value, Origin) {
+    fn handed(&mut self, v: &'a Value) -> (Held<'a>, Origin) {
         if let Value::String(s) = v
             && let Some(Piece::Placeholder(range, inner)) = Pieces::of(s).next()
             && range == (0..s.len())
         {
             return match self.evaluate(inner) {
-                Ok(value) => {
-                    let value = value.into_json();
-                    self.count(&value);
-                    (value, self.origin(inner))
-                }
+                Ok((value, origin)) => (value.into_held(), origin),
                 Err(fail) => {
                     self.report(fail);
-                    (Value::Null, Origin::Own)
+                    (Held::Ref(&Value::Null), Origin::Own)
                 }
             };
         }
@@ -1556,7 +1903,7 @@ impl<'a> Expander<'a> {
             Origin::Own
         };
         (self.handing, self.loose) = outer;
-        (value, origin)
+        (Held::Own(Rc::new(value)), origin)
     }
 
     fn value(&mut self, v: &'a Value) -> Value {
@@ -1567,16 +1914,16 @@ impl<'a> Expander<'a> {
             self.stop("the document is nested too deeply".into());
             return Value::Null;
         }
-        if let Err(fail) = self.spend(1) {
-            if let Fail::Other(why) = fail {
-                self.stop(why);
-            }
+        if self.spend(1).is_err() {
             return Value::Null;
         }
         self.depth += 1;
         let out = match v {
             Value::String(s) => {
-                let out = self.string(s);
+                let out = match self.rules.raw {
+                    Some(raw) if s.contains("{{") && !is_lone(s) && self.ask(raw) => v.clone(),
+                    _ => self.string(s),
+                };
                 self.count(&out);
                 out
             }
@@ -1596,11 +1943,18 @@ impl<'a> Expander<'a> {
                 let mut out = Map::new();
                 // From here on the property is known.
                 let handing = std::mem::replace(&mut self.handing, false);
+                let kind = map.get("type").and_then(Value::as_str);
+                let kind = std::mem::replace(&mut self.kind, kind);
                 for (key, value) in map {
                     self.bytes += key.len();
+                    self.check_size();
+                    if self.stopped {
+                        break;
+                    }
                     let filled = self.at(key, |e| e.value(value));
                     out.insert(key.clone(), filled);
                 }
+                self.kind = kind;
                 self.handing = handing;
                 Value::Object(out)
             }
@@ -1610,12 +1964,7 @@ impl<'a> Expander<'a> {
             }
         };
         self.depth -= 1;
-        if self.nodes > self.limits.max_nodes {
-            self.stop(format!(
-                "the filled document has more than {} values",
-                self.limits.max_nodes
-            ));
-        }
+        self.check_size();
         out
     }
 
@@ -1652,6 +2001,10 @@ impl<'a> Expander<'a> {
     }
 
     fn directive(&mut self, map: &'a Map<String, Value>, out: &mut Vec<Value>) {
+        // Those that give nothing cost as well.
+        if self.spend(DIRECTIVE_COST).is_err() {
+            return;
+        }
         if self.depth >= self.limits.max_depth {
             self.stop("the document is nested too deeply".into());
             return;
@@ -1704,6 +2057,14 @@ impl<'a> Expander<'a> {
                         }
                     }
                 }
+                // To put them in order they are all read.
+                let reading = lets
+                    .iter()
+                    .map(|(_, e)| READING_COST + e.len())
+                    .sum::<usize>();
+                if self.spend(reading + lets.len() * lets.len()).is_err() {
+                    return;
+                }
                 match order_lets(&lets) {
                     Ok(ordered) => ordered,
                     Err(name) => {
@@ -1751,22 +2112,17 @@ impl<'a> Expander<'a> {
                 return;
             }
         };
-        let list = match self.at("in", |e| e.evaluate(source)) {
-            Ok(value) => value,
+        let (list, origin) = match self.at("in", |e| e.evaluate(source)) {
+            Ok(found) => found,
             Err(fail) => {
                 self.at("in", |e| e.report(fail));
                 return;
             }
         };
-        let entries: Vec<Cow<'a, Value>> = match list {
-            Val::Json(Cow::Borrowed(Value::Array(items))) => {
-                items.iter().map(Cow::Borrowed).collect()
-            }
-            Val::Json(Cow::Owned(Value::Array(items))) => {
-                items.into_iter().map(Cow::Owned).collect()
-            }
-            Val::Null => Vec::new(),
-            Val::Str(text) if text.is_empty() => Vec::new(),
+        let count = match &list {
+            Val::Json(v) if let Value::Array(items) = &**v => items.len(),
+            Val::Null => 0,
+            Val::Str(text) if text.is_empty() => 0,
             other => {
                 let kind = other.kind();
                 self.at("in", |e| {
@@ -1775,52 +2131,62 @@ impl<'a> Expander<'a> {
                 return;
             }
         };
-        let origin = self.origin(source);
-        if entries.is_empty() {
+        if count == 0 {
             self.body("empty", map.get("empty"), out);
             return;
         }
-        for (i, entry) in entries.into_iter().enumerate() {
-            if self.stopped {
+        for i in 0..count {
+            if self.spend(ROUND_COST).is_err() {
                 return;
             }
+            // An entry of a list that was calculated is copied out of it.
+            let entry = match &list {
+                Val::Json(Held::Ref(Value::Array(items))) => items.get(i).map(Held::Ref),
+                Val::Json(Held::Own(v)) => v.get(i).map(|v| Held::Own(Rc::new(v.clone()))),
+                _ => None,
+            };
+            let Some(entry) = entry else { return };
             let before = self.scope.len();
-            self.scope.push(Var {
-                name: name.to_owned(),
-                value: entry,
-                origin,
-            });
-            if let Some(index) = index {
-                self.scope.push(Var {
-                    name: index.to_owned(),
-                    value: Cow::Owned(Value::from(i as u64 + 1)),
-                    origin: Origin::Own,
-                });
+            let mut named = self.keep(name, entry, origin);
+            if let Some(index) = index
+                && named.is_ok()
+            {
+                let number = Held::Own(Rc::new(Value::from(i as u64 + 1)));
+                named = self.keep(index, number, Origin::Own);
+            }
+            if named.is_err() {
+                self.forget(before);
+                return;
             }
             let mut failed = false;
             for (key, expr) in &lets {
-                match self.at("let", |e| e.at(key, |e| e.evaluate(expr))) {
-                    Ok(value) => {
-                        let origin = self.origin(expr);
-                        self.scope.push(Var {
-                            name: (*key).clone(),
-                            value: Cow::Owned(value.into_json()),
-                            origin,
-                        });
-                    }
-                    Err(fail) => {
-                        self.at("let", |e| e.at(key, |e| e.report(fail)));
-                        failed = true;
-                        break;
-                    }
+                let done = self.at("let", |e| {
+                    e.at(key, |e| {
+                        let (value, origin) = e.evaluate(expr)?;
+                        e.keep(key, value.into_held(), origin)
+                    })
+                });
+                if let Err(fail) = done {
+                    self.at("let", |e| e.at(key, |e| e.report(fail)));
+                    failed = true;
+                    break;
                 }
             }
             if failed {
-                self.scope.truncate(before);
+                self.forget(before);
                 return;
             }
             self.body("content", map.get("content"), out);
-            self.scope.truncate(before);
+            self.forget(before);
+        }
+    }
+
+    /// Whether a test holds.
+    fn holds(&mut self, test: &str) -> Result<bool, Fail> {
+        self.spend(READING_COST + test.len() / 4)?;
+        match parse(test)? {
+            (expr, filters) if filters.is_empty() => self.truth(&expr),
+            _ => Err(Fail::Other("a test takes no format".into())),
         }
     }
 
@@ -1833,11 +2199,7 @@ impl<'a> Expander<'a> {
             );
             return;
         };
-        let truth = self.at("test", |e| match parse(test) {
-            Ok((expr, filters)) if filters.is_empty() => e.truth(&expr),
-            Ok(_) => Err(Fail::Other("a test takes no format".into())),
-            Err(message) => Err(Fail::Other(message)),
-        });
+        let truth = self.at("test", |e| e.holds(test));
         match truth {
             Ok(true) => self.body("content", map.get("content"), out),
             Ok(false) => self.body("else", map.get("else"), out),
@@ -1882,7 +2244,7 @@ impl<'a> Expander<'a> {
         };
         let has_param = |key: &str| params.is_some_and(|p| p.contains_key(key));
         // What the caller hands over is filled in where the caller stands.
-        let mut given: Vec<Var<'a>> = Vec::new();
+        let mut given: Vec<(&'a String, Held<'a>, Origin)> = Vec::new();
         match map.get("with") {
             None | Some(Value::Null) => {}
             Some(Value::Object(with)) => {
@@ -1903,11 +2265,7 @@ impl<'a> Expander<'a> {
                         continue;
                     }
                     let (filled, origin) = self.at("with", |e| e.at(key, |e| e.handed(value)));
-                    given.push(Var {
-                        name: key.clone(),
-                        value: Cow::Owned(filled),
-                        origin,
-                    });
+                    given.push((key, filled, origin));
                 }
             }
             Some(_) => {
@@ -1921,22 +2279,26 @@ impl<'a> Expander<'a> {
         let before = self.scope.len();
         self.scope_floor = before;
         for (key, default) in params.into_iter().flatten() {
-            if !given.iter().any(|v| v.name == *key) {
-                self.scope.push(Var {
-                    name: key.clone(),
-                    value: Cow::Borrowed(default),
-                    origin: Origin::Own,
-                });
+            if !given.iter().any(|(name, ..)| *name == key) {
+                given.push((key, Held::Ref(default), Origin::Own));
             }
         }
-        self.scope.extend(given);
+        for (key, value, origin) in given {
+            if self.keep(key, value, origin).is_err() {
+                self.forget(before);
+                self.scope_floor = floor;
+                return;
+            }
+        }
         self.using.push(name.clone());
         // Problems inside a component are reported where it is defined.
         let path = std::mem::replace(&mut self.path, vec!["components".to_owned(), name.clone()]);
+        let kind = self.kind.take();
         self.body("content", component.get("content"), out);
+        self.kind = kind;
         self.path = path;
         self.using.pop();
-        self.scope.truncate(before);
+        self.forget(before);
         self.scope_floor = floor;
     }
 }
@@ -2005,12 +2367,32 @@ fn element_in(value: &Value) -> Option<&str> {
     None
 }
 
+/// Whether a value is or holds an object.
+fn holds_object(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(_) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a text is one placeholder and nothing else.
+fn is_lone(s: &str) -> bool {
+    matches!(Pieces::of(s).next(), Some(Piece::Placeholder(range, _)) if range == (0..s.len()))
+}
+
 /// A key as it stands in a JSON Pointer.
 fn escaped(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
-fn is_name(s: &str) -> bool {
+/// Whether a word can name a value: letters, digits and `_`, at most 64, and no
+/// digit in front.
+pub fn is_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -2026,6 +2408,17 @@ fn is_directive(map: &Map<String, Value>) -> bool {
 
 fn compare(op: &str, left: &Val, right: &Val) -> Result<bool, String> {
     use std::cmp::Ordering;
+    let wide = |v: &Val| matches!(v, Val::Json(v) if v.is_number());
+    if wide(left) || wide(right) {
+        // A number that would be rounded: it is compared as it calculates.
+        let plain = |v: &Val<'_>| -> Result<Val<'static>, String> {
+            Ok(match v {
+                Val::Json(j) if j.is_number() => Val::Num(v.number()?),
+                other => other.clone().detached(),
+            })
+        };
+        return compare(op, &plain(left)?, &plain(right)?);
+    }
     let ordering = match (left, right) {
         (Val::Num(a), Val::Num(b)) => a.cmp_value(b),
         (Val::Str(a), Val::Str(b)) => Some(a.as_ref().cmp(b.as_ref())),
@@ -2068,7 +2461,7 @@ pub fn is_template(doc: &Value) -> bool {
 /// Everything that is wrong with the template, each with its place in the
 /// document.
 pub fn expand(doc: &Value, data: Option<&Value>, limits: &Limits) -> Result<Value, Vec<Problem>> {
-    fill(doc, data, limits, None)
+    expand_by(doc, data, limits, Rules::default()).map(|(filled, _)| filled)
 }
 
 /// Like [`expand`], but shows every text that comes from the data to `guard`
@@ -2097,15 +2490,39 @@ pub fn expand_with(
     limits: &Limits,
     guard: &Guard<'_>,
 ) -> Result<Value, Vec<Problem>> {
-    fill(doc, data, limits, Some(guard))
+    let rules = Rules {
+        guard: Some(guard),
+        ..Rules::default()
+    };
+    expand_by(doc, data, limits, rules).map(|(filled, _)| filled)
 }
 
-fn fill(
+/// Like [`expand`], with rules for what may stand where. Besides the filled
+/// document it gives a [`Filler`] with the same values, for texts that stand
+/// outside the document, such as those of a file that is changed. What the
+/// document has cost counts there as well.
+///
+/// ```
+/// use medu_template::{Limits, Rules, expand_by};
+/// use serde_json::json;
+///
+/// let doc = json!({ "data": { "name": "Ada" }, "let": { "who": "'Dr. ' + name" },
+///     "title": "{{who}}", "diagram": "A{{Start}} --> B" });
+/// let rules = Rules { raw: Some(&|at| at.key == "diagram"), ..Rules::default() };
+/// let (filled, mut more) = expand_by(&doc, None, &Limits::default(), rules).expect("sound");
+/// assert_eq!(filled, json!({ "title": "Dr. Ada", "diagram": "A{{Start}} --> B" }));
+/// assert_eq!(more.sentence("{{who}}", "/form", &[]).expect("sound"), "Dr. Ada");
+/// ```
+///
+/// # Errors
+///
+/// As [`expand`], and what the rules refuse.
+pub fn expand_by(
     doc: &Value,
     data: Option<&Value>,
     limits: &Limits,
-    guard: Option<&Guard<'_>>,
-) -> Result<Value, Vec<Problem>> {
+    rules: Rules<'_>,
+) -> Result<(Value, Filler), Vec<Problem>> {
     let Value::Object(doc) = doc else {
         return Err(vec![not_an_object()]);
     };
@@ -2141,12 +2558,11 @@ fn fill(
     if !problems.is_empty() {
         return Err(problems);
     }
-    let locale = locale(doc);
-    let (merged, work) = calculate(doc, merged, locale, limits)?;
-    let data = Value::Object(merged);
-    let mut expander = Expander::new(&data, components, locale, limits);
-    expander.guard = guard;
-    expander.work = work;
+    let mut filler = Filler::over(doc, merged, limits)?;
+    let mut expander = Expander::new(&filler.data, None, filler.locale, &filler.limits);
+    expander.work = filler.spent.work;
+    expander.components = components;
+    expander.rules = rules;
     let mut out = Map::new();
     for (key, value) in doc {
         if key == "data" || key == "components" || key == "let" {
@@ -2155,11 +2571,13 @@ fn fill(
         let filled = expander.at(key, |e| e.value(value));
         out.insert(key.clone(), filled);
     }
-    if expander.problems.is_empty() {
-        Ok(Value::Object(out))
-    } else {
-        Err(expander.problems)
+    let spent = expander.spent();
+    if !expander.problems.is_empty() {
+        return Err(expander.problems);
     }
+    drop(expander);
+    filler.spent = spent;
+    Ok((Value::Object(out), filler))
 }
 
 /// The data of a document with what the caller hands over laid over it.
@@ -2196,9 +2614,42 @@ fn merge(
     merged
 }
 
-fn locale(doc: &Map<String, Value>) -> Locale {
-    let lang = doc.get("lang").and_then(Value::as_str).unwrap_or("en");
-    Locale::of(lang, doc.get("region").and_then(Value::as_str))
+/// How numbers and dates look, after the `lang` and `region` of a document.
+/// The language is known before anything is calculated, so it is written out, or
+/// is one text of the data, as in `"lang": "{{lang}}"`.
+fn locale(doc: &Map<String, Value>, data: &Map<String, Value>) -> Result<Locale, Vec<Problem>> {
+    let mut found = [None, None];
+    for (slot, key) in found.iter_mut().zip(["lang", "region"]) {
+        let Some(text) = doc.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if !text.contains("{{") {
+            *slot = Some(text);
+            continue;
+        }
+        let name = text.strip_prefix("{{").and_then(|t| t.strip_suffix("}}"));
+        *slot = name.and_then(|name| data.get(name.trim())?.as_str());
+        if slot.is_none() {
+            return Err(vec![Problem {
+                path: format!("/{key}"),
+                message: format!("\"{key}\" cannot be calculated"),
+                hint: Some(format!(
+                    "write it out, or name one text of the data, as in \"{key}\": \"{{{{{key}}}}}\""
+                )),
+            }]);
+        }
+    }
+    Ok(locale_of(found[0].unwrap_or("en"), found[1]))
+}
+
+/// The formats of a language as `lang` names it: `de`, `de-CH`, `sr-Latn-RS`.
+/// `region` goes before the one in the language.
+pub fn locale_of(lang: &str, region: Option<&str>) -> Locale {
+    let mut parts = lang.split(['-', '_']);
+    let language = parts.next().unwrap_or("en");
+    // A script such as "Latn" stands in front of the region.
+    let own = parts.find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()));
+    Locale::of(language, region.or(own))
 }
 
 /// Adds the values of `let` to the data. Gives the steps it took as well.
@@ -2209,6 +2660,7 @@ fn calculate(
     limits: &Limits,
 ) -> Result<(Map<String, Value>, usize), Vec<Problem>> {
     let mut work = 0;
+    let mut kept = 0;
     // Calculated values join the data, one after the other.
     match doc.get("let") {
         None | Some(Value::Null) => {}
@@ -2232,14 +2684,20 @@ fn calculate(
             for (name, expr) in ordered {
                 let data = Value::Object(std::mem::take(&mut merged));
                 let mut expander = Expander::new(&data, None, locale, limits);
-                expander.work = work;
+                (expander.work, expander.kept) = (work, kept);
                 expander.path = vec!["let".to_owned(), name.clone()];
-                let result = expander.evaluate(expr).map(Val::into_json);
+                let result = expander.evaluate(expr).and_then(|(value, _)| {
+                    let weight = value.weight();
+                    expander.spend(weight)?;
+                    expander.kept = expander.kept.saturating_add(weight);
+                    expander.check_kept()?;
+                    Ok(value.into_json())
+                });
                 if let Err(fail) = result {
                     expander.report(fail);
                     return Err(expander.problems);
                 }
-                work = expander.work;
+                (work, kept) = (expander.work, expander.kept);
                 let Value::Object(map) = data else {
                     unreachable!("built as an object above")
                 };
@@ -2278,6 +2736,12 @@ pub struct Filler {
     data: Value,
     locale: Locale,
     limits: Limits,
+    spent: Spent,
+}
+
+/// What has been used of the limits so far.
+#[derive(Debug, Clone, Copy, Default)]
+struct Spent {
     nodes: usize,
     bytes: usize,
     work: usize,
@@ -2299,16 +2763,36 @@ impl Filler {
         if !problems.is_empty() {
             return Err(problems);
         }
-        let locale = locale(words);
-        let (merged, work) = calculate(words, merged, locale, limits)?;
+        Self::over(words, merged, limits)
+    }
+
+    /// Calculates the values of `let` from the data.
+    fn over(
+        words: &Map<String, Value>,
+        data: Map<String, Value>,
+        limits: &Limits,
+    ) -> Result<Self, Vec<Problem>> {
+        let locale = locale(words, &data)?;
+        let (data, work) = calculate(words, data, locale, limits)?;
         Ok(Self {
-            data: Value::Object(merged),
+            data: Value::Object(data),
             locale,
             limits: limits.clone(),
-            nodes: 0,
-            bytes: 0,
-            work,
+            spent: Spent {
+                work,
+                ..Spent::default()
+            },
         })
+    }
+
+    /// The values it fills in: the data, and what `let` calculated from them.
+    pub fn values(&self) -> &Value {
+        &self.data
+    }
+
+    /// How it writes numbers and dates.
+    pub fn locale(&self) -> Locale {
+        self.locale
     }
 
     /// Fills a text. A text that is nothing but one placeholder gives the
@@ -2355,6 +2839,50 @@ impl Filler {
         self.run(path, names, Some(guard), |e| e.string(text))
     }
 
+    /// Like [`text_with`](Self::text_with), but always gives a text, also for
+    /// one placeholder alone: what would stand there in a sentence.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the placeholders of this text.
+    pub fn sentence(
+        &mut self,
+        text: &str,
+        path: &str,
+        names: &[(&str, &Value)],
+    ) -> Result<String, Vec<Problem>> {
+        let filled = self.run(path, names, None, |e| {
+            e.flat = true;
+            e.string(text)
+        })?;
+        Ok(match filled {
+            Value::String(text) => text,
+            _ => String::new(),
+        })
+    }
+
+    /// Whether a test holds, written as in `test` of `if`. A value that does
+    /// not exist counts as false.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the test.
+    pub fn test(
+        &mut self,
+        test: &str,
+        path: &str,
+        names: &[(&str, &Value)],
+    ) -> Result<bool, Vec<Problem>> {
+        self.run(path, names, None, |e| match e.holds(test) {
+            Ok(truth) => Value::Bool(truth),
+            Err(fail) => {
+                e.report(fail);
+                Value::Null
+            }
+        })
+        .map(|truth| truth == Value::Bool(true))
+    }
+
     /// The value of an expression, written without braces as in `in` of
     /// `each`: `items`, or `count(items) > 3`.
     ///
@@ -2368,7 +2896,7 @@ impl Filler {
         names: &[(&str, &Value)],
     ) -> Result<Value, Vec<Problem>> {
         self.run(path, names, None, |e| match e.evaluate(expression) {
-            Ok(value) => value.into_json(),
+            Ok((value, _)) => value.into_json(),
             Err(fail) => {
                 e.report(fail);
                 Value::Null
@@ -2384,22 +2912,23 @@ impl Filler {
         fill: impl FnOnce(&mut Expander<'s>) -> Value,
     ) -> Result<Value, Vec<Problem>> {
         let mut e = Expander::new(&self.data, None, self.locale, &self.limits);
+        (e.nodes, e.bytes, e.work) = (self.spent.nodes, self.spent.bytes, self.spent.work);
         e.base = path;
-        e.guard = guard;
-        (e.nodes, e.bytes, e.work) = (self.nodes, self.bytes, self.work);
+        e.rules.guard = guard;
         // The later of two names holds, as in a loop in a loop.
         e.scope = names
             .iter()
             .map(|(name, value)| Var {
                 name: (*name).to_owned(),
-                value: Cow::Borrowed(*value),
+                value: Held::Ref(value),
                 origin: Origin::Data,
+                kept: 0,
             })
             .collect();
         let out = fill(&mut e);
         e.count(&out);
-        let (nodes, bytes, work, problems) = (e.nodes, e.bytes, e.work, e.problems);
-        (self.nodes, self.bytes, self.work) = (nodes, bytes, work);
+        let (spent, problems) = (e.spent(), e.problems);
+        self.spent = spent;
         if problems.is_empty() {
             Ok(out)
         } else {
