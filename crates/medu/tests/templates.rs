@@ -526,3 +526,95 @@ fn properties_of_repeated_objects_are_told_apart() {
         }
     }
 }
+
+/// The ways in which text takes the colour of what is close around it, or a
+/// paint that hardly has another one.
+#[test]
+fn text_of_the_colour_of_a_tight_or_mixed_ground_is_reported() {
+    let warned = |content: Value| layout(&json!({ "medu": 1, "content": content })).warnings;
+    let text = |color: Value| json!({ "type": "paragraph", "text": "Geheim", "color": color });
+    let block = |more: Value, content: Value| {
+        let mut b = json!({ "type": "block", "content": [content] });
+        for (k, v) in more.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let blue = json!("#0000ff");
+    let square = json!({ "tile": [{ "type": "rect", "width": "1cm", "height": "1cm", "fill": "#0000ff", "stroke": "none" }] });
+    let tile = |content: Value| json!({ "tile": [content], "width": "3cm", "height": "3cm" });
+    let dot = json!({ "type": "rect", "width": "0.01pt", "height": "0.01pt", "fill": "black", "stroke": "none" });
+    let own = || text(blue.clone());
+    let hidden = [
+        ("tight", block(json!({ "fill": blue }), own())),
+        (
+            "inset",
+            block(json!({ "fill": blue, "inset": "1pt" }), own()),
+        ),
+        (
+            "clip",
+            block(
+                json!({ "radius": "8pt", "clip": true }),
+                block(json!({ "fill": blue, "inset": "10pt" }), own()),
+            ),
+        ),
+        (
+            "stripes",
+            block(
+                json!({ "inset": "9pt", "fill": { "pattern": "stripes", "color": blue, "background": blue } }),
+                own(),
+            ),
+        ),
+        (
+            "tile",
+            block(json!({ "inset": "9pt", "fill": square }), own()),
+        ),
+        (
+            "cell",
+            json!({ "type": "table", "rows": [[{ "type": "cell", "fill": blue, "inset": "0pt", "content": [own()] }]] }),
+        ),
+        (
+            "space in a tile",
+            text(tile(
+                json!({ "type": "paragraph", "text": " ", "color": "black" }),
+            )),
+        ),
+        ("dot in a tile", text(tile(dot))),
+        (
+            "thin stripes",
+            text(
+                json!({ "pattern": "stripes", "color": "black", "background": "white", "thickness": "0.01pt", "gap": "100pt" }),
+            ),
+        ),
+        (
+            "gradient",
+            text(
+                json!({ "gradient": "linear", "stops": ["white", { "color": "white", "at": "99.9%" }, "black"] }),
+            ),
+        ),
+    ];
+    for (name, content) in hidden {
+        let warnings = warned(json!([content]));
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("Geheim"),
+            "{name}: {warnings:?}"
+        );
+    }
+    let seen = [
+        block(json!({ "fill": blue }), text(json!("white"))),
+        block(
+            json!({ "fill": square, "radius": "5pt" }),
+            text(json!("white")),
+        ),
+        block(
+            json!({ "radius": "8pt", "clip": true }),
+            block(json!({ "fill": blue }), text(json!("white"))),
+        ),
+        text(json!({ "pattern": "stripes", "color": "black", "gap": "2pt" })),
+        text(json!({ "gradient": "linear", "stops": ["white", "black"] })),
+        text(square),
+    ];
+    for content in seen {
+        assert_eq!(warned(json!([content])), Vec::<String>::new(), "{content}");
+    }
+}

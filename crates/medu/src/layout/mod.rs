@@ -9,7 +9,7 @@ pub mod grid;
 pub mod inline;
 pub mod math;
 pub mod pages;
-mod unseen;
+pub mod unseen;
 mod words;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

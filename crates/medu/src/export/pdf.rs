@@ -31,6 +31,7 @@ use crate::frame::{
 use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::invoice::EInvoice;
 use crate::layout::pages::{Layout, anchor_positions};
+use crate::layout::unseen::Around;
 use crate::model::Info;
 use crate::paint::{Gradient, GradientShape, Paint, Pattern, Placed, PlacedKind, Spread, Tile};
 
@@ -334,8 +335,12 @@ struct Exporter {
     /// corners of their places.
     fields: Vec<Arc<crate::field::Placed>>,
     found_fields: Vec<([Point; 4], usize, usize)>,
+    /// The first field of each name.
+    field_names: HashMap<String, usize>,
     /// Whether fields are only drawn.
     flat: bool,
+    /// What is around the content that is written.
+    around: Around,
     structure: Structure,
     /// The size of the current page.
     page: Size,
@@ -945,6 +950,8 @@ impl Exporter {
                         // something went wrong.
                         let (layers, written) = match layers {
                             Ok(n) => {
+                                let around = self.around.within(g, inner);
+                                let before = around.map(|a| std::mem::replace(&mut self.around, a));
                                 let done = self.frame(
                                     surface,
                                     &g.frame,
@@ -953,6 +960,9 @@ impl Exporter {
                                     place,
                                     depth + 1,
                                 );
+                                if let Some(before) = before {
+                                    self.around = before;
+                                }
                                 (n, done)
                             }
                             Err(e) => (0, Err(e)),
@@ -981,15 +991,24 @@ impl Exporter {
                 }
                 Item::Field(field) => {
                     let look = field.looks.get(field.now);
-                    if self.flat || self.structure.bare {
+                    let corners = field.corners(ts.pre_concat(Transform::translate(p.x, p.y)));
+                    let name = field.field.name.trim();
+                    // Those of one name are one field. Signatures are not, and
+                    // only the first can be signed.
+                    let fits = match self.field_names.get(name) {
+                        Some(i) => crate::field::go_together(&self.fields[*i].field, &field.field),
+                        None => true,
+                    };
+                    let is_whole = fits && self.around.shows(corners);
+                    if self.flat || self.structure.bare || !is_whole {
                         if let Some(look) = look {
                             self.frame(surface, look, p, ts, place, depth + 1)?;
                         }
                         continue;
                     }
-                    let Size { w, h } = field.size;
-                    let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
-                        .map(|(x, y)| ts.apply(p + Point::new(x, y)));
+                    self.field_names
+                        .entry(name.to_owned())
+                        .or_insert(self.fields.len());
                     let node = self.structure.field(place);
                     self.found_fields.push((corners, self.fields.len(), node));
                     self.fields.push(field.clone());
@@ -1476,7 +1495,9 @@ pub fn export_pdf(
         links: Vec::new(),
         fields: Vec::new(),
         found_fields: Vec::new(),
+        field_names: HashMap::new(),
         flat: setup.flat_fields,
+        around: Around::NONE,
         structure: Structure::new(&clean(lang)),
         page: Size::ZERO,
         may_smooth: setup.e_invoice.is_none()

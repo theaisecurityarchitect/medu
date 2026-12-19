@@ -98,6 +98,7 @@ fn wrong_fields_are_explained() {
         (r#""name":"a","comb":true"#, "max_length"),
         (r#""name":"a","max_length":2,"value":"abc""#, "longer"),
         (r#""name":"a","kind":"signature","value":"abc""#, "is for"),
+        (r#""name":"a","password":true,"value":"x""#, "could read it"),
     ] {
         let e = problem(field(more));
         assert!(e.contains(expected), "{more}: {e}");
@@ -109,4 +110,65 @@ fn wrong_fields_are_explained() {
     assert!(two(a, b).contains("two fields named \"a\""));
     let r = |v: &str| json!({ "type": "field", "name": "r", "kind": "radio", "value": v, "checked": true });
     assert!(two(r("1"), r("2")).contains("are chosen"));
+}
+
+/// Programs show fields over everything and as a whole. Where the document
+/// shows them otherwise they are only drawn.
+#[test]
+fn fields_that_are_cut_off_are_drawn() {
+    let field = json!({ "type": "field", "name": "a", "value": "1", "width": "3cm" });
+    let made = |content: &Value| {
+        let doc = json!({ "medu": 1, "content": [content] }).to_string();
+        let made = medu::render_pdf(&doc, &FontBook::new(), &Limits::default()).unwrap();
+        let pdf = String::from_utf8_lossy(&made.pdf).into_owned();
+        (pdf.contains("/Subtype/Widget"), made.warnings)
+    };
+    let clip = |height: &str, radius: &str| json!({ "type": "block", "clip": true, "height": height, "radius": radius, "content": [field] });
+    for content in [clip("5pt", "0pt"), clip("3cm", "1cm")] {
+        let (is_field, warnings) = made(&content);
+        assert!(!is_field, "{content}");
+        assert!(
+            warnings.iter().any(|w| w.contains("cannot be filled in")),
+            "{warnings:?}"
+        );
+    }
+    for content in [clip("3cm", "0pt"), clip("3cm", "2pt"), field.clone()] {
+        assert_eq!(made(&content), (true, Vec::new()), "{content}");
+    }
+}
+
+#[test]
+fn fields_of_all_page_setups_belong_together() {
+    let field = |more: Value| {
+        let mut all = json!({ "type": "field", "name": "h" });
+        for (k, v) in more.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        all
+    };
+    let doc = |first: Value, second: Value, mark: Value| {
+        json!({ "medu": 1, "page": { "header": [first], "watermark": mark }, "content": [
+            "a", { "type": "pagebreak", "page": { "header": [second] } }, "b"] })
+    };
+    let limits = Limits::default();
+    let check = |doc: Value| match medu::parse(&doc.to_string(), &limits) {
+        Ok(_) => String::new(),
+        Err(e) => e.to_string(),
+    };
+    let (text, button) = (field(json!({})), field(json!({ "kind": "checkbox" })));
+    assert_eq!(check(doc(text.clone(), text.clone(), Value::Null)), "");
+    let e = check(doc(text.clone(), button.clone(), Value::Null));
+    assert!(e.contains("two fields named"), "{e}");
+    let e = check(doc(text.clone(), text, json!([button])));
+    assert!(e.contains("two fields named"), "{e}");
+    // A signature in a footer can be signed in one place only.
+    let sign = field(json!({ "kind": "signature" }));
+    let pdf = render(
+        &json!({ "medu": 1, "page": { "numbering": "1", "footer": [sign] },
+        "content": ["a", { "type": "pagebreak" }, "b"] }),
+    );
+    assert_eq!(pdf.matches("/Subtype/Widget").count(), 1);
+    // The pages of the looks have no numbers left.
+    let labels = part(&pdf, "/Nums");
+    assert_eq!(labels.matches(" 0 R").count(), 2, "{labels}");
 }

@@ -55,7 +55,9 @@ fn about(field: &Field, shown: &Placed, chosen: Option<String>) -> String {
         FieldKind::Checkbox | FieldKind::Radio => {
             out.push_str("/FT/Btn");
             if field.kind == FieldKind::Radio {
-                flags |= 1 << 14 | 1 << 15;
+                // No button can be chosen away, and those that stand for the
+                // same are chosen together.
+                flags |= 1 << 14 | 1 << 15 | 1 << 25;
             }
             let chosen = chosen.unwrap_or_else(|| "/Off".into());
             let _ = write!(out, "/V{chosen}/DV{chosen}");
@@ -163,6 +165,30 @@ pub fn make(pdf: &[u8], fields: &[Arc<Placed>]) -> Option<Vec<u8>> {
     let left: Vec<String> = pages.iter().map(|p| format!("{p} 0 R")).collect();
     file.set(tree, "Kids", &format!("[{}]", left.join(" ")))?;
     file.set(tree, "Count", &left.len().to_string())?;
+
+    // The numbers of the pages that were taken out.
+    if let Some(labels) = file.leads_to(catalog, "PageLabels") {
+        let list = get(file.part(labels)?, "Nums")?;
+        let inner = std::str::from_utf8(list.get(1..list.len() - 1)?).ok()?;
+        let mut left_over = String::new();
+        // Each has a number and the name of a part.
+        let words: Vec<&str> = inner.split_ascii_whitespace().collect();
+        let mut gone = Vec::new();
+        let (each, []) = words.as_chunks::<4>() else {
+            return None;
+        };
+        for one in each {
+            if one[0].parse::<usize>().ok()? < left.len() {
+                let _ = write!(left_over, "{} ", one.join(" "));
+            } else {
+                gone.push(named(one[1..].join(" ").as_bytes())?);
+            }
+        }
+        file.set(labels, "Nums", &format!("[{}]", left_over.trim_end()))?;
+        for id in gone {
+            file.remove(id);
+        }
+    }
 
     // On which page each place is.
     let mut on_page = BTreeMap::new();

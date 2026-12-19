@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::decode::{Cx, Decode, Defs, suggest};
 use crate::frame::Frame;
-use crate::geom::{HAlign, Length, Rel, Size, Sizing};
-use crate::model::{Document, Fill, Node, StrokeSpec, StyleProps};
+use crate::geom::{HAlign, Length, Point, Rel, Size, Sizing, Transform};
+use crate::model::{Document, Fill, Node, PageSetup, StrokeSpec, StyleProps};
 use crate::{keyword, object};
 
 /// The most choices of a field.
@@ -224,6 +224,14 @@ impl Field {
                     cx.error("the value is none of the options", suggest(value, &names));
                 });
             }
+            if self.password && !value.is_empty() {
+                cx.key("value", |cx| {
+                    cx.error(
+                        "a password cannot be filled in beforehand: everybody could read it in the file",
+                        None,
+                    );
+                });
+            }
             if self.max_length.is_some_and(|n| value.chars().count() > n) {
                 cx.key("value", |cx| {
                     cx.error("the value is longer than \"max_length\"", None)
@@ -242,16 +250,26 @@ impl Field {
 pub fn check_all(doc: &Document, cx: &mut Cx) {
     let mut known: HashMap<&str, (&Field, bool)> = HashMap::new();
     let mut problems = Vec::new();
-    let page = &doc.page;
-    let around = [
-        &page.header,
-        &page.footer,
-        &page.background,
-        &page.foreground,
-    ];
-    let around = around.into_iter().flatten();
-    for content in around.chain([&doc.content]) {
-        crate::layout::pages::walk(&content.0, &mut |node| {
+    let mut setups: Vec<&PageSetup> = vec![&doc.page];
+    crate::layout::pages::walk(&doc.content.0, &mut |node| {
+        if let Node::Pagebreak(b) = node
+            && let Some(change) = &b.page
+        {
+            setups.push(&change.setup);
+        }
+    });
+    let around = setups.into_iter().flat_map(|page| {
+        let content = [
+            &page.header,
+            &page.footer,
+            &page.background,
+            &page.foreground,
+        ];
+        let content = content.into_iter().flatten().map(|c| &c.0);
+        content.chain(page.watermark.iter().map(|w| &w.0.text.0))
+    });
+    for content in around.chain([&doc.content.0]) {
+        crate::layout::pages::walk(content, &mut |node| {
             let Node::Field(field) = node else { return };
             let name = field.name.trim();
             let (first, chosen) = known.entry(name).or_insert((field, false));
@@ -271,7 +289,7 @@ pub fn check_all(doc: &Document, cx: &mut Cx) {
 }
 
 /// Whether two fields of the same name can be one.
-fn go_together(a: &Field, b: &Field) -> bool {
+pub fn go_together(a: &Field, b: &Field) -> bool {
     let radio = a.kind == FieldKind::Radio;
     a.kind == b.kind
         && a.kind != FieldKind::Signature
@@ -307,6 +325,14 @@ pub struct Placed {
     pub ground: Option<crate::geom::Color>,
     /// See there.
     pub border: Option<(crate::geom::Color, f64)>,
+}
+
+impl Placed {
+    /// The corners of its place on the page.
+    pub fn corners(&self, ts: Transform) -> [Point; 4] {
+        let Size { w, h } = self.size;
+        [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| ts.apply(Point::new(x, y)))
+    }
 }
 
 /// The kinds of fonts every reader of PDF has.

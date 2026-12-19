@@ -1356,6 +1356,11 @@ pub fn layout_document(
             for note in super::unseen::notes(&pages) {
                 engine.warn(note);
             }
+            if !doc.pdf.flat_fields {
+                for note in super::unseen::fields(&pages) {
+                    engine.warn(note);
+                }
+            }
             let mut warnings = std::mem::take(&mut engine.warnings);
             for note in info.notes.iter().take(20) {
                 if !warnings.contains(note) {

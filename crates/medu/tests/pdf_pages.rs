@@ -1423,3 +1423,99 @@ fn photos_keep_the_colours_the_pdf_says() {
         assert_eq!(named, is_named, "{name}");
     }
 }
+
+/// A scanned picture may be small and still paint over itself very often.
+#[test]
+fn scanned_pictures_that_paint_too_much_are_left_out() {
+    let segment = |number: u32, kind: u8, data: &[u8]| {
+        let mut out = number.to_be_bytes().to_vec();
+        out.extend([kind, 0, 1]);
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(data);
+        out
+    };
+    let scan = |times: u32| {
+        let mut size = [3000_u32.to_be_bytes(); 2].concat();
+        let mut data = segment(0, 48, &[&size[..], &[0; 11]].concat());
+        size.extend([0; 9]);
+        // Packed as faxes are: nothing but the end.
+        size.extend([1, 0x00, 0x10, 0x01]);
+        for i in 0..times {
+            data.extend(segment(i + 1, 38, &size));
+        }
+        data
+    };
+    let about = |more: &str| {
+        format!(
+            "/Subtype/Image/Width 3000/Height 3000/ColorSpace/DeviceGray/BitsPerComponent 1\
+             /Filter/JBIG2Decode{more}"
+        )
+    };
+    let shown = |objects: &[Vec<u8>]| {
+        let start = Instant::now();
+        let (_, warnings) = pixels(page(
+            "q 100 0 0 100 0 0 cm /I Do Q",
+            "/XObject<</I 5 0 R>>",
+            objects,
+        ));
+        assert!(start.elapsed().as_secs() < 20);
+        warnings
+    };
+    assert_eq!(shown(&[part(&about(""), &scan(3))]), Vec::<String>::new());
+    let many = shown(&[part(&about(""), &scan(20_000))]);
+    assert!(many[0].contains("too many pixels"), "{many:?}");
+    // What it shares with others is packed in the same way and shares itself.
+    let own = about("/DecodeParms<</JBIG2Globals 6 0 R>>");
+    let shared = part(
+        "/Filter/JBIG2Decode/DecodeParms<</JBIG2Globals 6 0 R>>",
+        &scan(1),
+    );
+    let itself = shown(&[part(&own, &scan(1)), shared]);
+    assert!(itself[0].contains("is left out"), "{itself:?}");
+}
+
+/// A picture in JPEG 2000 may bring its own colours.
+#[test]
+fn colours_follow_the_profile_within_jpeg_2000() {
+    let boxed = |kind: &[u8], data: &[u8]| {
+        let mut out = (data.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend(kind);
+        out.extend(data);
+        out
+    };
+    let grey = moxcms::ColorProfile::new_gray_with_gamma(3.0)
+        .encode()
+        .unwrap();
+    // 10 times 10 pixels without any data, which are all of the middle.
+    let mut stream = vec![0xff, 0x4f, 0xff, 0x51, 0, 41, 0, 0];
+    for n in [10_u32, 10, 0, 0, 10, 10, 0, 0] {
+        stream.extend(n.to_be_bytes());
+    }
+    stream.extend([0, 1, 7, 1, 1]);
+    stream.extend([0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, 0, 4, 4, 0, 1]);
+    stream.extend([0xff, 0x5c, 0, 4, 0x40, 8 << 3]);
+    stream.extend([
+        0xff, 0x90, 0, 10, 0, 0, 0, 0, 0, 15, 0, 1, 0xff, 0x93, 0, 0xff, 0xd9,
+    ]);
+    let mut made = boxed(b"jP  ", &[0x0d, 0x0a, 0x87, 0x0a]);
+    made.extend(boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "));
+    let head = boxed(b"ihdr", &[0, 0, 0, 10, 0, 0, 0, 10, 0, 1, 7, 7, 0, 0]);
+    let color = boxed(b"colr", &[&[2, 0, 0], &grey[..]].concat());
+    made.extend(boxed(b"jp2h", &[head, color].concat()));
+    made.extend(boxed(b"jp2c", &stream));
+    let shown = |space: &str| {
+        let about = format!("/Subtype/Image/Width 10/Height 10/Filter/JPXDecode{space}");
+        let (seen, warnings) = pixels(page(
+            "q 100 0 0 100 0 0 cm /I Do Q",
+            "/XObject<</I 5 0 R>>",
+            &[part(&about, &made)],
+        ));
+        assert_eq!(warnings, Vec::<String>::new());
+        at(&seen, 50, 50)[0]
+    };
+    let light = (128.0_f64 / 255.0).powi(3);
+    let v = ((1.055 * light.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8;
+    assert!(shown("").abs_diff(v) < 3, "{} {v}", shown(""));
+    // What the PDF says goes before.
+    assert!(shown("/ColorSpace/DeviceGray").abs_diff(128) < 3);
+}

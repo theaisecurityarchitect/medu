@@ -20,6 +20,7 @@ pub struct Revision<'a> {
     /// What is known of the whole file.
     pub trailer: Vec<u8>,
     /// Where the last table begins.
+    #[cfg(feature = "signatures")]
     table: usize,
     /// The parts that are no longer what the file says.
     changed: BTreeSet<u32>,
@@ -323,6 +324,7 @@ impl<'a> Revision<'a> {
             header,
             parts,
             trailer: trailer?.to_vec(),
+            #[cfg(feature = "signatures")]
             table: last,
             changed: BTreeSet::new(),
         })

@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hayro_interpret::encode::EncodedShadingType;
@@ -232,9 +233,59 @@ fn side(stream: &Stream<'_>, long: &str, short: &str) -> u64 {
     u64::from(get(long).max(get(short)))
 }
 
+/// How many pixels are worked on until a scanned picture is read, or nothing if
+/// that is too many. Its parts may lie over each other, and be made of parts of
+/// parts, so that only reading it tells.
+fn scan_work(stream: &Stream<'_>, data: &[u8]) -> Option<u64> {
+    /// The reader asks whether it shall go on after so many pixels at the
+    /// latest, and once for each part.
+    const STEP: u64 = 1 << 16;
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = asked.clone();
+    let most = MAX_UNPACKED as u64 / STEP;
+    let settings = hayro_jbig2::DecodeSettings {
+        memory_limit: Some(MAX_UNPACKED / 2),
+        cancel: Some(hayro_jbig2::CancelHandle::new(move || {
+            count.fetch_add(1, Ordering::Relaxed) >= most
+        })),
+        ..Default::default()
+    };
+    let harmless = |e: &hayro_jbig2::DecodeError| {
+        !matches!(
+            e,
+            hayro_jbig2::DecodeError::Cancelled | hayro_jbig2::DecodeError::MemoryLimitExceeded
+        )
+    };
+    let shared = shared_scans(stream);
+    // There is one place for what is shared. Whichever is used, all are tried.
+    let mut globals = Vec::new();
+    for part in &shared {
+        shared_size(part)?;
+        let part = part.decoded_data().ok()?;
+        match hayro_jbig2::Globals::new(&part, &settings) {
+            Ok(g) => globals.push(Some(g)),
+            Err(e) if harmless(&e) => {}
+            Err(_) => return None,
+        }
+    }
+    if globals.is_empty() {
+        globals.push(None);
+    }
+    for globals in &globals {
+        let page = hayro_jbig2::Page::new_embedded(data, globals.as_ref(), &settings);
+        if let Err(e) = page.and_then(|p| p.decode())
+            && !harmless(&e)
+        {
+            return None;
+        }
+    }
+    Some(asked.load(Ordering::Relaxed) * STEP)
+}
+
 /// How many pixels a picture says to have within itself, whatever the
-/// document says about it, and how many values each of them has.
-fn inner_pixels(stream: &Stream<'_>, data: &[u8], filter: Filter) -> (u64, u64) {
+/// document says about it, and how many values each of them has. `try_it` reads
+/// those whose description does not tell what they cost.
+fn inner_pixels(stream: &Stream<'_>, data: &[u8], filter: Filter, try_it: bool) -> (u64, u64) {
     match filter {
         Filter::Fax => {
             let most = |name| settings(stream.dict(), name).into_iter().max();
@@ -255,9 +306,14 @@ fn inner_pixels(stream: &Stream<'_>, data: &[u8], filter: Filter) -> (u64, u64) 
         Filter::Jbig2 => {
             let settings = hayro_jbig2::DecodeSettings::default();
             let page = hayro_jbig2::Page::new_embedded(data, None, &settings);
-            page.map_or((0, 1), |p| {
-                (u64::from(p.width()) * u64::from(p.height()), 1)
-            })
+            let pixels = page.map_or(0, |p| u64::from(p.width()) * u64::from(p.height()));
+            if try_it {
+                // A small file may paint over its picture very often.
+                let work = scan_work(stream, data);
+                (pixels.max(work.map_or(u64::MAX, |w| w / 4)), 1)
+            } else {
+                (pixels, 1)
+            }
         }
         Filter::Jpeg2000 => {
             // Looks at all that could be a beginning.
@@ -303,12 +359,17 @@ pub struct Unpacked {
 
 /// How large a part is once it is unpacked, up to a limit.
 pub fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
+    measured(stream, limit, true)
+}
+
+/// The same; scanned pictures are only tried if that is wanted.
+fn measured(stream: &Stream<'_>, limit: usize, try_it: bool) -> Option<Unpacked> {
     let filters = filters(stream);
     grown(
         &stream.raw_data(),
         &filters,
         stream.dict(),
-        Some(stream),
+        Some((stream, try_it)),
         limit,
         None,
     )
@@ -321,7 +382,7 @@ fn grown(
     data: &[u8],
     filters: &[Filter],
     dict: &Dict<'_>,
-    stream: Option<&Stream<'_>>,
+    stream: Option<(&Stream<'_>, bool)>,
     limit: usize,
     keep: Option<&mut Vec<u8>>,
 ) -> Option<Unpacked> {
@@ -364,10 +425,10 @@ fn grown(
             Filter::Ascii85 => now = from_letters(&now, true).into(),
             Filter::Fax | Filter::Jbig2 | Filter::Jpeg | Filter::Jpeg2000 => {
                 // What is no picture cannot be read as one.
-                let Some(stream) = stream else {
+                let Some((stream, try_it)) = stream else {
                     return bytes(0);
                 };
-                let (pixels, each) = inner_pixels(stream, &now, *filter);
+                let (pixels, each) = inner_pixels(stream, &now, *filter, try_it);
                 let bytes = usize::try_from(pixels.saturating_mul(each)).ok()?;
                 return (bytes <= limit).then_some(Unpacked { bytes, pixels });
             }
@@ -473,18 +534,36 @@ fn from_guesses(data: &[u8], dict: &Dict<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Whether what a picture shares with others is of a sound size.
-fn shared_fits(picture: &Stream<'_>) -> bool {
-    ["DP", "DecodeParms"].iter().all(|key| {
+/// What a scanned picture shares with others.
+fn shared_scans<'a>(picture: &Stream<'a>) -> Vec<Stream<'a>> {
+    let mut found = Vec::new();
+    for key in ["DP", "DecodeParms"] {
         let dict = picture.dict();
         let one = dict.get::<Dict<'_>>(key);
         let all = dict.get::<Array<'_>>(key);
         let all = all.iter().flat_map(|a| a.iter::<Object<'_>>());
-        one.into_iter()
-            .chain(all.filter_map(Object::into_dict))
-            .filter_map(|d| d.get::<Stream<'_>>("JBIG2Globals"))
-            .all(|shared| unpacked(&shared, MAX_PART).is_some())
-    })
+        found.extend(
+            one.into_iter()
+                .chain(all.filter_map(Object::into_dict))
+                .filter_map(|d| d.get::<Stream<'_>>("JBIG2Globals")),
+        );
+    }
+    found
+}
+
+/// Whether what a picture shares with others is of a sound size.
+fn shared_fits(picture: &Stream<'_>) -> bool {
+    let shared = shared_scans(picture);
+    shared.iter().all(|part| shared_size(part).is_some())
+}
+
+/// How large a part is that scanned pictures share. If it was packed as such a
+/// picture itself, it could share itself, and reading it would never end.
+fn shared_size(part: &Stream<'_>) -> Option<Unpacked> {
+    if filters(part).iter().any(|f| matches!(f, Filter::Jbig2)) {
+        return None;
+    }
+    unpacked(part, MAX_PART)
 }
 
 /// How many bytes come out of a deflated part, up to a limit.
@@ -766,7 +845,7 @@ pub fn open(data: &FileBytes) -> std::result::Result<Source, String> {
             // file may have many of them.
             let picture = is_picture(&stream);
             let limit = if picture { MAX_UNPACKED } else { MAX_PART };
-            match unpacked(&stream, limit) {
+            match measured(&stream, limit, !picture) {
                 Some(_) if picture => {}
                 Some(n) if all.saturating_add(n.bytes) <= MAX_UNPACKED => all += n.bytes,
                 _ => {
@@ -1899,6 +1978,7 @@ impl<'a> Painter<'_, '_, '_> {
             return Some((Arc::new(made), 1.0, 1.0));
         }
         let mut found = None;
+        let stream = image.stream();
         image.with_rgba(|image, alpha| found = Some((image, alpha)), None);
         let (image, alpha) = found?;
         let (w, h) = (image.width(), image.height());
@@ -1906,6 +1986,10 @@ impl<'a> Painter<'_, '_, '_> {
         let (data, each) = match image {
             ImageData::Rgb(d) => (d.data, 3),
             ImageData::Luma(d) => (d.data, 1),
+        };
+        let (data, each) = match self.own_colors(stream, &data, each) {
+            Some(rgb) => (rgb, 3),
+            None => (data, each),
         };
         let picture = match alpha {
             Some(alpha) => {
@@ -1915,6 +1999,26 @@ impl<'a> Painter<'_, '_, '_> {
             None => self.picture(data, each, w, h)?,
         };
         Some((picture, f64::from(sx), f64::from(sy)))
+    }
+
+    /// Pixels in sRGB, if the picture is in a JPEG 2000 file that brings the
+    /// profile of its colours and the PDF says nothing about them.
+    fn own_colors(&mut self, stream: &Stream<'_>, data: &[u8], each: usize) -> Option<Vec<u8>> {
+        if filters(stream).as_slice() != [Filter::Jpeg2000]
+            || stream.dict().contains_key("ColorSpace")
+        {
+            return None;
+        }
+        let packed = stream.raw_data();
+        let profile = jpeg2000_profile(&packed)?;
+        if let Err(e) = self.engine.ticks(500) {
+            self.stop(e);
+        }
+        let reader = crate::profile::Reader::new(profile, u8::try_from(each).ok()?).ok()?;
+        if reader.is_srgb() {
+            return None;
+        }
+        reader.to_srgb(data).ok()
     }
 
     /// The colour profile of a picture, if it is one that can be used and says
@@ -2177,6 +2281,37 @@ fn file(data: Vec<u8>, format: ImageFormat, width: u32, height: u32) -> Picture 
         turn: 1,
         profile: None,
         drawing: None,
+    }
+}
+
+/// The colour profile within a JPEG 2000 file, if its colours are said by one.
+fn jpeg2000_profile(data: &[u8]) -> Option<&[u8]> {
+    /// The content of the first box of a kind.
+    fn first<'d>(mut data: &'d [u8], kind: &[u8; 4]) -> Option<&'d [u8]> {
+        // There are a few of them in front of the picture itself.
+        for _ in 0..100 {
+            let (head, rest) = data.split_at_checked(8)?;
+            let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let (begin, size) = match size {
+                0 => (8, data.len()),
+                1 => {
+                    let long = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+                    (16, usize::try_from(long).ok()?)
+                }
+                _ => (8, size),
+            };
+            let inner = data.get(begin..size.min(data.len()))?;
+            if head[4..] == *kind {
+                return Some(inner);
+            }
+            data = data.get(size..)?;
+        }
+        None
+    }
+    // Other programs use the first as well. 1 stands for a space with a number.
+    match first(first(data, b"jp2h")?, b"colr")? {
+        [2, _, _, profile @ ..] => Some(profile),
+        _ => None,
     }
 }
 

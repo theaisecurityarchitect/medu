@@ -1617,6 +1617,7 @@ fn holds_text(command: &str) -> bool {
             | "textrm"
             | "textnormal"
             | "mbox"
+            | "fbox"
             | "textup"
             | "textbf"
             | "textit"

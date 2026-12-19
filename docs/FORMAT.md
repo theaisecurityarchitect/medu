@@ -440,7 +440,11 @@ Times or Courier, whichever is nearest to the font of the field. Pictures of the
 pages show the fields as they are, and so does a PDF with
 `"pdf": { "flat_fields": true }`, which nobody can fill in any more. Forms go
 together with all standards for archives and with `"ua-1"`. A field that is
-turned keeps its place but stands upright. Sending a form, scripts
+turned keeps its place but stands upright. Programs show fields over everything
+else on the page, whatever lies on top in the document. Where a field is cut
+off by a block, it is therefore only drawn, and a warning says so. A signature in a header or footer can be signed on the first
+page it stands on; on the others it is drawn. The value of a `password` cannot be
+given, as everybody could read it in the file. Sending a form, scripts
 and sums within a form do not exist here.
 
 ## Blacking out
@@ -448,7 +452,7 @@ and sums within a form do not exist here.
 `redact` puts a black bar where `text` would be, or a black box of a `height`
 in place of `content`. What is hidden is dropped as soon as the document is
 read. It is neither in the PDF nor in its bookmarks or a table of contents, and
-a reference to it is an error. The bar grows in coarse steps, so that its length
+a reference to it gives a warning and shows "??". The bar grows in coarse steps, so that its length
 does not give a name away; `words` sets it by hand. `reason` is shown on
 the bar. Those who have the text read out hear the word "redacted" in the
 language of the document.
