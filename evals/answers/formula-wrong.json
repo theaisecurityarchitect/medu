@@ -1,0 +1,16 @@
+{
+ "medu": 1,
+ "content": [
+  {
+   "type": "heading",
+   "text": "Theorem of Pythagoras"
+  },
+  {
+   "type": "equation",
+   "tex": "a^2 + b^2 = c^2",
+   "numbering": "(1)",
+   "label": "pythagoras"
+  },
+  "By (1) the third side follows."
+ ]
+}

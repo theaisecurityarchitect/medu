@@ -1,0 +1,40 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "page": {
+  "footer": [
+   [
+    "Seite ",
+    {
+     "type": "page_number"
+    },
+    " von ",
+    {
+     "type": "page_count"
+    }
+   ]
+  ]
+ },
+ "content": [
+  {
+   "type": "heading",
+   "text": "§ 1 Gegenstand"
+  },
+  "Das ist vereinbart.",
+  {
+   "type": "heading",
+   "text": "§ 2 Vergütung"
+  },
+  "Das ist vereinbart.",
+  {
+   "type": "heading",
+   "text": "§ 3 Laufzeit"
+  },
+  "Das ist vereinbart.",
+  {
+   "type": "heading",
+   "text": "§ 4 Schlussbestimmungen"
+  },
+  "Das ist vereinbart."
+ ]
+}

@@ -1,0 +1,25 @@
+{
+  "about": "Tasks in plain words for a model that writes documents with Medu. It may call medu example, schema, check, expand and render. What counts are the files it leaves in the folder of the task, never what it says: document.json, and result.pdf made from it. crates/medu-cli/examples/tasks.rs prepares the folders and looks at what the documents say. evals/answers has right and wrong answers to test the check itself; whoever does the tasks must not see them. Somebody looks at the pages as well: a check does not see whether one looks good.",
+  "tasks": [
+    { "id": "rechnung", "words": ["Nordwind GmbH", "Petra Klein", "Beratung", "Bücher"],
+      "ask": "Schreibe eine Rechnung der Nordwind GmbH an Petra Klein: 3 Stunden Beratung zu je 80 Euro und 2 Bücher zu je 25 Euro, beides netto. Dazu kommen 19 Prozent Mehrwertsteuer. Die Posten stehen in einer Tabelle, darunter die Summe netto, die Steuer und der Betrag, der zu zahlen ist." },
+    { "id": "brief", "words": ["Petra Klein", "Kündigung", "31. März 2027", "Mit freundlichen Grüßen", "Jonas Berg"],
+      "ask": "Schreibe einen Brief von Jonas Berg an Petra Klein: Er kündigt die Wohnung zum 31. März 2027. Das Wort Kündigung steht im Betreff, am Ende steht Mit freundlichen Grüßen. Der Brief passt auf eine Seite." },
+    { "id": "report", "words": ["Sales", "Costs", "Outlook", "Q1", "Q4"],
+      "ask": "Write a short business report with a table of contents and the chapters Sales, Costs and Outlook. Under Sales there is a chart of the four quarters Q1 to Q4 with the values 120, 150, 90 and 180. Each page has its page number in the footer." },
+    { "id": "template", "data": "data.json", "words": ["Anna Example", "Desk", "Lamp"],
+      "give": { "data.json": "{\"customer\": \"Anna Example\", \"items\": [{\"name\": \"Desk\", \"quantity\": 2, \"price\": 150}, {\"name\": \"Lamp\", \"quantity\": 1, \"price\": 40}]}" },
+      "ask": "Make an offer as a template: document.json holds no names or numbers of its own, they come from data.json, which medu gets with --data. The offer greets the customer and has a table with a row for each item: its name, the quantity and quantity times price. Under it stands the sum of all items. The same document.json has to work later with other data that is made in the same way." },
+    { "id": "form", "words": ["Germany", "Newsletter"],
+      "ask": "Make a form that can be filled in within the PDF: a text field with the name \"name\" that has to be filled in, a list that folds out with the name \"country\" and the choices Germany, Austria and Switzerland, where Germany is chosen, and a box to tick with the name \"newsletter\", with the word Newsletter beside it." },
+    { "id": "e-invoice", "words": ["Example Ltd", "Bakery Sunshine"],
+      "ask": "Make an electronic invoice that programs can read (ZUGFeRD), number 2027-0001 of 2027-01-15, from Example Ltd, Hafenstrasse 12, 20457 Hamburg, Germany, VAT number DE123456789, to Bakery Sunshine, 34117 Kassel, Germany: 10 hours of Consulting at 100 euros each, plus 19 % tax. It is due on 2027-01-29, to the account DE89 3704 0044 0532 0130 00. The page shows the same numbers." },
+    { "id": "formula", "words": ["Theorem"],
+      "ask": "Write a page about the theorem of Pythagoras, with the heading Theorem of Pythagoras. The formula a^2 + b^2 = c^2 stands on a line of its own and has a number in round brackets. A sentence after it refers to the formula, so that the number in the sentence always fits." },
+    { "id": "vertrag", "words": ["Gegenstand", "Vergütung", "Laufzeit", "Schlussbestimmungen"],
+      "ask": "Schreibe einen kurzen Dienstvertrag mit den vier Überschriften Gegenstand, Vergütung, Laufzeit und Schlussbestimmungen. Sie werden von selbst gezählt und sehen so aus: § 1 Gegenstand. In der Fußzeile steht auf jeder Seite, welche Seite von wie vielen es ist." },
+    { "id": "mend", "words": ["Stock", "Desk", "Lamp", "12", "30"],
+      "give": { "given.json": "{\"medu\": 1, \"content\": [{\"type\": \"heading\", \"text\": \"Stock\", \"color\": \"navi\"}, {\"type\": \"tabel\", \"columns\": [\"1fr\", \"auto\"], \"header\": [[\"Item\", \"Number\"]], \"rows\": [[\"Desk\", \"12\"], [\"Lamp\", \"30\"]]}]}" },
+      "ask": "The file given.json cannot be made into a PDF. Find out why, put it right and save it as document.json. The heading stays navy blue and the table stays a table." }
+  ]
+}

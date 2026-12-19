@@ -31,6 +31,8 @@ medu template invoice --lang de -o invoice.json   # a ready-made one to start fr
 medu render letter.json --theme house.json --data customer.json -o letter.pdf
 medu check invoice.json                     # only say what is wrong
 medu schema > medu.schema.json              # the JSON Schema of the format
+medu schema table                           # the same for one element, in short
+medu example table                          # a short document that shows it
 medu fonts                                  # the fonts Medu knows
 ```
 

@@ -1,0 +1,16 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "content": [
+  "Jonas Berg",
+  "Petra Klein",
+  {
+   "type": "strong",
+   "text": "Kündigung der Wohnung"
+  },
+  "Sehr geehrte Frau Klein,",
+  "hiermit kündige ich die Wohnung zum 31. März 2027.",
+  "Mit freundlichen Grüßen",
+  "Jonas Berg"
+ ]
+}

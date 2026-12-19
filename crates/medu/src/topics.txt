@@ -1,0 +1,287 @@
+## document
+{
+  "medu": 1,
+  "lang": "en",
+  "info": { "title": "Minutes of 5 May", "author": "Example Ltd" },
+  "page": { "paper": "a4", "margin": "2.5cm" },
+  "font": "Libertinus Serif",
+  "size": 11,
+  "styles": { "heading": { "color": "navy" }, "note": { "italic": true, "color": "gray" } },
+  "content": [
+    { "type": "heading", "text": "Minutes" },
+    "A string is a paragraph.",
+    ["A list is one paragraph with ", { "type": "strong", "text": "bold" }, " words in it."],
+    { "type": "list", "items": ["First point", "Second point"] },
+    { "type": "paragraph", "style": "note", "text": "Written by the office." }
+  ]
+}
+## text
+{
+  "medu": 1,
+  "lang": "en",
+  "size": 11,
+  "justify": true,
+  "hyphenate": true,
+  "content": [
+    "These words have the size of the document.",
+    { "type": "paragraph", "size": "14pt", "weight": "bold", "color": "#336699", "align": "center",
+      "text": "Every element takes the properties of text." }
+  ]
+}
+## paint
+{ "type": "rect", "width": "6cm", "height": "1cm",
+  "fill": { "gradient": "linear", "stops": ["navy", "teal"], "angle": 0 } },
+{ "type": "rect", "width": "6cm", "height": "1cm",
+  "fill": { "pattern": "stripes", "color": "navy", "background": "white", "gap": "4pt", "angle": 45 } },
+{ "type": "rect", "width": "6cm", "height": "1cm", "fill": "#336699" }
+## page
+{
+  "medu": 1,
+  "page": {
+    "paper": "a4", "margin": { "top": "3cm", "bottom": "2.5cm", "x": "2cm" }, "numbering": "1",
+    "header": ["Example Ltd"],
+    "footer": [{ "type": "paragraph", "align": "center",
+      "text": ["Page ", { "type": "page_number" }, " of ", { "type": "page_count" }] }]
+  },
+  "content": ["The text of the page."]
+}
+## data
+{
+  "medu": 1,
+  "data": { "customer": "Anna Example", "items": [
+    { "name": "Desk", "quantity": 2, "price": 150 }, { "name": "Lamp", "quantity": 1, "price": 40 }
+  ] },
+  "content": [
+    "Dear {{ customer }},",
+    { "type": "table", "columns": ["1fr", "auto"], "header": [["Item", "Price"]], "rows": [
+      { "type": "each", "in": "items", "as": "item", "content": [
+        ["{{ item.quantity }} × {{ item.name }}", "{{ item.quantity * item.price | currency:EUR }}"]
+      ] }
+    ] },
+    { "type": "if", "test": "count(items) > 1", "content": ["Thank you for both."], "else": ["Thank you."] }
+  ]
+}
+## pdf
+{
+  "medu": 1,
+  "info": { "title": "Report", "date": "2026-01-31" },
+  "pdf": { "standard": "a-2b" },
+  "content": ["A file for the archive."]
+}
+## invoice
+{
+  "medu": 1,
+  "info": { "title": "Invoice 2026-0001", "date": "2026-01-31" },
+  "pdf": { "e_invoice": {
+    "number": "2026-0001",
+    "seller": { "name": "Example Ltd", "vat_id": "DE123456789", "street": "Hafenstraße 12",
+      "postcode": "20457", "city": "Hamburg", "country": "DE" },
+    "buyer": { "name": "Bakery Sunshine", "postcode": "34117", "city": "Kassel", "country": "DE" },
+    "items": [{ "name": "Consulting", "quantity": 6.5, "unit": "hour", "price": 96, "tax_rate": 0.19 }],
+    "payment": { "iban": "DE89 3704 0044 0532 0130 00", "due": "2026-02-14" },
+    "total": 742.56
+  } },
+  "content": ["Total 742.56 €"]
+}
+## work
+[ "See ", { "type": "cite", "to": "knuth84" }, "." ],
+{ "type": "bibliography", "citation_style": "author-date", "sources": [
+  { "key": "knuth84", "type": "book", "title": "The TeXbook", "author": "Donald E. Knuth",
+    "publisher": "Addison-Wesley", "issued": "1984" }
+] }
+## paragraph
+{ "type": "paragraph", "align": "center", "text": ["One ", { "type": "emph", "text": "paragraph" }, "."] }
+## heading
+{ "type": "heading", "level": 1, "numbering": "1.", "label": "start", "text": "Introduction" },
+"The text of the chapter."
+## span
+[ "In the line: ", { "type": "span", "color": "red", "size": "14pt", "text": "other words" } ]
+## strong
+[ "This is ", { "type": "strong", "text": "important" }, "." ]
+## emph
+[ "This is ", { "type": "emph", "text": "stressed" }, "." ]
+## underline
+[ "This is ", { "type": "underline", "text": "underlined" }, "." ]
+## strike
+[ "This is ", { "type": "strike", "text": "no longer true" }, "." ]
+## overline
+[ "This has ", { "type": "overline", "text": "a line above" }, "." ]
+## highlight
+[ "This is ", { "type": "highlight", "text": "marked" }, "." ]
+## sub
+[ "H", { "type": "sub", "text": "2" }, "O" ]
+## super
+[ "20 m", { "type": "super", "text": "2" } ]
+## smallcaps
+[ "By ", { "type": "smallcaps", "text": "Anna Example" } ]
+## upper
+[ { "type": "upper", "text": "in large letters" } ]
+## lower
+[ { "type": "lower", "text": "In Small Letters" } ]
+## link
+[ "See ", { "type": "link", "to": "https://example.com", "text": "our page" }, "." ]
+## linebreak
+[ "Hafenstraße 12", { "type": "linebreak" }, "20457 Hamburg" ]
+## space
+[ "Left", { "type": "space", "amount": "1fr" }, "right" ]
+## pagebreak
+"The first page.",
+{ "type": "pagebreak" },
+"The second page."
+## colbreak
+{ "type": "columns", "count": 2, "content": ["The first column.", { "type": "colbreak" }, "The second column."] }
+## flush
+{ "type": "figure", "placement": "top", "content": ["At the top"], "caption": "A floating figure" },
+{ "type": "flush" },
+"What comes after the floating figures."
+## block
+{ "type": "block", "fill": "#eef3fa", "stroke": "1pt navy", "radius": "4pt", "inset": "10pt", "width": "100%",
+  "content": ["Several paragraphs", "on a coloured ground."] }
+## box
+[ "A ", { "type": "box", "stroke": "0.5pt black", "inset": "2pt", "content": ["box"] }, " in the line." ]
+## stack
+{ "type": "stack", "spacing": "6pt", "items": ["First", "Second"] }
+## table
+{ "type": "table", "columns": ["1fr", "auto", "auto"], "column_align": ["left", "right", "right"],
+  "header": [["Item", "Quantity", "Price"]],
+  "rows": [
+    ["Desk", "2", "300.00 €"],
+    ["Lamp", "1", "40.00 €"],
+    [{ "type": "cell", "colspan": 2, "content": ["Total"] }, "340.00 €"]
+  ] }
+## grid
+{ "type": "grid", "columns": ["1fr", "1fr"], "column_gutter": "1cm", "rows": [["On the left", "On the right"]] }
+## list
+{ "type": "list", "items": ["First", [["Second, ", { "type": "strong", "text": "bold" }]], "Third"] }
+## enum
+{ "type": "enum", "numbering": "1.", "items": ["Open the box", "Read the paper", "Press the button"] }
+## terms
+{ "type": "terms", "items": [
+  { "term": "JSON", "description": "A way to write data as text." },
+  { "term": "PDF", "description": "A file for printing." }
+] }
+## line
+{ "type": "line", "length": "5cm", "stroke": "1pt navy" }
+## divider
+"Above", { "type": "divider", "length": "100%", "stroke": "0.5pt gray" }, "Below"
+## rect
+{ "type": "rect", "width": "5cm", "height": "2cm", "fill": "#eef3fa", "stroke": "1pt navy", "radius": "4pt",
+  "content": ["In the box"] }
+## ellipse
+{ "type": "ellipse", "width": "5cm", "height": "2cm", "fill": "#eef3fa", "stroke": "1pt navy" }
+## circle
+{ "type": "circle", "radius": "1cm", "fill": "orange" }
+## polygon
+{ "type": "polygon", "points": [["0cm", "2cm"], ["1.5cm", "0cm"], ["3cm", "2cm"]], "fill": "teal" }
+## curve
+{ "type": "curve", "stroke": "2pt navy", "path": [
+  { "move": ["0cm", "1cm"] },
+  { "cubic": ["3cm", "1cm"], "from": ["1cm", "0cm"], "to": ["2cm", "2cm"] }
+] }
+## image
+{ "type": "image", "width": "3cm", "alt": "A blue square",
+  "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='blue'/%3E%3C/svg%3E" }
+## title
+{ "type": "title", "text": "Annual report" }
+## code
+{ "type": "code", "language": "rust", "text": "fn main() {\n    println!(\"Hello\");\n}" }
+## barcode
+{ "type": "barcode", "kind": "qr", "value": "https://example.com", "width": "3cm" }
+## diagram
+{ "type": "diagram", "width": "6cm", "alt": "An order is checked, then shipped",
+  "source": "flowchart LR\n  A[Order] --> B[Check] --> C[Ship]" }
+## chart
+{ "type": "chart", "kind": "column", "width": "12cm", "height": "6cm", "show_values": true,
+  "alt": "Sales by quarter: 120, 150, 90, 180",
+  "labels": ["Q1", "Q2", "Q3", "Q4"], "series": [{ "name": "Sales", "values": [120, 150, 90, 180] }] }
+## math
+[ "The area is ", { "type": "math", "tex": "A = \\pi r^2" }, "." ]
+## equation
+{ "type": "equation", "tex": "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", "numbering": "(1)", "label": "roots" }
+## repeat
+[ "Chapter 1 ", { "type": "box", "width": "1fr", "content": [{ "type": "repeat", "content": ["."] }] }, " 5" ]
+## figure
+{ "type": "figure", "label": "shape", "caption": "A shape",
+  "content": [{ "type": "rect", "width": "4cm", "height": "2cm", "fill": "teal" }] },
+[ "It is shown in ", { "type": "ref", "to": "shape" }, "." ]
+## ref
+{ "type": "heading", "numbering": "1", "label": "rules", "text": "Rules" },
+[ "See ", { "type": "ref", "to": "rules" }, " on ", { "type": "ref", "to": "rules", "form": "page" }, "." ]
+## cite
+[ "As shown in ", { "type": "cite", "to": "knuth84", "locator": "94" }, "." ],
+{ "type": "bibliography", "sources": "@book{knuth84, title={The TeXbook}, author={Knuth, Donald E.}, year=1984}" }
+## bibliography
+[ "As shown in ", { "type": "cite", "to": "knuth84" }, "." ],
+{ "type": "bibliography", "title": "Literature", "citation_style": "numeric", "sources": [
+  { "key": "knuth84", "type": "book", "title": "The TeXbook", "author": "Donald E. Knuth", "issued": "1984" }
+] }
+## outline
+{ "type": "outline", "title": "Contents", "depth": 2 },
+{ "type": "heading", "text": "First chapter" },
+{ "type": "heading", "text": "Second chapter" }
+## running_heading
+{
+  "medu": 1,
+  "page": { "header": [[{ "type": "running_heading", "level": 1 }]] },
+  "content": [{ "type": "heading", "text": "First chapter" }, "The header names the chapter."]
+}
+## counter
+[ "Exhibit ", { "type": "counter", "name": "exhibit", "numbering": "A" } ],
+[ "Exhibit ", { "type": "counter", "name": "exhibit", "numbering": "A" } ]
+## mark
+{
+  "medu": 1,
+  "page": { "header": [[{ "type": "running", "name": "word", "pick": "first" }]] },
+  "content": [["apple", { "type": "mark", "name": "word", "text": "apple" }, ": a fruit"]]
+}
+## running
+{
+  "medu": 1,
+  "page": { "header": [[{ "type": "running", "name": "word", "pick": "last", "prefix": "Up to " }]] },
+  "content": [["pear", { "type": "mark", "name": "word", "text": "pear" }, ": a fruit"]]
+}
+## quote
+{ "type": "quote", "block": true, "attribution": "Anna Example", "content": ["Less is more."] }
+## footnote
+[ "A word", { "type": "footnote", "content": ["What is said about it."] }, " in a sentence." ]
+## page_number
+{
+  "medu": 1,
+  "page": { "footer": [["Page ", { "type": "page_number" }]] },
+  "content": ["The text."]
+}
+## page_count
+{
+  "medu": 1,
+  "page": { "footer": [["Page ", { "type": "page_number" }, " of ", { "type": "page_count" }]] },
+  "content": ["The text."]
+}
+## pad
+{ "type": "pad", "padding": { "left": "2cm" }, "content": ["Moved in from the left."] }
+## columns
+{ "type": "columns", "count": 2, "gutter": "1cm", "content": ["The text runs through the first column and goes on in the second."] }
+## place
+{ "type": "place", "align": "top right", "content": ["In the corner"] },
+"The text does not move out of the way."
+## move
+{ "type": "move", "dx": "5mm", "dy": "2mm", "content": ["A little lower"] }
+## rotate
+{ "type": "rotate", "angle": 90, "reflow": true, "content": [{ "type": "box", "content": ["Upwards"] }] }
+## scale
+{ "type": "scale", "x": "150%", "y": "150%", "reflow": true, "content": [{ "type": "box", "content": ["Larger"] }] }
+## skew
+{ "type": "skew", "ax": -12, "content": [{ "type": "box", "content": ["Slanted"] }] }
+## fit
+{ "type": "fit", "width": "4cm", "height": "1cm", "content": ["Made smaller until all of this text has room in its box"] }
+## choose
+{ "type": "choose", "options": [
+  { "type": "box", "width": "40cm", "content": ["For wide pages"] },
+  "For narrow pages"
+] }
+## hide
+[ "Here ", { "type": "hide", "content": ["nothing"] }, " is seen." ]
+## redact
+[ "The account is ", { "type": "redact", "text": "DE89 3704 0044", "reason": "private" }, "." ]
+## field
+[ "Name: ", { "type": "field", "name": "name", "description": "First and last name", "width": "6cm" } ],
+[ { "type": "field", "name": "terms", "kind": "checkbox", "description": "Accepted" }, " I accept the terms" ]

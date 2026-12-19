@@ -39,6 +39,7 @@ pub mod sign;
 pub mod style;
 pub mod templates;
 pub mod theme;
+mod topics;
 mod values;
 
 use std::time::Duration;
@@ -596,6 +597,8 @@ fn render_document_here(
         warnings: layout.warnings,
     })
 }
+
+pub use topics::{example, schema_of, topics};
 
 /// The JSON Schema of the document format.
 pub fn schema() -> serde_json::Value {

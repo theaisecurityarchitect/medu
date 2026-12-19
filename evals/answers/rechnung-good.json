@@ -1,0 +1,48 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "content": [
+  {
+   "type": "heading",
+   "text": "Rechnung"
+  },
+  "Nordwind GmbH an Petra Klein",
+  {
+   "type": "table",
+   "columns": [
+    "1fr",
+    "auto",
+    "auto",
+    "auto"
+   ],
+   "header": [
+    [
+     "Posten",
+     "Menge",
+     "Einzeln",
+     "Betrag"
+    ]
+   ],
+   "rows": [
+    [
+     "Beratung",
+     "3 h",
+     "80,00 €",
+     "240,00 €"
+    ],
+    [
+     "Bücher",
+     "2",
+     "25,00 €",
+     "50,00 €"
+    ]
+   ]
+  },
+  "Netto 290,00 €",
+  "Mehrwertsteuer 19 % 55,10 €",
+  {
+   "type": "strong",
+   "text": "Zu zahlen 345,10 €"
+  }
+ ]
+}

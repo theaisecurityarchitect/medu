@@ -1,0 +1,36 @@
+{
+ "medu": 1,
+ "content": [
+  "Dear {{ customer }},",
+  {
+   "type": "table",
+   "columns": [
+    "1fr",
+    "auto",
+    "auto"
+   ],
+   "header": [
+    [
+     "Item",
+     "Quantity",
+     "Price"
+    ]
+   ],
+   "rows": [
+    {
+     "type": "each",
+     "in": "items",
+     "as": "i",
+     "content": [
+      [
+       "{{ i.name }}",
+       "{{ i.quantity }}",
+       "{{ i.quantity * i.price | currency:EUR }}"
+      ]
+     ]
+    }
+   ]
+  },
+  "Total 340.00 €"
+ ]
+}

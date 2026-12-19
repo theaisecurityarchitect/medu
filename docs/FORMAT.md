@@ -4,6 +4,13 @@ A Medu document is one JSON object. This page is a guide; the complete list of
 elements and properties, with a description of each, is the JSON Schema that
 `medu schema` prints. Every example on this page is rendered by the tests.
 
+The whole schema is long. `medu schema table` prints that of one element, and
+`medu example table` a short document with it; `medu example` lists all
+elements, and the parts `document`, `text`, `paint`, `page`, `data`, `pdf`,
+`invoice` and `work` (an entry of the literature). A program or a model that
+writes documents needs only those it uses, and `medu check` tells it what is
+wrong and where.
+
 Only what is described here works today. The [roadmap](ROADMAP.md) says what
 is still to come. The part that will not change any more is in
 [CORE.md](CORE.md).

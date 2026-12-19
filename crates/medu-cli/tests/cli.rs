@@ -339,3 +339,44 @@ fn documents_cannot_write_to_the_terminal() {
         }
     }
 }
+
+/// The whole schema is too long for many who write documents.
+#[test]
+fn one_part_has_a_schema_and_an_example_of_its_own() {
+    let said = |args: &[&str]| {
+        let out = medu(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).expect("text")
+    };
+    let whole: serde_json::Value = serde_json::from_str(&said(&["schema"])).expect("JSON");
+    let names = said(&["example"]);
+    let names: Vec<&str> = names.lines().collect();
+    for one in whole["$defs"]["Element"]["oneOf"].as_array().expect("list") {
+        let kind = one["allOf"][0]["properties"]["type"]["const"].as_str();
+        assert!(names.contains(&kind.expect("name")), "{kind:?}");
+    }
+    for name in names {
+        let schema = said(&["schema", name]);
+        assert!(schema.len() < 20_000, "{name}: {}", schema.len());
+        let schema: serde_json::Value = serde_json::from_str(&schema).expect("JSON");
+        assert_eq!(schema["title"], name);
+        // What it names is in it.
+        for part in schema.to_string().split("\"#/$defs/").skip(1) {
+            let part = part.split('"').next().unwrap_or_default();
+            assert!(schema["$defs"][part].is_object(), "{name}: {part}");
+        }
+        let input = write("topic.json", &said(&["example", name]));
+        let out = medu(&["check", &input]);
+        assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+        assert!(out.stderr.is_empty(), "{name}: {out:?}");
+    }
+    for command in ["schema", "example"] {
+        let out = medu(&[command, "tabel"]);
+        assert_eq!(out.status.code(), Some(2));
+        let text = String::from_utf8(out.stderr).expect("text");
+        assert!(
+            text.contains("did you mean table?") && text.contains("barcode"),
+            "{text}"
+        );
+    }
+}

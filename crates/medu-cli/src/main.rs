@@ -17,7 +17,8 @@ Usage:
   medu sign <input.pdf> -o <output.pdf> --key <key.pem> --certificates <chain.pem> [--field <name>]
               [--reason <text>] [--location <text>] [--contact <text>] [--date <2026-01-31T12:00:00Z>]
   medu template [<name>] [--lang <de or en>] [-o <output.json>]
-  medu schema
+  medu schema [<element or part>]
+  medu example [<element or part>]
   medu fonts  [--font <file>]...
 
 <input.json> may be - to read standard input; -o - writes to standard output.
@@ -27,6 +28,9 @@ page, {0p} for the same with zeros in front, {t} for the number of all pages. Wi
 them, several pages become name-1.png, name-2.png and so on.
 --pages chooses pages, --ppi the pixels per inch of a PNG (144 if not given), and
 --transparent leaves out the white ground. All three are for SVG and PNG.
+schema prints the JSON Schema of the format. All of it is long; with a name, such as
+table or page, it is that of one element or part. example prints a short document
+with it, and without a name lists what there is.
 template lists the ready-made documents, or prints one to start from.
 --theme puts a file with the fonts, styles and page of a house under the document;
 what the document says itself wins.
@@ -391,6 +395,16 @@ fn load_data(paths: &[String]) -> Result<Option<serde_json::Value>, String> {
 }
 
 /// Lists the ready-made documents, or writes one of them.
+fn no_topic(name: &str) -> String {
+    let all = medu::topics();
+    let near = medu::decode::closest(name, all.iter().copied())
+        .map_or(".".to_owned(), |n| format!("; did you mean {n}?"));
+    format!(
+        "there is no element or part {name}{near} There are: {}",
+        all.join(", ")
+    )
+}
+
 fn template(args: &Args) -> Result<ExitCode, String> {
     use medu::templates;
     let Some(name) = args.input.as_deref() else {
@@ -588,7 +602,21 @@ fn run() -> Result<ExitCode, String> {
     let args = parse_args()?;
     match args.command.as_str() {
         "schema" => {
-            let text = serde_json::to_string_pretty(&medu::schema()).map_err(|e| e.to_string())?;
+            let text = match args.input.as_deref() {
+                None => serde_json::to_string_pretty(&medu::schema()).map_err(|e| e.to_string())?,
+                // For those who read little at once, without room between.
+                Some(name) => medu::schema_of(name)
+                    .ok_or_else(|| no_topic(name))?
+                    .to_string(),
+            };
+            println!("{text}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "example" => {
+            let text = match args.input.as_deref() {
+                None => medu::topics().join("\n"),
+                Some(name) => medu::example(name).ok_or_else(|| no_topic(name))?,
+            };
             println!("{text}");
             Ok(ExitCode::SUCCESS)
         }
