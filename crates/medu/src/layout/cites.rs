@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::inline::{Collector, span_style};
 use super::{Engine, Error, Result};
@@ -51,6 +52,36 @@ pub fn anchor(work: usize) -> Arc<str> {
     Arc::from(format!("\u{1}work-{work}"))
 }
 
+impl Literature {
+    /// What a citation shows where a text is repeated, such as a heading in
+    /// the table of contents. References such as "[1]" are left out there,
+    /// but not what belongs to the sentence.
+    pub fn repeated(&self, cite: &model::Cite) -> Option<Arc<[Run]>> {
+        if matches!(cite.show, model::CiteShow::Normal | model::CiteShow::None) {
+            return None;
+        }
+        let cited = self.cites.get(&cite.serial.0)?;
+        let runs = cited.names.as_ref().unwrap_or(&cited.text);
+        // The place it is repeated at leads elsewhere already.
+        let plain = |r: &Run| Run {
+            work: None,
+            ..r.clone()
+        };
+        Some(runs.iter().map(plain).collect())
+    }
+}
+
+/// Whether the time is up.
+fn check_time(until: Option<Instant>) -> Result<()> {
+    if until.is_some_and(|u| Instant::now() > u) {
+        return Err(Error::Limit(
+            "reading the literature and writing the citations takes longer than the time limit"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn wrong<T>(name: &str, message: impl std::fmt::Display) -> Result<T> {
     let shown: String = name.chars().take(60).collect();
     Err(Error::Source(format!("\"{shown}\": {message}")))
@@ -58,7 +89,13 @@ fn wrong<T>(name: &str, message: impl std::fmt::Display) -> Result<T> {
 
 impl Library {
     /// Reads the sources and the style of a document, if it has any.
-    pub fn read(doc: &Document, files: &Files, notes: &mut Vec<String>) -> Result<Option<Self>> {
+    /// It stops with an error at `until`.
+    pub fn read(
+        doc: &Document,
+        files: &Files,
+        notes: &mut Vec<String>,
+        until: Option<Instant>,
+    ) -> Result<Option<Self>> {
         let mut found: Option<&model::Bibliography> = None;
         super::pages::walk(&doc.content.0, &mut |n| {
             if let Node::Bibliography(b) = n {
@@ -116,15 +153,21 @@ impl Library {
             ..Self::default()
         };
         for source in &b.sources.0 {
+            check_time(until)?;
             match source {
                 Source::Work(work) => out.add((**work).clone(), notes),
-                Source::Text(text) => match import::bibtex(text, german) {
+                Source::Text(text) => match import::bibtex(text, german, notes) {
                     Ok(works) => works.into_iter().for_each(|w| out.add(w, notes)),
                     Err(e) => return wrong("sources", e),
                 },
                 Source::File(name) => {
                     let data = files.resolve(name).map_err(Error::Source)?;
-                    match import::file(&data, german) {
+                    let mut own = Vec::new();
+                    let works = import::file(&data, german, &mut own);
+                    let shown: String = name.chars().take(60).collect();
+                    let room = 20usize.saturating_sub(notes.len());
+                    notes.extend(own.iter().take(room).map(|n| format!("\"{shown}\": {n}")));
+                    match works {
                         Ok(works) => works.into_iter().for_each(|w| out.add(w, notes)),
                         Err(e) => return wrong(name, e),
                     }
@@ -154,6 +197,31 @@ impl Library {
         self.works.push(work);
     }
 
+    fn tell_unknown(&self, key: &str, notes: &mut Vec<String>) {
+        if notes.len() >= 20 {
+            return;
+        }
+        let shown: String = key.chars().take(60).collect();
+        let names = self.works.iter().take(2000).map(|w| w.key.as_str());
+        let hint = crate::decode::closest(key, names.collect::<Vec<_>>())
+            .map_or(String::new(), |n| format!("; did you mean \"{n}\"?"));
+        let note = format!("no source has the key \"{shown}\"{hint}");
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+
+    /// Notes citations of works that no source has, without writing any.
+    pub fn check(&self, doc: &Document, notes: &mut Vec<String>) {
+        super::pages::walk(&doc.content.0, &mut |n| {
+            if let Node::Cite(c) = n {
+                for to in c.to.0.iter().filter(|t| !self.keys.contains_key(&t.key)) {
+                    self.tell_unknown(&to.key, notes);
+                }
+            }
+        });
+    }
+
     /// Whether citations stand in footnotes.
     pub fn in_notes(&self) -> bool {
         self.style.notes
@@ -166,6 +234,7 @@ impl Library {
         cites: &[(&model::Cite, Option<usize>)],
         all: bool,
         notes: &mut Vec<String>,
+        until: Option<Instant>,
     ) -> Result<Literature> {
         let mut list: Vec<Citation> = Vec::with_capacity(cites.len());
         // Which citations belong to which element.
@@ -186,17 +255,7 @@ impl Library {
                     }),
                     None => {
                         let shown: String = to.key.chars().take(60).collect();
-                        if notes.len() < 20 {
-                            let names: Vec<&str> = self
-                                .works
-                                .iter()
-                                .take(2000)
-                                .map(|w| w.key.as_str())
-                                .collect();
-                            let hint = crate::decode::closest(&to.key, names)
-                                .map_or(String::new(), |n| format!("; did you mean \"{n}\"?"));
-                            notes.push(format!("no source has the key \"{shown}\"{hint}"));
-                        }
+                        self.tell_unknown(&to.key, notes);
                         unknown.push((list.len(), format!("{shown}??")));
                     }
                 }
@@ -232,7 +291,14 @@ impl Library {
             }
         }
         let lang = Language::new(&self.style, &self.lang, self.region.as_deref());
-        let written = write(&self.style, &lang, &self.works, &list, all).map_err(Error::Source)?;
+        let written = match write(&self.style, &lang, &self.works, &list, all, until) {
+            Ok(written) => written,
+            Err(e) => {
+                check_time(until)?;
+                return Err(Error::Source(e));
+            }
+        };
+        check_time(until)?;
         let mut out = Literature {
             entries: written.entries,
             hanging: self.style.hanging,

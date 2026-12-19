@@ -72,6 +72,7 @@
           </group>
           <text macro="series"/>
           <text macro="edition"/>
+          <text macro="chapter"/>
           <text macro="pages"/>
         </group>
       </else-if>
@@ -83,7 +84,12 @@
           </group>
           <text macro="series"/>
           <text macro="edition"/>
-          <text variable="version" prefix="Version "/>
+          <text macro="chapter"/>
+          <text macro="pages"/>
+          <group delimiter=" ">
+            <text term="version"/>
+            <text variable="version"/>
+          </group>
           <group delimiter=" ">
             <text variable="genre"/>
             <text variable="number"/>
@@ -96,6 +102,12 @@
     <group delimiter=" ">
       <text variable="collection-title"/>
       <text variable="collection-number"/>
+    </group>
+  </macro>
+  <macro name="chapter">
+    <group delimiter="&#160;">
+      <label variable="chapter-number" form="short"/>
+      <text variable="chapter-number"/>
     </group>
   </macro>
   <macro name="pages">
@@ -180,11 +192,20 @@
         <text macro="title"/>
         <group delimiter=" ">
           <choose>
-            <if type="chapter paper-conference entry entry-dictionary entry-encyclopedia" match="any">
-              <text term="in" text-case="capitalize-first"/>
+            <if variable="container-title" match="none">
+              <text macro="within" text-case="capitalize-first"/>
             </if>
+            <else-if type="chapter paper-conference entry entry-dictionary entry-encyclopedia" match="any">
+              <text term="in" text-case="capitalize-first"/>
+              <text macro="within"/>
+            </else-if>
+            <else-if type="article-journal article-magazine article-newspaper review review-book" match="any">
+              <text macro="within"/>
+            </else-if>
+            <else>
+              <text macro="within" text-case="capitalize-first"/>
+            </else>
           </choose>
-          <text macro="within"/>
         </group>
         <text macro="publisher"/>
         <text variable="note"/>

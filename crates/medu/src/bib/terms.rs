@@ -50,6 +50,8 @@ pub struct Language<'a> {
     column: usize,
     /// What the style says instead, the closest first.
     own: Vec<&'a Own>,
+    /// Whether the style has endings for numbers of its own.
+    own_ordinals: bool,
 }
 
 impl<'a> Language<'a> {
@@ -62,21 +64,34 @@ impl<'a> Language<'a> {
             l => LANGUAGES.iter().position(|x| *x == l).unwrap_or(0),
         };
         let full = region.map(|r| format!("{lang}-{}", r.to_ascii_lowercase()));
+        // Without a region the one a language is named after comes first.
+        let main = match lang.as_str() {
+            "en" => "en-us".to_owned(),
+            l => format!("{l}-{l}"),
+        };
         let mut own: Vec<&Own> = Vec::new();
         own.extend(style.own.iter().filter(|o| Some(&o.lang) == full.as_ref()));
         own.extend(style.own.iter().filter(|o| o.lang == lang));
+        if region.is_none() {
+            own.extend(style.own.iter().filter(|o| o.lang == main));
+        }
         own.extend(style.own.iter().filter(|o| {
             o.lang.split('-').next() == Some(&lang)
                 && o.lang != lang
+                && o.lang != main
                 && Some(&o.lang) != full.as_ref()
                 && region.is_none()
         }));
         own.extend(style.own.iter().filter(|o| o.lang.is_empty()));
+        let own_ordinals = own
+            .iter()
+            .any(|o| o.terms.keys().any(|(n, _)| n.starts_with("ordinal")));
         Self {
             lang,
             region: region.map(str::to_owned),
             column,
             own,
+            own_ordinals,
         }
     }
 
@@ -112,11 +127,6 @@ impl<'a> Language<'a> {
 
     /// A word in a form, or in the form that stands in for it.
     pub fn term(&self, name: &str, form: Form, plural: bool) -> Option<String> {
-        let name = if name == "article" {
-            "article-locator"
-        } else {
-            name
-        };
         let forms: &[Form] = match form {
             Form::VerbShort => &[Form::VerbShort, Form::Verb, Form::Long],
             Form::Verb => &[Form::Verb, Form::Long],
@@ -142,11 +152,7 @@ impl<'a> Language<'a> {
                 .iter()
                 .find_map(|o| o.terms.get(&(name.clone(), Form::Long)))
         };
-        if self
-            .own
-            .iter()
-            .any(|o| o.terms.keys().any(|(n, _)| n.starts_with("ordinal")))
-        {
+        if self.own_ordinals {
             let found = (n >= 10)
                 .then(|| own(format!("ordinal-{:02}", n % 100)).filter(|_| n % 100 >= 10))
                 .flatten()

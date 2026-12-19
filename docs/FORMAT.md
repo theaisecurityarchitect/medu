@@ -643,9 +643,15 @@ object. An object uses the names of CSL variables; persons and dates may be
 written as texts, such as `"von der Heide, Anna and Jörg Müller"` and
 `"2011-05"`.
 
-In BibTeX, macros, accents, names with "von" and "Jr", and letters protected by
-braces are understood; other commands of LaTeX are not run, and their
-arguments stay as text. Formulas in titles are kept as plain text.
+In a date `"2020/2022"` is a span, `"2020/"` one that goes on, and `"-44"` the
+year 44 BC; what is no date, such as `"in press"`, is shown as it is.
+
+In BibTeX, macros, accents, names with "von" and "Jr", "and others", `\url` and
+`\href`, and letters protected by braces are understood. An entry takes what it
+lacks from the entries named in `xdata` and `crossref`. Other commands of LaTeX
+are not run, and their arguments stay as text. Formulas in titles are kept as
+plain text. A field longer than 64 KB is left out with a warning, and so is a
+value in a CSL-JSON file that cannot be read.
 
 **`cite`.** `to` is a key or a list of keys; works cited at one place belong
 into one list, because only then can the style sort and shorten them. In the
@@ -669,20 +675,31 @@ language.
 `"alphanumeric"`, `"notes"` (citations become footnotes, numbered together with
 the others), or the name of a file in CSL, the Citation Style Language, handed
 over like a picture. The thousands of public CSL styles have their own licence
-(CC BY-SA) and do not come with Medu. Of CSL 1.0.2 these parts are missing: a
-style that only refers to another one is refused (hand over the one it refers
-to), and words are built in for English, German, French, Spanish, Italian,
-Dutch, Portuguese, Polish, Swedish and Danish; for other languages the style
-must bring them, or English is used.
+(CC BY-SA) and do not come with Medu. Of CSL 1.0.2 these parts are missing:
+
+- A style that only refers to another one is refused; hand over the one it
+  refers to.
+- `line-spacing` and `entry-spacing` are not used; `spacing` is. With
+  `second-field-align` the numbers always stand in a column of their own inside
+  the text area.
+- Ordinal endings and words do not follow the gender of what they count.
+- An attribute or term longer than 4096 bytes is refused.
+
+Words are built in for English, German, French, Spanish, Italian, Dutch,
+Portuguese, Polish, Swedish and Danish; for other languages the style must
+bring them, or English is used.
 
 **The list.** It shows what is cited, in the order of the style; `all: true`
 adds the rest. `title` replaces the title, which is otherwise
 "Bibliography" in the language of the document, and an empty text leaves it
-out; `level` is its level as a heading, `spacing` the space between entries.
+out; a `label` leads to the title, or without one to the list. `level` is its level as a heading, `spacing` the space between entries.
 Every citation is a link to its entry.
 
 A key that no source has is written as `key??`, with a warning that names the
-closest one. A citation in a header or footer is left out with a warning.
+closest one; `medu check` tells this too. A citation in a header or footer is
+left out with a warning. The table of contents, the bookmarks and running
+headings leave out citations in headings, but keep those that are part of the
+sentence (`"prose"`, `"author"`, `"year"` and `"full"`).
 
 ## Numbers, counters and running texts
 
@@ -1133,7 +1150,10 @@ tell, the fix:
 
 Input is treated as hostile. The limits, all adjustable through `Limits` in
 the library: 16 MB of input, 48 elements inside one another, 2000 pages,
-256 KB per paragraph, and 30 seconds for the layout of the whole document.
+256 KB per paragraph, and 30 seconds for the literature and the layout of the
+whole document together. A citation style may do only so much work for the
+sources it is given. A document has at most 20 000 works and 1000 in one
+citation.
 Reaching one is an error. Page numbers that refer to each other are settled
 in at most 5 layout rounds; if they still move then, the document is written
 as it stands and a warning says so. Writing the PDF may take another 30

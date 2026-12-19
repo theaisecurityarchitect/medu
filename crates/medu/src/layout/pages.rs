@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::cites::Literature;
 use super::flow::layout_flow;
 use super::{Engine, Error, PageCx, Regions, Result};
 use crate::Limits;
@@ -67,9 +68,16 @@ pub struct NoteInfo {
 /// A copy of the text of a heading or caption for a table of contents. What
 /// there may be only once stays with the original: footnotes, numbers and
 /// places to link to. A table of contents in it would hold itself.
-fn for_contents(nodes: &[Node]) -> Vec<Node> {
+fn for_contents(nodes: &[Node], literature: Option<&Literature>) -> Vec<Node> {
     let mut copy = nodes.to_vec();
     change(&mut copy, &mut |nodes| {
+        for node in nodes.iter_mut() {
+            if let Node::Cite(c) = node
+                && let Some(runs) = literature.and_then(|l| l.repeated(c))
+            {
+                *node = Node::Cited(runs, None);
+            }
+        }
         nodes.retain(|n| {
             !matches!(
                 n,
@@ -473,7 +481,7 @@ fn change(nodes: &mut Vec<Node>, f: &mut impl FnMut(&mut Vec<Node>)) {
 }
 
 /// The text of inline content without any styling.
-pub fn plain_text(nodes: &[Node]) -> String {
+pub fn plain_text(nodes: &[Node], literature: Option<&Literature>) -> String {
     let mut out = String::new();
     walk(nodes, &mut |n| {
         if out.len() >= 4096 {
@@ -482,6 +490,12 @@ pub fn plain_text(nodes: &[Node]) -> String {
         match n {
             Node::Text(s) | Node::Code(crate::model::Code { text: s, .. }) => out.push_str(s),
             Node::Math(m, f) => out.push_str(m.alt.as_deref().unwrap_or(&f.words)),
+            Node::Cited(runs, _) => runs.iter().for_each(|r| out.push_str(&r.text)),
+            Node::Cite(c) => {
+                if let Some(runs) = literature.and_then(|l| l.repeated(c)) {
+                    runs.iter().for_each(|r| out.push_str(&r.text));
+                }
+            }
             _ => {}
         }
     });
@@ -543,12 +557,16 @@ pub fn heading_of_sources(b: &model::Bibliography, lang: &str) -> Option<model::
     (!heading.text.0.iter().all(empty)).then_some(heading)
 }
 
+/// Said when there are citations, but no list of works.
+pub const NO_SOURCES: &str = "there is a citation, but no \"bibliography\" that names the sources";
+
 /// Writes all citations and the list of works.
 fn cite(
     doc: &Document,
     library: &super::cites::Library,
     info: &mut DocInfo,
     all: bool,
+    until: Option<std::time::Instant>,
 ) -> Result<()> {
     let mut cites: Vec<(&model::Cite, Option<usize>)> = Vec::new();
     let mut noted: HashMap<u32, usize> = HashMap::new();
@@ -571,7 +589,17 @@ fn cite(
         }
         _ => {}
     });
-    let literature = library.write(&cites, all, &mut info.notes)?;
+    let mut told = Vec::new();
+    let literature = library.write(&cites, all, &mut told, until)?;
+    if cites
+        .iter()
+        .any(|(c, _)| !matches!(c.show, model::CiteShow::Normal | model::CiteShow::None))
+    {
+        // Headings and the like with such a citation can only now be
+        // gathered as they read.
+        *info = analyze(doc, library.in_notes(), Some(&literature));
+    }
+    info.notes.extend(told);
     for (c, _) in &cites {
         if let (Some(&id), Some(cited)) = (
             info.footnote_ids.get(&c.serial.0),
@@ -586,8 +614,9 @@ fn cite(
 }
 
 /// Gathers labels, heading numbers and the outline.
-/// `in_notes` is whether citations stand in footnotes.
-pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
+/// `in_notes` is whether citations stand in footnotes, and `literature` is
+/// what they say, once that is known.
+pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) -> DocInfo {
     let mut info = DocInfo {
         lang: doc.style.lang.clone().unwrap_or_else(|| "en".into()),
         ..DocInfo::default()
@@ -608,7 +637,22 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
                     own = heading_of_sources(b, &lang);
                     match &own {
                         Some(h) => h,
-                        None => return,
+                        None => {
+                            // Without a title the list itself is the place.
+                            if let Some(label) = claim(&mut info, &b.label) {
+                                let name = word_for_sources(&lang).to_owned();
+                                info.targets.insert(
+                                    label.clone(),
+                                    Target {
+                                        supplement: name.clone(),
+                                        number: None,
+                                        title: name,
+                                        anchor: Arc::from(label),
+                                    },
+                                );
+                            }
+                            return;
+                        }
                     }
                 }
                 _ => return,
@@ -627,7 +671,8 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
                 None => Arc::from(format!("\u{1}heading-{index}")),
             };
             index += 1;
-            let text = plain_text(&h.text.0);
+            let body = for_contents(&h.text.0, literature);
+            let text = plain_text(&body, None);
             let title = match &number {
                 Some(n) => format!("{n} {text}"),
                 None => text.clone(),
@@ -651,7 +696,7 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
                 outlined: h.outlined,
                 number: number.clone(),
                 text,
-                body: for_contents(&h.text.0),
+                body,
                 kind: "heading".into(),
                 figure: false,
             });
@@ -792,7 +837,7 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             let caption = fig
                 .caption
                 .as_ref()
-                .map(|c| plain_text(&c.0))
+                .map(|c| plain_text(&for_contents(&c.0, literature), None))
                 .unwrap_or_default();
             let prefix = number.as_ref().map(|n| {
                 if supplement.is_empty() {
@@ -826,7 +871,7 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
                 body: fig
                     .caption
                     .as_ref()
-                    .map(|c| for_contents(&c.0))
+                    .map(|c| for_contents(&c.0, literature))
                     .unwrap_or_default(),
                 kind,
                 figure: true,
@@ -873,7 +918,7 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             info.marks.push(MarkInfo {
                 name: m.name.clone(),
                 anchor,
-                body: for_contents(&m.text.0),
+                body: for_contents(&m.text.0, literature),
             });
         }
         _ => {}
@@ -1084,6 +1129,31 @@ pub struct Layout {
     pub rounds: usize,
 }
 
+/// What can be said about the literature of a document without laying it out:
+/// citations that lead nowhere, and sources that cannot be read.
+pub fn check_literature(
+    doc: &Document,
+    files: &crate::image::Files,
+    limits: &Limits,
+) -> Vec<String> {
+    let until = limits
+        .max_time
+        .and_then(|t| std::time::Instant::now().checked_add(t));
+    let mut notes = Vec::new();
+    match super::cites::Library::read(doc, files, &mut notes, until) {
+        Ok(Some(library)) => library.check(doc, &mut notes),
+        Ok(None) => {
+            let mut cited = false;
+            walk(&doc.content.0, &mut |n| cited |= matches!(n, Node::Cite(_)));
+            if cited {
+                notes.push(NO_SOURCES.into());
+            }
+        }
+        Err(e) => notes.push(e.to_string()),
+    }
+    notes
+}
+
 /// Lays out a document. Deeply nested documents need a deep stack; the
 /// functions of the crate root provide one.
 pub fn layout_document(
@@ -1095,29 +1165,31 @@ pub fn layout_document(
     if fonts.fonts().is_empty() {
         return Err(Error::Font("no fonts are available".into()));
     }
+    // The time limit holds for the literature and all rounds together.
+    let started = std::time::Instant::now();
+    let until = limits.max_time.and_then(|t| started.checked_add(t));
     let mut notes = Vec::new();
-    let library = super::cites::Library::read(doc, files, &mut notes)?;
+    let library = super::cites::Library::read(doc, files, &mut notes, until)?;
     let mut info = analyze(
         doc,
         library
             .as_ref()
             .is_some_and(super::cites::Library::in_notes),
+        None,
     );
-    info.notes.extend(notes);
     if let Some(library) = &library {
         let mut all = false;
         walk(&doc.content.0, &mut |n| {
             all |= matches!(n, Node::Bibliography(b) if b.all);
         });
-        cite(doc, library, &mut info, all)?;
+        cite(doc, library, &mut info, all, until)?;
     }
+    info.notes.extend(notes);
     drop(library);
     let info = info;
     let mut total = 1usize;
     let mut rounds = 0;
     let mut positions = Positions::default();
-    // The time limit holds for all rounds together.
-    let started = std::time::Instant::now();
     loop {
         rounds += 1;
         let mut engine = Engine::new(fonts, files, limits, &info);

@@ -392,6 +392,14 @@ pub fn layout_with_files(
     roomy(|| layout::pages::layout_document(doc, fonts, files, limits).map_err(Error::Layout))
 }
 
+/// What can be said about the literature of a document without laying it
+/// out: citations of works that no source has, and sources that cannot be
+/// read.
+pub fn check_literature(doc: &Document, files: &Files, limits: &Limits) -> Vec<String> {
+    let check = || Ok(layout::pages::check_literature(doc, files, limits));
+    roomy(check).unwrap_or_else(|e| vec![e.to_string()])
+}
+
 /// Everything a document is set from.
 #[derive(Clone, Copy)]
 pub struct Input<'a> {

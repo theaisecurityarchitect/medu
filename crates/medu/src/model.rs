@@ -2050,7 +2050,8 @@ keyword! {
         Volume = "volume", Figure = "figure", Table = "table", Line = "line", Verse = "verse", Note = "note",
         Book = "book", Column = "column", Folio = "folio", Issue = "issue", Opus = "opus",
         Appendix = "appendix", Article = "article", Supplement = "supplement", SubVerbo = "sub-verbo",
-        Timestamp = "timestamp"
+        Timestamp = "timestamp", Equation = "equation", Act = "act", Scene = "scene", Rule = "rule",
+        Canon = "canon", Title = "title", Elocation = "elocation"
     }
 }
 

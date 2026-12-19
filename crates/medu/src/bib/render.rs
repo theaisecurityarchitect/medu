@@ -1,13 +1,15 @@
 //! Writes one work as a style says: an entry of the list, a citation, or a
 //! key to sort by.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::csl::{
     Case, DatePart, Display, Form, Format, Inverted, Match, NameSet, Names, Node, NumberForm,
-    Pages, Particle, Plural, Precedes, Source, Style, Test,
+    Pages, Particle, Plural, Precedes, SameRule, Source, Style, Test,
 };
 use super::terms::Language;
 use super::text::{BOLD, ITALIC, LOWERED, PROTECT, RAISED, SMALL, bare};
@@ -47,6 +49,8 @@ pub struct Run {
     pub display: Option<(u32, Display)>,
     /// The work it leads to, in a citation.
     pub work: Option<usize>,
+    /// Whether it ends with a quotation mark that the style put there.
+    pub(crate) closing: bool,
 }
 
 impl Run {
@@ -106,31 +110,54 @@ pub struct Place {
     pub first_note: Option<usize>,
     /// How many more names are shown than the style says.
     pub more_names: usize,
+    /// How much is shown of the given names, one by one: 1 for the
+    /// initials, 2 for all.
+    pub given: Vec<u8>,
     /// Whether what tells works apart in the last resort is written.
     pub told_apart: bool,
 }
 
 /// What is left to do before a hostile style is stopped.
 #[derive(Debug)]
-pub struct Fuel(Cell<u64>);
-
-impl Default for Fuel {
-    fn default() -> Self {
-        Self(Cell::new(20_000_000))
-    }
+pub struct Fuel {
+    left: Cell<u64>,
+    /// How often something was burnt, to look at the clock now and then.
+    count: Cell<u32>,
+    until: Option<Instant>,
 }
 
 impl Fuel {
-    fn burn(&self, amount: usize) -> Result<(), String> {
-        match self.0.get().checked_sub(amount as u64 + 1) {
-            Some(left) => {
-                self.0.set(left);
-                Ok(())
-            }
-            None => Err("the citation style takes too much work for these sources".into()),
+    /// For writing until a point in time, if there is one.
+    pub fn new(until: Option<Instant>) -> Self {
+        Self {
+            left: Cell::new(20_000_000),
+            count: Cell::new(0),
+            until,
         }
     }
+
+    /// Takes away some. When nothing is left, the next `burn` tells.
+    pub fn charge(&self, amount: usize) {
+        self.left.set(self.left.get().saturating_sub(amount as u64));
+    }
+
+    /// Takes away some, and stops if that was the last.
+    pub fn burn(&self, amount: usize) -> Result<(), String> {
+        self.charge(amount + 1);
+        if self.left.get() == 0 {
+            return Err("the citation style takes too much work for these sources".into());
+        }
+        let count = self.count.get().wrapping_add(1);
+        self.count.set(count);
+        if count.is_multiple_of(1024) && self.until.is_some_and(|u| Instant::now() > u) {
+            return Err("writing the citations takes longer than the time limit".into());
+        }
+        Ok(())
+    }
 }
+
+/// The most pieces of text an entry may have while it is written.
+const MAX_RUNS: usize = 20_000;
 
 #[derive(Debug, Default)]
 struct State {
@@ -138,8 +165,12 @@ struct State {
     gone: Vec<String>,
     /// Which variables gave something, while that matters.
     seen: Option<Vec<String>>,
-    /// The first names that were written.
+    /// The first names that were written, or what stood in for them.
     author: Option<Vec<Run>>,
+    /// The same names one by one.
+    people: Vec<String>,
+    /// How many of them the style shows.
+    shown: usize,
     suffix_done: bool,
     displays: u32,
     depth: usize,
@@ -161,12 +192,13 @@ pub struct Cx<'a> {
     pub list: bool,
     /// Whether the text is only to be sorted by.
     pub sorting: bool,
-    /// Persons whose given names are shown to tell them from others.
-    pub given: &'a HashSet<String>,
+    /// Persons whose given names are shown to tell them from others, and how
+    /// much of them as in [`Place::given`].
+    pub given: &'a HashMap<String, u8>,
+    /// The names of the entry before, if they are not written twice.
+    pub before: &'a [String],
     /// Whether the names are left out, since they stand in the text.
     pub no_author: bool,
-    /// Whether the year is left out as well.
-    pub no_year: bool,
     /// The bound on the work.
     pub fuel: &'a Fuel,
     state: RefCell<State>,
@@ -179,7 +211,10 @@ const MAX_DEPTH: usize = 256;
 
 /// What persons are told apart by.
 pub fn person_key(p: &Person) -> String {
-    format!("{}\u{1}{}", p.family, p.given)
+    format!(
+        "{}\u{1}{}\u{1}{}\u{1}{}",
+        p.family, p.given, p.particle, p.dropping
+    )
 }
 
 impl<'a> Cx<'a> {
@@ -191,7 +226,7 @@ impl<'a> Cx<'a> {
         work: &'a Work,
         place: &'a Place,
         set: &'a NameSet,
-        given: &'a HashSet<String>,
+        given: &'a HashMap<String, u8>,
         fuel: &'a Fuel,
     ) -> Self {
         Self {
@@ -203,8 +238,8 @@ impl<'a> Cx<'a> {
             list: false,
             sorting: false,
             given,
+            before: &[],
             no_author: false,
-            no_year: false,
             fuel,
             state: RefCell::default(),
         }
@@ -213,6 +248,23 @@ impl<'a> Cx<'a> {
     /// The names that were written first, or what stood in for them.
     pub fn author(&self) -> Option<Vec<Run>> {
         self.state.borrow().author.clone()
+    }
+
+    /// The names that were written first, one by one.
+    pub fn people(&self) -> Vec<String> {
+        self.state.borrow().people.clone()
+    }
+
+    /// How many of these the style shows if nothing else asks for more.
+    pub fn shown_names(&self) -> usize {
+        self.state.borrow().shown
+    }
+
+    /// A piece of text, which takes some of what may be written.
+    fn run(&self, text: impl Into<String>) -> Run {
+        let run = Run::new(text);
+        self.fuel.charge(1 + run.text.len() / 4);
+        run
     }
 
     /// Writes elements one after the other.
@@ -226,22 +278,28 @@ impl<'a> Cx<'a> {
         }
         let mut out = Out::default();
         for node in nodes {
-            let one = self.node(node)?;
+            let one = self.node(node, delimiter)?;
             out.asked |= one.asked;
             out.got |= one.got;
             if one.is_empty() {
                 continue;
             }
             if !out.runs.is_empty() && !delimiter.is_empty() {
-                out.runs.push(Run::new(delimiter));
+                out.runs.push(self.run(delimiter));
             }
+            self.fuel.charge(one.runs.len() / 4);
             out.runs.extend(one.runs);
+            if out.runs.len() > MAX_RUNS {
+                return Err("the citation style writes too much for one work".into());
+            }
         }
         self.state.borrow_mut().depth -= 1;
         Ok(out)
     }
 
-    fn node(&self, node: &Node) -> Done<Out> {
+    /// Writes an element. `delimiter` is that of the group around it, which
+    /// holds for what a choice gives as well.
+    fn node(&self, node: &Node, delimiter: &str) -> Done<Out> {
         self.fuel.burn(0)?;
         match node {
             Node::Text(source, format) => {
@@ -255,7 +313,7 @@ impl<'a> Cx<'a> {
                     && is_numeric(&run.text)
                     && *form != NumberForm::Numeric
                 {
-                    run.text = self.number(variable, &run.text, *form);
+                    run.text = self.number(&run.text, *form);
                 }
                 out.runs = self.finish(out.runs, format);
                 Ok(out)
@@ -265,7 +323,12 @@ impl<'a> Cx<'a> {
                 let (name, value) = if variable == "locator" {
                     match &self.place.locator {
                         Some((kind, value)) if !kind.is_empty() => {
-                            (kind.as_str(), value.as_str().to_owned())
+                            let name = match kind.as_str() {
+                                "article" => "article-locator",
+                                "title" => "title-locator",
+                                kind => kind,
+                            };
+                            (name, value.as_str().to_owned())
                         }
                         _ => return Ok(out),
                     }
@@ -283,7 +346,7 @@ impl<'a> Cx<'a> {
                 };
                 if is_numeric(&value) || variable == "locator" || variable == "page" {
                     out.runs
-                        .extend(self.lang.term(name, *form, many).map(Run::new));
+                        .extend(self.lang.term(name, *form, many).map(|t| self.run(t)));
                 }
                 out.runs = self.finish(out.runs, format);
                 Ok(out)
@@ -291,16 +354,22 @@ impl<'a> Cx<'a> {
             Node::Names(names, format) => {
                 let first = self.state.borrow().author.is_none();
                 let mut out = self.names(names, names, true)?;
-                out.runs = self.finish(out.runs, format);
                 if first && !out.is_empty() {
-                    let mut state = self.state.borrow_mut();
-                    if state.author.is_none() {
-                        state.author = Some(out.runs.clone());
-                        if self.no_author {
-                            out.runs.clear();
-                        }
+                    // The names alone, without the words around them.
+                    let said = self.state.borrow_mut().author.take();
+                    let alone = Format {
+                        prefix: String::new(),
+                        suffix: String::new(),
+                        display: None,
+                        ..format.clone()
+                    };
+                    let said = self.finish(said.unwrap_or_else(|| out.runs.clone()), &alone);
+                    self.state.borrow_mut().author = Some(said);
+                    if self.no_author {
+                        out.runs.clear();
                     }
                 }
+                out.runs = self.finish(out.runs, format);
                 Ok(out)
             }
             Node::Date {
@@ -319,15 +388,6 @@ impl<'a> Cx<'a> {
                 let Some(date) = date.filter(|_| !self.is_gone(variable)) else {
                     return Ok(out);
                 };
-                if self.no_year && variable == "issued" {
-                    // Only the letter after the year is left.
-                    let suffix = std::mem::replace(&mut self.state.borrow_mut().suffix_done, true);
-                    if !suffix && !self.style.places_suffix {
-                        out.runs.push(Run::new(self.place.suffix.clone()));
-                    }
-                    out.got = !out.is_empty();
-                    return Ok(out);
-                }
                 out.runs = self.date(
                     variable,
                     date,
@@ -354,6 +414,7 @@ impl<'a> Cx<'a> {
             }
             Node::Choose(branches) => {
                 for b in branches {
+                    self.fuel.charge(b.tests.len());
                     let mut tests = b.tests.iter().map(|t| self.holds(t));
                     let yes = b.tests.is_empty()
                         || match b.how {
@@ -362,7 +423,7 @@ impl<'a> Cx<'a> {
                             Match::None => !tests.any(|t| t),
                         };
                     if yes {
-                        return self.nodes(&b.then, "");
+                        return self.nodes(&b.then, delimiter);
                     }
                 }
                 Ok(Out::default())
@@ -375,7 +436,9 @@ impl<'a> Cx<'a> {
     }
 
     fn saw(&self, variable: &str) {
-        if let Some(seen) = &mut self.state.borrow_mut().seen {
+        if let Some(seen) = &mut self.state.borrow_mut().seen
+            && !seen.iter().any(|s| s == variable)
+        {
             seen.push(variable.to_owned());
         }
     }
@@ -385,37 +448,56 @@ impl<'a> Cx<'a> {
             Source::Variable(name, form) => self.value(name, *form),
             Source::Macro(i) => {
                 let nodes = self.style.macros.get(*i).map_or(&[][..], Vec::as_slice);
-                self.nodes(nodes, "")?
+                let mut out = self.nodes(nodes, "")?;
+                if !out.is_empty() {
+                    // It counts as a variable that has something.
+                    (out.asked, out.got) = (true, true);
+                }
+                out
             }
-            Source::Term(name, form, plural) => Out {
-                runs: self
-                    .lang
-                    .term(name, *form, *plural)
-                    .map(Run::new)
-                    .into_iter()
-                    .collect(),
-                ..Out::default()
-            },
+            Source::Term(name, form, plural) => {
+                let mut text = self.lang.term(name, *form, *plural);
+                if let Some(text) = text
+                    .as_mut()
+                    .filter(|_| name == "no date" && !self.work.dates.contains_key("issued"))
+                {
+                    self.add_suffix(text);
+                }
+                Out {
+                    runs: text.map(|t| self.run(t)).into_iter().collect(),
+                    ..Out::default()
+                }
+            }
             Source::Value(text) => Out {
-                runs: vec![Run::new(text.clone())],
+                runs: vec![self.run(text.clone())],
                 ..Out::default()
             },
         })
     }
 
+    /// Adds the letter that tells works of one year apart to what stands for
+    /// the year, unless the style does that itself.
+    fn add_suffix(&self, text: &mut String) {
+        if self.sorting
+            || self.style.places_suffix
+            || self.place.suffix.is_empty()
+            || std::mem::replace(&mut self.state.borrow_mut().suffix_done, true)
+        {
+            return;
+        }
+        text.push_str(&suffixed(text, &self.place.suffix));
+    }
+
     /// The text of a variable.
-    fn raw(&self, name: &str) -> Option<String> {
-        let own = match name {
-            "citation-number" if self.sorting => Some(format!("{:06}", self.place.number)),
-            "citation-number" => Some(self.place.number.to_string()),
-            "citation-label" => {
-                let given = self.work.text(name);
-                Some(given.map_or_else(|| self.place.label.clone(), str::to_owned))
-            }
-            "year-suffix" => Some(self.place.suffix.clone()),
-            "locator" => self.place.locator.as_ref().map(|(_, v)| v.clone()),
-            "first-reference-note-number" => self.place.first_note.map(|n| n.to_string()),
-            _ => self.work.text(name).map(str::to_owned),
+    fn raw(&self, name: &str) -> Option<Cow<'_, str>> {
+        let own: Option<Cow<str>> = match name {
+            "citation-number" if self.sorting => Some(format!("{:06}", self.place.number).into()),
+            "citation-number" => Some(self.place.number.to_string().into()),
+            "citation-label" => Some(self.work.text(name).unwrap_or(&self.place.label).into()),
+            "year-suffix" => Some(self.place.suffix.as_str().into()),
+            "locator" => self.place.locator.as_ref().map(|(_, v)| v.as_str().into()),
+            "first-reference-note-number" => self.place.first_note.map(|n| n.to_string().into()),
+            _ => self.work.text(name).map(Cow::Borrowed),
         };
         own.filter(|t| !t.is_empty())
     }
@@ -436,8 +518,13 @@ impl<'a> Cx<'a> {
         };
         out.got = true;
         self.saw(name);
+        let dash = || {
+            self.lang
+                .term("page-range-delimiter", Form::Long, false)
+                .unwrap_or_else(|| "–".into())
+        };
         let text = match name {
-            "page" => pages(&text, self.style.pages),
+            "page" => pages(&text, self.style.pages, &dash()),
             "locator"
                 if self
                     .place
@@ -445,22 +532,29 @@ impl<'a> Cx<'a> {
                     .as_ref()
                     .is_some_and(|(kind, _)| kind == "page") =>
             {
-                pages(&text, self.style.pages)
+                pages(&text, self.style.pages, &dash())
             }
             "volume" | "issue" | "number" | "chapter-number" | "locator" if is_numeric(&text) => {
-                pages(&text, None)
+                pages(&text, None, "–")
             }
-            _ => text,
+            _ => text.into_owned(),
         };
-        let _ = self.fuel.burn(text.len() / 16);
+        self.fuel.charge(text.len() / 4);
         let link = match name {
             "URL" => web(&text),
-            "DOI" => Some(format!("https://doi.org/{text}")),
-            "PMID" => Some(format!("https://www.ncbi.nlm.nih.gov/pubmed/{text}")),
-            "PMCID" => Some(format!("https://www.ncbi.nlm.nih.gov/pmc/articles/{text}")),
+            "DOI" => Some(format!("https://doi.org/{}", encoded(&text, true))),
+            "PMID" => Some(format!(
+                "https://www.ncbi.nlm.nih.gov/pubmed/{}",
+                encoded(&text, true)
+            )),
+            "PMCID" => Some(format!(
+                "https://www.ncbi.nlm.nih.gov/pmc/articles/{}",
+                encoded(&text, true)
+            )),
             _ => None,
         };
         out.runs = marked(&text);
+        self.fuel.charge(out.runs.len());
         if let Some(link) = link {
             let link: Arc<str> = link.into();
             for run in &mut out.runs {
@@ -475,13 +569,15 @@ impl<'a> Cx<'a> {
         match test {
             Test::Kind(kind) => self.work.kind == kind,
             Test::Variable(name) => self.has(name),
-            Test::Numeric(name) => self.raw(name).is_some_and(|t| is_numeric(&bare(&t))),
+            Test::Numeric(name) => self.raw(name).is_some_and(|t| {
+                self.fuel.charge(t.len() / 16);
+                is_numeric(&bare(&t))
+            }),
             Test::Uncertain(name) => self.work.dates.get(name.as_str()).is_some_and(|d| d.circa),
-            Test::Locator(kind) => self
-                .place
-                .locator
-                .as_ref()
-                .is_some_and(|(k, _)| k == kind || (k == "sub-verbo" && kind == "sub")),
+            Test::Locator(kind) => self.place.locator.as_ref().is_some_and(|(k, _)| {
+                k == kind.strip_suffix("-locator").unwrap_or(kind)
+                    || (k == "sub-verbo" && kind == "sub")
+            }),
             Test::Position(wanted) => {
                 let at = self.place.position;
                 !self.list
@@ -512,6 +608,11 @@ impl<'a> Cx<'a> {
         runs.retain(|r| !r.text.is_empty());
         if runs.is_empty() {
             return runs;
+        }
+        self.fuel.charge(runs.len() / 8);
+        if f.case.is_some() || f.quotes || f.strip_periods {
+            let length: usize = runs.iter().map(|r| r.text.len()).sum();
+            self.fuel.charge(length / 16);
         }
         if f.strip_periods {
             for run in &mut runs {
@@ -552,14 +653,17 @@ impl<'a> Cx<'a> {
                     run.text = text;
                 }
             }
-            runs.insert(0, Run::new(open));
-            runs.push(Run::new(close));
+            runs.insert(0, self.run(open));
+            runs.push(Run {
+                closing: true,
+                ..self.run(close)
+            });
         }
         if !f.prefix.is_empty() {
-            runs.insert(0, Run::new(f.prefix.clone()));
+            runs.insert(0, self.run(f.prefix.clone()));
         }
         if !f.suffix.is_empty() {
-            runs.push(Run::new(f.suffix.clone()));
+            runs.push(self.run(f.suffix.clone()));
         }
         if let Some(display) = f.display {
             let mut state = self.state.borrow_mut();
@@ -573,11 +677,14 @@ impl<'a> Cx<'a> {
 
     // -- Numbers -----------------------------------------------------------
 
-    fn number(&self, variable: &str, text: &str, form: NumberForm) -> String {
+    fn number(&self, text: &str, form: NumberForm) -> String {
         let mut out = String::new();
         let mut digits = String::new();
         let flush = |digits: &mut String, out: &mut String| {
-            if digits.is_empty() {
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                // What has letters, such as "2nd" or "4b", stays.
+                out.push_str(digits);
+                digits.clear();
                 return;
             }
             match digits.parse::<u64>() {
@@ -612,7 +719,7 @@ impl<'a> Cx<'a> {
             digits.clear();
         };
         for c in bare(text).chars() {
-            if c.is_ascii_digit() {
+            if c.is_alphanumeric() {
                 digits.push(c);
             } else {
                 flush(&mut digits, &mut out);
@@ -620,7 +727,6 @@ impl<'a> Cx<'a> {
             }
         }
         flush(&mut digits, &mut out);
-        let _ = variable;
         out
     }
 
@@ -658,7 +764,11 @@ impl<'a> Cx<'a> {
             return vec![Run::new(text)];
         }
         if let Some(words) = &date.words {
-            return vec![Run::new(words.clone())];
+            let mut words = words.clone();
+            if variable == "issued" {
+                self.add_suffix(&mut words);
+            }
+            return vec![self.run(words)];
         }
         let (list, delimiter) = match localized {
             Some(form) => {
@@ -700,24 +810,47 @@ impl<'a> Cx<'a> {
                 let text = self.date_part(variable, d, p, present.len() == 2);
                 let mut f = p.format.clone();
                 if last_bare && i + 1 == present.len() {
-                    f.suffix.clear();
+                    // The full stop of "3." belongs to the number.
+                    let stop = p.part != 'y' && f.suffix.starts_with('.');
+                    f.suffix = if stop { "." } else { "" }.into();
                 }
-                let runs = self.finish(vec![Run::new(text)], &f);
+                let runs = self.finish(vec![self.run(text)], &f);
                 if runs.is_empty() {
                     continue;
                 }
                 if !out.is_empty() && !delimiter.is_empty() {
-                    out.push(Run::new(delimiter.clone()));
+                    out.push(self.run(delimiter.clone()));
                 }
                 out.extend(runs);
             }
             out
         };
-        let Some(to) = &date.to else {
-            return write(&date.from, &list, false);
+        let dash = |list: &[DatePart]| {
+            let own = list.iter().find_map(|p| p.range.clone());
+            self.run(own.unwrap_or_else(|| "–".into()))
         };
-        // Of two dates only what differs is written twice.
         let from = &date.from;
+        if date.no_start {
+            let mut out = vec![dash(&list)];
+            out.extend(write(from, &list, false));
+            return out;
+        }
+        if date.no_end {
+            let mut out = write(from, &list, true);
+            out.push(dash(&list));
+            return out;
+        }
+        let Some(to) = &date.to else {
+            return write(from, &list, false);
+        };
+        if list.iter().any(|p| has(from, p.part) != has(to, p.part)) {
+            // One is known better than the other: both are written out.
+            let mut out = write(from, &list, true);
+            out.push(dash(&list));
+            out.extend(write(to, &list, false));
+            return out;
+        }
+        // Of two dates only what differs is written twice.
         let rank = |part: char| match part {
             'y' => 0,
             'm' => 1,
@@ -738,13 +871,9 @@ impl<'a> Cx<'a> {
         let twice = |p: &DatePart| rank(p.part) >= differs;
         let start = list.iter().position(twice).unwrap_or(0);
         let end = list.iter().rposition(twice).map_or(list.len(), |i| i + 1);
-        let dash = list[start..end]
-            .iter()
-            .find_map(|p| p.range.clone())
-            .unwrap_or_else(|| "–".into());
         let mut out = write(from, &list[..start], false);
         out.extend(write(from, &list[start..end], true));
-        out.push(Run::new(dash));
+        out.push(dash(&list[start..end]));
         out.extend(write(to, &list[start..], false));
         out
     }
@@ -758,17 +887,14 @@ impl<'a> Cx<'a> {
                         format!("{} {bc}", -y)
                     }
                     y if p.form == "short" => format!("{:02}", y % 100),
-                    y if (1..500).contains(&y) => {
+                    y if (1..1000).contains(&y) => {
                         let ad = self.lang.term("ad", Form::Long, false).unwrap_or_default();
                         format!("{y} {ad}")
                     }
                     y => y.to_string(),
                 };
-                if variable == "issued"
-                    && !self.style.places_suffix
-                    && !std::mem::replace(&mut self.state.borrow_mut().suffix_done, true)
-                {
-                    text.push_str(&self.place.suffix);
+                if variable == "issued" {
+                    self.add_suffix(&mut text);
                 }
                 text
             }
@@ -832,11 +958,11 @@ impl<'a> Cx<'a> {
         if set.form == Some(Form::Count) {
             let count: usize = lists
                 .iter()
-                .map(|(_, people)| self.shown(people.len(), &set).0)
+                .map(|(v, people)| self.shown(people.len(), self.others(v), &set).0)
                 .sum();
             if count > 0 {
                 out.got = true;
-                out.runs.push(Run::new(if self.sorting {
+                out.runs.push(self.run(if self.sorting {
                     format!("{count:05}")
                 } else {
                     count.to_string()
@@ -844,9 +970,36 @@ impl<'a> Cx<'a> {
             }
             return Ok(out);
         }
-        for (variable, people) in lists {
-            self.fuel.burn(people.len())?;
-            let mut runs = self.list(people, look, &set);
+        self.fuel.burn(0)?;
+        let first = self.state.borrow().author.is_none();
+        let mut written: Vec<Vec<Run>> = Vec::with_capacity(lists.len());
+        let mut texts: Vec<Vec<String>> = Vec::with_capacity(lists.len());
+        for (variable, people) in &lists {
+            let mut own = Vec::new();
+            written.push(self.list(variable, people, look, &set, &[], &mut own));
+            texts.push(own);
+        }
+        if first && written.iter().any(|w| !w.is_empty()) {
+            let between = || set.names_delimiter.clone().unwrap_or_else(|| ", ".into());
+            let mut said: Vec<Run> = Vec::new();
+            for runs in written.iter().filter(|w| !w.is_empty()) {
+                if !said.is_empty() {
+                    said.push(self.run(between()));
+                }
+                said.extend(runs.iter().cloned());
+            }
+            let people = texts.concat();
+            if self.list && !self.sorting && self.style.same_author.is_some() {
+                self.replace(&mut lists, &mut written, &texts, &people, look, &set);
+            }
+            let mut state = self.state.borrow_mut();
+            state.author = Some(said);
+            state.people = people;
+            state.shown = lists.first().map_or(0, |(v, p)| {
+                self.shown_at_first(p.len(), self.others(v), &set)
+            });
+        }
+        for ((variable, people), mut runs) in lists.into_iter().zip(written) {
             if runs.is_empty() {
                 continue;
             }
@@ -858,10 +1011,10 @@ impl<'a> Cx<'a> {
                 let many = match plural {
                     Plural::Always => true,
                     Plural::Never => false,
-                    Plural::Contextual => people.len() > 1,
+                    Plural::Contextual => people.len() > 1 || self.others(variable),
                 };
                 let word = self.lang.term(variable, *form, many);
-                let word = self.finish(word.map(Run::new).into_iter().collect(), format);
+                let word = self.finish(word.map(|w| self.run(w)).into_iter().collect(), format);
                 if look.label_first {
                     runs.splice(0..0, word);
                 } else {
@@ -870,7 +1023,7 @@ impl<'a> Cx<'a> {
             }
             if !out.runs.is_empty() {
                 let between = set.names_delimiter.clone().unwrap_or_else(|| ", ".into());
-                out.runs.push(Run::new(between));
+                out.runs.push(self.run(between));
             }
             out.runs.extend(runs);
         }
@@ -886,7 +1039,7 @@ impl<'a> Cx<'a> {
                     one.runs = self.finish(one.runs, format);
                     one
                 }
-                node => self.node(node)?,
+                node => self.node(node, "")?,
             };
             let seen = std::mem::replace(&mut self.state.borrow_mut().seen, outer);
             if !one.is_empty() {
@@ -895,7 +1048,13 @@ impl<'a> Cx<'a> {
                 for variable in &seen {
                     self.saw(variable);
                 }
-                self.state.borrow_mut().gone.extend(seen);
+                let mut state = self.state.borrow_mut();
+                for variable in seen {
+                    if !state.gone.contains(&variable) {
+                        state.gone.push(variable);
+                    }
+                }
+                drop(state);
                 out.runs = one.runs;
                 out.got = true;
                 return Ok(out);
@@ -904,8 +1063,58 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
-    /// How many of `count` names are shown, and whether "et al." follows.
-    fn shown(&self, count: usize, set: &NameSet) -> (usize, bool) {
+    /// Whether the names of a variable go on with "and others".
+    fn others(&self, variable: &str) -> bool {
+        let same = |v: &str| self.work.others.contains(v);
+        same(variable) || (variable == "editortranslator" && same("editor"))
+    }
+
+    /// Puts what the style says in place of names that are those of the
+    /// entry before.
+    fn replace(
+        &self,
+        lists: &mut Vec<(&str, &[Person])>,
+        written: &mut Vec<Vec<Run>>,
+        texts: &[Vec<String>],
+        people: &[String],
+        look: &Names,
+        set: &NameSet,
+    ) {
+        let Some(with) = &self.style.same_author else {
+            return;
+        };
+        let alike = people
+            .iter()
+            .zip(self.before)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let all = alike == people.len() && alike == self.before.len();
+        let count = match self.style.same_rule {
+            _ if alike == 0 => 0,
+            SameRule::All if all => {
+                lists.truncate(1);
+                *written = vec![vec![self.run(with.clone())]];
+                return;
+            }
+            SameRule::All => 0,
+            SameRule::Each if !all => 0,
+            SameRule::Each | SameRule::EachSame => alike,
+            SameRule::First => 1,
+        };
+        let mut left = count;
+        for (((variable, people), runs), texts) in lists.iter().zip(written).zip(texts) {
+            if left == 0 {
+                break;
+            }
+            let same = vec![true; left.min(texts.len())];
+            *runs = self.list(variable, people, look, set, &same, &mut Vec::new());
+            left -= same.len();
+        }
+    }
+
+    /// How many names are shown at least before "et al.", and from how many
+    /// names on that is so.
+    fn et_al(&self, set: &NameSet) -> Option<(usize, usize)> {
         let later = !self.list && self.place.position != Position::First;
         let (min, first) = if later {
             (
@@ -915,21 +1124,53 @@ impl<'a> Cx<'a> {
         } else {
             (set.et_al_min, set.et_al_first)
         };
-        match (min, first) {
-            (Some(min), Some(first)) if count >= min && first < count => {
-                let first = first.max(1) + self.place.more_names;
-                if first < count {
-                    (first, true)
-                } else {
-                    (count, false)
-                }
-            }
-            _ => (count, false),
+        min.zip(first).map(|(min, first)| (min, first.max(1)))
+    }
+
+    fn shown_at_first(&self, count: usize, others: bool, set: &NameSet) -> usize {
+        let total = count + usize::from(others);
+        match self.et_al(set) {
+            Some((min, first)) if total >= min => first.min(count),
+            _ => count,
         }
     }
 
-    fn list(&self, people: &[Person], look: &Names, set: &NameSet) -> Vec<Run> {
-        let (count, more) = self.shown(people.len(), set);
+    /// How many of `count` names are shown, and whether "et al." follows.
+    /// With `others` there are more that nobody wrote down.
+    fn shown(&self, count: usize, others: bool, set: &NameSet) -> (usize, bool) {
+        let first = self.shown_at_first(count, others, set);
+        let shown = if first < count {
+            (first + self.place.more_names).min(count)
+        } else {
+            count
+        };
+        (shown, others || shown < count)
+    }
+
+    /// Writes the names of a variable. Those that `same` says are replaced;
+    /// `texts` gets them one by one.
+    fn list(
+        &self,
+        variable: &str,
+        people: &[Person],
+        look: &Names,
+        set: &NameSet,
+        same: &[bool],
+        texts: &mut Vec<String>,
+    ) -> Vec<Run> {
+        let others = self.others(variable);
+        let (count, more) = self.shown(people.len(), others, set);
+        // The given names that tell persons apart, only in citations.
+        let level = |i: usize, p: &Person| {
+            if self.list || self.sorting {
+                return 0;
+            }
+            let everywhere = (i == 0 || self.style.given_everywhere != Some(true))
+                .then(|| self.given.get(&person_key(p)).copied())
+                .flatten()
+                .unwrap_or(0);
+            everywhere.max(self.place.given.get(i).copied().unwrap_or(0))
+        };
         let delimiter = set.delimiter.clone().unwrap_or_else(|| ", ".into());
         let inverted = |i: usize| {
             set.form != Some(Form::Short)
@@ -959,28 +1200,35 @@ impl<'a> Cx<'a> {
                         self.lang.term("and", Form::Long, false).unwrap_or_default()
                     };
                     if between(set.before_last, i, 1) {
-                        out.push(Run::new(delimiter.clone()));
+                        out.push(self.run(delimiter.clone()));
                         if !delimiter.ends_with(' ') {
-                            out.push(Run::new(" "));
+                            out.push(self.run(" "));
                         }
                     } else {
-                        out.push(Run::new(" "));
+                        out.push(self.run(" "));
                     }
-                    out.push(Run::new(format!("{and} ")));
+                    out.push(self.run(format!("{and} ")));
                 } else {
-                    out.push(Run::new(delimiter.clone()));
+                    out.push(self.run(delimiter.clone()));
                 }
             }
-            let runs = self.person(person, look, set, inverted(i));
-            out.extend(self.finish(runs, &look.name_format));
+            let runs = self.person(person, look, set, inverted(i), level(i, person));
+            let mut runs = self.finish(runs, &look.name_format);
+            texts.push(text_of(&runs));
+            if let (Some(true), Some(with)) = (same.get(i), &self.style.same_author) {
+                runs = vec![self.run(with.clone())];
+            }
+            out.extend(runs);
         }
         if more {
+            texts.push(String::new());
             if set.et_al_last == Some(true)
+                && !others
                 && count + 1 < people.len()
                 && let Some(person) = people.last()
             {
-                out.push(Run::new(format!("{delimiter}… ")));
-                let runs = self.person(person, look, set, inverted(people.len() - 1));
+                out.push(self.run(format!("{delimiter}… ")));
+                let runs = self.person(person, look, set, inverted(people.len() - 1), 0);
                 out.extend(self.finish(runs, &look.name_format));
             } else {
                 let (term, format) = match &look.et_al {
@@ -988,20 +1236,29 @@ impl<'a> Cx<'a> {
                     None => ("et-al", Format::default()),
                 };
                 let word = self.lang.term(term, Form::Long, false).unwrap_or_default();
-                out.push(Run::new(if between(set.before_et_al, count, 1) {
+                out.push(self.run(if between(set.before_et_al, count, 1) {
                     delimiter
                 } else {
                     " ".into()
                 }));
-                out.extend(self.finish(vec![Run::new(word)], &format));
+                out.extend(self.finish(vec![self.run(word)], &format));
             }
         }
         out
     }
 
-    fn person(&self, p: &Person, look: &Names, set: &NameSet, inverted: bool) -> Vec<Run> {
-        let part = |text: String, format: &Format| self.finish(vec![Run::new(text)], format);
-        if p.given.is_empty() && p.particle.is_empty() {
+    /// Writes one name. With `level` 1 at least the initials are shown, with
+    /// 2 the whole given names.
+    fn person(
+        &self,
+        p: &Person,
+        look: &Names,
+        set: &NameSet,
+        inverted: bool,
+        level: u8,
+    ) -> Vec<Run> {
+        let part = |text: String, format: &Format| self.finish(vec![self.run(text)], format);
+        if p.given.is_empty() && p.particle.is_empty() && p.dropping.is_empty() {
             let mut out = part(p.family.clone(), &look.family);
             if !p.suffix.is_empty() {
                 out.push(Run::new(format!(" {}", p.suffix)));
@@ -1009,10 +1266,9 @@ impl<'a> Cx<'a> {
             return out;
         }
         let short = set.form == Some(Form::Short) && !self.sorting;
-        let full = !short || self.given.contains(&person_key(p));
-        let given = if !full {
+        let given = if short && level == 0 {
             String::new()
-        } else if let Some(with) = set.initials.as_deref() {
+        } else if let Some(with) = set.initials.as_deref().filter(|_| level < 2) {
             initials(
                 &p.given,
                 with,
@@ -1063,7 +1319,19 @@ impl<'a> Cx<'a> {
             space(&mut family);
         }
         family.extend(part(p.family.clone(), &look.family));
-        let given = part(given, &look.given);
+        let bare_given = given.is_empty();
+        let mut given = part(given, &look.given);
+        if !p.dropping.is_empty() && !(short && bare_given) {
+            let format = Format {
+                prefix: String::new(),
+                suffix: String::new(),
+                ..look.given.clone()
+            };
+            if !given.is_empty() {
+                space(&mut given);
+            }
+            given.extend(part(p.dropping.clone(), &format));
+        }
         let mut out = Vec::new();
         if inverted {
             let between = set.sort_separator.clone().unwrap_or_else(|| ", ".into());
@@ -1073,13 +1341,15 @@ impl<'a> Cx<'a> {
                 between
             };
             out.extend(family);
+            if !p.particle.is_empty() && particle_last {
+                if !given.is_empty() {
+                    space(&mut given);
+                }
+                given.push(Run::new(p.particle.clone()));
+            }
             if !given.is_empty() {
                 out.push(Run::new(between.clone()));
                 out.extend(given);
-            }
-            if !p.particle.is_empty() && particle_last {
-                space(&mut out);
-                out.push(Run::new(p.particle.clone()));
             }
             if !p.suffix.is_empty() {
                 out.push(Run::new(between));
@@ -1101,7 +1371,7 @@ impl<'a> Cx<'a> {
 
 /// The first letters of given names, each followed by `with`. Names that are
 /// initials already only get it; others keep their form unless `all`.
-fn initials(given: &str, with: &str, all: bool, hyphens: bool) -> String {
+pub fn initials(given: &str, with: &str, all: bool, hyphens: bool) -> String {
     let mut out = String::new();
     for word in given.split([' ', '\u{a0}']).filter(|w| !w.is_empty()) {
         for (i, piece) in word.split(['-', '‐']).filter(|p| !p.is_empty()).enumerate() {
@@ -1159,15 +1429,42 @@ fn initials(given: &str, with: &str, all: bool, hyphens: bool) -> String {
     out
 }
 
+/// The letter after a year as it follows `text`: "1984a", but "n.d.-a".
+pub fn suffixed(text: &str, suffix: &str) -> String {
+    let dash = if text.ends_with(|c: char| c.is_ascii_digit()) || suffix.is_empty() {
+        ""
+    } else {
+        "-"
+    };
+    format!("{dash}{suffix}")
+}
+
+/// An address with the signs written out that may not stand in one. In a
+/// `part` of an address those with a meaning there are written out as well.
+fn encoded(text: &str, part: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(text.len());
+    for b in text.trim().bytes() {
+        let odd =
+            !b.is_ascii_graphic() || b"\"<>\\^`{|}".contains(&b) || (part && b"?#%".contains(&b));
+        if odd {
+            let _ = write!(out, "%{b:02X}");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
 /// An address a link may lead to.
 fn web(url: &str) -> Option<String> {
     let lower = url.trim().to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Some(url.trim().to_owned());
+        return Some(encoded(url, false));
     }
     (lower.starts_with("www.")
         || (!lower.contains(':') && lower.contains('.') && lower.contains('/')))
-    .then(|| format!("https://{}", url.trim()))
+    .then(|| format!("https://{}", encoded(url, false)))
 }
 
 /// Splits a text with marks into pieces of one look.
@@ -1175,36 +1472,36 @@ pub fn marked(text: &str) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
     let mut now = Run::default();
     let (mut keep, mut italic) = (0usize, 0usize);
-    for c in text.chars() {
-        let before = now.text.len();
-        let mut next = now.clone();
-        next.text.clear();
+    let mut from = 0;
+    for (at, c) in text.char_indices().filter(|(_, c)| c.is_control()) {
+        if at > from {
+            let next = Run {
+                text: String::new(),
+                ..now.clone()
+            };
+            now.text.push_str(&text[from..at]);
+            out.push(std::mem::replace(&mut now, next));
+        }
+        from = at + c.len_utf8();
         match c {
             c if c == PROTECT.0 => keep += 1,
             c if c == PROTECT.1 => keep = keep.saturating_sub(1),
             c if c == ITALIC.0 => italic += 1,
             c if c == ITALIC.1 => italic = italic.saturating_sub(1),
-            c if c == BOLD.0 => next.look.bold = Some(true),
-            c if c == BOLD.1 => next.look.bold = None,
-            c if c == RAISED.0 => next.look.raise = Some(1),
-            c if c == LOWERED.0 => next.look.raise = Some(-1),
-            c if c == RAISED.1 || c == LOWERED.1 => next.look.raise = None,
-            c if c == SMALL.0 => next.look.small_caps = Some(true),
-            c if c == SMALL.1 => next.look.small_caps = None,
-            c => {
-                now.text.push(c);
-                continue;
-            }
+            c if c == BOLD.0 => now.look.bold = Some(true),
+            c if c == BOLD.1 => now.look.bold = None,
+            c if c == RAISED.0 => now.look.raise = Some(1),
+            c if c == LOWERED.0 => now.look.raise = Some(-1),
+            c if c == RAISED.1 || c == LOWERED.1 => now.look.raise = None,
+            c if c == SMALL.0 => now.look.small_caps = Some(true),
+            c if c == SMALL.1 => now.look.small_caps = None,
+            _ => {}
         }
-        next.keep = keep > 0;
-        next.look.turned = italic % 2 == 1;
-        if before > 0 {
-            out.push(std::mem::replace(&mut now, next));
-        } else {
-            now = next;
-        }
+        now.keep = keep > 0;
+        now.look.turned = italic % 2 == 1;
     }
-    if !now.text.is_empty() {
+    if from < text.len() {
+        now.text.push_str(&text[from..]);
         out.push(now);
     }
     out
@@ -1277,7 +1574,7 @@ fn is_many(text: &str) -> bool {
 }
 
 /// Writes ranges of pages the way a style wants them.
-fn pages(text: &str, how: Option<Pages>) -> String {
+fn pages(text: &str, how: Option<Pages>, dash: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1322,7 +1619,7 @@ fn pages(text: &str, how: Option<Pages>) -> String {
                 .is_some_and(|c| c.is_alphanumeric() || *c == '-');
         out.push_str(&from);
         if plain {
-            out.push('–');
+            out.push_str(dash);
             out.push_str(&range_end(&from, &to, how));
             i = after;
         } else if dashes > at
@@ -1476,10 +1773,11 @@ fn change_case(runs: &mut [Run], case: Case, english: bool) {
 /// Puts pieces together: signs that meet at a seam are drawn together, and
 /// neighbours of one look become one piece.
 pub fn join(runs: Vec<Run>, inside: bool) -> Vec<Run> {
-    const CLOSING: [char; 5] = ['”', '»', '“', '’', '‘'];
     let mut out: Vec<Run> = Vec::new();
     for mut run in runs {
-        while let (Some(c), Some(last)) = (run.text.chars().next(), out.last_mut()) {
+        // How much of it is gone already.
+        let mut gone = 0;
+        while let (Some(c), Some(last)) = (run.text[gone..].chars().next(), out.last_mut()) {
             let Some(p) = last.text.chars().next_back() else {
                 break;
             };
@@ -1489,60 +1787,50 @@ pub fn join(runs: Vec<Run>, inside: bool) -> Vec<Run> {
             }
             let drop = match c {
                 ' ' => p == ' ' || p == '\u{a0}',
-                ',' | '.' | ';' | ':' => {
-                    let quoted = CLOSING.contains(&p).then(|| {
-                        let body = last.text.trim_end_matches(p);
-                        if body.is_empty() {
-                            None
-                        } else {
-                            body.chars().next_back()
-                        }
+                // After a quotation mark what stands before it counts. One
+                // that came with the text may be an apostrophe.
+                ',' | '.' if last.closing || matches!(p, '”' | '»' | '“') => {
+                    let own = last.closing;
+                    let body =
+                        last.text[..last.text.len() - p.len_utf8()].trim_end_matches('\u{a0}');
+                    let inner = body.chars().next_back();
+                    let before = inner.or_else(|| {
+                        let n = out.len();
+                        n.checked_sub(2)
+                            .and_then(|i| out[i].text.chars().next_back())
                     });
-                    match quoted {
-                        Some(_) => {
-                            // The sign before the mark may be in the piece
-                            // before.
-                            let before = quoted.flatten().or_else(|| {
-                                let n = out.len();
-                                n.checked_sub(2)
-                                    .and_then(|i| out[i].text.chars().next_back())
-                            });
-                            let ended = before.is_some_and(|b| ".!?".contains(b));
-                            if (c == ',' && before == Some(',')) || (c == '.' && ended) {
-                                true
-                            } else if inside && matches!(c, '.' | ',') {
-                                if !ended && let Some(last) = out.last_mut() {
-                                    let at = last.text.len() - p.len_utf8();
-                                    last.text.insert(at, c);
-                                } else if ended {
-                                    break;
-                                }
-                                true
-                            } else {
-                                false
-                            }
+                    let ended = before.is_some_and(|b| ".!?".contains(b));
+                    if (c == ',' && before == Some(',')) || (c == '.' && ended) {
+                        true
+                    } else if inside && own && !ended {
+                        if let Some(last) = out.last_mut() {
+                            let at = last.text.len() - p.len_utf8();
+                            last.text.insert(at, c);
                         }
-                        None => match (p, c) {
-                            (p, c) if p == c => true,
-                            ('!' | '?', '.') => true,
-                            ('…', '.') => true,
-                            (';' | ':', '.' | ',') => true,
-                            (',', '.') => {
-                                last.text.pop();
-                                last.text.push('.');
-                                true
-                            }
-                            _ => false,
-                        },
+                        true
+                    } else {
+                        false
                     }
                 }
+                ',' | '.' | ';' | ':' => match (p, c) {
+                    (p, c) if p == c => true,
+                    ('!' | '?' | '…', '.') => true,
+                    (';' | ':', '.' | ',') => true,
+                    (',', '.') => {
+                        last.text.pop();
+                        last.text.push('.');
+                        true
+                    }
+                    _ => false,
+                },
                 _ => false,
             };
             if !drop {
                 break;
             }
-            run.text.remove(0);
+            gone += c.len_utf8();
         }
+        run.text.drain(..gone);
         if run.text.is_empty() {
             continue;
         }
@@ -1553,6 +1841,7 @@ pub fn join(runs: Vec<Run>, inside: bool) -> Vec<Run> {
                     && last.work == run.work =>
             {
                 last.text.push_str(&run.text);
+                last.closing = run.closing;
             }
             _ => out.push(run),
         }

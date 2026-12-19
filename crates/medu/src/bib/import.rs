@@ -3,13 +3,13 @@
 //! The JSON is that of the programs that manage literature (CSL-JSON), with
 //! names and dates also as plain strings, since that is how one writes them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
 use super::bibtex::RawEntry;
 use super::latex;
-use super::text::{bare, tagged};
+use super::text::{PROTECT, bare, tagged};
 use super::{Date, Day, Person, Work};
 use crate::decode::{Cx, Decode, Defs, suggest};
 
@@ -197,6 +197,20 @@ const ALSO: &[(&str, &str)] = &[
 /// The most names one variable may have, and the longest text of one.
 const MAX_NAMES: usize = 5000;
 const MAX_TEXT: usize = 64 * 1024;
+/// The most entries one takes fields from.
+const MAX_PARENTS: usize = 16;
+/// The most that is said about one file.
+const MAX_NOTES: usize = 20;
+
+fn note(notes: &mut Vec<String>, text: impl FnOnce() -> String) {
+    if notes.len() < MAX_NOTES {
+        notes.push(text());
+    }
+}
+
+fn short(text: &str) -> String {
+    text.chars().take(60).collect()
+}
 
 fn find(list: &[&'static str], name: &str) -> Option<&'static str> {
     list.iter().find(|n| **n == name).copied()
@@ -219,7 +233,7 @@ fn kind_of(kind: &str) -> Option<(&'static str, &'static str)> {
         "online" | "electronic" | "www" => ("webpage", ""),
         "dataset" => ("dataset", ""),
         "software" => ("software", ""),
-        "patent" => ("patent", ""),
+        "patent" => ("patent", "patent"),
         "standard" => ("standard", ""),
         "misc" => ("document", ""),
         "artwork" | "image" => ("graphic", ""),
@@ -235,8 +249,8 @@ fn kind_of(kind: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// How the text of a thesis calls itself.
-fn thesis(kind: &str, german: bool) -> Option<&'static str> {
+/// What BibLaTeX names in short as the type of a work, in words.
+fn genre_of(kind: &str, german: bool) -> Option<&'static str> {
     Some(match (kind, german) {
         ("phd" | "phdthesis", false) => "PhD thesis",
         ("phd" | "phdthesis", true) => "Dissertation",
@@ -244,64 +258,219 @@ fn thesis(kind: &str, german: bool) -> Option<&'static str> {
         ("master" | "mathesis" | "mastersthesis", true) => "Masterarbeit",
         ("bathesis" | "bachelorthesis", false) => "Bachelor’s thesis",
         ("bathesis" | "bachelorthesis", true) => "Bachelorarbeit",
+        ("candthesis", false) => "Candidate thesis",
+        ("candthesis", true) => "Kandidatenarbeit",
         ("techreport", false) => "Technical report",
         ("techreport", true) => "Technischer Bericht",
+        ("resreport", false) => "Research report",
+        ("resreport", true) => "Forschungsbericht",
+        ("software", false) => "Computer software",
+        ("software", true) => "Software",
+        ("datacd", _) => "CD-ROM",
+        ("audiocd", _) => "CD",
+        ("patent", false) => "Patent",
+        ("patent", true) => "Patent",
+        ("patentde", false) => "German patent",
+        ("patentde", true) => "Deutsches Patent",
+        ("patenteu", false) => "European patent",
+        ("patenteu", true) => "Europäisches Patent",
+        ("patentfr", false) => "French patent",
+        ("patentfr", true) => "Französisches Patent",
+        ("patentuk", false) => "British patent",
+        ("patentuk", true) => "Britisches Patent",
+        ("patentus", false) => "U.S. patent",
+        ("patentus", true) => "US-Patent",
+        ("patreq", false) => "Patent request",
+        ("patreq", true) => "Patentanmeldung",
+        ("patreqde", false) => "German patent request",
+        ("patreqde", true) => "Deutsche Patentanmeldung",
+        ("patreqeu", false) => "European patent request",
+        ("patreqeu", true) => "Europäische Patentanmeldung",
+        ("patreqfr", false) => "French patent request",
+        ("patreqfr", true) => "Französische Patentanmeldung",
+        ("patrequk", false) => "British patent request",
+        ("patrequk", true) => "Britische Patentanmeldung",
+        ("patrequs", false) => "U.S. patent request",
+        ("patrequs", true) => "US-Patentanmeldung",
         _ => return None,
     })
 }
 
 /// Makes works from the entries of a BibTeX file. `german` is about the few
 /// words that are added.
-pub fn from_bibtex(entries: Vec<RawEntry>, german: bool) -> Vec<Work> {
-    // Entries may take what they lack from another one.
+pub fn from_bibtex(entries: Vec<RawEntry>, german: bool, notes: &mut Vec<String>) -> Vec<Work> {
+    // Entries may take what they lack from other ones.
     let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
     for (i, e) in entries.iter().enumerate() {
         by_key.entry(e.key.to_lowercase()).or_insert(i);
     }
-    entries
-        .iter()
-        .filter_map(|e| {
-            let parent = ["crossref", "xdata"]
-                .iter()
-                .find_map(|f| e.fields.get(*f))
-                .and_then(|k| by_key.get(&k.trim().to_lowercase()))
-                .map(|i| &entries[*i])
-                .filter(|p| p.key != e.key);
-            work(e, parent, german)
+    (0..entries.len())
+        .filter_map(|i| {
+            let from = parents(i, &entries, &by_key);
+            work(&entries[i], &from, german, notes)
         })
         .collect()
 }
 
-fn work(e: &RawEntry, parent: Option<&RawEntry>, german: bool) -> Option<Work> {
-    let (mut kind, genre) = kind_of(&e.kind)?;
-    let inherited = |name: &str| -> Option<&String> {
-        let parent = parent?;
-        if parent.kind == "xdata" {
-            return parent.fields.get(name);
+/// How an entry is related to another one it takes fields from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    /// Its fields are the own ones, or those of an entry only for data.
+    Own,
+    /// It is the book, the proceedings or the like this one is part of.
+    Within,
+    /// It is what that one is part of.
+    Around,
+}
+
+/// The entries one takes fields from, the closest first, beginning with
+/// itself.
+fn parents<'a>(
+    start: usize,
+    entries: &'a [RawEntry],
+    by_key: &BTreeMap<String, usize>,
+) -> Vec<(Relation, &'a RawEntry)> {
+    let mut out: Vec<(Relation, &RawEntry)> = Vec::new();
+    let mut seen = BTreeSet::from([start]);
+    let mut level = vec![(Relation::Own, start)];
+    while !level.is_empty() && out.len() < MAX_PARENTS {
+        let mut next = Vec::new();
+        // First everything that is data of this entry, then what it is in.
+        let mut data = std::collections::VecDeque::from(level);
+        while let Some((relation, i)) = data.pop_front() {
+            if out.len() >= MAX_PARENTS {
+                break;
+            }
+            let e = &entries[i];
+            out.push((relation, e));
+            let mut found = |field: &str| -> Vec<usize> {
+                e.fields.get(field).map_or(Vec::new(), |keys| {
+                    keys.split(',')
+                        .take(MAX_PARENTS)
+                        .filter_map(|k| by_key.get(&k.trim().to_lowercase()).copied())
+                        .filter(|i| seen.insert(*i))
+                        .collect()
+                })
+            };
+            data.extend(found("xdata").into_iter().map(|i| (relation, i)));
+            let wider = match relation {
+                Relation::Own => Relation::Within,
+                _ => Relation::Around,
+            };
+            next.extend(found("crossref").into_iter().map(|i| (wider, i)));
         }
-        // What is the title of the parent is that of the book here.
-        match name {
-            "title" | "subtitle" | "shorttitle" | "author" | "label" | "keywords" | "note"
-            | "doi" | "url" | "urldate" => None,
-            "booktitle" => parent.fields.get("booktitle").or_else(|| {
-                (e.kind != "book")
-                    .then(|| parent.fields.get("title"))
-                    .flatten()
-            }),
-            _ => parent.fields.get(name),
-        }
+        level = next;
+    }
+    out
+}
+
+/// A field as an entry has it, or as it follows from those it is part of:
+/// the title of a book is the book title of its chapters.
+fn inherited<'a>(from: &[(Relation, &'a RawEntry)], name: &str) -> Option<&'a str> {
+    let get = |e: &'a RawEntry, name: &str| {
+        e.fields
+            .get(name)
+            .map(String::as_str)
+            .filter(|v| !v.trim().is_empty())
     };
+    let whole = |kind: &str| matches!(kind, "book" | "collection" | "proceedings" | "reference");
+    let book = from.first().is_some_and(|(_, e)| whole(&e.kind));
+    from.iter().find_map(|(relation, e)| match relation {
+        Relation::Own => get(e, name),
+        Relation::Within => match name {
+            "booktitle" if !book => get(e, name).or_else(|| get(e, "title")),
+            "booksubtitle" if !book => get(e, name).or_else(|| get(e, "subtitle")),
+            "maintitle" if book => get(e, name).or_else(|| get(e, "title")),
+            "bookauthor" if !book => get(e, name).or_else(|| get(e, "author")),
+            _ if PRIVATE.contains(&name) => None,
+            _ => get(e, name),
+        },
+        Relation::Around => match name {
+            "maintitle" => get(e, name).or_else(|| get(e, "title")),
+            _ if PRIVATE.contains(&name) => None,
+            _ => get(e, name),
+        },
+    })
+}
+
+/// The fields that say something about one entry alone.
+const PRIVATE: &[&str] = &[
+    "abstract",
+    "addendum",
+    "annotation",
+    "annote",
+    "author",
+    "chapter",
+    "doi",
+    "eprint",
+    "holder",
+    "keywords",
+    "label",
+    "note",
+    "pages",
+    "shorthand",
+    "shorttitle",
+    "subtitle",
+    "title",
+    "url",
+    "urldate",
+];
+
+/// An edition that is written as a word, as a number.
+fn edition(text: String) -> String {
+    const WORDS: [&str; 12] = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+        "tenth", "eleventh", "twelfth",
+    ];
+    let lower = bare(&text).trim().to_lowercase();
+    if let Some(i) = WORDS.iter().position(|w| *w == lower) {
+        return (i + 1).to_string();
+    }
+    for ending in ["st", "nd", "rd", "th", "."] {
+        if let Some(number) = lower.strip_suffix(ending)
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return number.to_owned();
+        }
+    }
+    text
+}
+
+fn work(
+    e: &RawEntry,
+    from: &[(Relation, &RawEntry)],
+    german: bool,
+    notes: &mut Vec<String>,
+) -> Option<Work> {
+    let (mut kind, genre) = kind_of(&e.kind)?;
+    let mut long: Option<&str> = None;
+    for (_, e) in from {
+        for (name, value) in &e.fields {
+            if value.len() > MAX_TEXT {
+                long.get_or_insert(name);
+            }
+        }
+    }
+    if let Some(name) = long {
+        note(notes, || {
+            format!(
+                "the field \"{}\" of \"{}\" is longer than {} KB and is left out",
+                short(name),
+                short(&e.key),
+                MAX_TEXT / 1024
+            )
+        });
+    }
     let field = |names: &[&str]| -> Option<&str> {
         names
             .iter()
-            .find_map(|n| {
-                e.fields
-                    .get(*n)
-                    .filter(|v| !v.trim().is_empty())
-                    .or_else(|| inherited(n).filter(|v| !v.trim().is_empty()))
-            })
-            .map(String::as_str)
+            .find_map(|n| inherited(from, n).filter(|v| v.len() <= MAX_TEXT))
     };
+    if e.kind == "inbook" && field(&["booktitle", "maintitle"]).is_none() {
+        // In plain BibTeX the title of such an entry is that of the book.
+        kind = "book";
+    }
     let mut w = Work {
         key: e.key.clone(),
         ..Work::default()
@@ -319,7 +488,6 @@ fn work(e: &RawEntry, parent: Option<&RawEntry>, german: bool) -> Option<Work> {
         })
     };
     let text = |names: &[&str]| field(names).map(latex::marked);
-    let exact = |names: &[&str]| field(names).map(|v| v.trim().to_owned());
 
     // A magazine and a newspaper are told from a journal by a field.
     let sub = field(&["entrysubtype", "type"]).map(|t| latex::plain(t).to_lowercase());
@@ -369,7 +537,7 @@ fn work(e: &RawEntry, parent: Option<&RawEntry>, german: bool) -> Option<Work> {
         put("page", text(&["pages"]));
     }
     put("chapter-number", text(&["chapter"]));
-    put("edition", text(&["edition"]));
+    put("edition", text(&["edition"]).map(edition));
     put("number-of-pages", text(&["pagetotal"]));
     put("number-of-volumes", text(&["volumes"]));
     put(
@@ -397,15 +565,18 @@ fn work(e: &RawEntry, parent: Option<&RawEntry>, german: bool) -> Option<Work> {
     );
     put("ISBN", text(&["isbn"]));
     put("ISSN", text(&["issn"]));
-    put("DOI", exact(&["doi"]).map(|d| doi(&latex_free(&d))));
-    put("URL", exact(&["url"]).map(|u| latex_free(&u)));
+    put("DOI", field(&["doi"]).map(|d| doi(&latex::address_of(d))));
+    put("URL", field(&["url"]).map(latex::address_of));
     put("citation-label", text(&["shorthand", "label"]));
     put("status", text(&["pubstate"]));
     let archive = field(&["eprinttype", "archiveprefix"]).map(latex::plain);
-    if let Some(eprint) = exact(&["eprint"]) {
+    if let Some(eprint) = field(&["eprint"]).map(latex::address_of) {
         match archive.as_deref().map(str::to_lowercase).as_deref() {
             Some("arxiv") => {
-                put("number", Some(format!("arXiv:{eprint}")));
+                put(
+                    "number",
+                    Some(format!("{}arXiv{}:{eprint}", PROTECT.0, PROTECT.1)),
+                );
                 put("URL", Some(format!("https://arxiv.org/abs/{eprint}")));
                 put("archive", Some("arXiv".into()));
             }
@@ -416,19 +587,12 @@ fn work(e: &RawEntry, parent: Option<&RawEntry>, german: bool) -> Option<Work> {
     let said = field(&["type"]).map(latex::marked);
     put(
         "genre",
-        said.map(|t| thesis(&t.to_lowercase(), german).map_or(t, str::to_owned))
-            .or_else(|| thesis(genre, german).map(str::to_owned)),
+        said.map(|t| genre_of(&bare(&t).to_lowercase(), german).map_or(t, str::to_owned))
+            .or_else(|| genre_of(genre, german).map(str::to_owned)),
     );
     let mut name = |to: &'static str, from: &str| {
         let people = field(&[from]).map(latex::people).unwrap_or_default();
-        let people: Vec<Person> = people
-            .into_iter()
-            .filter(|p| !(p.given.is_empty() && p.family == "others"))
-            .take(MAX_NAMES)
-            .collect();
-        if !people.is_empty() {
-            w.names.entry(to).or_insert(people);
-        }
+        w.add_names(to, people);
     };
     name("author", "author");
     name("editor", "editor");
@@ -464,27 +628,8 @@ fn work(e: &RawEntry, parent: Option<&RawEntry>, german: bool) -> Option<Work> {
         w.dates.insert("issued", d);
     }
     w.kind = kind;
+    w.first_page();
     Some(w)
-}
-
-/// An address or number in which signs were written for TeX.
-fn latex_free(value: &str) -> String {
-    let value = value.trim();
-    let value = value
-        .strip_prefix("\\url{")
-        .and_then(|v| v.strip_suffix('}'))
-        .unwrap_or(value);
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek().is_some_and(|n| "_%&#~{}$".contains(*n)) => {}
-            '{' | '}' => {}
-            c if c.is_whitespace() || c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// A DOI without the address in front of it.
@@ -524,8 +669,19 @@ fn code_of(lang: &str) -> String {
 
 /// A month by number or English name, and a day that may stand with it.
 fn month_of(text: &str) -> (u8, u8) {
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    const MONTHS: [&[&str]; 12] = [
+        &["jan", "jän"],
+        &["feb"],
+        &["mar", "mär", "mrz"],
+        &["apr"],
+        &["may", "mai"],
+        &["jun"],
+        &["jul"],
+        &["aug"],
+        &["sep"],
+        &["oct", "okt"],
+        &["nov"],
+        &["dec", "dez"],
     ];
     let (mut month, mut day) = (0, 0);
     for word in text.split(|c: char| !c.is_alphanumeric()) {
@@ -539,15 +695,15 @@ fn month_of(text: &str) -> (u8, u8) {
             let lower = word.to_lowercase();
             month = MONTHS
                 .iter()
-                .position(|m| lower.starts_with(m))
+                .position(|m| m.iter().any(|m| lower.starts_with(m)))
                 .map_or(0, |i| i as u8 + 1);
         }
     }
     if month == 0 { (0, 0) } else { (month, day) }
 }
 
-/// Reads a date such as "2020", "2020-05", "2020-05-17", "2020/2022" or
-/// "1985~". Anything else is kept in words.
+/// Reads a date such as "2020", "2020-05", "2020-05-17", "2020/2022",
+/// "2020/", "../2020", "-44" or "1985~". Anything else is kept in words.
 pub fn date(text: &str) -> Date {
     let text = text.trim();
     let words = || Date {
@@ -557,14 +713,26 @@ pub fn date(text: &str) -> Date {
     let circa = text.ends_with(['~', '?', '%']);
     let core = text.trim_end_matches(['~', '?', '%']);
     let (from, to) = match core.split_once('/') {
-        Some((a, b)) => (a, Some(b)),
+        Some((a, b)) => (a.trim(), Some(b.trim())),
         None => (core, None),
     };
+    let open = |t: &str| t.is_empty() || t == "..";
+    if let Some(end) = to.filter(|_| open(from)) {
+        return match day(end) {
+            Some(end) => Date {
+                from: end,
+                no_start: true,
+                circa,
+                ..Date::default()
+            },
+            None => words(),
+        };
+    }
     let Some(first) = day(from) else {
         return words();
     };
-    let to = match to.map(str::trim) {
-        None | Some("" | "..") => None,
+    let last = match to.filter(|t| !open(t)) {
+        None => None,
         Some(t) => match day(t) {
             Some(d) if d >= first => Some(d),
             _ => return words(),
@@ -572,17 +740,18 @@ pub fn date(text: &str) -> Date {
     };
     Date {
         from: first,
-        to: to.filter(|t| *t != first),
+        no_end: to.is_some_and(open),
+        to: last.filter(|t| *t != first),
         circa,
-        words: None,
+        ..Date::default()
     }
 }
 
 fn day(text: &str) -> Option<Day> {
     let text = text.trim();
-    let (sign, rest) = match text.strip_prefix('-') {
-        Some(rest) => (-1, rest),
-        None => (1, text),
+    let (before, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
     };
     // A time of day does not matter here.
     let rest = rest.split('T').next()?;
@@ -592,9 +761,21 @@ fn day(text: &str) -> Option<Day> {
             .then(|| p.parse().ok())
             .flatten()
     };
-    let year = number(parts.next()?, 3..=4)?;
+    let digits = parts.next()?;
+    let year = i32::from(number(digits, if before { 1..=4 } else { 3..=4 })?);
+    let year = match (before, digits.len()) {
+        // With four digits years are counted as in ISO 8601, where the year
+        // before the first one is the year 0.
+        (true, 4) => -year - 1,
+        (true, _) => -year,
+        (false, _) if year == 0 => -1,
+        (false, _) => year,
+    };
+    if year == 0 {
+        return None;
+    }
     let mut out = Day {
-        year: i32::from(year) * sign,
+        year,
         ..Day::default()
     };
     if let Some(m) = parts.next() {
@@ -644,7 +825,8 @@ fn read_person(v: &Value, cx: &mut Cx) -> Option<Person> {
                 let to = match key.as_str() {
                     "literal" | "name" | "family" => &mut p.family,
                     "given" => &mut p.given,
-                    "non-dropping-particle" | "dropping-particle" | "particle" => &mut p.particle,
+                    "non-dropping-particle" | "particle" => &mut p.particle,
+                    "dropping-particle" => &mut p.dropping,
                     "suffix" => &mut p.suffix,
                     "comma-suffix" | "static-ordering" | "parse-names" | "isInstitution" => {
                         continue;
@@ -670,7 +852,7 @@ fn read_person(v: &Value, cx: &mut Cx) -> Option<Person> {
             if p.family.is_empty() && !p.given.is_empty() {
                 p.family = std::mem::take(&mut p.given);
             }
-            if p.particle.is_empty() && m.contains_key("family") {
+            if p.particle.is_empty() && p.dropping.is_empty() && m.contains_key("family") {
                 latex::split_particle(&mut p);
             }
             (p != Person::default()).then_some(p)
@@ -689,9 +871,7 @@ fn read_names(v: &Value, cx: &mut Cx) -> Vec<Person> {
                 .chars()
                 .filter(|c| !c.is_control() || c.is_whitespace())
                 .collect();
-            let mut people = latex::people(&s);
-            people.truncate(MAX_NAMES);
-            people
+            latex::people(&s)
         }
         Value::Array(items) if items.len() > MAX_NAMES => {
             cx.error(format!("more than {MAX_NAMES} names"), None);
@@ -719,7 +899,7 @@ fn read_date(v: &Value, cx: &mut Cx) -> Option<Date> {
             (!s.trim().is_empty()).then(|| date(&s))
         }
         Value::Number(n) => match n.as_i64().and_then(|y| i32::try_from(y).ok()) {
-            Some(year) if year.abs() <= 9999 => Some(Date {
+            Some(year) if year != 0 && year.abs() <= 9999 => Some(Date {
                 from: Day {
                     year,
                     ..Day::default()
@@ -754,7 +934,7 @@ fn read_date(v: &Value, cx: &mut Cx) -> Option<Date> {
                             .ok()
                             .filter(|d| (1..=31).contains(d))?;
                     }
-                    (day.year.abs() <= 9999 && v.len() <= 3).then_some(day)
+                    (day.year != 0 && day.year.abs() <= 9999 && v.len() <= 3).then_some(day)
                 };
                 let days: Option<Vec<Day>> = parts
                     .as_array()
@@ -801,6 +981,39 @@ fn read_date(v: &Value, cx: &mut Cx) -> Option<Date> {
 }
 
 impl Work {
+    /// Adds names, unless some are there. "And others" at their end says that
+    /// there are more.
+    fn add_names(&mut self, to: &'static str, mut people: Vec<Person>) {
+        let count = people.len();
+        people.retain(|p| !(p.given.is_empty() && p.family == "others"));
+        let more = people.len() < count || people.len() > MAX_NAMES;
+        people.truncate(MAX_NAMES);
+        if !people.is_empty() && !self.names.contains_key(to) {
+            if more {
+                self.others.insert(to);
+            }
+            self.names.insert(to, people);
+        }
+    }
+
+    /// Finds the first page if only all are known.
+    fn first_page(&mut self) {
+        if self.texts.contains_key("page-first") {
+            return;
+        }
+        let first: String = match self.texts.get("page") {
+            Some(page) => bare(page)
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect(),
+            None => return,
+        };
+        if !first.is_empty() {
+            self.texts.insert("page-first", first);
+        }
+    }
+
     /// Reads a work from JSON. What is not known is an error if `strict`,
     /// and skipped otherwise: files come from programs that add their own.
     pub fn read(m: &Map<String, Value>, strict: bool, cx: &mut Cx) -> Option<Self> {
@@ -856,9 +1069,7 @@ impl Work {
                 }
             } else if let Some(name) = is(NAMES) {
                 let people = cx.key(key, |cx| read_names(v, cx));
-                if !people.is_empty() {
-                    w.names.insert(name, people);
-                }
+                w.add_names(name, people);
             } else if let Some(name) = is(DATES) {
                 if let Some(d) = cx.key(key, |cx| read_date(v, cx)) {
                     w.dates.insert(name, d);
@@ -872,14 +1083,9 @@ impl Work {
                 });
             }
         }
-        if let (None, Some(page)) = (w.texts.get("page-first"), w.texts.get("page")) {
-            let first: String = page.chars().take_while(|c| c.is_alphanumeric()).collect();
-            if !first.is_empty() {
-                w.texts.insert("page-first", first);
-            }
-        }
+        w.first_page();
         if w.key.is_empty() {
-            cx.error("a work needs an \"id\", by which it is cited", None);
+            cx.error("a work needs a \"key\", by which it is cited", None);
             return None;
         }
         w.kind = match raw_kind {
@@ -890,7 +1096,7 @@ impl Work {
                     Some(kind) => kind,
                     None => match kind_of(kind) {
                         Some((known, genre)) if known != "document" || kind == "misc" => {
-                            if let Some(genre) = thesis(genre, false) {
+                            if let Some(genre) = genre_of(genre, false) {
                                 w.texts.entry("genre").or_insert_with(|| genre.into());
                             }
                             known
@@ -932,9 +1138,12 @@ impl Decode for Work {
     fn schema(defs: &mut Defs) -> Value {
         defs.named("Work", |_| {
             let mut props = Map::new();
-            props.insert("id".into(), serde_json::json!({
-                "type": "string", "description": "The key the work is cited by."
-            }));
+            for name in ["key", "id"] {
+                props.insert(name.into(), serde_json::json!({
+                    "type": ["string", "number"],
+                    "description": "The key the work is cited by: \"key\", or \"id\" as in CSL-JSON."
+                }));
+            }
             props.insert("type".into(), serde_json::json!({
                 "enum": KINDS, "description": "The kind of work."
             }));
@@ -965,7 +1174,7 @@ impl Decode for Work {
                 "type": "object",
                 "description": "A work that can be cited, in the JSON of programs that manage literature (CSL-JSON).",
                 "properties": props,
-                "required": ["id"]
+                "anyOf": [{ "required": ["key"] }, { "required": ["id"] }]
             })
         })
     }
@@ -975,7 +1184,10 @@ impl Decode for Work {
 pub const MAX_WORKS: usize = 20_000;
 
 /// Reads a file with literature: BibTeX, or a list of works as JSON.
-pub fn file(data: &[u8], german: bool) -> Result<Vec<Work>, String> {
+///
+/// What could not be read in a list of works is told in `notes`, and the
+/// rest is used: such files are made by other programs.
+pub fn file(data: &[u8], german: bool, notes: &mut Vec<String>) -> Result<Vec<Work>, String> {
     let text = std::str::from_utf8(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data))
         .map_err(|_| "the file is not UTF-8 text".to_owned())?;
     if !text.trim_start().starts_with(['[', '{']) {
@@ -983,7 +1195,7 @@ pub fn file(data: &[u8], german: bool) -> Result<Vec<Work>, String> {
         if !start.is_empty() && !start.starts_with('%') && !text.contains('@') {
             return Err("this is neither BibTeX nor a list of works as JSON".into());
         }
-        return bibtex(text, german);
+        return bibtex(text, german, notes);
     }
     let value: Value = serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
     let items = match &value {
@@ -1000,22 +1212,28 @@ pub fn file(data: &[u8], german: bool) -> Result<Vec<Work>, String> {
     if items.len() > MAX_WORKS {
         return Err(format!("the file has more than {MAX_WORKS} works"));
     }
-    let mut cx = Cx::new(16);
     let mut out = Vec::with_capacity(items.len());
+    let mut first = None;
     for (i, v) in items.iter().enumerate() {
+        let mut cx = Cx::new(16);
         cx.index(i, |cx| match v {
             Value::Object(m) => out.extend(Work::read(m, false, cx)),
             _ => cx.expected("a work as an object", v),
         });
+        for problem in cx.finish() {
+            let text = problem.to_string();
+            first.get_or_insert_with(|| text.clone());
+            note(notes, || format!("{text}; this is left out"));
+        }
     }
-    let problems = cx.finish();
-    match problems.first() {
-        None => Ok(out),
-        Some(p) => Err(p.to_string()),
+    match first {
+        // Nothing at all could be read: this is some other list.
+        Some(problem) if out.is_empty() => Err(problem),
+        _ => Ok(out),
     }
 }
 
 /// Reads literature written as BibTeX.
-pub fn bibtex(text: &str, german: bool) -> Result<Vec<Work>, String> {
-    Ok(from_bibtex(super::bibtex::parse(text)?, german))
+pub fn bibtex(text: &str, german: bool, notes: &mut Vec<String>) -> Result<Vec<Work>, String> {
+    Ok(from_bibtex(super::bibtex::parse(text)?, german, notes))
 }

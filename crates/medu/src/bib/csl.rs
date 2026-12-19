@@ -3,7 +3,7 @@
 //! A style is data from outside: its size, depth and what it may call are
 //! bounded, and macros that call themselves are refused.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Document, Node as Xml, ParsingOptions};
 
@@ -11,6 +11,10 @@ use roxmltree::{Document, Node as Xml, ParsingOptions};
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NODES: u32 = 200_000;
 const MAX_DEPTH: usize = 64;
+/// The longest text of an attribute or a term: each may be written often.
+const MAX_WORD: usize = 4096;
+/// The most parts about a language.
+const MAX_LOCALES: usize = 200;
 
 /// What a letter case is changed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +333,8 @@ pub struct Style {
     /// Whether given names tell persons apart everywhere, not only where
     /// citations would look the same; `Some(true)` for first authors only.
     pub given_everywhere: Option<bool>,
+    /// Whether no more than the initials of given names are added.
+    pub given_initials: bool,
     pub add_suffix: bool,
     /// Whether the style says itself where the letter after the year stands.
     pub places_suffix: bool,
@@ -337,6 +343,22 @@ pub struct Style {
     pub second_field: bool,
     pub entry_spacing: f64,
     pub same_author: Option<String>,
+    pub same_rule: SameRule,
+}
+
+/// Which names are replaced if they are those of the entry before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(missing_docs)]
+pub enum SameRule {
+    /// All together, if all are the same.
+    #[default]
+    All,
+    /// Each, if all are the same.
+    Each,
+    /// Each one from the first that is the same.
+    EachSame,
+    /// The first one, if it is the same.
+    First,
 }
 
 /// What becomes of a "von" in names that begin with the family name.
@@ -355,6 +377,7 @@ struct Reader<'a> {
     names: HashMap<&'a str, usize>,
     /// Which macros each macro calls.
     calls: Vec<Vec<usize>>,
+    known: HashSet<(usize, usize)>,
     /// The macro being read.
     at: Option<usize>,
 }
@@ -534,7 +557,7 @@ impl<'a> Reader<'a> {
             return wrong(x, format_args!("there is no macro \"{name}\""));
         };
         if let Some(at) = self.at
-            && !self.calls[at].contains(&i)
+            && self.known.insert((at, i))
         {
             self.calls[at].push(i);
         }
@@ -855,6 +878,22 @@ pub fn parse(source: &str) -> Result<Style, String> {
     if !root.has_tag_name_local("style") {
         return Err("this is not a style in the Citation Style Language".into());
     }
+    for x in root.descendants() {
+        let long = |t: &str| t.len() > MAX_WORD;
+        if x.attributes().any(|a| long(a.value())) {
+            return wrong(x, "an attribute is too long");
+        }
+        if matches!(x.local(), "term" | "single" | "multiple") && x.text().is_some_and(long) {
+            return wrong(x, "a term is too long");
+        }
+    }
+    if children(root)
+        .filter(|c| c.has_tag_name_local("locale"))
+        .count()
+        > MAX_LOCALES
+    {
+        return Err(format!("the style has more than {MAX_LOCALES} locales"));
+    }
     let find = |name: &str| children(root).find(|c| c.has_tag_name_local(name));
     let info = find("info");
     let title = info
@@ -887,6 +926,7 @@ pub fn parse(source: &str) -> Result<Style, String> {
     let mut reader = Reader {
         names: HashMap::new(),
         calls: Vec::new(),
+        known: HashSet::new(),
         at: None,
     };
     let macros: Vec<Xml> = children(root)
@@ -957,6 +997,9 @@ pub fn parse(source: &str) -> Result<Style, String> {
         Some("primary-name" | "primary-name-with-initials") => Some(true),
         _ => None,
     };
+    out.given_initials = citation
+        .attribute("givenname-disambiguation-rule")
+        .is_some_and(|r| r.ends_with("-with-initials"));
     out.add_suffix = flag(citation, "disambiguate-add-year-suffix");
     if let Some(list) = find("bibliography") {
         let mut part = reader.part(list)?;
@@ -973,6 +1016,12 @@ pub fn parse(source: &str) -> Result<Style, String> {
         out.same_author = list
             .attribute("subsequent-author-substitute")
             .map(str::to_owned);
+        out.same_rule = match list.attribute("subsequent-author-substitute-rule") {
+            Some("complete-each") => SameRule::Each,
+            Some("partial-each") => SameRule::EachSame,
+            Some("partial-first") => SameRule::First,
+            _ => SameRule::All,
+        };
     }
     out.places_suffix |=
         uses_suffix(&out.citation.layout) || out.macros.iter().any(|m| uses_suffix(m));

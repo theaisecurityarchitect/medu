@@ -349,7 +349,7 @@ fn collect(
                     && has_script_glyphs(
                         engine,
                         &applied,
-                        &super::pages::plain_text(&span.text.0),
+                        &super::pages::plain_text(&span.text.0, None),
                         span.kind == "super",
                     ) {
                     with_script_feature(&applied, span.kind == "super")
@@ -455,7 +455,7 @@ fn collect(
                         engine.warn(if info.literature.is_some() {
                             "a citation in a header, a footer or a list marker has no place and is left out".into()
                         } else {
-                            "there is a citation, but no \"bibliography\" that names the sources".to_owned()
+                            super::pages::NO_SOURCES.to_owned()
                         });
                         if info.literature.is_none() {
                             out.push_text("??", style);

@@ -15,7 +15,7 @@ pub mod render;
 pub mod terms;
 pub mod text;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The styles that come with Medu.
 pub const STYLES: &[(&str, &str)] = &[
@@ -32,6 +32,9 @@ pub struct Person {
     pub given: String,
     /// What stands before the family name and is not sorted by, such as "von".
     pub particle: String,
+    /// The same, if it is left out where the family name stands alone, such
+    /// as the "van" of "Ludwig van Beethoven".
+    pub dropping: String,
     /// The family name.
     pub family: String,
     /// What follows the name, such as "Jr.".
@@ -41,7 +44,7 @@ pub struct Person {
 /// A day, month or year.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Day {
-    /// The year; before the year 1 it is zero or less.
+    /// The year; the one before the year 1 is the year -1.
     pub year: i32,
     /// The month from 1, 13 to 16 for spring to winter, or 0 if not known.
     pub month: u8,
@@ -56,6 +59,10 @@ pub struct Date {
     pub from: Day,
     /// The last day of a span.
     pub to: Option<Day>,
+    /// Whether a span has no beginning, so that `from` is its end.
+    pub no_start: bool,
+    /// Whether a span has no end.
+    pub no_end: bool,
     /// Whether it is only known roughly.
     pub circa: bool,
     /// The date in words, if it is no date that could be read.
@@ -73,6 +80,8 @@ pub struct Work {
     pub texts: BTreeMap<&'static str, String>,
     /// Names by variable.
     pub names: BTreeMap<&'static str, Vec<Person>>,
+    /// The variables whose names go on with "and others".
+    pub others: BTreeSet<&'static str>,
     /// Dates by variable.
     pub dates: BTreeMap<&'static str, Date>,
 }

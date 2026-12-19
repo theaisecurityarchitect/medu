@@ -50,11 +50,21 @@ pub fn parse(text: &str) -> Result<Vec<RawEntry>, String> {
 /// The names of months, which files use without defining them.
 fn months() -> BTreeMap<String, String> {
     [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ]
     .iter()
-    .enumerate()
-    .map(|(i, m)| ((*m).to_owned(), (i + 1).to_string()))
+    .map(|m| (m[..3].to_ascii_lowercase(), (*m).to_owned()))
     .collect()
 }
 
@@ -142,9 +152,24 @@ impl Parser<'_> {
             }
             return self.end(close, start).map(|()| None);
         }
-        let key = self.name().to_owned();
-        if key.is_empty() {
+        let key = self.key(close).to_owned();
+        self.space();
+        if key.is_empty() || self.peek() == Some(b'=') {
             return self.error(start, format_args!("an entry \"@{kind}\" has no key"));
+        }
+        let shown: String = key.chars().take(60).collect();
+        match self.peek() {
+            Some(b',') => {}
+            Some(b) if b == close => {}
+            None | Some(b'@') => return self.open(start, &shown),
+            _ => {
+                return self.error(
+                    start,
+                    format_args!(
+                        "a comma is missing after the key \"{shown}\"; a key has no spaces"
+                    ),
+                );
+            }
         }
         let mut fields = BTreeMap::new();
         loop {
@@ -155,7 +180,7 @@ impl Parser<'_> {
                     continue;
                 }
                 Some(b) if b == close => break,
-                None => return self.end(close, start).map(|()| None),
+                None | Some(b'@') => return self.open(start, &shown),
                 _ => {}
             }
             let at = self.at;
@@ -163,23 +188,46 @@ impl Parser<'_> {
             if name.is_empty() {
                 return self.error(
                     at,
-                    format_args!("the name of a field is expected in the entry \"{key}\""),
+                    format_args!("the name of a field is expected in the entry \"{shown}\""),
                 );
             }
             self.equals(&name)?;
             let value = self.value()?;
             self.space();
-            if !matches!(self.peek(), Some(b',')) && self.peek() != Some(close) {
-                return self.error(
-                    self.at,
-                    format_args!("a comma is missing after \"{name}\" in the entry \"{key}\""),
-                );
+            match self.peek() {
+                Some(b',') => {}
+                Some(b) if b == close => {}
+                None | Some(b'@') => return self.open(start, &shown),
+                _ => {
+                    return self.error(
+                        self.at,
+                        format_args!(
+                            "a comma is missing after \"{name}\" in the entry \"{shown}\""
+                        ),
+                    );
+                }
             }
             // The first one counts, as in BibTeX.
             fields.entry(name).or_insert(value);
         }
         self.end(close, start)?;
         Ok(Some(RawEntry { kind, key, fields }))
+    }
+
+    /// The key of an entry, which may hold nearly all signs.
+    fn key(&mut self, close: u8) -> &str {
+        let start = self.at;
+        while self.peek().is_some_and(|b| {
+            !b.is_ascii_whitespace() && !matches!(b, b',' | b'=' | b'{' | b'"') && b != close
+        }) {
+            self.at += 1;
+        }
+        &self.text[start..self.at]
+    }
+
+    /// Says that an entry is not closed.
+    fn open<T>(&self, start: usize, key: &str) -> Result<T, String> {
+        self.error(start, format_args!("the entry \"{key}\" is not closed"))
     }
 
     fn equals(&mut self, name: &str) -> Result<(), String> {
@@ -281,7 +329,11 @@ impl<'a> Parser<'a> {
         let mut depth = 0usize;
         while let Some(b) = self.peek() {
             match b {
-                b'\\' => self.at += 1,
+                // As in BibTeX, a backslash does not keep a brace from
+                // counting; before a quotation mark it is an accent.
+                b'\\' if close == b'"' && self.bytes.get(self.at + 1) == Some(&b'"') => {
+                    self.at += 1;
+                }
                 b if b == close && depth == 0 => {
                     let text = &self.text[start + 1..self.at];
                     self.at += 1;

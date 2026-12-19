@@ -84,6 +84,26 @@ const SIGNS: &[(&str, &str)] = &[
     ("textellipsis", "…"),
     ("textbackslash", "\\"),
     ("textasciitilde", "~"),
+    ("textasciicircum", "^"),
+    ("textunderscore", "_"),
+    ("textbar", "|"),
+    ("textless", "<"),
+    ("textgreater", ">"),
+    ("textdegree", "°"),
+    ("textperiodcentered", "·"),
+    ("textquotesingle", "'"),
+    ("guillemotleft", "«"),
+    ("guillemotright", "»"),
+    ("guilsinglleft", "‹"),
+    ("guilsinglright", "›"),
+    ("quotedblbase", "„"),
+    ("quotesinglbase", "‚"),
+    ("glqq", "„"),
+    ("grqq", "“"),
+    ("flqq", "«"),
+    ("frqq", "»"),
+    ("textexclamdown", "¡"),
+    ("textquestiondown", "¿"),
     ("S", "§"),
     ("P", "¶"),
     ("pounds", "£"),
@@ -142,6 +162,8 @@ pub fn marked(value: &str) -> String {
     // What each open brace has to end with.
     let mut open: Vec<char> = Vec::new();
     let mut next = PROTECT;
+    // How many single quotation marks are open.
+    let mut single = 0usize;
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
         i += 1;
@@ -161,9 +183,11 @@ pub fn marked(value: &str) -> String {
                 let end = chars[i..].iter().position(|c| *c == '$');
                 let Some(end) = end else { continue };
                 let tex: String = chars[i..i + end].iter().collect();
+                // Control characters would be taken for marks.
+                let clean = |t: &str| t.chars().filter(|c| !c.is_control()).collect::<String>();
                 match crate::math::parse(&tex) {
-                    Ok(formula) => out.push_str(&formula.words),
-                    Err(_) => out.push_str(&tex),
+                    Ok(formula) => out.push_str(&clean(&formula.words)),
+                    Err(_) => out.push_str(&clean(&tex)),
                 }
                 i += end + 1;
             }
@@ -185,6 +209,17 @@ pub fn marked(value: &str) -> String {
                 out.push('”');
                 i += 1;
             }
+            '`' => {
+                out.push('‘');
+                single += 1;
+            }
+            '\'' if single > 0
+                && !(out.ends_with(char::is_alphanumeric)
+                    && chars.get(i).is_some_and(|c| c.is_alphanumeric())) =>
+            {
+                out.push('’');
+                single -= 1;
+            }
             c if c.is_whitespace() => {
                 if !out.ends_with(' ') {
                     out.push(' ');
@@ -204,6 +239,8 @@ pub fn marked(value: &str) -> String {
 /// is what the brace that follows means.
 fn command(chars: &[char], mut i: usize, out: &mut String, next: &mut (char, char)) -> usize {
     let Some(&first) = chars.get(i) else {
+        // Nothing follows: it is only a sign.
+        out.push('\\');
         return i;
     };
     let start = i;
@@ -263,6 +300,18 @@ fn command(chars: &[char], mut i: usize, out: &mut String, next: &mut (char, cha
         out.push_str(sign);
         return space(i);
     }
+    if matches!(name.as_str(), "url" | "path" | "nolinkurl" | "href") {
+        let from = space(i);
+        if let Some(to) = closing(chars, from) {
+            if name != "href" {
+                let address: String = chars[from + 1..to].iter().collect();
+                out.push_str(&address_of(&address));
+            }
+            // Of a link the words that stand for it are shown.
+            return to + 1;
+        }
+        return from;
+    }
     match name.as_str() {
         "emph" | "textit" | "textsl" | "mkbibemph" => *next = ITALIC,
         "textbf" | "mkbibbold" => *next = BOLD,
@@ -283,6 +332,71 @@ fn command(chars: &[char], mut i: usize, out: &mut String, next: &mut (char, cha
         _ => {}
     }
     i
+}
+
+/// The place of the brace that closes the one at `from`.
+fn closing(chars: &[char], from: usize) -> Option<usize> {
+    if chars.get(from) != Some(&'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    // An address is not longer than this.
+    for (i, c) in chars.iter().enumerate().skip(from).take(4096) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// An address or number in which signs were written for TeX.
+pub fn address_of(value: &str) -> String {
+    let mut value = value.trim();
+    for command in ["\\url{", "\\nolinkurl{", "\\path{"] {
+        if let Some(inner) = value
+            .strip_prefix(command)
+            .and_then(|v| v.strip_suffix('}'))
+        {
+            value = inner.trim();
+        }
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '\\' => {
+                let length = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+                let (name, after) = rest.split_at(length);
+                if name.is_empty() {
+                    // What a backslash stands before counts as it is; the
+                    // braces of "\~{}" go like all others.
+                    if let Some(sign) = rest.chars().next()
+                        && !sign.is_whitespace()
+                    {
+                        if !sign.is_control() {
+                            out.push(sign);
+                        }
+                        rest = &rest[sign.len_utf8()..];
+                    }
+                } else if let Some((_, sign)) = SIGNS.iter().find(|(n, _)| *n == name) {
+                    out.push_str(sign);
+                    rest = after;
+                }
+            }
+            '{' | '}' => {}
+            c if c.is_whitespace() || c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Splits a text at a word that stands outside of braces.
@@ -417,7 +531,7 @@ pub fn person(name: &str) -> Person {
             given: joined(&whole[..small.unwrap_or(last)]),
             particle: joined(&whole[small.unwrap_or(end)..end]),
             family: joined(&whole[end..]),
-            suffix: String::new(),
+            ..Person::default()
         };
     }
     let family = words(parts[0]);
@@ -433,5 +547,6 @@ pub fn person(name: &str) -> Person {
         particle: joined(&family[..end]),
         family: joined(&family[end..]),
         suffix,
+        ..Person::default()
     }
 }

@@ -9,7 +9,7 @@ medu - typeset documents from JSON
 Usage:
   medu render <input.json> -o <output.pdf> [--data <data.json>] [--csv <name>=<table.csv>]...
               [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
-  medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--json]
+  medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
   medu expand <input.json> [--data <data.json>] [--csv <name>=<table.csv>]...
   medu invoice <input.json> -o <invoice.xml> [--data <data.json>] [--csv <name>=<table.csv>]...
   medu schema
@@ -261,10 +261,19 @@ fn run() -> Result<ExitCode, String> {
                 });
             }
             if args.command == "check" {
+                let files = load_files(&args.files)?;
                 return Ok(match medu::parse_with_data(&text, data.as_ref(), &limits) {
-                    Ok(_) => {
+                    Ok(doc) => {
+                        let warnings = medu::check_literature(&doc, &files, &limits);
                         if args.json {
-                            println!("{}", serde_json::json!({ "ok": true }));
+                            println!(
+                                "{}",
+                                serde_json::json!({ "ok": true, "warnings": warnings })
+                            );
+                        } else {
+                            for w in &warnings {
+                                eprintln!("warning: {w}");
+                            }
                         }
                         ExitCode::SUCCESS
                     }

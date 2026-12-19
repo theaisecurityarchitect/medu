@@ -1622,7 +1622,8 @@ impl Flow<'_, '_, '_> {
                 {
                     first.prepend(Point::ZERO, Item::Anchor(anchor));
                 }
-                let title = super::pages::plain_text(&h.text.0);
+                let known = self.engine.info.literature.as_ref();
+                let title = super::pages::plain_text(&h.text.0, known);
                 let tags = self
                     .engine
                     .tag(Role::Heading(h.level.clamp(1, 6), title.into()));
@@ -2099,7 +2100,7 @@ impl Flow<'_, '_, '_> {
         let caption = fig
             .caption
             .as_ref()
-            .map(|c| super::pages::plain_text(&c.0))
+            .map(|c| super::pages::plain_text(&c.0, self.engine.info.literature.as_ref()))
             .filter(|c| !c.trim().is_empty());
         let (drawn, alt) = match describe(&fig.content.0) {
             // Pictures that are all decoration, and no word about them.
@@ -2308,7 +2309,11 @@ impl Flow<'_, '_, '_> {
         let info = self.engine.info;
         let Some(literature) = &info.literature else {
             self.engine
-                .warn("a bibliography in a header or footer has no place and is left out".into());
+                .warn(if self.engine.hidden {
+                    "a bibliography in hidden content is left out, and citations do not find its sources".into()
+                } else {
+                    "a bibliography in a header or footer has no place and is left out".to_owned()
+                });
             return Ok(());
         };
         let st = style.apply(&b.style);
@@ -2381,6 +2386,12 @@ impl Flow<'_, '_, '_> {
             };
             layout_grid(e, &input, regions)
         })?;
+        if let (Some(label), Some(first)) = (&b.label, frames.first_mut())
+            && super::pages::heading_of_sources(b, &info.lang).is_none()
+            && let Some(target) = info.targets.get(label)
+        {
+            first.prepend(Point::ZERO, Item::Anchor(target.anchor.clone()));
+        }
         let tags = self.engine.tag(Role::List { numbered });
         tag_all(&mut frames, &tags);
         self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx)
