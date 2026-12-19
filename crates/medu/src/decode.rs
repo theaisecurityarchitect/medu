@@ -129,7 +129,11 @@ impl<'a> Cx<'a> {
 
     /// Records that a value has the wrong JSON type.
     pub fn expected(&mut self, what: &str, got: &Value) {
-        self.error(format!("expected {what}, found {}", describe(got)), None);
+        let is_numbering = matches!(self.path.last(), Some(Seg::Key(k)) if k == "numbering");
+        let hint = is_numbering.then(|| {
+            "write how the numbers look, such as \"1.1\" or \"(1)\"; leave it out for none".into()
+        });
+        self.error(format!("expected {what}, found {}", describe(got)), hint);
     }
 
     /// Runs `f` one object key deeper.
@@ -310,7 +314,14 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
             T::field_names(&mut names);
             // A name far longer than any property is no misspelling.
             let hint = if k.len() <= 64 {
-                suggest(k, &names)
+                if k == "numbered" && names.contains(&"numbering") {
+                    Some(
+                        "write \"numbering\" with how the numbers look, such as \"1.1\" or \"(1)\""
+                            .into(),
+                    )
+                } else {
+                    suggest(k, &names)
+                }
             } else {
                 None
             };

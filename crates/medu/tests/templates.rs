@@ -903,3 +903,19 @@ fn ways_around_the_look_for_hidden_text_are_closed() {
         .is_empty()
     );
 }
+
+#[test]
+fn numbering_that_is_only_wished_for_is_explained() {
+    for wish in [json!({ "numbered": true }), json!({ "numbering": true })] {
+        for mut element in [
+            json!({ "type": "heading", "text": "A" }),
+            json!({ "type": "equation", "tex": "a" }),
+        ] {
+            let more = wish.as_object().unwrap().clone();
+            element.as_object_mut().unwrap().extend(more);
+            let doc = json!({ "medu": 1, "content": [element] }).to_string();
+            let found = medu::parse(&doc, &medu::Limits::default()).unwrap_err();
+            assert!(found.to_string().contains("such as \"1.1\""), "{found}");
+        }
+    }
+}
