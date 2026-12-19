@@ -31,7 +31,7 @@ fn after_blanks(data: &[u8], mut at: usize) -> usize {
 }
 
 /// Where a string in brackets ends that begins at `at`.
-fn after_string(data: &[u8], at: usize) -> Option<usize> {
+pub fn after_string(data: &[u8], at: usize) -> Option<usize> {
     let (mut i, mut depth) = (at, 0_usize);
     loop {
         match data.get(i)? {
@@ -71,6 +71,12 @@ pub fn after_value(data: &[u8], at: usize) -> Option<usize> {
                     (b'>', Some(b'>')) => {
                         depth -= 1;
                         i += 1;
+                    }
+                    // A text written in digits ends at its own bracket, also
+                    // in `<41>>>`.
+                    (b'<', _) => {
+                        i += data.get(i..)?.iter().position(|b| *b == b'>')? + 1;
+                        continue;
                     }
                     (b'[', _) => depth += 1,
                     (b']', _) => depth -= 1,
@@ -283,6 +289,12 @@ impl<'a> Revision<'a> {
         self.parts.get(&id).map(AsRef::as_ref)
     }
 
+    /// The numbers of all parts.
+    #[cfg(feature = "encryption")]
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.parts.keys().copied()
+    }
+
     /// The number of the part that a part names with `key`.
     pub fn leads_to(&self, id: u32, key: &str) -> Option<u32> {
         named(get(self.part(id)?, key)?)
@@ -353,5 +365,31 @@ impl<'a> Revision<'a> {
         out.extend_from_slice(&trailer);
         out.extend_from_slice(format!("\nstartxref\n{table}\n%%EOF").as_bytes());
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_end_where_they_end() {
+        for value in [
+            "<</A<41>>>",
+            "<</A[<41><42>]/B<</C(\\)>>)>>>>",
+            "[(a(b)c)/D 1]",
+            "12 0 R",
+            "/Name",
+            "<FEFF>",
+        ] {
+            for after in ["", " /Next", ">>", "/Next 1"] {
+                let data = format!("{value}{after}");
+                assert_eq!(after_value(data.as_bytes(), 0), Some(value.len()), "{data}");
+            }
+        }
+        let part = b"<</A<41>/B 3 0 R/C[<42>]>>";
+        assert_eq!(get(part, "B"), Some(&b"3 0 R"[..]));
+        assert_eq!(get(part, "C"), Some(&b"[<42>]"[..]));
+        assert_eq!(set(part, "A", None), b"<</B 3 0 R/C[<42>]>>");
     }
 }

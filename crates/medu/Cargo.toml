@@ -9,13 +9,16 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["bundled-fonts", "diagrams", "pdf-pages"]
+default = ["bundled-fonts", "diagrams", "encryption", "pdf-pages"]
 # Ship Libertinus Serif, DejaVu Sans Mono and New Computer Modern Math
 # inside the library (about 4.4 MB).
 bundled-fonts = []
 # Diagrams of nodes and connections, drawn by the sister project iteru, with
 # Liberation Sans, the font it measures them with (about 820 KB).
 diagrams = ["dep:iteru"]
+# PDF files with passwords. It needs random bytes from the system, which there
+# are none of in WebAssembly without a browser.
+encryption = ["dep:aes", "dep:getrandom", "dep:sha2"]
 # Pages of PDF files as pictures.
 pdf-pages = ["dep:hayro-interpret", "dep:hayro-jbig2", "dep:subsetter"]
 
@@ -36,6 +39,10 @@ image-webp = "0.2.1"
 # Reads the colour profiles of pictures. Pure Rust; the reader of PDF pages
 # brings it along as well.
 moxcms = "0.8.2"
+# Encrypt PDF files. Pure Rust; the last one asks the system for random bytes.
+aes = { version = "0.9.4", optional = true, default-features = false }
+sha2 = { version = "0.11.3", optional = true, default-features = false }
+getrandom = { version = "0.4.4", optional = true }
 hypher = "0.1.8"
 unicode-linebreak = "0.1.5"
 # Finds the words of Thai, Lao, Khmer and Burmese, which are written without

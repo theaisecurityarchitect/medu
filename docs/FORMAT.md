@@ -1489,6 +1489,41 @@ if it is decoration. A figure drawn with shapes is described by its caption.
 }
 ```
 
+### Passwords
+
+With `encryption` a file opens only with a `password`, or allows only some uses.
+
+```json
+{
+  "medu": 1,
+  "data": { "secret": "correct horse battery" },
+  "pdf": { "encryption": { "password": "{{secret}}", "owner_password": "only for us 7",
+                           "allow": ["print", "copy"] } },
+  "content": ["For you only."]
+}
+```
+
+| Property | What it says |
+|---|---|
+| `password` | Opens the file. Without it everybody can open it, and only `allow` counts |
+| `owner_password` | Opens it with all rights. Without one nobody can lift the limits |
+| `allow` | What others may do: `print`, `print-draft` (only coarsely), `edit`, `copy`, `comment`, `fill-in` (forms), `assemble` (turn, add and remove pages). All of it by default, nothing but reading with `[]`. Reading aloud is always possible |
+
+Texts, pictures, fonts, attachments and what `info` says are encrypted with AES
+and a key of 256 bits (PDF 2.0, or 1.7 with the extension that all common
+programs know). That is as safe as the password is hard to guess. What `allow`
+leaves out is only a request: whoever can open a file can also copy it with a
+program that does not care. How many pages the file has and how large its parts
+are can be seen without the password.
+
+A password has at most 127 bytes. Some programs, such as Preview on a Mac, open
+a file only if its password is made of plain letters, digits and signs without
+accents. Better hand the password over with the data than write it into the
+document. The keys are drawn at random each time, so that an encrypted file is
+another one with each run, the only case in which the same input does not give
+the same bytes. Archives (`a-…`) must not be encrypted, `"ua-1"` may be. Pictures
+of the pages are not.
+
 ### Attachments
 
 `attachments` in `pdf` puts files into the PDF. `file` names a file handed

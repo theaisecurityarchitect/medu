@@ -2,6 +2,8 @@
 
 pub(crate) mod draw;
 pub mod einvoice;
+#[cfg(feature = "encryption")]
+mod encrypt;
 mod form;
 pub mod pages;
 pub mod pdf;

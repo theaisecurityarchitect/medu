@@ -4563,6 +4563,31 @@ object! {
     required(file)
 }
 
+keyword! {
+    /// What may be done with an encrypted PDF without the password of its owner.
+    pub enum Permission {
+        Print = "print",
+        PrintDraft = "print-draft",
+        Edit = "edit",
+        Copy = "copy",
+        Comment = "comment",
+        FillIn = "fill-in",
+        Assemble = "assemble",
+    }
+}
+
+object! {
+    /// How a PDF is encrypted. It needs a password, or a list of what is allowed.
+    pub struct Encryption {
+        /// The password that opens the file. Without it everybody can open it.
+        pub password: Option<String>,
+        /// The password that lifts the limits set by "allow". Without one, nobody can lift them.
+        pub owner_password: Option<String>,
+        /// What may be done with the open file: "print", "print-draft" (only coarsely), "edit", "copy", "comment", "fill-in" (forms) and "assemble" (pages). By default all of it; an empty list allows only reading, also aloud. Programs are asked to keep to it; nothing forces them.
+        pub allow: Option<OneOrMany<Permission>>,
+    }
+}
+
 object! {
     /// How the PDF file is written.
     pub struct PdfSetup {
@@ -4574,6 +4599,8 @@ object! {
         pub version: Option<PdfVersion>,
         /// Whether the fields of a form are written as they are, so that nobody can fill them in.
         pub flat_fields: bool,
+        /// Encrypts the file, so that it opens only with a password or allows only some uses. Not for archives.
+        pub encryption: Option<Encryption>,
         /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a", "a-4f" and "a-4e" allow them.
         pub attachments: OneOrMany<Attachment>,
         /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML; or the invoice as an object, which Medu calculates, checks and writes as XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The data have to say the same as the pages; give total to have at least the sum compared.

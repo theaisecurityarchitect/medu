@@ -1063,6 +1063,7 @@ fn attached_name(a: &crate::model::Attachment) -> &str {
 pub fn check(doc: &crate::model::Document, listed: bool, cx: &mut crate::decode::Cx) {
     cx.key("pdf", |cx| {
         check_standard(&doc.pdf, cx);
+        check_encryption(&doc.pdf, cx);
         check_attachments(&doc.pdf, listed, cx);
     });
     crate::field::check_all(doc, cx);
@@ -1123,6 +1124,48 @@ fn check_standard(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) {
     {
         cx.key("e_invoice", |cx| cx.error(message, None));
     }
+}
+
+fn check_encryption(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) {
+    use crate::model::{PdfStandard, PdfVersion};
+    let Some(encryption) = &setup.encryption else {
+        return;
+    };
+    cx.key("encryption", |cx| {
+        let archival = setup.standard.0.iter().any(|s| *s != PdfStandard::Ua1);
+        if archival || setup.e_invoice.is_some() {
+            cx.error("a file for archives must not be encrypted", None);
+        }
+        if !matches!(
+            setup.version,
+            None | Some(PdfVersion::V17 | PdfVersion::V20)
+        ) {
+            cx.error("an encrypted file needs PDF 1.7 or 2.0", None);
+        }
+        let (opening, owner) = (&encryption.password, &encryption.owner_password);
+        if opening.is_none() && encryption.allow.is_none() {
+            cx.error(
+                "encryption needs a \"password\" or a list of what it should \"allow\"",
+                None,
+            );
+        }
+        #[cfg(not(feature = "encryption"))]
+        cx.error("this build of Medu cannot encrypt files", None);
+        #[cfg(feature = "encryption")]
+        for (key, value) in [("password", opening), ("owner_password", owner)] {
+            if let Some(Err(message)) = value.as_deref().map(super::encrypt::password) {
+                cx.key(key, |cx| cx.error(message, None));
+            }
+        }
+        if opening.is_some() && opening == owner {
+            cx.key("owner_password", |cx| {
+                cx.error(
+                    "whoever opens the file would be its owner; take two different passwords",
+                    None,
+                );
+            });
+        }
+    });
 }
 
 fn check_attachments(setup: &crate::model::PdfSetup, listed: bool, cx: &mut crate::decode::Cx) {
@@ -1692,6 +1735,11 @@ pub fn export_pdf(
         super::form::make(&pdf, &ex.fields)
             .ok_or_else(|| PdfError("the fields of the form could not be written".into()))?
     };
+    #[cfg(feature = "encryption")]
+    if let Some(encryption) = &setup.encryption {
+        let is_new = setup.version == Some(crate::model::PdfVersion::V20);
+        return super::encrypt::encrypt(&pdf, encryption, is_new).map_err(PdfError);
+    }
     match invoice {
         None => Ok(pdf),
         Some(profile) => einvoice::mark(&pdf, profile).ok_or_else(|| {
