@@ -108,10 +108,19 @@ enum Seg {
     Object(Frame, Abs),
     /// A gap: a fixed width, a share of what the line has left, and what
     /// is repeated across it.
-    Space(Abs, f64, Option<Rc<Leader>>),
+    Space(Abs, f64, Option<Rc<Filling>>),
 }
 
-/// What fills a gap that stretches: the dots of a table of contents.
+/// What fills a gap that stretches.
+#[derive(Debug)]
+enum Filling {
+    /// Copies of a piece: the dots of a table of contents.
+    Leader(Leader),
+    /// A box whose width is a share of the room.
+    Box(Box<Node>, Rc<Style>),
+}
+
+/// A piece that is repeated.
 #[derive(Debug)]
 struct Leader {
     frame: Frame,
@@ -139,7 +148,7 @@ enum PItem {
         level: u8,
         width: Abs,
         fr: f64,
-        leader: Option<Rc<Leader>>,
+        leader: Option<Rc<Filling>>,
     },
 }
 
@@ -160,19 +169,26 @@ pub(super) struct Collector {
     quoter: crate::quotes::Quoter,
     /// Whether a formula was the last thing added.
     after_formula: bool,
+    /// Whether a forced break was the last thing added.
+    after_break: bool,
 }
 
 impl Collector {
     pub(super) fn push_text(&mut self, s: &str, style: &Rc<Style>) {
+        let mut s = s;
+        if self.after_break {
+            // A line does not begin with the space between two words.
+            s = s.trim_start_matches(' ');
+        }
         if s.is_empty() {
             return;
         }
+        self.after_break = false;
         if std::mem::take(&mut self.after_formula) && !s.starts_with(char::is_whitespace) {
             // A sign right after a formula stays with it.
             self.push_text("\u{2060}", style);
         }
         let quoted;
-        let mut s = s;
         if style.smart_quotes != SmartQuotes::Off && s.contains(['"', '\'']) {
             let marks = crate::quotes::Quotes::of(
                 &style.lang,
@@ -193,12 +209,18 @@ impl Collector {
                     self.text.push(match c {
                         '\t' => ' ',
                         '\r' => '\u{200b}',
+                        // Only a break asked for may fill its line.
+                        '\u{2028}' => '\n',
                         c => c,
                     });
                 }
             }
-            Case::Upper => self.text.push_str(&s.to_uppercase()),
-            Case::Lower => self.text.push_str(&s.to_lowercase()),
+            Case::Upper => self
+                .text
+                .push_str(&s.to_uppercase().replace('\u{2028}', "\n")),
+            Case::Lower => self
+                .text
+                .push_str(&s.to_lowercase().replace('\u{2028}', "\n")),
         }
         let end = self.text.len();
         if let Some((range, Seg::Text(last))) = self.segs.last_mut()
@@ -209,6 +231,34 @@ impl Collector {
             return;
         }
         self.segs.push((start..end, Seg::Text(style.clone())));
+    }
+
+    /// Ends the line. The line separator tells a break whose line is
+    /// justified.
+    fn push_break(&mut self, justify: bool, style: &Rc<Style>) {
+        let start = self.text.len();
+        self.text.push(if justify { '\u{2028}' } else { '\n' });
+        self.segs
+            .push((start..self.text.len(), Seg::Text(style.clone())));
+        (self.after_formula, self.after_break) = (false, true);
+    }
+
+    /// Takes away the spaces at the end of the paragraph, which would move
+    /// its last line. Those that are drawn stay.
+    fn trim_end(&mut self) {
+        if let Some((range, Seg::Text(style))) = self.segs.last_mut()
+            && style.underline.is_none()
+            && style.strike.is_none()
+            && style.overline.is_none()
+            && style.highlight.is_none()
+        {
+            let kept = self.text[range.clone()].trim_end_matches(' ').len();
+            if kept > 0 {
+                range.end = range.start + kept;
+                let end = range.end;
+                self.text.truncate(end);
+            }
+        }
     }
 
     /// Takes away the spaces at the end, for what stands right at the word
@@ -227,6 +277,7 @@ impl Collector {
     }
 
     fn push_object(&mut self, frame: Frame) {
+        self.after_break = false;
         let start = self.text.len();
         self.text.push(OBJ);
         self.segs
@@ -236,6 +287,7 @@ impl Collector {
     /// Adds a formula: parts between which the line may end. It stays with
     /// a word or sign right beside it.
     fn push_parts(&mut self, parts: Vec<super::math::Part>, style: &Rc<Style>) {
+        self.after_break = false;
         if self
             .text
             .chars()
@@ -267,7 +319,7 @@ impl Collector {
         self.segs.push((at..at, Seg::Space(width, 0.0, None)));
     }
 
-    fn push_fr(&mut self, fr: f64, leader: Option<Rc<Leader>>) {
+    fn push_fr(&mut self, fr: f64, leader: Option<Rc<Filling>>) {
         let at = self.text.len();
         self.segs.push((at..at, Seg::Space(0.0, fr, leader)));
     }
@@ -289,6 +341,7 @@ fn weight(frame: &Frame, depth: usize) -> usize {
 
 /// The style of a span of the given kind inside `style`.
 pub fn span_style(
+    engine: &mut Engine,
     kind: &str,
     outer: &Rc<Style>,
     style: Rc<Style>,
@@ -311,16 +364,32 @@ pub fn span_style(
         "highlight" if explicit.highlight.is_none() => style.with(|s| {
             s.highlight = Some(Default::default());
         }),
-        "sub" | "super" => style.with(|s| {
-            if explicit.size.is_none() {
-                s.size = outer.size * 0.6;
-            }
-            s.script = Some(if kind == "sub" {
-                Script::Sub
+        "sub" | "super" => {
+            // The font knows best how small and how high.
+            let Ok(font) = engine.font(&style) else {
+                return style;
+            };
+            let m = font.metrics();
+            let m = if kind == "sub" {
+                m.subscript
             } else {
-                Script::Super
-            });
-        }),
+                m.superscript
+            };
+            style.with(|s| {
+                if explicit.size.is_none() {
+                    s.size = outer.size * m.size;
+                }
+                let (up, right, around) = match outer.script {
+                    Some(o) => (o.up, o.right, o.around),
+                    None => (0.0, 0.0, outer.size),
+                };
+                s.script = Some(Script {
+                    up: up + outer.size * m.up,
+                    right: right + outer.size * m.right,
+                    around,
+                });
+            })
+        }
         "smallcaps" => style.with(|s| s.smallcaps = true),
         "upper" => style.with(|s| s.case = Case::Upper),
         "lower" => style.with(|s| s.case = Case::Lower),
@@ -395,6 +464,12 @@ fn collect(
             Node::Text(s) => out.push_text(s, style),
             Node::Span(span) => {
                 let applied = style.apply(&span.style);
+                if span.style.line_numbers.is_some() {
+                    engine.warn(
+                        "\"line-numbers\" belongs to whole paragraphs; on a part of one it does nothing"
+                            .into(),
+                    );
+                }
                 let inner = if matches!(span.kind.as_str(), "sub" | "super")
                     && span.style.size.is_none()
                     // Text in another font may not have them.
@@ -407,7 +482,7 @@ fn collect(
                     ) {
                     with_script_feature(&applied, span.kind == "super")
                 } else {
-                    span_style(&span.kind, style, applied, &span.style)
+                    span_style(engine, &span.kind, style, applied, &span.style)
                 };
                 collect(engine, &span.text.0, &inner, width, out)?;
             }
@@ -417,8 +492,7 @@ fn collect(
                 let inner = style.apply(&link.style).with(|s| s.link = Some(dest));
                 collect(engine, &link.text.0, &inner, width, out)?;
             }
-            // The line separator tells a break whose line is justified.
-            Node::Linebreak(b) => out.push_text(if b.justify { "\u{2028}" } else { "\n" }, style),
+            Node::Linebreak(b) => out.push_break(b.justify, style),
             Node::Math(m, formula) => {
                 let st = super::math::style_around(&m.style, style);
                 let fonts = m.style.font.as_ref().map(|f| f.0.as_slice());
@@ -618,7 +692,15 @@ fn collect(
                     super::flow::layout_inline_block(engine, &repeat.content.0, &st, unbounded)?;
                 let gap = st.abs(repeat.gap).max(0.0);
                 let cost = weight(&frame, 0);
-                out.push_fr(1.0, Some(Rc::new(Leader { frame, gap, cost })));
+                let leader = Leader { frame, gap, cost };
+                out.push_fr(1.0, Some(Rc::new(Filling::Leader(leader))));
+            }
+            Node::InlineBox(b) if matches!(b.width, crate::geom::Sizing::Fr(_)) => {
+                let crate::geom::Sizing::Fr(fr) = b.width else {
+                    continue;
+                };
+                let filling = Filling::Box(Box::new(node.clone()), style.clone());
+                out.push_fr(fr.clamp(0.0, 1.0e6), Some(Rc::new(filling)));
             }
             other => {
                 let frame = super::layout_inline_object(engine, other, style, width)?;
@@ -654,6 +736,7 @@ fn push_note(
         with_script_feature(applied, true)
     } else {
         span_style(
+            engine,
             "super",
             style,
             applied.clone(),
@@ -690,9 +773,18 @@ fn has_script_glyphs(engine: &mut Engine, style: &Rc<Style>, text: &str, raised:
     if text.is_empty() || text.len() > 512 {
         return false;
     }
-    let Ok(font) = engine.font(style) else {
+    let Ok(mut font) = engine.font(style) else {
         return false;
     };
+    if let Some(c) = text.chars().find(|c| !font.covers(*c)) {
+        // Another font will set this text.
+        let tried = [font.base()];
+        let other = engine
+            .fonts
+            .select_fallback(&style.fonts, style.face(), c, &tried);
+        let Some(other) = other else { return false };
+        font = engine.instance(other, style);
+    }
     let ids = |feature: Option<&[u8; 4]>| -> Option<Vec<u32>> {
         let face = harfrust::ShaperFont::new(font.parsed());
         let mut buffer = harfrust::Buffer::new();
@@ -831,6 +923,7 @@ fn shape_with(
     }
 
     let base = range.start as u32;
+    let kept = out.len();
     let mut i = 0;
     // Up to where a stretch of missing glyphs was found to have no fallback,
     // so that it is looked at once and not again for each of its glyphs.
@@ -848,23 +941,36 @@ fn shape_with(
             let mut lo = cstart;
             let mut hi = cend;
             let mut j = i + 1;
-            while j < n && infos[j].glyph_id == 0 {
+            // Signs that are joined into one stay together.
+            while j < n && (infos[j].glyph_id == 0 || infos[j].cluster == infos[j - 1].cluster) {
                 lo = lo.min(infos[j].cluster.min(len));
                 hi = hi.max(ends[j]);
                 j += 1;
             }
             let sub = range.start + lo as usize..range.start + hi as usize;
-            let first = text[sub.clone()].chars().next().unwrap_or(' ');
+            let first = text[sub.clone()]
+                .chars()
+                .find(|c| !is_invisible(*c) && !font.covers(*c))
+                .unwrap_or(c);
+            // What this font has of the same sign goes away again, if the
+            // other font has all of it.
+            let begun = out[kept..]
+                .iter()
+                .rev()
+                .take_while(|g| g.start == base + cstart)
+                .count();
             tried.push(font.base());
             let fallback = if tried.len() <= 8 {
                 engine
                     .fonts
                     .select_fallback(&style.fonts, style.face(), first, tried)
+                    .filter(|font| begun == 0 || font.covers(c))
                     .map(|font| engine.instance(font, style))
             } else {
                 None
             };
             if let Some(fb) = fallback {
+                out.truncate(out.len() - begun);
                 shape_with(engine, text, sub, style, rtl, &fb, tried, out);
                 tried.pop();
                 i = j;
@@ -885,12 +991,7 @@ fn shape_with(
                 adv = style.word_spacing.resolve(style.size, adv);
             }
             // Tracking follows every cluster, once.
-            let last_of_cluster = if rtl {
-                i == 0 || infos[i - 1].cluster != info.cluster
-            } else {
-                i + 1 == n || infos[i + 1].cluster != info.cluster
-            };
-            if last_of_cluster {
+            if i + 1 == n || infos[i + 1].cluster != info.cluster {
                 adv += tracking;
             }
         }
@@ -926,6 +1027,13 @@ fn shape(
     let mut out = Vec::with_capacity(range.len());
     let mut tried = Vec::new();
     shape_with(engine, text, range, style, rtl, &font, &mut tried, &mut out);
+    // It is the space between letters: after the last one there is none.
+    let tracking = style.abs(style.tracking);
+    if let Some(last) = out.last_mut()
+        && !last.hidden
+    {
+        last.adv -= tracking;
+    }
     loosen(&mut out, style);
     Ok(out)
 }
@@ -948,14 +1056,14 @@ fn loosen(glyphs: &mut [SGlyph], style: &Style) {
         let limited = |v: Abs| v.min(g.adv * 0.75).max(0.0);
         if g.is_space() {
             let (min, max) = style.limits.spacing;
-            g.stretch = (max.resolve(em, g.adv) + most - g.adv).max(0.0);
-            g.shrink[1] = limited(g.adv - min.resolve(em, g.adv) - least);
+            g.stretch = (max * g.adv + most - g.adv).max(0.0);
+            g.shrink[1] = limited(g.adv - min * g.adv - least);
             g.flex = true;
         } else if cjk::opens(g.c, g.adv, em) {
             g.shrink[0] = g.adv / 2.0;
         } else if cjk::closes(g.c, g.adv, em, marks) {
             g.shrink[1] = g.adv / 2.0;
-        } else if cjk::is_centered(g.c, marks) {
+        } else if cjk::is_centered(g.c, g.adv, em, marks) {
             g.shrink = [g.adv / 4.0; 2];
         } else if alone && !g.hidden {
             g.stretch = most;
@@ -1104,6 +1212,7 @@ impl Prepared {
             return;
         }
         let hyphenate = self.style.hyphenates();
+        let quotes = text.contains(['“', '”', '‘', '’']) && text.chars().any(cjk::is_sign);
         let mut last = 0;
         let mut points = unicode_linebreak::linebreaks(text).peekable();
         loop {
@@ -1132,6 +1241,20 @@ impl Prepared {
                     _ => Breakpoint::Normal,
                 }
             };
+            if quotes {
+                let mut from = last;
+                for (i, _) in text[last..point].char_indices().skip(1) {
+                    let at = last + i;
+                    if cjk::breaks_at_quote(&text[..at], &text[at..]) {
+                        if hyphenate {
+                            self.hyphenations(from, at, &mut f);
+                        }
+                        f(at, Breakpoint::Normal);
+                        from = at;
+                    }
+                }
+                last = from;
+            }
             if hyphenate && last < point {
                 self.hyphenations(last, point, &mut f);
             }
@@ -1221,6 +1344,7 @@ impl Prepared {
             && self
                 .style_at(start - 1)
                 .is_some_and(|s| repeats_hyphen(&s.lang, &self.text[start..end]))
+            && !in_address(&self.text[..start])
     }
 
     /// The glyph that ends right before `offset`, with its style.
@@ -1282,6 +1406,18 @@ fn repeats_hyphen(lang: &str, following: &str) -> bool {
     }
 }
 
+/// Whether a text ends within a web address, where nothing may be added.
+fn in_address(text: &str) -> bool {
+    let word = text
+        .char_indices()
+        .rev()
+        .take(4096)
+        .take_while(|(_, c)| !c.is_whitespace())
+        .last()
+        .map_or("", |(i, _)| &text[i..]);
+    word.contains("://") || word.contains("www.")
+}
+
 /// The web address a text begins with, without the punctuation after it.
 fn web_address(text: &str) -> &str {
     let mut open: Vec<char> = Vec::new();
@@ -1340,6 +1476,14 @@ fn address_breaks(address: &str, mut f: impl FnMut(usize)) {
         }
         before = kind;
     }
+    if address.len() - from >= 16 {
+        for (i, c) in address[from..].char_indices() {
+            let at = from + i + c.len_utf8();
+            if at < address.len() {
+                f(at);
+            }
+        }
+    }
 }
 
 impl Prepared {
@@ -1397,7 +1541,7 @@ impl Prepared {
                     m.stretch -= g.stretch;
                     m.shrink -= g.shrinks() - shrink;
                 }
-                if g.flex && m.justifiables > 0 && (g.is_space() || g.is_cjk()) {
+                if g.flex && m.justifiables > 0 {
                     m.justifiables -= 1;
                 }
             }
@@ -1428,7 +1572,7 @@ enum LItem<'a> {
         level: u8,
         width: Abs,
         fr: f64,
-        leader: Option<&'a Leader>,
+        leader: Option<&'a Filling>,
     },
 }
 
@@ -1654,13 +1798,12 @@ impl Prepared {
             let g = &glyphs[at];
             let (width, shrink) = g.at_end(self.marks);
             let stays = !g.is_space() && !self.letters;
-            let flex = g.flex && !g.is_space() && !g.is_cjk();
-            if width > 0.0 || shrink > 0.0 || !stays || flex != g.flex {
+            if width > 0.0 || shrink > 0.0 || !stays || g.flex {
                 let g = &mut glyphs.to_mut()[at];
                 g.adv -= width;
                 g.shrink[1] -= shrink;
                 g.gap[1] = 0.0;
-                g.flex = flex;
+                g.flex = false;
                 if !stays {
                     g.stretch = 0.0;
                     g.shrink = [0.0; 2];
@@ -1878,7 +2021,7 @@ fn overhang(c: char) -> f64 {
 /// How far a line of text in a font reaches above its baseline.
 pub fn top_edge(style: &Style, font: &Font) -> Abs {
     let m = font.metrics();
-    style.size
+    line_size(style)
         * match style.top_edge {
             TopEdge::CapHeight => m.cap_height,
             TopEdge::Ascender => m.ascender,
@@ -1890,20 +2033,27 @@ pub fn top_edge(style: &Style, font: &Font) -> Abs {
 /// How far a line of text in a font reaches below its baseline.
 pub fn bottom_edge(style: &Style, font: &Font) -> Abs {
     let m = font.metrics();
-    style.size
+    line_size(style)
         * match style.bottom_edge {
             BottomEdge::Baseline => 0.0,
             BottomEdge::Descender => -m.descender,
         }
 }
 
-fn shift_of(style: &Style) -> Abs {
-    let script = match style.script {
-        Some(Script::Super) => 0.5 * style.size,
-        Some(Script::Sub) => -0.2 * style.size,
-        None => 0.0,
-    };
-    script + style.abs(style.baseline_shift)
+/// The size by which the line and the lines along a text are measured: small
+/// raised and lowered letters do not change them.
+fn line_size(style: &Style) -> Abs {
+    style.script.map_or(style.size, |s| s.around)
+}
+
+/// How far the lines along a text are raised with it.
+fn lift(style: &Style) -> Abs {
+    style.abs(style.baseline_shift)
+}
+
+/// How far the letters are raised above the baseline of the line.
+fn raised(style: &Style) -> Abs {
+    style.script.map_or(0.0, |s| s.up) + style.abs(style.baseline_shift)
 }
 
 /// What goes with a run of text: its background, its lines and its link.
@@ -1912,6 +2062,8 @@ struct Deco<'a> {
     width: Abs,
     style: &'a Rc<Style>,
     font: Font,
+    /// The text, among the items of the line.
+    run: Option<usize>,
     lines: Vec<DecoLine>,
 }
 
@@ -1933,11 +2085,11 @@ fn text_line(
     thickness: f64,
     evades: bool,
     style: &Style,
-    shift: Abs,
     run: &TextRun,
     width: Abs,
+    ends: (bool, bool),
 ) -> Result<Vec<DecoLine>> {
-    let em = style.size;
+    let em = line_size(style);
     let usual = Stroke::new(style.color.clone(), thickness * em);
     let Some(stroke) = parts.stroke.resolve(em, Some(usual)) else {
         return Ok(Vec::new());
@@ -1945,11 +2097,18 @@ fn text_line(
     // Below the baseline of the run.
     let below = parts.offset.map_or(-position * em, |o| o.at(em));
     let extent = parts.extent.at(em);
-    let (start, end) = (-extent, width + extent);
+    // Within one line the pieces of a text have no ends of their own.
+    let (start, end) = (
+        if ends.0 { -extent } else { 0.0 },
+        if ends.1 { width + extent } else { width },
+    );
+    if start >= end {
+        return Ok(Vec::new());
+    }
     let piece = |from: Abs, to: Abs| DecoLine {
         from,
         to,
-        y: below - shift,
+        y: below - lift(style),
         stroke: stroke.clone(),
         behind: parts.background,
     };
@@ -1960,13 +2119,16 @@ fn text_line(
     // what is left between two gaps is drawn only if it is worth it.
     let (gap, least) = (0.08 * em, 0.162 * em);
     let mut crossings = vec![start - gap, end + gap];
+    // Where the line is for letters that are raised more than it.
+    let at_y = below + style.script.map_or(0.0, |s| s.up);
     let mut x = 0.0;
     for g in &run.glyphs {
         engine.tick()?;
         let outline = engine.outline(&run.font, g.id);
+        engine.ticks(outline.len() / 16)?;
         crossings.extend(
-            crate::frame::crossings(&outline, below / em)
-                .map(|at| x + g.x_offset + at * em)
+            crate::frame::crossings(&outline, at_y / run.size)
+                .map(|at| x + g.x_offset + at * run.size)
                 .filter(|at| (start..=end).contains(at)),
         );
         x += g.x_advance;
@@ -1984,9 +2146,9 @@ fn text_line(
 
 impl Prepared {
     /// Turns a line into a frame of the given width.
-    fn commit(&self, engine: &mut Engine, line: &Line, width: Abs, first: bool) -> Result<Frame> {
+    fn commit(&self, engine: &mut Engine, line: &Line, width: Abs) -> Result<Frame> {
         let m = &line.metrics;
-        let hang = if first { 0.0 } else { self.hang };
+        let hang = self.hang;
         let mut remaining = width - m.width - hang;
         let mut offset = if self.rtl { 0.0 } else { hang };
 
@@ -2096,7 +2258,24 @@ impl Prepared {
                     width, fr, leader, ..
                 } => {
                     let w = *width + *fr * fr_unit;
-                    if let Some(leader) = leader {
+                    if let Some(Filling::Box(node, style)) = leader {
+                        let mut frame = super::layout_in_gap(engine, node, style, w)?;
+                        let y = frame.baseline();
+                        top = top.max(y);
+                        bottom = bottom.max(frame.size.h - y);
+                        frame.baseline = None;
+                        placed.push((
+                            x,
+                            y,
+                            Item::Group(crate::frame::Group {
+                                frame,
+                                transform: crate::geom::Transform::IDENTITY,
+                                clip: None,
+                                tags: Vec::new(),
+                            }),
+                        ));
+                    }
+                    if let Some(Filling::Leader(leader)) = leader {
                         // As many copies as fit, spread over the whole gap.
                         let cell = leader.frame.size.w;
                         let step = cell + leader.gap;
@@ -2163,7 +2342,9 @@ impl Prepared {
                     ..
                 } => {
                     any_text = true;
-                    let shift = shift_of(style);
+                    // Raised and lowered text does not push the lines apart.
+                    let shift = raised(style);
+                    let right = style.script.map_or(0.0, |s| s.right);
                     let n = glyphs.len();
                     let mut i = 0;
                     while i < n {
@@ -2174,6 +2355,7 @@ impl Prepared {
                             j += 1;
                         }
                         let run_start = x;
+                        let mut run = None;
                         let mut out = Vec::with_capacity(j - i);
                         let mut lo = u32::MAX;
                         let mut hi = 0u32;
@@ -2198,8 +2380,8 @@ impl Prepared {
                             out.push((g, adv, left));
                             x += adv;
                         }
-                        top = top.max(top_edge(style, &font) + shift);
-                        bottom = bottom.max(bottom_edge(style, &font) - shift);
+                        top = top.max(top_edge(style, &font));
+                        bottom = bottom.max(bottom_edge(style, &font));
                         if !out.is_empty() {
                             let lo = (lo as usize).clamp(range.start, range.end);
                             let hi = (hi as usize).clamp(lo, range.end);
@@ -2223,12 +2405,13 @@ impl Prepared {
                                     Glyph {
                                         id: g.id,
                                         x_advance: *adv,
-                                        x_offset: g.x_off + left,
+                                        x_offset: g.x_off + left + right,
                                         y_offset: g.y_off,
                                         range,
                                     }
                                 })
                                 .collect();
+                            run = Some(placed.len());
                             placed.push((
                                 run_start,
                                 shift,
@@ -2251,37 +2434,13 @@ impl Prepared {
                                 || style.highlight.is_some()
                                 || style.link.is_some())
                         {
-                            let lines = [
-                                (&style.underline, font.metrics().underline, true),
-                                (&style.strike, font.metrics().strikethrough, false),
-                                (&style.overline, font.metrics().overline, true),
-                            ];
-                            let run = placed.last().and_then(|(_, _, item)| match item {
-                                Item::Text(run) => Some(run),
-                                _ => None,
-                            });
-                            let mut made = Vec::new();
-                            for (parts, (pos, thickness), evades) in lines {
-                                if let (Some(parts), Some(run)) = (parts, run) {
-                                    made.extend(text_line(
-                                        engine,
-                                        parts,
-                                        pos,
-                                        thickness,
-                                        evades,
-                                        style,
-                                        shift,
-                                        run,
-                                        x - run_start,
-                                    )?);
-                                }
-                            }
                             decos.push(Deco {
                                 x: run_start,
                                 width: x - run_start,
                                 style,
                                 font,
-                                lines: made,
+                                run,
+                                lines: Vec::new(),
                             });
                         }
                         i = j;
@@ -2295,8 +2454,44 @@ impl Prepared {
             bottom = bottom.max(bottom_edge(&self.style, &font));
         }
 
-        let natural = x - offset;
-        let _ = natural;
+        // What runs on from one piece of text to the next is one line.
+        let joined =
+            |a: Option<&Deco>,
+             b: Option<&Deco>,
+             part: &dyn Fn(&Style) -> Option<std::sync::Arc<crate::model::LineParts>>| {
+                matches!((a, b), (Some(a), Some(b)) if (a.x + a.width - b.x).abs() < 1e-6
+                && part(a.style).is_some()
+                && part(a.style) == part(b.style))
+            };
+        type Part = fn(&Style) -> Option<std::sync::Arc<crate::model::LineParts>>;
+        type Place = fn(&crate::font::FontMetrics) -> (f64, f64);
+        let kinds: [(Part, Place, bool); 3] = [
+            (|s| s.underline.clone(), |m| m.underline, true),
+            (|s| s.strike.clone(), |m| m.strikethrough, false),
+            (|s| s.overline.clone(), |m| m.overline, true),
+        ];
+        for i in 0..decos.len() {
+            let mut made = Vec::new();
+            for (part, place, evades) in &kinds {
+                let d = &decos[i];
+                let (Some(parts), Some(Item::Text(run))) = (
+                    part(d.style),
+                    d.run.and_then(|r| placed.get(r)).map(|(_, _, item)| item),
+                ) else {
+                    continue;
+                };
+                let (pos, thickness) = place(d.font.metrics());
+                let ends = (
+                    !joined(i.checked_sub(1).and_then(|i| decos.get(i)), Some(d), part),
+                    !joined(Some(d), decos.get(i + 1), part),
+                );
+                made.extend(text_line(
+                    engine, &parts, pos, thickness, *evades, d.style, run, d.width, ends,
+                )?);
+            }
+            decos[i].lines = made;
+        }
+
         let factor = self.style.align.factor(self.rtl);
         let frame_width = width;
         let align_offset = remaining.max(0.0) * factor
@@ -2308,19 +2503,37 @@ impl Prepared {
         let mut frame = Frame::new(Size::new(frame_width, top + bottom));
         frame.baseline = Some(top);
         if let Some(numbers) = &self.style.line_numbers {
-            frame.push(Point::new(0.0, top), Item::Line(numbers.clone()));
+            frame.push(Point::new(0.0, top), Item::Line(numbers.clone(), top));
         }
 
         // Backgrounds first, then text, then lines over it.
-        for d in &decos {
+        let mut next = 0;
+        while let Some(d) = decos.get(next) {
+            next += 1;
             if let Some(h) = &d.style.highlight {
-                let mut edges = (**d.style).clone();
-                (edges.top_edge, edges.bottom_edge) = (h.top_edge, h.bottom_edge);
-                let t = top_edge(&edges, &d.font) + shift_of(d.style);
-                let b = bottom_edge(&edges, &d.font) - shift_of(d.style);
-                let em = d.style.size;
+                let edges = |d: &Deco| {
+                    let mut edges = (**d.style).clone();
+                    (edges.top_edge, edges.bottom_edge) = (h.top_edge, h.bottom_edge);
+                    (
+                        top_edge(&edges, &d.font) + lift(d.style),
+                        bottom_edge(&edges, &d.font) - lift(d.style),
+                    )
+                };
+                let (mut t, mut b) = edges(d);
+                let mut width = d.width;
+                // One background lies behind all pieces of the text.
+                while let Some(more) = decos.get(next)
+                    && more.style.highlight.as_ref() == Some(h)
+                    && (d.x + width - more.x).abs() < 1e-6
+                {
+                    let (top, bottom) = edges(more);
+                    (t, b) = (t.max(top), b.max(bottom));
+                    width += more.width;
+                    next += 1;
+                }
+                let em = line_size(d.style);
                 let extent = h.extent.at(em);
-                let size = Size::new(d.width + 2.0 * extent, t + b);
+                let size = Size::new(width + 2.0 * extent, t + b);
                 let radius = h
                     .radius
                     .at(em)
@@ -2373,7 +2586,7 @@ impl Prepared {
                 let t = d.style.size * fm.ascender;
                 let b = d.style.size * -fm.descender;
                 frame.push(
-                    Point::new(align_offset + d.x, top - shift_of(d.style) - t),
+                    Point::new(align_offset + d.x, top - raised(d.style) - t),
                     Item::Link(dest.to.clone(), Size::new(d.width, t + b), dest.id),
                 );
             }
@@ -2399,12 +2612,18 @@ pub fn layout_par(
         segs: Vec::new(),
         quoter: crate::quotes::Quoter::new(),
         after_formula: false,
+        after_break: false,
     };
     let hang = style.abs(style.hanging_indent).max(0.0);
+    if hang > 0.0 {
+        // All lines are indented; the first begins as much further left.
+        col.push_space(-hang);
+    }
     if indent_first {
         col.push_space(style.abs(style.first_line_indent));
     }
     collect(engine, nodes, style, width, &mut col)?;
+    col.trim_end();
     if col.text.len() > engine.limits.max_paragraph_bytes {
         return Err(super::Error::Limit(format!(
             "a paragraph is longer than {} bytes",
@@ -2441,10 +2660,15 @@ pub fn layout_par(
                 fr,
                 leader,
                 at: range.start,
-                level: if range.start < text.len() {
-                    level_at(range.start)
-                } else {
-                    base_level
+                // A gap runs with the text on both sides of it, if they agree.
+                level: {
+                    let before = range.start.checked_sub(1).map_or(base_level, level_at);
+                    let after = if range.start < text.len() {
+                        level_at(range.start)
+                    } else {
+                        base_level
+                    };
+                    if before == after { after } else { base_level }
                 },
                 width,
             }),
@@ -2476,9 +2700,31 @@ pub fn layout_par(
         }
     }
 
-    // Space between scripts where the style changes as well.
+    // Space between letters and between scripts where the style changes.
     for i in 1..items.len() {
         let (a, b) = items.split_at_mut(i);
+        if let (
+            Some(PItem::Text {
+                glyphs: ga,
+                style: sa,
+                ..
+            }),
+            Some(PItem::Text {
+                glyphs: gb,
+                style: sb,
+                ..
+            }),
+        ) = (a.last_mut(), b.first_mut())
+        {
+            let tracking = sa.abs(sa.tracking);
+            let last = if rtl { gb.last_mut() } else { ga.last_mut() };
+            if tracking == sb.abs(sb.tracking)
+                && let Some(last) = last
+                && !last.hidden
+            {
+                last.adv += tracking;
+            }
+        }
         if let (
             Some(PItem::Text {
                 glyphs: a,
@@ -2607,7 +2853,13 @@ pub fn layout_par(
 
     let break_width = (width - hang).max(0.0);
     let optimized = match style.linebreaks {
-        Linebreaks::Auto => style.justify,
+        Linebreaks::Auto => {
+            let usual = crate::style::BreakCosts::default();
+            // What breaks cost matters only to the one that weighs them.
+            style.justify
+                || style.costs.hyphenation != usual.hyphenation
+                || style.costs.runt != usual.runt
+        }
         Linebreaks::Simple => false,
         Linebreaks::Optimized => true,
     };
@@ -2632,8 +2884,8 @@ pub fn layout_par(
         width
     };
     let mut frames = Vec::with_capacity(lines.len());
-    for (i, line) in lines.iter().enumerate() {
-        frames.push(p.commit(engine, line, final_width, i == 0)?);
+    for line in &lines {
+        frames.push(p.commit(engine, line, final_width)?);
     }
     fit_paints(&mut frames, style.abs(style.leading));
     Ok(frames)

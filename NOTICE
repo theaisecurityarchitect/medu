@@ -20,6 +20,8 @@ were written after Typst's source and keep its constants and order of steps:
   share, after typst-layout `grid/layouter.rs`.
 - crates/medu/src/layout/math.rs: how formulas are put together from the
   measures of the font, after typst-layout `math/`.
+- crates/medu/src/words.txt: the words for "Figure", "Contents" and the like in
+  most languages, after typst-library `translations/`.
 - crates/medu/src/numbering.rs: the numbering patterns, after typst-library
   `model/numbering.rs`.
 

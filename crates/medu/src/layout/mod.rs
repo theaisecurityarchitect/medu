@@ -319,6 +319,11 @@ pub struct Engine<'a> {
     /// The lists of font families that were checked already, by their place.
     /// They are held on to, so that no other list can come to that place.
     font_lists: HashMap<usize, Arc<[String]>>,
+    /// What was said about a font, by its number.
+    told: std::collections::HashSet<(usize, u8)>,
+    /// The features (`false`) and axes (`true`) of fonts that were asked for,
+    /// and whether a font had them.
+    wishes: HashMap<(bool, [u8; 4]), bool>,
     /// Outlines of glyphs that lines along a text leave gaps for.
     outlines: HashMap<(usize, u16), Arc<[crate::frame::PathItem]>>,
     /// Variable fonts at the places that were asked for.
@@ -393,6 +398,8 @@ impl<'a> Engine<'a> {
             measured: HashMap::new(),
             notes_placed: std::collections::HashSet::new(),
             font_lists: HashMap::new(),
+            told: std::collections::HashSet::new(),
+            wishes: HashMap::new(),
             instances: HashMap::new(),
             outlines: HashMap::new(),
             drawing_room: DRAWING_ROOM,
@@ -424,6 +431,14 @@ impl<'a> Engine<'a> {
                 "layout took longer than {} ms",
                 max.as_millis()
             )));
+        }
+        Ok(())
+    }
+
+    /// Counts many small units of work at once.
+    pub fn ticks(&mut self, n: usize) -> Result<()> {
+        for _ in 0..n {
+            self.tick()?;
         }
         Ok(())
     }
@@ -501,11 +516,77 @@ impl<'a> Engine<'a> {
         self.fonts
             .select_first(&style.fonts, style.face())
             .ok_or_else(|| Error::Font("no fonts are available".into()))
-            .map(|font| self.instance(font, style))
+            .map(|font| {
+                self.compare(&font, style);
+                self.instance(font, style)
+            })
+    }
+
+    /// Says so if a font is far from what was asked for.
+    fn compare(&mut self, font: &Font, style: &Style) {
+        let face = style.face();
+        let upright = face.italic && !font.slants();
+        let other = !style.fonts.iter().any(|f| font.info().is_named(f))
+            && style.fonts.iter().any(|f| font.info().is_called(f))
+            && font.is_far(face);
+        for (odd, what) in [(upright, 0u8), (other, 1)] {
+            if !odd || self.told.len() >= 4096 || !self.told.insert((font.id(), what)) {
+                continue;
+            }
+            let name = &font.info().family;
+            self.warn(if what == 0 {
+                format!("the font \"{name}\" has no italic letters; upright ones are used")
+            } else {
+                let asked = style
+                    .fonts
+                    .iter()
+                    .find(|f| font.info().is_called(f))
+                    .map_or("", String::as_str);
+                format!("of the font \"{asked}\" there is only \"{name}\"; it is used instead")
+            });
+        }
+    }
+
+    /// Notes which features and axes a text asks for, and whether a font it
+    /// is set in has them.
+    fn note_wishes(&mut self, font: &Font, style: &Style) {
+        let features = style.features.iter().map(|(tag, _)| (false, *tag));
+        let axes = style.variations.iter().map(|(tag, _)| (true, *tag));
+        for wish in features.chain(axes) {
+            if self.wishes.get(&wish) == Some(&true) {
+                continue;
+            }
+            let met = if wish.0 {
+                font.has_axis(wish.1)
+            } else {
+                font.has_feature(wish.1)
+            };
+            if met || self.wishes.len() < 1024 {
+                self.wishes.insert(wish, met);
+            }
+        }
+    }
+
+    /// Warns of the features and axes that no font of the document has.
+    pub fn report_wishes(&mut self) {
+        let mut unmet: Vec<_> = self.wishes.iter().filter(|(_, met)| !**met).collect();
+        unmet.sort_unstable();
+        let messages: Vec<String> = unmet
+            .into_iter()
+            .map(|((axis, tag), _)| {
+                let kind = if *axis { "axis" } else { "feature" };
+                let tag = String::from_utf8_lossy(tag);
+                format!("no font used here has the {kind} \"{tag}\"")
+            })
+            .collect();
+        for message in messages {
+            self.warn(message);
+        }
     }
 
     /// The font as this style wants it, if it is a variable one.
     pub fn instance(&mut self, font: Font, style: &Style) -> Font {
+        self.note_wishes(&font, style);
         let place = font.place_for(style.face(), style.size, &style.variations);
         if place.is_empty() {
             return font;
@@ -849,4 +930,14 @@ pub fn layout_inline_object(
     width: Abs,
 ) -> Result<Frame> {
     engine.nested(|engine| flow::layout_inline_object(engine, node, style, width))
+}
+
+/// Lays out a box that takes the room a line has left.
+pub fn layout_in_gap(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    width: Abs,
+) -> Result<Frame> {
+    engine.nested(|engine| flow::layout_in_gap(engine, node, style, width, Some(width)))
 }

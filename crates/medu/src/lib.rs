@@ -14,6 +14,7 @@
 
 pub mod barcode;
 pub mod bib;
+mod border;
 pub mod curve;
 pub mod decode;
 pub mod export;

@@ -258,7 +258,7 @@ const NAMED_COLORS: &[(&str, u32)] = &[
     ("navy", 0x001f3f),
     ("blue", 0x0074d9),
     ("aqua", 0x7fdbff),
-    ("teal", 0x239dad),
+    ("teal", 0x39cccc),
     ("eastern", 0x239dad),
     ("purple", 0xb10dc9),
     ("fuchsia", 0xf012be),

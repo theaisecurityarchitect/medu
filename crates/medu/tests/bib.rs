@@ -602,9 +602,9 @@ fn citations_stand_everywhere() {
     let doc = document(json!([
         { "type": "heading", "text": ["About ", cite("tex")] },
         ["In a line ", cite("ct"), { "type": "footnote", "content": ["note ", cite("notes")] }],
-        { "type": "table", "columns": 2, "rows": [["cell", ["x ", cite("turing")]]] },
+        { "type": "table", "columns": 2, "rows": [["cell", [["x ", cite("turing")]]]] },
         { "type": "figure", "content": "body", "caption": ["caption ", cite("heide")] },
-        { "type": "list", "items": [["item ", cite("who")]] },
+        { "type": "list", "items": [[["item ", cite("who")]]] },
         list("numeric")
     ]));
     let layout = layout(&doc, &Files::new()).unwrap();

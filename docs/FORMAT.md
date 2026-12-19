@@ -50,7 +50,7 @@ written with `_` or `-`: `par_spacing` and `par-spacing` are the same.
 | Track or space size | a relative length, `"auto"`, or a share of what is left: `"1fr"` |
 | Colour | `"#1a2b3c"`, `"#abc"`, a name such as `"navy"`, `"rgb(20, 40, 60)"`, `"luma(40%)"`, `"cmyk(0%, 50%, 100%, 0%)"`, `"oklab(...)"`, `"oklch(60% 0.15 250)"`, `"hsl(...)"`, `"hsv(...)"`, `"linear-rgb(...)"` |
 | Alignment | `"left"`, `"center"`, `"right"`, `"start"`, `"end"`, `"top"`, `"horizon"`, `"bottom"`, or one of each: `"right bottom"` |
-| Stroke | `"0.5pt + #999"`, a length, a colour, `"none"`, or an object with `thickness`, `paint`, `dash`, `cap`, `join` |
+| Stroke | `"0.5pt + #999"`, a length, a colour, `"none"`, or an object with `thickness`, `paint`, `dash`, `cap`, `join`: see [Shapes, gradients, patterns](#shapes-gradients-patterns) |
 | Fill, text colour | a colour, a gradient or a pattern: see [Shapes, gradients, patterns](#shapes-gradients-patterns) |
 | Sides | one value for all, or an object with `left`, `right`, `top`, `bottom`, `x`, `y`, `rest` |
 
@@ -104,9 +104,15 @@ Text within a paragraph: `span` (only carries properties), `strong`, `emph`,
 `underline`, `strike` and `overline` are `true`, or an object that says how
 the line looks: `stroke`, `offset` (below the baseline), `extent` (beyond the
 text), `evade` (gaps where letters cross it; on for lines under and over the
-text) and `background`. `highlight` is a colour or an object with `fill`,
-`stroke`, `radius`, `extent`, `top-edge` and `bottom-edge`. A `linebreak` with
-`"justify": true` stretches the line it ends.
+text; negative makes the line shorter), `evade` (gaps where letters cross it;
+on for lines under and over the text) and `background`. `highlight` is a
+colour or an object with `fill`, `stroke`, `radius`, `extent`, `top-edge` and
+`bottom-edge`. A `linebreak` with `"justify": true` stretches the line it ends.
+
+`sub`, `super` and `baseline-shift` (positive is up) move letters without
+pushing the lines apart. A `box` in a line has `width`, `height`, `baseline`
+(positive is up) and all that a `block` draws; a width such as `"1fr"` takes
+its share of the room the line has left.
 
 ```json
 {
@@ -120,14 +126,16 @@ text) and `background`. `highlight` is a colour or an object with `fill`,
 
 **Lines.** `costs` says how hard line and page breaks try to avoid
 `hyphenation`, a `runt` (a word alone in the last line), a `widow` and an
-`orphan` (a line alone on a page); 100% is usual, 0% does not care.
+`orphan` (a line alone on a page); 100% is usual, 0% does not care. The first
+two need `linebreaks` that are weighed for the whole paragraph: they are with
+`justify` or once one of the two is set, unless `linebreaks` is `simple`.
 `justification-limits` says how far justified lines may change the `spacing`
-between words (66.67% to 150% of it) and what they may add between letters as
+between words (66.67% to 150% of it, as percentages) and what they may add between letters as
 `tracking` (nothing). Web addresses break between their parts, without a
 hyphen. `line-numbers` sets numbers beside the lines: `true`, a pattern, or an
 object with `pattern`, `count` (`document`, `page`), `every`, `distance`,
-`side`, `align` and `style`. Headers, footers and notes are not counted, and
-lines beside each other in a table share a number.
+`side`, `align` and `style`. Headers, footers, notes and the headings a table
+repeats are not counted, and lines beside each other in a table share a number.
 
 ```json
 {
@@ -146,7 +154,12 @@ lines beside each other in a table share a number.
 **Fonts.** Other fonts than those that come along are handed over by the
 caller. Of a family the face nearest to `weight`, `italic` and `font-width`
 (50% to 200%) is taken. In a variable font these and the optical size set its
-axes; `variations` sets others, such as `{ "GRAD": 50 }`.
+axes; `variations` sets others, such as `{ "GRAD": 50 }`. A warning says so if
+no font has a feature or an axis that was asked for, or no italic letters.
+
+**From right to left.** In Arabic, Hebrew and other languages written that way,
+or with `"dir": "rtl"`, lines, lists, columns of tables and pages begin on the
+right. `left` and `right` stay what they say; `start` and `end` turn around.
 
 **Chinese and Japanese.** Punctuation marks give away the empty half of their
 square where they meet or stand at the ends of a line, after the customs of
@@ -262,6 +275,11 @@ over pages it shows the number of the first one.
   ]
 }
 ```
+
+A block without a `width` is as wide as the room it has. Its `align` places
+what is in it and the block itself, if it is narrower. The `radius` of a corner
+is that of the outer edge of its border, and `clip` cuts content off at the
+inner edge.
 
 ## Columns
 
@@ -402,6 +420,25 @@ curve takes the room from its origin to its furthest points.
       { "quad": [50, 0], "control": "auto", "relative": true } ] },
     { "type": "curve", "width": "1cm", "view": [24, 24], "fill": "#c2185b",
       "path": "M12 2l3.1 6.3L22 9.3l-5 4.9 1.2 6.9L12 17.8l-6.2 3.2L7 14.1 2 9.3l6.9-1z" }
+  ]
+}
+```
+
+The `dash` of a stroke is `solid`, `dotted`, `dashed` or `dash-dotted`; the
+last three also with `densely-` or `loosely-` in front. Or it is an array of
+the lengths of dashes and gaps in turn, in which `"dot"` is as long as the line
+is thick, or an object with such an `array` and the `phase`, the point of the
+pattern at which the line begins. `cap` is `butt`, `round` or `square`, `join`
+is `miter`, `round` or `bevel`.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "divider", "stroke": { "thickness": "2pt", "dash": "loosely-dotted", "cap": "round" } },
+    { "type": "divider", "stroke": { "dash": { "array": ["6pt", "2pt", "dot", "2pt"], "phase": "3pt" } } },
+    ["Name: ", { "type": "box", "width": "1fr", "stroke": { "bottom": "0.5pt" } }, " Date: ",
+      { "type": "box", "width": "3cm", "stroke": { "bottom": "0.5pt" } }]
   ]
 }
 ```
@@ -699,7 +736,8 @@ and footers have no place for notes; a footnote there gives a warning.
 
 `numbering` changes the pattern, for example `"a"` or `"i"`. Sub- and
 superscripts, and with them the numbers of footnotes, use the small figures
-the font brings along when it has them for every character.
+the font brings along when it has them for every character. Otherwise letters
+are made as small and moved as far as the font says.
 
 ## Literature
 
@@ -921,7 +959,9 @@ properties, or set them for all with a style named `"code"`.
 
 `list` takes `marker` (one per nesting level), `indent`, `body-indent`,
 `spacing` and `tight`; `enum` also `numbering`, `start`, `reversed` and `full`
-(1.1, 1.2 in a list inside another). An item is a string, an element, or an
+(1.1, 1.2 in a list inside another); `terms` takes `separator` (a space
+by default), `indent`, `hanging-indent` (of all but the first line of an
+entry), `spacing` and `tight`. An item is a string, an element, or an
 array of blocks. In an `enum` an item may bring its number,
 `{ "number": 7, "content": "Seventh" }`; those after it go on from there.
 

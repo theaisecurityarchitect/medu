@@ -38,7 +38,7 @@ name or under the name in front of \"=\". Medu reads no other files and never us
 Exit status: 0 success, 1 the document has problems, 2 wrong usage or a file error.";
 
 /// The largest file read, whatever it is.
-const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn read_input(path: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();

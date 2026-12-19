@@ -187,18 +187,19 @@ impl Wide {
         })
     }
 
-    /// Draws the content around columns that have this size with it.
-    pub fn draw<'a>(all: impl Iterator<Item = &'a Self>, size: Size, at: Point, into: &mut Frame) {
+    /// Draws the content above or below columns that have this size with it.
+    pub fn draw<'a>(
+        all: impl Iterator<Item = &'a Self>,
+        size: Size,
+        at: Point,
+        bottom: bool,
+        into: &mut Frame,
+    ) {
         let all: Vec<&Self> = all.collect();
         let (_, below) = Self::heights(all.iter().copied());
-        let side = |bottom: bool| {
-            all.iter()
-                .filter(move |w| w.bottom == bottom)
-                .map(|w| &w.float)
-        };
-        draw_floats(side(false), size, at, false, into);
-        let at = Point::new(at.x, at.y + size.h - below);
-        draw_floats(side(true), size, at, true, into);
+        let floats = all.iter().filter(|w| w.bottom == bottom).map(|w| &w.float);
+        let y = if bottom { size.h - below } else { 0.0 };
+        draw_floats(floats, size, Point::new(at.x, at.y + y), bottom, into);
     }
 }
 
@@ -1121,7 +1122,9 @@ impl Flow<'_, '_, '_> {
                 }),
                 ..Default::default()
             };
-            frame.push_frame(Point::new(0.0, y), layout_line(&rule, st, width));
+            let rule = layout_line(&rule, st, width);
+            let x = if st.rtl() { width - rule.size.w } else { 0.0 };
+            frame.push_frame(Point::new(x, y), rule);
             for Placed { frame: note, .. } in notes {
                 y += area.gap;
                 let h = note.size.h;
@@ -1596,7 +1599,7 @@ impl Flow<'_, '_, '_> {
                         if nodes.len() > 1
                             && self.engine.heading_number(h).is_some()
                             && st.hanging_indent.is_zero()
-                            && halign_factor(&st) == 0.0 =>
+                            && halign_factor(&st) == if st.rtl() { 1.0 } else { 0.0 } =>
                     {
                         let unbounded = Regions {
                             expand: false,
@@ -2160,7 +2163,7 @@ impl Flow<'_, '_, '_> {
         let title = match &o.title {
             Some(title) => title.0.clone(),
             None => vec![Node::Text(
-                super::pages::word(&st.lang, "contents").to_owned(),
+                super::pages::word(&st.locale(), "contents").to_owned(),
             )],
         };
         let has_title = title
@@ -2303,9 +2306,15 @@ impl Flow<'_, '_, '_> {
                 row.baseline = Some(line.baseline());
                 if let Some(p) = prefix.take() {
                     let y = line.baseline() - p.baseline();
-                    row.push_frame(Point::new(inset - hang, y), p);
+                    let x = if st.rtl() {
+                        width - (inset - hang) - p.size.w
+                    } else {
+                        inset - hang
+                    };
+                    row.push_frame(Point::new(x, y), p);
                 }
-                row.push_frame(Point::new(inset, 0.0), line);
+                let x = if st.rtl() { 0.0 } else { inset };
+                row.push_frame(Point::new(x, 0.0), line);
                 row.tag(tags.clone());
                 if !self.make_room(row.size.h, row.size.h)? {
                     return Ok(());
@@ -2400,6 +2409,7 @@ impl Flow<'_, '_, '_> {
                 font_size: st.size,
                 serial: 0,
                 role: super::grid::GridRole::List,
+                rtl: st.rtl(),
             };
             layout_grid(e, &input, regions)
         })?;
@@ -2484,7 +2494,11 @@ fn layout_image(
         }),
     );
     if fit == ImageFit::Cover && (fitted.w > target.w + 1e-6 || fitted.h > target.h + 1e-6) {
-        frame.clip(crate::geom::Corners::splat(0.0));
+        frame.clip(
+            &Sides::splat(None),
+            Sides::splat(0.0),
+            crate::geom::Corners::splat(0.0),
+        );
     }
     if !engine.in_figure {
         // A picture with an empty description is decoration.
@@ -3198,7 +3212,8 @@ fn layout_columns(
         let tallest = columns.iter().map(|f| f.size.h).fold(0.0, f64::max);
         let size = Size::new(regions.width, above + tallest + below);
         let mut set = Frame::new(size);
-        Wide::draw(wide(), size, Point::ZERO, &mut set);
+        Wide::draw(wide(), size, Point::ZERO, false, &mut set);
+        Wide::draw(wide(), size, Point::ZERO, true, &mut set);
         for (i, frame) in columns.into_iter().enumerate() {
             let place = if rtl { count - 1 - i } else { i };
             set.push_frame(Point::new(place as f64 * (width + gutter), above), frame);
@@ -3439,15 +3454,12 @@ pub fn layout_block(
         // An empty first piece stays empty so the block can move on whole.
         let empty_lead = k == 0 && count > 1 && f.is_empty();
         if !empty_lead {
-            if b.clip {
-                f.clip(
-                    b.radius
-                        .map(|r| r.resolve(style.size, f.size.w.min(f.size.h))),
-                );
-            }
             let radius = b
                 .radius
                 .map(|r| r.resolve(style.size, f.size.w.min(f.size.h)));
+            if b.clip {
+                f.clip(&stroke, outset, radius);
+            }
             f.fill_and_stroke(fill.clone(), &stroke, outset, radius);
         } else {
             f.size.h = 0.0;
@@ -3807,6 +3819,7 @@ pub fn layout_table(
         width,
         font_size: fs,
         serial: t.serial.0,
+        rtl: style.rtl(),
         role: if t.grid {
             super::grid::GridRole::Layout
         } else {
@@ -3914,6 +3927,7 @@ fn layout_list_inner(
                 font_size: fs,
                 serial: 0,
                 role: super::grid::GridRole::List,
+                rtl: style.rtl(),
             };
             layout_grid(engine, &input, regions)
         }
@@ -3988,24 +4002,39 @@ fn layout_list_inner(
                 font_size: fs,
                 serial: 0,
                 role: super::grid::GridRole::List,
+                rtl: style.rtl(),
             };
             out.extend(layout_grid(engine, &input, regions)?);
             Ok(out)
         }
         Node::Terms(l) => {
             // Each entry is a paragraph: the term in bold, then the
-            // description, with a hanging indent.
-            let item_style = style.with(|s| s.hanging_indent = l.hanging_indent);
+            // description. All of it is indented but the first line, which
+            // begins as much further left.
+            let hang = style.abs(l.hanging_indent);
+            let space = |amount: Length| {
+                Node::Space(model::Space {
+                    amount: crate::geom::Spacing::Rel(crate::geom::Rel {
+                        ratio: 0.0,
+                        length: amount,
+                    }),
+                    ..Default::default()
+                })
+            };
             let mut leads: Vec<Node> = Vec::with_capacity(l.items.len());
             let mut rests: Vec<&[Node]> = Vec::with_capacity(l.items.len());
             for item in &l.items {
                 let mut inline = vec![
+                    space(Length::pt(-hang)),
                     Node::Span(model::Span {
                         text: item.term.clone(),
                         kind: "strong".into(),
                         style: model::StyleProps::default(),
                     }),
-                    Node::Text(l.separator.clone()),
+                    match &l.separator {
+                        Some(text) => Node::Text(text.clone()),
+                        None => space(Length::em(0.6)),
+                    },
                 ];
                 // The first paragraph of the description joins the term; the
                 // blocks after it stay where they are in the document.
@@ -4024,11 +4053,11 @@ fn layout_list_inner(
             }
             let mut cells = Vec::with_capacity(leads.len());
             for (y, lead) in leads.iter().enumerate() {
-                cells.push(cell(1, y, Body::Lead(lead, rests[y]), &item_style));
+                cells.push(cell(1, y, Body::Lead(lead, rests[y]), style));
             }
             let input = GridInput {
                 cols: vec![
-                    Sizing::Rel(crate::geom::Rel::pt(style.abs(l.indent))),
+                    Sizing::Rel(crate::geom::Rel::pt(style.abs(l.indent) + hang)),
                     Sizing::Fr(1.0),
                 ],
                 row_sizes: Vec::new(),
@@ -4046,6 +4075,7 @@ fn layout_list_inner(
                 font_size: fs,
                 serial: 0,
                 role: super::grid::GridRole::Entries,
+                rtl: style.rtl(),
             };
             layout_grid(engine, &input, regions)
         }
@@ -4494,6 +4524,17 @@ pub fn layout_inline_object(
     style: &Rc<Style>,
     width: Abs,
 ) -> Result<Frame> {
+    layout_in_gap(engine, node, style, width, None)
+}
+
+/// The same for an element that fills a gap of the given width.
+pub fn layout_in_gap(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    width: Abs,
+    gap: Option<Abs>,
+) -> Result<Frame> {
     match node {
         Node::InlineBox(b) => {
             let st = style.apply(&b.style);
@@ -4503,7 +4544,8 @@ pub fn layout_inline_object(
             let outset = b.outset.resolve(fs, Size::new(width, 0.0));
             let fixed_w = match b.width {
                 Sizing::Rel(rel) => Some(rel.resolve(fs, base.w).max(0.0)),
-                _ => None,
+                Sizing::Fr(_) => gap,
+                Sizing::Auto => None,
             };
             let fixed_h = match b.height {
                 Sizing::Rel(rel) => Some(rel.resolve(fs, 0.0).max(0.0)),
@@ -4533,10 +4575,10 @@ pub fn layout_inline_object(
                 f.size.h = h;
             }
             let radius = b.radius.map(|x| x.resolve(fs, f.size.w.min(f.size.h)));
-            if b.clip {
-                f.clip(radius);
-            }
             let stroke = resolve_strokes(&b.stroke, fs, None);
+            if b.clip {
+                f.clip(&stroke, outset, radius);
+            }
             f.fill_and_stroke(b.fill.resolve(None), &stroke, outset, radius);
             let shift = b.baseline.resolve(fs, f.size.h);
             f.baseline = Some(baseline.unwrap_or(f.size.h) + shift);

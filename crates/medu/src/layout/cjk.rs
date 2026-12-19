@@ -68,6 +68,56 @@ pub fn closes(c: char, adv: Abs, em: Abs, marks: Marks) -> bool {
     }
 }
 
+/// Whether a line may end between two characters although one of them is a
+/// quotation mark that Latin text has too. The general rules keep a mark with
+/// what stands at either side; between Chinese and Japanese signs it stays
+/// only with what it quotes.
+pub fn breaks_at_quote(before: &str, after: &str) -> bool {
+    let (Some(last), Some(next)) = (before.chars().next_back(), after.chars().next()) else {
+        return false;
+    };
+    let ends = |c: char| {
+        is_sign(c)
+            || matches!(
+                c,
+                '，' | '。'
+                    | '．'
+                    | '、'
+                    | '：'
+                    | '；'
+                    | '？'
+                    | '！'
+                    | '》'
+                    | '）'
+                    | '』'
+                    | '」'
+                    | '】'
+                    | '〗'
+                    | '〕'
+                    | '〉'
+                    | '］'
+                    | '｝'
+            )
+    };
+    // Small kana and marks like these never begin a line.
+    let begins = |c: char| {
+        use unicode_linebreak::BreakClass as B;
+        opens(c, 1.0, 1.0)
+            || is_sign(c)
+                && !matches!(
+                    unicode_linebreak::break_property(c as u32),
+                    B::NonStarter | B::ConditionalJapaneseStarter | B::ClosePunctuation
+                )
+    };
+    if matches!(next, '“' | '‘') {
+        ends(last) && after.chars().nth(1).is_some_and(begins)
+    } else if matches!(last, '”' | '’') {
+        begins(next) && before.chars().nth_back(1).is_some_and(ends)
+    } else {
+        false
+    }
+}
+
 /// Whether the left half of a mark is empty.
 pub fn opens(c: char, adv: Abs, em: Abs) -> bool {
     match c {
@@ -78,15 +128,17 @@ pub fn opens(c: char, adv: Abs, em: Abs) -> bool {
 }
 
 /// Whether a mark stands in the middle of its square.
-pub fn is_centered(c: char, marks: Marks) -> bool {
+pub fn is_centered(c: char, adv: Abs, em: Abs, marks: Marks) -> bool {
     match c {
         '，' | '。' | '．' | '、' | '：' | '；' => marks == Marks::Taiwan,
-        '\u{30fb}' | '\u{b7}' => true,
+        '\u{30fb}' => true,
+        // Catalan and others have the same character, only narrow.
+        '\u{b7}' => is_square(adv, em),
         _ => false,
     }
 }
 
 /// Whether a character is any such mark.
 pub fn is_mark(c: char, adv: Abs, em: Abs) -> bool {
-    closes(c, adv, em, Marks::China) || opens(c, adv, em) || is_centered(c, Marks::China)
+    closes(c, adv, em, Marks::China) || opens(c, adv, em) || is_centered(c, adv, em, Marks::China)
 }

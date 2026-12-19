@@ -356,7 +356,7 @@ pub(super) fn push(engine: &mut Engine, runs: &[Run], style: &Rc<Style>, out: &m
         let none = model::StyleProps::default();
         let look = &run.look;
         let mut st = style.clone();
-        let mut set = |kind: &str| st = span_style(kind, &st, st.clone(), &none);
+        let mut set = |kind: &str| st = span_style(engine, kind, &st, st.clone(), &none);
         if look.is_italic() {
             set("emph");
         }

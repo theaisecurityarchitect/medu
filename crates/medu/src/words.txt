@@ -1,0 +1,101 @@
+# Words Medu writes itself: language, figure, table, section, page, contents, equation, bibliography.
+# A dash stands for a word that is missing; the English one is used. Most are those of Typst (Apache-2.0), see NOTICE.
+af	Figuur	Tabel	-	Bladsy	Inhoudsopgawe	-	Bibliografie
+alt	Јурук	-	-	-	Бажалыктар	-	-
+am	ሥዕል	ሰንጠረዥ	-	ገጽ	ይዘት	-	ቢዋ መጽሃፍት
+ar	شكل	جدول	الفصل	صفحة	المحتويات	معادلة	المراجع
+as	চিত্ৰ	তালিকা	-	পৃষ্ঠা	সমল	-	তথ্যসূত্ৰ
+ast	Figura	Tabla	-	Páxina	Conteníu	-	Bibliografía
+az	Şəkil	Cədvəl	-	səh.	Mündəricat	-	Ədəbiyyat
+be	Рыс.	Табліца	-	с.	Зьмест	-	Літаратура
+bg	Фиг.	Таблица	Раздел	стр.	Съдържание	Уравнение	Библиография
+bn	ছবি/নকশা	সারনী	-	পৃষ্ঠা	সূচীপত্র	-	তথ্যবিবরণ
+bo	པར་རིས་	རེའུ་མིག་	-	ཤོག་	དཀར་ཆག།	-	དཔེ་ཆའི་ཐོ་གཞུང་།
+br	Figurenn	Taolenn	-	Pajenn	Taolenn	-	Lennadurezh
+bs	Slika	Tabela	-	Stranica	Sadržaj	-	Bibliografija
+bua	Зураг	Хүсэнэгт	-	Хуудаһан	Гаршаг	-	Ном зүй
+ca	Figura	Taula	Secció	pàgina	Índex	Equació	Bibliografia
+ckb	وێنەی	خشتەی	-	لاپەڕە	نێوەڕۆک	-	کتێبنامە
+cs	Obrázek	Tabulka	Kapitola	strana	Obsah	Rovnice	Bibliografie
+cu	Рис.	Таблица	-	с.	Содержание	-	Литература
+cy	Ffigur	Tabl	Adran	tudalen	Cynnwys	Hafaliad	Llyfryddiaeth
+da	Figur	Tabel	Afsnit	side	Indhold	Ligning	Bibliografi
+de	Abbildung	Tabelle	Abschnitt	Seite	Inhaltsverzeichnis	Gleichung	Literaturverzeichnis
+dsb	Wobraz	Tabulka	-	Strona	Wopśimjeśe	-	Literatura
+el	Σχήμα	Πίνακας	Κεφάλαιο	Σελίδα	Περιεχόμενα	Εξίσωση	Βιβλιογραφία
+en	Figure	Table	Section	page	Contents	Equation	Bibliography
+eo	Figuro	Tabelo	Sekcio	Paĝo	Enhavo	Ekvacio	Bibliografio
+es	Figura	Tabla	Sección	página	Índice	Ecuación	Bibliografía
+et	Joonis	Tabel	Peatükk	lk.	Sisukord	Valem	Viited
+eu	Irudia	Taula	Atala	orria	Aurkibidea	Ekuazioa	Bibliografia
+fa	شكل	جدول	-	صفحه	فهرست	-	کتاب‌نامه
+fi	Kuva	Taulukko	Osio	sivu	Sisällys	Yhtälö	Viitteet
+fil	Laraw	Talay	-	Pahina	Talalamanan	-	Talaaklatan
+fr	Fig.	Tableau	Section	page	Table des matières	Équation	Bibliographie
+fur	Figure	Tabele	-	Pagjine	Tabele gjenerâl	-	Bibliografie
+ga	Figiúr	Tábla	Ceannteideal	Leathanach	Clár Ábhair	Cothromóid	Leabharliosta
+gd	Dealbh	Clàr	-	t.d.	Clàr-obrach	-	Leabhraichean
+gl	Figura	Táboa	Sección	páxina	Índice	Ecuación	Bibliografía
+grc	Σχῆμα	Πίναξ	-	Σελὶς	Περιεχόμενα	-	Βιβλιογραφία
+gu	-	ટેબલ	-	પાનુ	-	-	-
+ha	Addadi	tabili	-	Shafi	Abin da ke ciki	-	Fahirinsa
+he	איור	טבלה	חלק	עמוד	תוכן עניינים	משוואה	רשימת מקורות
+hi	चित्र	तालिका	-	पृष्ठ	अनुक्रम	-	संदर्भ-ग्रन्थ
+hr	Slika	Tablica	Odjeljak	str.	Sadržaj	Jednadžba	Literatura
+hsb	Wobraz	Tabulka	-	Strona	Wobsah	-	Literatura
+hu	Ábra	Táblázat	Fejezet	oldal	Tartalomjegyzék	Egyenlet	Irodalomjegyzék
+hy	Նկար	Աղյուսակ	-	էջ	Բովանդակություն	-	Գրականություն
+ia	Figura	Tabella	-	Pagina	Contento	-	Bibliographia
+id	Gambar	Tabel	Bagian	halaman	Daftar Isi	Persamaan	Daftar Pustaka
+is	Mynd	Tafla	Kafli	blaðsíða	Efnisyfirlit	Jafna	Heimildaskrá
+isv	Ilustracija	Tabela	-	Stranica	Sodržanje	-	Bibliografija
+it	Figura	Tabella	Sezione	pag.	Indice	Equazione	Bibliografia
+ja	図	表	節	ページ	目次	式	参考文献
+ka	სურ.	ცხრ.	-	გვ.	შინაარსი	-	ლიტერატურა
+km	រូប	តារាង	-	ទំព័រ	មាតិការ	-	គន្ថនិទ្ទេស
+kmr	Dimenê	Kevala	-	Rûpelê	Navêrok	-	Çavkanîya Pirtukan
+kn	ಚಿತ್ರ	ಕೋಷ್ಟಕ	-	ಪುಟ	ವಿಷಯಗಳು	-	ಗ್ರಂಥಸೂಚಿ
+ko	그림	표	-	페이지	차 례	-	참고 문헌
+ku	Dimenê	Kevala	-	Rûpelê	Navêrok	-	Çavkanîya Pirtukan
+la	Descriptio	Tabula	Caput	charta	Index capitum	Equatio	Conspectus librorum
+lb	Bild	Tabell	-	Säit	Contenue	-	Bibliographie
+lo	ຮູບທີ	ຕາຕະລາງທີ	-	ໜ້າ	ສາລະບານ	-	ເອກະສານອ້າງອີງ
+lt	Pav.	Lent.	Skyrius	Psl.	Turinys	Lygt.	Literatūra
+lv	Attēls	Tabula	Sadaļa	lpp.	Saturs	Vienādojums	Literatūra
+mk	Слика	Табела	-	стр.	Содржина	-	Библиографиjа
+ml	ചിത്രം	പട്ടിക	-	-	ഉള്ളടക്കം	-	-
+mr	आकृती	कोष्टक	-	पृष्ठ	अनुक्रमणिका	-	संदर्भसूची
+ms	Gambar	Jadual	-	Halaman	Kandungan	-	Bibliografi
+nb	Figur	Tabell	Kapittel	side	Innhold	Ligning	Bibliografi
+nl	Figuur	Tabel	Hoofdstuk	pagina	Inhoudsopgave	Vergelijking	Bibliografie
+nn	Figur	Tabell	Kapittel	side	Innhald	Likning	Bibliografi
+no	Figur	Tabell	Avsnitt	Side	Innhold	Likning	Bibliografi
+oc	Figura	Tablèu	-	Pagina	Ensenhador	-	Bibliografia
+or	ପ୍ରତିଛବି	ଟେବୁଲ୍	-	ପୃଷ୍ଠା	ସୁଚୀ ପତ୍ର	-	ସୂଚନା
+pa	ਸ਼ਕਲ	ਲੇਖਾ	-	ਵਰਕਾ	ਸਮਗਰੀ	-	ਸੰਬੰਧਤ ਹਵਾਲੇ
+pl	Rysunek	Tabela	Sekcja	strona	Spis treści	Równanie	Bibliografia
+pms	Figura	Tabela	-	Pàgina	Tàula	-	Bibliografìa
+pt-PT	-	-	Secção	-	Índice	-	-
+pt	Figura	Tabela	Seção	página	Sumário	Equação	Bibliografia
+rm	Figura	Tabella	-	pagina	Tavla dal cuntegn	-	Index bibliografic
+ro	Figura	Tabelul	Secțiunea	pagina	Cuprins	Ecuația	Bibliografie
+ru	Рис.	Таблица	Раздел	с.	Содержание	Уравнение	Библиография
+se	Govus	Tabealla	-	Siidu	Sisdoallu	-	Girjjálašvuohta
+si	සටහන	වගුව	-	පිට	පටුන	-	ග්‍රන්ථ නාමාවලිය
+sk	Obrázok	Tabuľka	Kapitola	strana	Obsah	Rovnica	Bibliografia
+sl	Slika	Tabela	Poglavje	stran	Kazalo	Enačba	Literatura
+sq	Figurë	Tabel	Kapitull	faqe	Përmbajtja	Ekuacion	Bibliografi
+sr	Слика	Табела	Поглавље	страна	Садржај	Једначина	Литература
+sv	Figur	Tabell	Avsnitt	sida	Innehåll	Ekvation	Litteraturförteckning
+ta	படம்	அட்டவணை	-	-	உள்ளே	-	-
+te	ఆకృతి	పట్టిక	-	పేజి	విషయాలు	-	గ్రంథాల జాబితా
+th	รูปที่	ตารางที่	-	หน้า	สารบัญ	-	บรรณานุกรม
+tk	Surat	Tablisa	-	Sahypa	Mazmuny	-	Çeşmeler
+tl	Pigura	Talaan	Seksyon	-	Talaan ng mga Nilalaman	Ekwasyon	Bibliograpiya
+tr	Şekil	Tablo	Bölüm	sayfa	İçindekiler	Denklem	Kaynakça
+ug	رەسىم	جەدۋەل	-	بەت	مۇندەرىجە	-	پايدىلانما
+uk	Рисунок	Таблиця	Розділ	c.	Зміст	Рівняння	Бібліографія
+ur	شكل	جدول	-	صفحہ	فہرست عنوانات	-	کتابیات
+vi	Hình	Bảng	Phần	trang	Mục lục	Phương trình	Tài liệu tham khảo
+zh-TW	圖	表	小節	頁	目錄	式	書目
+zh	图	表	小节	页	目录	式	参考文献

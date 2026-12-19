@@ -21,12 +21,14 @@ pub struct LinkTo {
 }
 
 /// A raised or lowered run of text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Script {
-    /// Lowered.
-    Sub,
-    /// Raised.
-    Super,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Script {
+    /// How far it is raised; negative if it is lowered.
+    pub up: Abs,
+    /// How far it is moved to the right.
+    pub right: Abs,
+    /// The size of the text around it, by which the line is measured.
+    pub around: Abs,
 }
 
 /// The inherited properties of text and paragraphs, all resolved.
@@ -203,7 +205,7 @@ impl Default for BreakCosts {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     /// Of the space between words.
-    pub spacing: (Rel, Rel),
+    pub spacing: (f64, f64),
     /// Added after each letter.
     pub tracking: (Length, Length),
 }
@@ -211,7 +213,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            spacing: (Rel::ratio(2.0 / 3.0), Rel::ratio(1.5)),
+            spacing: (2.0 / 3.0, 1.5),
             tracking: (Length::ZERO, Length::ZERO),
         }
     }
@@ -245,7 +247,7 @@ impl Style {
             s.italic = i;
         }
         if let Some(w) = p.font_width {
-            s.font_width = w.0.clamp(0.5, 2.0);
+            s.font_width = w.0;
         }
         if let Some(axes) = &p.variations {
             let mut all: Vec<([u8; 4], f64)> = s.variations.to_vec();
@@ -270,11 +272,17 @@ impl Style {
             set(&mut s.costs.orphan, c.orphan);
         }
         if let Some(l) = &p.justification_limits {
+            let l = &l.0;
+            // A limit set alone moves the other one if they would cross.
+            let (mut least, mut most) = s.limits.spacing;
+            if let Some(min) = l.spacing.min {
+                (least, most) = (min.0, most.max(min.0));
+            }
+            if let Some(max) = l.spacing.max {
+                (least, most) = (least.min(max.0), max.0);
+            }
             s.limits = Limits {
-                spacing: (
-                    l.spacing.min.unwrap_or(s.limits.spacing.0),
-                    l.spacing.max.unwrap_or(s.limits.spacing.1),
-                ),
+                spacing: (least, most),
                 tracking: (
                     l.tracking.min.unwrap_or(s.limits.tracking.0),
                     l.tracking.max.unwrap_or(s.limits.tracking.1),
@@ -417,6 +425,14 @@ impl Style {
         let mut s = (**self).clone();
         f(&mut s);
         Rc::new(s)
+    }
+
+    /// The language with its region, such as `pt-PT`.
+    pub fn locale(&self) -> String {
+        match &self.region {
+            Some(region) => format!("{}-{region}", self.lang),
+            None => self.lang.to_string(),
+        }
     }
 
     /// Whether text runs from right to left.

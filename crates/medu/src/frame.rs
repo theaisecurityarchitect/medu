@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::border::Border;
 use crate::font::Font;
 use crate::geom::{Abs, Corners, Point, Sides, Size, Stroke, Transform};
 use crate::paint::Paint;
@@ -269,7 +270,7 @@ pub enum Item {
     /// the same page.
     Note(u32),
     /// A line of text that gets a number at the margin, at its baseline.
-    Line(Arc<crate::model::LineNumbers>),
+    Line(Arc<crate::model::LineNumbers>, Abs),
 }
 
 /// A placed picture.
@@ -532,56 +533,36 @@ impl Frame {
             self.size.h + outset.vertical(),
         );
         let pos = Point::new(-outset.left, -outset.top);
-        let uniform = stroke.left == stroke.top
-            && stroke.top == stroke.right
-            && stroke.right == stroke.bottom;
-        let mut shapes = Vec::new();
-        if fill.is_some() || (uniform && stroke.left.is_some()) {
-            shapes.push((
-                pos,
-                Item::Shape(Shape {
-                    path: rounded_rect_path(size, radius),
-                    fill,
-                    even_odd: false,
-                    stroke: if uniform { stroke.left.clone() } else { None },
-                }),
-            ));
-        }
-        if !uniform {
-            let mut side = |s: &Option<Stroke>, from: Point, to: Point| {
-                if let Some(s) = s {
-                    shapes.push((pos + from, Item::Shape(Shape::line(to - from, s.clone()))));
-                }
-            };
-            side(&stroke.top, Point::ZERO, Point::new(size.w, 0.0));
-            side(
-                &stroke.right,
-                Point::new(size.w, 0.0),
-                Point::new(size.w, size.h),
-            );
-            side(
-                &stroke.bottom,
-                Point::new(0.0, size.h),
-                Point::new(size.w, size.h),
-            );
-            side(&stroke.left, Point::ZERO, Point::new(0.0, size.h));
-        }
-        if !shapes.is_empty() {
-            self.items.splice(0..0, shapes);
-        }
+        let shapes = Border::new(size, stroke, radius).shapes(fill);
+        let shapes = shapes.into_iter().map(|s| (pos, Item::Shape(s)));
+        self.items.splice(0..0, shapes);
     }
 
-    /// Wraps the content in a group that cuts it off at the frame's edge.
-    pub fn clip(&mut self, radius: Corners<Abs>) {
-        let inner = std::mem::take(&mut self.items);
-        let mut frame = Frame::new(self.size);
-        frame.items = inner;
+    /// Wraps the content in a group that cuts it off at the inner edge of
+    /// the border.
+    pub fn clip(
+        &mut self,
+        stroke: &Sides<Option<Stroke>>,
+        outset: Sides<Abs>,
+        radius: Corners<Abs>,
+    ) {
+        let size = Size::new(
+            self.size.w + outset.horizontal(),
+            self.size.h + outset.vertical(),
+        );
+        let at = Point::new(outset.left, outset.top);
+        // The path begins at the corner of the area, so the content moves.
+        let mut inner = std::mem::take(self);
+        self.size = inner.size;
+        self.baseline = inner.baseline.take();
+        inner.translate(at);
+        inner.size = size;
         self.items.push((
-            Point::ZERO,
+            Point::new(-at.x, -at.y),
             Item::Group(Group {
-                frame,
+                frame: inner,
                 transform: Transform::IDENTITY,
-                clip: Some(rounded_rect_path(self.size, radius)),
+                clip: Some(Border::new(size, stroke, radius).inside()),
                 tags: Vec::new(),
             }),
         ));

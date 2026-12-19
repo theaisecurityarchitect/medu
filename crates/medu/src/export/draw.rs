@@ -904,7 +904,7 @@ impl Walker<'_> {
                     ];
                     self.surface.link(corners.map(|c| ts.apply(c)), to, *id);
                 }
-                Item::Anchor(_) | Item::Note(_) | Item::Line(_) => {}
+                Item::Anchor(_) | Item::Note(_) | Item::Line(..) => {}
             }
         }
         Ok(())

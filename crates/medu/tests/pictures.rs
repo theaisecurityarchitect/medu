@@ -601,3 +601,102 @@ fn addresses_have_no_spaces() {
     let out = medu::layout(&doc, &FontBook::new(), &Limits::default()).unwrap();
     assert!(out.warnings[0].contains("%20"), "{:?}", out.warnings);
 }
+
+#[test]
+fn borders_keep_their_thickness_in_corners() {
+    let black = [0, 0, 0, 255];
+    let block = |more: Value| {
+        let mut b = json!({ "type": "block", "width": "60pt", "height": "60pt" });
+        for (k, v) in more.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        small(json!([{ "type": "pad", "padding": "20pt", "content": [b] }]))
+    };
+    // The radius is that of the outer edge: the line is 10 points thick also
+    // half way round the corner, 5 of them outside the box.
+    let s = block(json!({ "stroke": "10pt + black", "radius": "20pt" }));
+    s.near(16, 16, WHITE);
+    s.near(23, 23, black);
+    s.near(27, 27, black);
+    s.near(30, 30, WHITE);
+    s.near(50, 15, black);
+    s.near(50, 26, WHITE);
+    // Sides that differ meet at the diagonal.
+    let s = block(json!({ "radius": "20pt",
+        "stroke": { "top": "10pt + #ff0000", "left": "10pt + #0000ff", "rest": "none" } }));
+    s.near(28, 20, [255, 0, 0, 255]);
+    s.near(20, 28, [0, 0, 255, 255]);
+    s.near(50, 80, WHITE);
+    // Content is cut off at the inner edge, also where one side has no line.
+    let s = block(
+        json!({ "stroke": { "left": "10pt + #0000ff" }, "clip": true, "radius": "10pt",
+        "content": [{ "type": "rect", "width": "90pt", "height": "90pt", "stroke": "none", "fill": "black" }] }),
+    );
+    s.near(22, 50, [0, 0, 255, 255]);
+    s.near(40, 50, black);
+    s.near(79, 50, black);
+    s.near(81, 50, WHITE);
+    s.near(79, 21, WHITE);
+    // Any mixture can be drawn.
+    for radius in [
+        json!(0),
+        json!("3pt"),
+        json!("500pt"),
+        json!({ "top-left": "40pt" }),
+    ] {
+        for stroke in [
+            json!({ "top": "1pt", "bottom": { "thickness": "30pt", "dash": "dotted" } }),
+            json!({ "x": "90pt + red", "top": "0pt" }),
+            json!({ "left": "1pt", "right": "2pt", "top": "3pt", "bottom": "4pt" }),
+        ] {
+            block(json!({ "stroke": stroke, "radius": radius, "clip": true, "content": ["x"] }));
+        }
+    }
+}
+
+#[test]
+fn patterns_of_lines() {
+    let dark = |dash: Value| -> Vec<bool> {
+        let s = small(line(
+            "M10 20 L90 20",
+            json!({ "thickness": "4pt", "dash": dash }),
+        ));
+        (0..100).map(|x| s.at(x, 20)[0] < 128).collect()
+    };
+    // A dot is as long as the line is thick.
+    let dots = dark(json!(["dot", "6pt"]));
+    for (i, on) in dots.iter().enumerate().take(90).skip(10) {
+        assert_eq!(*on, (i - 10) % 10 < 4, "{i}");
+    }
+    // The phase is where in the pattern the line begins.
+    let moved = dark(json!({ "array": ["dot", "6pt"], "phase": "4pt" }));
+    assert!(!moved[10] && !moved[15] && moved[16]);
+    let named = dark(json!("loosely-dotted"));
+    assert!(named[10] && named[13] && !named[14] && !named[17] && named[18]);
+    for name in [
+        "solid",
+        "dashed",
+        "densely-dash-dotted",
+        "loosely-dash-dotted",
+    ] {
+        assert!(dark(json!(name))[10], "{name}");
+    }
+    let wrong = json!({ "medu": 1, "content": line("M0 0 L9 9", json!({ "dash": ["point"] })) });
+    assert!(medu::parse(&wrong.to_string(), &Limits::default()).is_err());
+}
+
+#[test]
+fn boxes_take_the_room_a_line_has_left() {
+    let bar = |width: &str, color: &str| json!({ "type": "box", "width": width, "height": "10pt", "fill": color });
+    let s = small(json!([[
+        bar("20pt", "red"),
+        bar("1fr", "blue"),
+        bar("3fr", "black")
+    ]]));
+    let (red, blue, black) = ([255, 65, 54, 255], [0, 116, 217, 255], [0, 0, 0, 255]);
+    s.near(10, 5, red);
+    s.near(21, 5, blue);
+    s.near(39, 5, blue);
+    s.near(41, 5, black);
+    s.near(99, 5, black);
+}

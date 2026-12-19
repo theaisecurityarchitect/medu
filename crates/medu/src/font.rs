@@ -9,8 +9,8 @@ use harfrust::font::{Format, Kind};
 /// The bytes of a font file, shared without copying.
 pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
-/// The largest font file accepted, in bytes.
-pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+/// The largest font file accepted, in bytes. Fonts of coloured pictures are large.
+pub const MAX_FONT_BYTES: usize = 256 * 1024 * 1024;
 /// The most faces a font book holds.
 pub const MAX_FACES: usize = 4096;
 /// The most faces read from one collection file.
@@ -35,6 +35,22 @@ pub struct FontMetrics {
     pub strikethrough: (f64, f64),
     /// Position and thickness of an overline.
     pub overline: (f64, f64),
+    /// How the font wants lowered letters.
+    pub subscript: ScriptMetrics,
+    /// How the font wants raised letters.
+    pub superscript: ScriptMetrics,
+}
+
+/// The size and the place of small raised or lowered letters, as shares of
+/// the size of the text around them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptMetrics {
+    /// The size.
+    pub size: f64,
+    /// How far they are raised.
+    pub up: f64,
+    /// How far they are moved to the right.
+    pub right: f64,
 }
 
 /// What a face is: family and style.
@@ -55,16 +71,24 @@ pub struct FontInfo {
     pub monospaced: bool,
 }
 
-impl FontInfo {
-    fn is_called(&self, family: &str) -> bool {
+fn same_family(name: &str, wanted: &str) -> bool {
+    name.eq_ignore_ascii_case(wanted)
         // Systems hide their own fonts by a dot in front.
-        let is = |name: &str| {
-            name.eq_ignore_ascii_case(family)
-                || name
-                    .strip_prefix('.')
-                    .is_some_and(|name| name.eq_ignore_ascii_case(family))
-        };
-        is(&self.family) || is(&self.wider_family)
+        || name
+            .strip_prefix('.')
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+}
+
+impl FontInfo {
+    /// Whether the family has this very name.
+    pub fn is_named(&self, family: &str) -> bool {
+        same_family(&self.family, family)
+    }
+
+    /// Whether the family has this name, perhaps with words for a width or a
+    /// weight after it.
+    pub fn is_called(&self, family: &str) -> bool {
+        self.is_named(family) || same_family(&self.wider_family, family)
     }
 }
 
@@ -172,6 +196,41 @@ impl Font {
     /// The metrics.
     pub fn metrics(&self) -> &FontMetrics {
         &self.0.metrics
+    }
+
+    /// Whether the font has an axis of this name.
+    pub fn has_axis(&self, tag: [u8; 4]) -> bool {
+        self.0.axes.iter().any(|a| a.tag == tag)
+    }
+
+    /// Whether the font has a feature of this name.
+    pub fn has_feature(&self, tag: [u8; 4]) -> bool {
+        use read_fonts::TableProvider;
+        let tables = self.parsed().tables();
+        let lists = [
+            tables.gsub().and_then(|t| t.feature_list()),
+            tables.gpos().and_then(|t| t.feature_list()),
+        ];
+        // Kerning may be in a table of its own.
+        (tag == *b"kern" && tables.kern().is_ok())
+            || lists.into_iter().flatten().any(|list| {
+                list.feature_records()
+                    .iter()
+                    .any(|r| r.feature_tag().to_be_bytes() == tag)
+            })
+    }
+
+    /// Whether the font has slanted letters or can make them.
+    pub fn slants(&self) -> bool {
+        self.0.info.italic || slants(&self.0.axes)
+    }
+
+    /// Whether the font is clearly bolder, lighter, wider or narrower than
+    /// what is wanted.
+    pub fn is_far(&self, face: Face) -> bool {
+        let class = usize::from(self.0.info.stretch.clamp(1, 9)) - 1;
+        (!self.has_axis(*b"wght") && self.0.info.weight.abs_diff(face.weight) >= 200)
+            || (!self.has_axis(*b"wdth") && (f64::from(CLASSES[class]) - face.width).abs() > 0.2)
     }
 
     /// Values on the axes of a variable font; empty for the font as it is.
@@ -369,7 +428,28 @@ fn measure(face: &harfrust::Font) -> Option<FontMetrics> {
     };
     let underline = deco(sm.underline, -0.1);
     let strikethrough = deco(sm.strike_through, ascender * 0.3);
+    // Some fonts leave these values empty or fill them with nonsense.
+    let script = |m: Option<harfrust::font::metrics::ScriptMetrics>, up: f64| {
+        let usual = ScriptMetrics {
+            size: 0.6,
+            up,
+            right: 0.0,
+        };
+        let Some(m) = m else { return usual };
+        let (size, offset) = (m.y_size.to_f64() / upem, m.y_offset.to_f64() / upem);
+        if !(0.2..=1.0).contains(&size) || !(0.01..=1.0).contains(&offset.abs()) {
+            return usual;
+        }
+        let right = m.x_offset.to_f64() / upem;
+        ScriptMetrics {
+            size,
+            up: offset.abs().copysign(up),
+            right: if right.abs() <= 0.5 { right } else { 0.0 },
+        }
+    };
     Some(FontMetrics {
+        subscript: script(sm.subscript, -0.2),
+        superscript: script(sm.superscript, 0.5),
         units_per_em: upem,
         ascender,
         descender,
@@ -572,14 +652,21 @@ impl FontBook {
     }
 }
 
+/// Whether letters can be slanted along an axis.
+fn slants(axes: &[Axis]) -> bool {
+    axes.iter().any(|a| match &a.tag {
+        b"ital" => a.max >= 1.0,
+        b"slnt" => a.min < 0.0,
+        _ => false,
+    })
+}
+
 /// How far a face is from the wanted style; smaller is closer. Style beats
 /// width, width beats weight, as in CSS font matching.
 fn style_distance(font: &Font, face: Face) -> (u8, u32, u32) {
     let info = font.info();
     let axis = |tag: &[u8; 4]| font.0.axes.iter().find(|a| a.tag == *tag);
-    let slants =
-        axis(b"ital").is_some_and(|a| a.max >= 1.0) || axis(b"slnt").is_some_and(|a| a.min < 0.0);
-    let style = u8::from(info.italic != face.italic && !(face.italic && slants));
+    let style = u8::from(info.italic != face.italic && !(face.italic && slants(&font.0.axes)));
     // Widths in percent, so that a face and an axis are told alike.
     let width = face.width * 100.0;
     let nearest = axis(b"wdth").map_or_else(

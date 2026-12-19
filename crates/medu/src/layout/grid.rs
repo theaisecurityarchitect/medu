@@ -139,6 +139,8 @@ pub struct GridInput<'a> {
     pub font_size: Abs,
     /// What the cells are.
     pub role: GridRole,
+    /// Whether the first column stands on the right.
+    pub rtl: bool,
     /// The number of the table in the document, under which the widths of its
     /// cells are remembered; 0 for grids made during layout.
     pub serial: u32,
@@ -838,7 +840,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 let bottom = row_pos(last).map_or(p.y + p.height, |l| l.y + l.height);
                 let h = bottom - p.y;
                 let w = self.span_width(cx, colspan);
-                let pos = Point::new(self.xs[cx], p.y);
+                let pos = Point::new(self.place(self.xs[cx], w), p.y);
                 let cell = &g.cells[ci];
                 if let Some(fill) = &cell.fill {
                     fills.push((pos, Item::Shape(Shape::rect(Size::new(w, h), fill.clone()))));
@@ -867,7 +869,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 if let Some(fill) = &cell.fill {
                     let w = self.span_width(cell.x, cell.colspan);
                     fills.push((
-                        Point::new(self.xs[x], p.y),
+                        Point::new(self.place(self.xs[x], w), p.y),
                         Item::Shape(Shape::rect(Size::new(w, p.height), fill.clone())),
                     ));
                 }
@@ -875,8 +877,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
         }
         for (ci, y, f) in parts {
             let cell = &g.cells[ci];
+            let x = self.place(self.xs[cell.x], self.span_width(cell.x, cell.colspan));
             content.push((
-                Point::new(self.xs[cell.x] + cell.inset.left, y + cell.inset.top),
+                Point::new(x + cell.inset.left, y + cell.inset.top),
                 f,
                 self.tags(ci),
             ));
@@ -894,6 +897,16 @@ impl<'a, 'g> Layouter<'a, 'g> {
         }
         self.draw_lines(&mut frame, placed);
         Ok(frame)
+    }
+
+    /// Where something `w` wide stands that begins `x` after the start of the
+    /// table: text from right to left has its first column on the right.
+    fn place(&self, x: Abs, w: Abs) -> Abs {
+        if self.g.rtl {
+            self.total_width - x - w
+        } else {
+            x
+        }
     }
 
     /// The elements a cell stands in.
@@ -999,7 +1012,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         Drawn::new(stroke, Origin::Table)
     }
 
-    /// The stroke of the vertical line left of column `col` in row `row`.
+    /// The stroke of the vertical line before column `col` in row `row`.
     /// `before` says whether it is the edge of the column before, where there
     /// is a gap between the two.
     fn vline(&self, col: usize, row: usize, before: bool) -> Option<Drawn> {
@@ -1020,6 +1033,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         {
             return None;
         }
+        let (left, right) = if g.rtl { (right, left) } else { (left, right) };
         if before && let Some(rule) = g.rules.columns.get(&(col, row)) {
             return Drawn::new(rule, Origin::Rule);
         }
@@ -1033,9 +1047,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
         {
             return Drawn::new(s, Origin::Cell);
         }
-        let stroke = if col == 0 {
+        let stroke = if col == if g.rtl { ncols } else { 0 } {
             &g.lines.left
-        } else if col == ncols {
+        } else if col == 0 || col == ncols {
             &g.lines.right
         } else {
             &g.lines.columns
@@ -1177,6 +1191,13 @@ impl<'a, 'g> Layouter<'a, 'g> {
             ta.total_cmp(&tb).then(oa.cmp(&ob))
         });
         for (lying, (at, from, to, line)) in all {
+            let (at, from, to) = if lying {
+                let length = to - from;
+                let from = self.place(from, length);
+                (at, from, from + length)
+            } else {
+                (self.place(at, 0.0), from, to)
+            };
             let reach = line.stroke.thickness / 2.0;
             let length = to - from + 2.0 * reach;
             let (start, delta) = if lying {

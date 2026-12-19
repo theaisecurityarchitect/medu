@@ -535,7 +535,7 @@ impl Exporter {
                     let node = self.structure.link(place, *id);
                     self.links.push((corners, dest.clone(), node));
                 }
-                Item::Anchor(_) | Item::Note(_) | Item::Line(_) => {}
+                Item::Anchor(_) | Item::Note(_) | Item::Line(..) => {}
             }
         }
         Ok(())

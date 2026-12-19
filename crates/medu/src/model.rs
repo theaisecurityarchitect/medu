@@ -120,60 +120,83 @@ impl Decode for Fill {
 /// A dash pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dash {
-    /// Lengths of dashes and gaps in turn.
-    pub array: Vec<Length>,
+    /// Lengths of dashes and gaps in turn; `None` is a dot, as long as the
+    /// line is thick.
+    pub array: Vec<Option<Length>>,
     /// Where in the pattern the line starts.
     pub phase: Length,
 }
 
+/// The names of dash patterns.
+const DASHES: &[&str] = &[
+    "solid",
+    "dotted",
+    "densely-dotted",
+    "loosely-dotted",
+    "dashed",
+    "densely-dashed",
+    "loosely-dashed",
+    "dash-dotted",
+    "densely-dash-dotted",
+    "loosely-dash-dotted",
+];
+
 impl Decode for Dash {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
-        const NAMES: &[&str] = &[
-            "solid",
-            "dotted",
-            "densely-dotted",
-            "loosely-dotted",
-            "dashed",
-            "densely-dashed",
-            "loosely-dashed",
-            "dash-dotted",
-        ];
+        const DOT: Option<f64> = None;
+        let of = |p: f64| Some(p);
         match v {
             Value::String(s) => {
-                // Lengths in multiples of the line width are stored as em and
-                // resolved against the thickness when the stroke is resolved.
-                let pattern: &[f64] = match s.as_str() {
-                    "solid" => &[],
-                    "dotted" => &[0.0, 2.0],
-                    "densely-dotted" => &[0.0, 1.0],
-                    "loosely-dotted" => &[0.0, 4.0],
-                    "dashed" => &[3.0, 3.0],
-                    "densely-dashed" => &[3.0, 2.0],
-                    "loosely-dashed" => &[3.0, 6.0],
-                    "dash-dotted" => &[3.0, 2.0, 0.0, 2.0],
+                let pattern: Vec<Option<f64>> = match s.as_str() {
+                    "solid" => vec![],
+                    "dotted" => vec![DOT, of(2.0)],
+                    "densely-dotted" => vec![DOT, of(1.0)],
+                    "loosely-dotted" => vec![DOT, of(4.0)],
+                    "dashed" => vec![of(3.0), of(3.0)],
+                    "densely-dashed" => vec![of(3.0), of(2.0)],
+                    "loosely-dashed" => vec![of(3.0), of(6.0)],
+                    "dash-dotted" => vec![of(3.0), of(2.0), DOT, of(2.0)],
+                    "densely-dash-dotted" => vec![of(3.0), of(1.0), DOT, of(1.0)],
+                    "loosely-dash-dotted" => vec![of(3.0), of(4.0), DOT, of(4.0)],
                     _ => {
-                        cx.error(format!("\"{s}\" is not a dash pattern"), suggest(s, NAMES));
+                        cx.error(format!("\"{s}\" is not a dash pattern"), suggest(s, DASHES));
                         return None;
                     }
                 };
+                let pattern = pattern.into_iter();
                 Some(Self {
-                    array: pattern.iter().map(|m| Length::em(*m)).collect(),
+                    array: pattern.map(|p| p.map(Length::pt)).collect(),
                     phase: Length::ZERO,
                 })
             }
-            Value::Array(_) => {
-                let array = Vec::<Length>::decode(v, cx)?;
-                if array.len() > 16 {
+            Value::Array(items) => {
+                if items.len() > 16 {
                     cx.error("a dash pattern has at most 16 entries", None);
                     return None;
                 }
-                if array.iter().any(|l| l.abs < 0.0 || l.em < 0.0) {
-                    cx.error("the lengths of a dash pattern cannot be negative", None);
-                    return None;
+                let mut array = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    if item.as_str() == Some("dot") {
+                        array.push(None);
+                        continue;
+                    }
+                    let l = cx.index(i, |cx| Length::decode(item, cx))?;
+                    if l.abs < 0.0 || l.em < 0.0 {
+                        cx.error("the lengths of a dash pattern cannot be negative", None);
+                        return None;
+                    }
+                    array.push(Some(l));
                 }
                 Some(Self {
                     array,
                     phase: Length::ZERO,
+                })
+            }
+            Value::Object(m) if m.get("array").is_some_and(|a| !a.is_object()) => {
+                let parts: DashParts = decode_map(m, cx);
+                parts.array.map(|dash| Self {
+                    phase: parts.phase,
+                    ..dash
                 })
             }
             _ => {
@@ -183,11 +206,29 @@ impl Decode for Dash {
         }
     }
 
-    fn schema(_: &mut Defs) -> Value {
+    fn schema(defs: &mut Defs) -> Value {
+        let length = Length::schema(defs);
+        let array = json!({ "type": "array", "maxItems": 16, "items": { "anyOf": [{ "const": "dot" }, length] } });
+        let phase = Length::schema(defs);
         json!({
-            "description": "A dash pattern: solid, dotted, dashed, dash-dotted, with densely- or loosely- in front, or an array of dash and gap lengths.",
-            "anyOf": [{ "type": "string" }, { "type": "array" }]
+            "description": "A dash pattern: a name, an array of dash and gap lengths (\"dot\" is as long as the line is thick), or an object with such an array and the phase, the point of the pattern where the line starts.",
+            "anyOf": [
+                { "enum": DASHES },
+                array,
+                { "type": "object", "properties": { "array": { "anyOf": [{ "enum": DASHES }, array] }, "phase": phase },
+                  "required": ["array"], "additionalProperties": false }
+            ]
         })
+    }
+}
+
+object! {
+    /// A dash pattern and where it starts.
+    pub struct DashParts {
+        /// The pattern.
+        pub array: Option<Dash>,
+        /// The point of the pattern where the line starts.
+        pub phase: Length,
     }
 }
 
@@ -239,22 +280,19 @@ impl StrokeSpec {
                     .map_or(base.thickness, |t| t.at(font_size).max(0.0));
                 let dash = match &p.dash {
                     Some(d) if !d.array.is_empty() => Some((
-                        d.array.iter().map(|l| l.abs + l.em * thickness).collect(),
-                        d.phase.abs + d.phase.em * thickness,
+                        d.array
+                            .iter()
+                            .map(|l| l.map_or(thickness, |l| l.at(font_size)))
+                            .collect(),
+                        d.phase.at(font_size),
                     )),
                     Some(_) => None,
                     None => base.dash,
                 };
-                let cap = match (&p.dash, p.cap) {
-                    (_, Some(c)) => c,
-                    // Dotted patterns are zero-length dashes and need round caps to show.
-                    (Some(d), None) if d.array.iter().any(|l| l.is_zero()) => LineCap::Round,
-                    _ => base.cap,
-                };
                 Some(crate::geom::Stroke {
                     paint: p.paint.clone().unwrap_or(base.paint),
                     thickness,
-                    cap,
+                    cap: p.cap.unwrap_or(base.cap),
                     join: p.join.unwrap_or(base.join),
                     dash,
                     miter_limit: p.miter_limit.unwrap_or(base.miter_limit).clamp(1.0, 100.0),
@@ -289,19 +327,7 @@ impl Decode for StrokeSpec {
                     if first.is_ascii_digit() || first == '.' {
                         parts.thickness =
                             Some(Length::decode(&Value::String(word.to_owned()), cx)?);
-                    } else if let Some(d) = [
-                        "solid",
-                        "dotted",
-                        "dashed",
-                        "dash-dotted",
-                        "densely-dotted",
-                        "loosely-dotted",
-                        "densely-dashed",
-                        "loosely-dashed",
-                    ]
-                    .iter()
-                    .find(|d| **d == word)
-                    {
+                    } else if let Some(d) = DASHES.iter().find(|d| **d == word) {
                         parts.dash = Dash::decode(&Value::String((*d).to_owned()), cx);
                     } else {
                         parts.paint =
@@ -559,7 +585,53 @@ impl<T: Decode> Decode for Tagged<T> {
     }
 
     fn schema(defs: &mut Defs) -> Value {
-        BTreeMap::<String, T>::schema(defs)
+        json!({
+            "type": "object",
+            "maxProperties": crate::decode::MAX_ENTRIES,
+            "propertyNames": { "pattern": "^[ -~]{4}$" },
+            "additionalProperties": T::schema(defs)
+        })
+    }
+}
+
+/// The width of letters as a share of the usual one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontWidth(pub f64);
+
+impl Decode for FontWidth {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let share = Share::decode(v, cx)?.0;
+        if !(0.5..=2.0).contains(&share) {
+            cx.error("letters are from 50% to 200% wide", None);
+            return None;
+        }
+        Some(Self(share))
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "description": "A percentage from 50% to 200%.", "anyOf": [{ "type": "string" }, { "type": "number", "minimum": 0.5, "maximum": 2 }] })
+    }
+}
+
+/// Something whose parts have to fit each other.
+pub trait Check {
+    /// Records what is wrong.
+    fn check(&self, cx: &mut Cx);
+}
+
+/// A value that was checked as a whole.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Checked<T>(pub T);
+
+impl<T: Decode + Check> Decode for Checked<T> {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let x = T::decode(v, cx)?;
+        x.check(cx);
+        Some(Self(x))
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        T::schema(defs)
     }
 }
 
@@ -610,9 +682,9 @@ object! {
     /// The least and the most something may become.
     pub struct SpacingLimits {
         /// The least, as a part of the natural space.
-        pub min: Option<Rel>,
+        pub min: Option<Share>,
         /// The most, as a part of the natural space.
-        pub max: Option<Rel>,
+        pub max: Option<Share>,
     }
 }
 
@@ -633,6 +705,38 @@ object! {
         pub spacing: SpacingLimits,
         /// What is added between letters: nothing by default.
         pub tracking: TrackingLimits,
+    }
+}
+
+impl Check for JustificationLimits {
+    fn check(&self, cx: &mut Cx) {
+        let spacing =
+            matches!((self.spacing.min, self.spacing.max), (Some(a), Some(b)) if a.0 > b.0);
+        let tracking = matches!((self.tracking.min, self.tracking.max), (Some(a), Some(b))
+            if a.abs >= b.abs && a.em >= b.em && a != b);
+        for (wrong, key) in [(spacing, "spacing"), (tracking, "tracking")] {
+            if wrong {
+                cx.key(key, |cx| cx.error("\"min\" is more than \"max\"", None));
+            }
+        }
+    }
+}
+
+impl Check for LineNumbers {
+    fn check(&self, cx: &mut Cx) {
+        if self.every == 0 {
+            cx.key("every", |cx| {
+                cx.error("the least is 1, for every line", None)
+            });
+        }
+        if self.side == Some(crate::geom::HAlign::Center) {
+            cx.key("side", |cx| {
+                cx.error(
+                    "the numbers stand on one side of the text, not in its middle",
+                    None,
+                );
+            });
+        }
     }
 }
 
@@ -680,8 +784,8 @@ impl Decode for LineNumbering {
                 ..Default::default()
             }))),
             Value::Object(_) => cx
-                .nested(|cx| LineNumbers::decode(v, cx))
-                .map(|n| Self::On(n.into())),
+                .nested(|cx| Checked::<LineNumbers>::decode(v, cx))
+                .map(|n| Self::On(n.0.into())),
             _ => {
                 cx.expected("true, false, a pattern or an object", v);
                 None
@@ -707,7 +811,7 @@ object! {
         /// Whether the text is italic.
         pub italic: Option<bool>,
         /// How wide the letters are, from 50% (narrow) to 200% (wide), for families that have several widths.
-        pub font_width: Option<Share>,
+        pub font_width: Option<FontWidth>,
         /// The axes of a variable font, for example {"GRAD": 50}. Weight, width, slant and optical size are set by themselves.
         pub variations: Option<Tagged<f64>>,
         /// The text colour.
@@ -741,7 +845,7 @@ object! {
         /// What breaking lines and pages tries to avoid.
         pub costs: Option<Costs>,
         /// How far justified lines may change the space between words and letters.
-        pub justification_limits: Option<JustificationLimits>,
+        pub justification_limits: Option<Checked<JustificationLimits>>,
         /// Numbers beside the lines: true, a pattern such as "1", or an object.
         pub line_numbers: Option<LineNumbering>,
         /// Whether a little space is set between Chinese or Japanese signs and Latin letters.
@@ -1643,11 +1747,11 @@ object! {
     pub struct Terms {
         /// The entries.
         pub items: Vec<TermItem>,
-        /// What follows the term.
-        pub separator: String = "\u{2003}".to_owned(),
+        /// What follows the term, such as ": "; a space of 0.6em if left out.
+        pub separator: Option<String>,
         /// How far the list is indented.
         pub indent: Length,
-        /// How far lines after the first are indented.
+        /// How far everything after the first line of an entry is indented.
         pub hanging_indent: Length = Length::em(2.0),
         /// The space between items.
         pub spacing: Option<Length>,

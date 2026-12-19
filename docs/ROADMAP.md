@@ -10,43 +10,44 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Library API and command line program: `render`, `check`, `schema`
 - [ ] Limits for input size, depth, pages, images, layout rounds and time; hostile input tests and fuzzing
 - [x] The same input gives the same bytes
-- [ ] Lengths (absolute, em, percent, fractions), angles, alignment, directions
+- [x] Lengths (absolute, em, percent, fractions), angles, alignment, directions
 - [ ] Styles: defaults by element type, named styles, inheritance, themes
 - [x] Comparison tool: the same document set by Medu and by Typst, as pictures and as numbers (development only)
 - [x] A stable core of the format that other programs can share ([CORE.md](CORE.md)), held by a test
 
 ## 2. Text
-- [ ] Font discovery from given files and bundled fonts, fallback per character, weights, widths, styles, variable fonts
-- [ ] Shaping with ligatures, kerning, OpenType features, stylistic sets, number styles, small capitals
-- [ ] Paragraphs with optimised line breaking, justification, hyphenation by language, widow, orphan and runt costs
-- [ ] First line indent, hanging indent, leading, spacing, tracking, character-level justification
-- [ ] Right-to-left and mixed text; Chinese, Japanese and Korean text with their spacing rules; complex scripts
-- [ ] Smart quotes by language, dashes, non-breaking and soft characters, explicit line breaks
-- [ ] Emphasis, strong, underline, overline, strike, highlight, sub- and superscript, upper and lower case
-- [ ] Fill and stroke of text, gradients on text, baseline shift, colour emoji
+- [x] Font discovery from given files and bundled fonts, fallback per character, weights, widths, styles, variable fonts
+- [x] Shaping with ligatures, kerning, OpenType features, stylistic sets, number styles, small capitals
+- [x] Paragraphs with optimised line breaking, justification, hyphenation by language, widow, orphan and runt costs
+- [x] First line indent, hanging indent, leading, spacing, tracking, character-level justification
+- [x] Right-to-left and mixed text; Chinese, Japanese and Korean text with their spacing rules; complex scripts
+- [ ] Lines that end between words in Thai, Lao, Khmer and Burmese, which write no spaces: these need a dictionary
+- [x] Smart quotes by language, dashes, non-breaking and soft characters, explicit line breaks
+- [x] Emphasis, strong, underline, overline, strike, highlight, sub- and superscript, upper and lower case
+- [x] Fill and stroke of text, gradients on text, baseline shift, colour emoji
 - [x] Code in lines and blocks with line numbers, marked lines and colours for about twenty languages
 - [x] Paragraph line numbers
 
 ## 3. Page and layout
-- [ ] Paper sizes, orientation, margins (also inside and outside), binding, background and foreground, fill, automatic height
+- [x] Paper sizes, orientation, margins (also inside and outside), binding, background and foreground, fill, automatic height
 - [x] Headers, footers, page numbers and their patterns; changes of the page setup within a document
-- [ ] Page breaks (also to odd or even), column breaks, weak spacing
-- [ ] Blocks and boxes: size, inset, outset, radius, stroke, fill, clipping, keeping together, sticky
+- [x] Page breaks (also to odd or even), column breaks, weak spacing
+- [x] Blocks and boxes: size, inset, outset, radius, stroke, fill, clipping, keeping together, sticky
 - [x] Columns, also within blocks, and balancing
-- [ ] Stack, grid, alignment, padding, horizontal and vertical space, repeat
+- [x] Stack, grid, alignment, padding, horizontal and vertical space, repeat
 - [x] Placement and floating elements, page-wide floats in columns
 - [x] Move, rotate, scale, skew, hide
 - [ ] Sizes that depend on the available space
 
 ## 4. Document elements
 - [x] Title, headings with numbering and outline control
-- [ ] Bulleted, numbered and term lists: nesting, markers, patterns, tight and wide
-- [ ] Tables: automatic, fixed and fractional columns, row and column spans, strokes per edge, striping, repeated header and footer, headers of several levels, breaking rows over pages
-- [ ] Figures with captions, kinds, supplements, placement
+- [x] Bulleted, numbered and term lists: nesting, markers, patterns, tight and wide
+- [x] Tables: automatic, fixed and fractional columns, row and column spans, strokes per edge, striping, repeated header and footer, headers of several levels, breaking rows over pages
+- [x] Figures with captions, kinds, supplements, placement
 - [x] Footnotes, also across pages, columns and in tables
 - [x] Table of contents, lists of figures and tables
 - [x] Labels, references, links inside and outside the document
-- [ ] Quotes, dividers
+- [x] Quotes, dividers
 - [x] Counters, numbering patterns in many number systems, numbers within chapters, texts and sums carried to headers and footers
 - [ ] Metadata and document information
 - [x] Bibliography and citations: BibTeX and CSL-JSON sources, works in the document, four own styles, CSL files
@@ -54,8 +55,8 @@ compared page by page with Typst's output where Typst has it, and is documented.
 ## 5. Drawing and pictures
 - [ ] PNG, JPEG, GIF, WebP, SVG and PDF pages as pictures; fit, scaling, alternative text, colour profiles
 - [x] Line, rectangle, square, circle, ellipse, polygon, curves
-- [ ] Strokes: dashes, caps, joins
-- [ ] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB
+- [x] Strokes: dashes, caps, joins
+- [x] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB
 - [x] Gradients: linear, radial, conic
 - [ ] Tilings: stripes, grid, dots and checks work; tiles with content of their own are missing
 - [x] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions

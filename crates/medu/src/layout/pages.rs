@@ -136,77 +136,31 @@ pub struct Positions {
     pub numbers: Vec<(usize, Option<String>)>,
 }
 
-/// Words Medu writes itself, by language.
+/// A word Medu writes itself, in a language such as `de` or `pt-PT`.
 pub fn word(lang: &str, key: &str) -> &'static str {
-    let lang = lang.get(..2).unwrap_or("en").to_ascii_lowercase();
-    let row: [&'static str; 6] = match lang.as_str() {
-        "de" => [
-            "Abbildung",
-            "Tabelle",
-            "Abschnitt",
-            "Seite",
-            "Inhaltsverzeichnis",
-            "Gleichung",
-        ],
-        "fr" => [
-            "Fig.",
-            "Tableau",
-            "Section",
-            "page",
-            "Table des matières",
-            "Équation",
-        ],
-        "es" => ["Figura", "Tabla", "Sección", "página", "Índice", "Ecuación"],
-        "it" => [
-            "Figura",
-            "Tabella",
-            "Sezione",
-            "pag.",
-            "Indice",
-            "Equazione",
-        ],
-        "nl" => [
-            "Figuur",
-            "Tabel",
-            "Hoofdstuk",
-            "pagina",
-            "Inhoudsopgave",
-            "Vergelijking",
-        ],
-        "pt" => ["Figura", "Tabela", "Seção", "página", "Sumário", "Equação"],
-        "pl" => [
-            "Rysunek",
-            "Tabela",
-            "Sekcja",
-            "strona",
-            "Spis treści",
-            "Równanie",
-        ],
-        "sv" => ["Figur", "Tabell", "Avsnitt", "sida", "Innehåll", "Ekvation"],
-        "da" => ["Figur", "Tabel", "Afsnit", "side", "Indhold", "Ligning"],
-        _ => ["Figure", "Table", "Section", "page", "Contents", "Equation"],
+    const WORDS: &str = include_str!("../words.txt");
+    let column = match key {
+        "figure" => 1,
+        "table" => 2,
+        "section" => 3,
+        "page" => 4,
+        "equation" => 6,
+        "bibliography" => 7,
+        _ => 5,
     };
-    match key {
-        "figure" => row[0],
-        "table" => row[1],
-        "section" => row[2],
-        "page" => row[3],
-        "equation" => row[5],
-        _ => row[4],
-    }
-}
-
-/// What the list of works is called, by language.
-pub fn word_for_sources(lang: &str) -> &'static str {
-    match lang.get(..2).unwrap_or("en").to_ascii_lowercase().as_str() {
-        "de" => "Literaturverzeichnis",
-        "fr" => "Bibliographie",
-        "es" => "Bibliografía",
-        "it" | "pt" | "pl" => "Bibliografia",
-        "nl" | "da" => "Bibliografie",
-        "sv" => "Litteraturförteckning",
-        _ => "Bibliography",
-    }
+    let find = |lang: &str| {
+        let row = WORDS.lines().find(|l| {
+            l.split('\t')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(lang))
+        })?;
+        row.split('\t').nth(column).filter(|word| *word != "-")
+    };
+    let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+    find(lang)
+        .or_else(|| find(primary))
+        .or_else(|| find("en"))
+        .unwrap_or_default()
 }
 
 /// What is known about a heading before layout.
@@ -631,7 +585,7 @@ pub fn heading_of_sources(b: &model::Bibliography, lang: &str) -> Option<model::
     let mut heading = b.heading.0.as_deref().cloned().unwrap_or_default();
     heading.text = match &b.title {
         Some(title) => title.clone(),
-        None => model::Inline(vec![Node::Text(word_for_sources(lang).to_owned())]),
+        None => model::Inline(vec![Node::Text(word(lang, "bibliography").to_owned())]),
     };
     heading.serial = b.serial;
     heading.label.clone_from(&b.label);
@@ -770,7 +724,13 @@ fn count_on<'d>(
 /// what they say, once that is known.
 pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) -> DocInfo {
     let mut info = DocInfo {
-        lang: doc.style.lang.clone().unwrap_or_else(|| "en".into()),
+        lang: {
+            let lang = doc.style.lang.as_deref().unwrap_or("en");
+            match &doc.style.region {
+                Some(region) => format!("{lang}-{region}"),
+                None => lang.to_owned(),
+            }
+        },
         ..DocInfo::default()
     };
     let lang = info.lang.clone();
@@ -792,7 +752,7 @@ pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) 
                         None => {
                             // Without a title the list itself is the place.
                             if let Some(label) = claim(&mut info, &b.label) {
-                                let name = word_for_sources(&lang).to_owned();
+                                let name = word(&lang, "bibliography").to_owned();
                                 info.targets.insert(
                                     label.clone(),
                                     Target {
@@ -1353,6 +1313,7 @@ pub fn layout_document(
                     "the number of pages did not settle; page counts may be off by one".into(),
                 );
             }
+            engine.report_wishes();
             let mut warnings = std::mem::take(&mut engine.warnings);
             for note in info.notes.iter().take(20) {
                 if !warnings.contains(note) {
@@ -1608,17 +1569,49 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         }
         let body = Size::new(body_w, page_h - margin.vertical());
         let corner = Point::new(margin.left, margin.top);
-        super::flow::Wide::draw(wide.iter(), body, corner, &mut frame);
         lines.on_page = 0;
-        for (c, mut col) in cols.into_iter().enumerate() {
+        // The numbers of the lines come after all columns, so that they do
+        // not interrupt the text for those who copy it.
+        let mut beside = Vec::new();
+        let mut under = None;
+        for bottom in [false, true] {
+            let mut around = Frame::new(body);
+            super::flow::Wide::draw(wide.iter(), body, Point::ZERO, bottom, &mut around);
+            if around.items.is_empty() {
+                continue;
+            }
+            if bottom {
+                under = Some(around.clone());
+            } else {
+                beside.extend(
+                    lines
+                        .number(engine, &around, &base, rp.size.w, false)?
+                        .map(|f| (corner, f)),
+                );
+            }
+            frame.push_frame(corner, around);
+        }
+        for (c, col) in cols.into_iter().enumerate() {
             let last = columns > 1 && c + 1 == columns;
-            lines.number(engine, &mut col, &base, rp.size.w, last)?;
+            let numbers = lines.number(engine, &col, &base, rp.size.w, last)?;
             let x = if base.rtl() {
                 margin.left + (columns - 1 - c) as f64 * (col_w + gutter)
             } else {
                 margin.left + c as f64 * (col_w + gutter)
             };
-            frame.push_frame(Point::new(x, margin.top + above), col);
+            let at = Point::new(x, margin.top + above);
+            beside.extend(numbers.map(|f| (at, f)));
+            frame.push_frame(at, col);
+        }
+        if let Some(under) = under {
+            beside.extend(
+                lines
+                    .number(engine, &under, &base, rp.size.w, false)?
+                    .map(|f| (corner, f)),
+            );
+        }
+        for (at, numbers) in beside {
+            frame.push_frame(at, numbers);
         }
         if let Some(header) = setup.header {
             let ascent = setup.header_ascent.resolve(base.size, margin.top);
@@ -1709,19 +1702,19 @@ struct Lines {
 }
 
 impl Lines {
-    /// Sets the numbers of the lines in a column beside it.
+    /// The numbers of the lines in a column, to be set beside it.
     fn number(
         &mut self,
         engine: &mut Engine,
-        column: &mut Frame,
+        column: &Frame,
         base: &Rc<Style>,
         page_width: Abs,
         last_of_several: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Frame>> {
         fn find(
             frame: &Frame,
             to: Transform,
-            out: &mut Vec<(Abs, Arc<model::LineNumbers>)>,
+            out: &mut Vec<(Abs, Abs, Arc<model::LineNumbers>)>,
             depth: usize,
         ) {
             if depth > 512 {
@@ -1729,7 +1722,17 @@ impl Lines {
             }
             for (pos, item) in &frame.items {
                 match item {
-                    Item::Line(numbers) => out.push((to.apply(*pos).y, numbers.clone())),
+                    Item::Line(numbers, height) => {
+                        let (y, top) = (
+                            to.apply(*pos).y,
+                            to.apply(Point::new(pos.x, pos.y - height)).y,
+                        );
+                        out.push((y, (y - top).abs(), numbers.clone()));
+                    }
+                    // The headings of a table that come again on the next
+                    // page are counted once.
+                    Item::Group(g)
+                        if g.tags.iter().any(|t| matches!(t.role, Role::Artifact(_))) => {}
                     Item::Group(g) => {
                         let local = Transform::translate(pos.x, pos.y).pre_concat(g.transform);
                         find(&g.frame, to.pre_concat(local), out, depth + 1);
@@ -1741,18 +1744,20 @@ impl Lines {
         let mut found = Vec::new();
         find(column, Transform::IDENTITY, &mut found, 0);
         if found.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         let rtl = base.rtl();
         let mut set: Vec<(Abs, Arc<model::LineNumbers>, Frame)> = Vec::new();
-        let mut until = f64::NEG_INFINITY;
-        for (y, numbers) in found {
+        let mut before = f64::NEG_INFINITY;
+        for (y, height, numbers) in found {
             engine.tick()?;
-            // Lines beside each other, as in a table, share one number.
-            if y < until {
+            // Lines beside each other, as in a table, share one number: the
+            // letters of one reach well above the baseline of the other.
+            if y - height / 2.0 <= before + 1e-6 {
                 continue;
             }
+            before = y;
             self.seen += 1;
             self.on_page += 1;
             let n = match numbers.count {
@@ -1782,7 +1787,6 @@ impl Lines {
             .into_iter()
             .next()
             .unwrap_or_default();
-            until = y + frame.size.h.max(1.0);
             if n.is_multiple_of(u64::from(numbers.every.max(1))) {
                 engine.spend(frame.weight())?;
                 set.push((y, numbers, frame));
@@ -1809,8 +1813,7 @@ impl Lines {
             beside.push_frame(Point::new(x + shift, y - frame.baseline()), frame);
         }
         beside.tag(engine.tag(Role::Artifact(ArtifactKind::Page)));
-        column.push_frame(Point::ZERO, beside);
-        Ok(())
+        Ok(Some(beside))
     }
 }
 
@@ -1824,9 +1827,12 @@ fn layout_marginal(
     valign: VAlign,
     kind: ArtifactKind,
 ) -> Result<Frame> {
-    let regions = Regions {
-        expand: true,
-        ..Regions::unbounded(area.w)
+    // Its height is known, so that content can stand in the middle or at the
+    // foot of it.
+    let regions = if area.h > 0.0 {
+        Regions::one(area.w, area.h)
+    } else {
+        Regions::unbounded(area.w)
     };
     let inner = engine
         .nested(|e| layout_flow(e, nodes, style, regions))?
