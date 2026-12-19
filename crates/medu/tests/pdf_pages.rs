@@ -1532,3 +1532,20 @@ fn colours_follow_the_profile_within_jpeg_2000() {
     // What the PDF says goes before.
     assert!(shown("/ColorSpace/DeviceGray").abs_diff(128) < 3);
 }
+
+/// Numbers that programs do not read are not taken over.
+#[test]
+fn a_pattern_with_a_huge_step_gets_a_smaller_one() {
+    let pattern = part(
+        "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 20 20]/XStep 4294967295/YStep 20/Resources<<>>",
+        b"1 0 0 rg 0 0 10 10 re f",
+    );
+    let file = page(
+        "/Pattern cs /P scn 0 0 100 100 re f",
+        "/Pattern<</P 5 0 R>>",
+        &[pattern],
+    );
+    let made = pdf(&doc(1), file);
+    let has = |what: &[u8]| made.windows(what.len()).any(|w| w == what);
+    assert!(has(b"/XStep 1000000000"));
+}

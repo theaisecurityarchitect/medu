@@ -1600,9 +1600,11 @@ impl<'a> Painter<'_, '_, '_> {
 
     fn tile(&mut self, pattern: &TilingPattern<'a>) -> Paint {
         let clear = Paint::Solid(Color::Rgb(0.0, 0.0, 0.0, 0.0));
+        // Larger numbers are not read by all programs, and nothing that far
+        // away is ever seen.
         let step = Size::new(
-            f64::from(pattern.x_step.abs()),
-            f64::from(pattern.y_step.abs()),
+            f64::from(pattern.x_step.abs()).min(1e9),
+            f64::from(pattern.y_step.abs()).min(1e9),
         );
         let bbox = pattern.bbox;
         let ts = transform(pattern.matrix).pre_concat(Transform::translate(bbox.x0, bbox.y0));

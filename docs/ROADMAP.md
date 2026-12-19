@@ -8,7 +8,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 ## 1. Foundation
 - [x] JSON format with a version, a JSON Schema generated from the Rust types, and errors with the path, the reason and a suggestion
 - [x] Library API and command line program: `render`, `check`, `schema`
-- [ ] Limits for input size, depth, pages, images, layout rounds and time; hostile input tests and fuzzing
+- [x] Limits for input size, depth, pages, images, layout rounds and time; hostile input tests and fuzzing
 - [x] The same input gives the same bytes
 - [x] Lengths (absolute, em, percent, fractions), angles, alignment, directions
 - [x] Styles: defaults by element type, named styles, inheritance, themes
