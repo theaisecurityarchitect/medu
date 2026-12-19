@@ -1291,7 +1291,12 @@ object! {
 
 keyword! {
     /// The kind of a code to scan.
-    pub enum BarcodeKind { Qr = "qr", Code128 = "code128", Ean13 = "ean13", Ean8 = "ean8" }
+    pub enum BarcodeKind {
+        Qr = "qr", DataMatrix = "datamatrix", Aztec = "aztec", Pdf417 = "pdf417",
+        Code128 = "code128", Code39 = "code39", Itf = "itf", Itf14 = "itf14",
+        Ean13 = "ean13", Ean8 = "ean8", UpcA = "upca",
+        Gs1128 = "gs1-128", Gs1DataMatrix = "gs1-datamatrix"
+    }
 }
 
 keyword! {
@@ -1669,16 +1674,18 @@ impl Chart {
 object! {
     /// A QR code or bar code.
     pub struct Barcode {
-        /// What it says. For "ean13" and "ean8" the number, with or without its check digit; for "code128" letters, digits and simple signs; a "qr" code holds any text.
+        /// What it says. "qr", "datamatrix", "aztec" and "pdf417" hold any text; "code128" holds letters, digits and simple signs, "code39" only capitals, and "itf" digits. "ean13", "ean8", "upca" and "itf14" are numbers, with or without their check digit. The kinds of GS1 take parts with their identifiers in brackets: "(01)04012345678901(10)AB1".
         pub value: String,
-        /// The kind: "qr", "code128", "ean13" or "ean8".
+        /// The kind of code.
         pub kind: BarcodeKind,
-        /// How much of a QR code may be damaged or covered: "low", "medium", "quartile" or "high". More is taken if it fits into the same size.
+        /// How much of a code may be damaged or covered: "low", "medium", "quartile" or "high". Only for "qr", "aztec" and "pdf417"; others have it fixed.
         pub level: BarcodeLevel,
         /// The width, with the free space around. By default large enough to be scanned from close by.
         pub width: Option<Rel>,
-        /// The length of the bars, 2 cm by default. A QR code is as high as it is wide.
+        /// The length of the bars, 2 cm by default. A square code is as high as it is wide.
         pub height: Option<Rel>,
+        /// Whether what it says stands below the bars for people to read. By default only for "ean13", "ean8" and "upca".
+        pub show_value: Option<bool>,
         /// The colour of the dark parts, black by default. Scanners need it dark on light.
         pub color: Option<Paint>,
         /// What is behind the code and its free space. By default nothing.
@@ -1705,6 +1712,15 @@ impl Barcode {
             BarcodeKind::Code128 => Kind::Code128,
             BarcodeKind::Ean13 => Kind::Ean13,
             BarcodeKind::Ean8 => Kind::Ean8,
+            BarcodeKind::UpcA => Kind::UpcA,
+            BarcodeKind::Code39 => Kind::Code39,
+            BarcodeKind::Itf => Kind::Itf,
+            BarcodeKind::Itf14 => Kind::Itf14,
+            BarcodeKind::Gs1128 => Kind::Gs1128,
+            BarcodeKind::Gs1DataMatrix => Kind::Gs1DataMatrix,
+            BarcodeKind::DataMatrix => Kind::DataMatrix,
+            BarcodeKind::Aztec => Kind::Aztec,
+            BarcodeKind::Pdf417 => Kind::Pdf417,
         };
         let level = match self.level {
             BarcodeLevel::Low => Level::Low,

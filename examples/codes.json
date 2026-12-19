@@ -1,0 +1,80 @@
+{
+  "medu": 1,
+  "page": {
+    "width": "21cm",
+    "height": "40cm",
+    "margin": "2cm"
+  },
+  "content": [
+    {
+      "type": "barcode",
+      "kind": "datamatrix",
+      "value": "Hallo Welt 123456",
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "aztec",
+      "value": "Hallo Welt 123456, aber auch: Zeichen!",
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "pdf417",
+      "value": "Hallo Welt 123456, aber auch: Zeichen! 1234567890123456",
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "code39",
+      "value": "HALLO-39 $/+%",
+      "show_value": true,
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "itf",
+      "value": "12345678",
+      "show_value": true,
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "itf14",
+      "value": "1540014128876",
+      "show_value": true,
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "ean13",
+      "value": "4006381333931",
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "ean8",
+      "value": "7351353",
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "upca",
+      "value": "03600029145",
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "gs1-128",
+      "value": "(01)04012345678901(10)AB1(17)271231",
+      "show_value": true,
+      "below": "1cm"
+    },
+    {
+      "type": "barcode",
+      "kind": "gs1-datamatrix",
+      "value": "(01)04012345678901(10)AB1(17)271231",
+      "below": "1cm"
+    }
+  ]
+}

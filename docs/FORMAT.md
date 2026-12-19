@@ -327,12 +327,23 @@ curve takes the room from its origin to its furthest points.
 }
 ```
 
-A `barcode` is a code to scan. `kind` is `"qr"` (the default, for any text),
-`"code128"`, `"ean13"` or `"ean8"`. The check digit of an EAN may be left out;
-if it is there, it has to be right. `width` counts with the free space around
+A `barcode` is a code to scan. `kind` says which:
+
+| `kind` | holds |
+| --- | --- |
+| `"qr"` (the default), `"datamatrix"`, `"aztec"`, `"pdf417"` | any text |
+| `"code128"` | letters, digits and simple signs |
+| `"code39"` | capitals, digits, space and `- . $ / + %` |
+| `"itf"` | an even number of digits |
+| `"ean13"`, `"ean8"`, `"upca"`, `"itf14"` | a number; its check digit may be left out, but has to be right if it is there |
+| `"gs1-128"`, `"gs1-datamatrix"` | parts with their identifiers in brackets, such as `"(01)04012345678901(17)271231(10)AB1"` |
+
+Of the parts of GS1 the form and the check digits are tested, not whether an
+identifier exists. `width` counts with the free space around
 that scanners need; `"quiet": false` leaves that space to you. `level` says how
-much of a QR code may be covered (`"low"`, `"medium"`, `"quartile"`,
-`"high"`). Digits under the bars are not written; put them there as text.
+much of a `"qr"`, `"aztec"` or `"pdf417"` code may be covered (`"low"`,
+`"medium"`, `"quartile"`, `"high"`). `show_value` writes below the bars what
+they say; `"ean13"`, `"ean8"` and `"upca"` do it anyway, unless it is `false`.
 
 ```json
 {
@@ -340,7 +351,7 @@ much of a QR code may be covered (`"low"`, `"medium"`, `"quartile"`,
   "content": [
     { "type": "barcode", "value": "https://example.org/invoice/2026-0001", "width": "3cm" },
     { "type": "barcode", "kind": "ean13", "value": "4006381333931", "height": "1.5cm" },
-    { "type": "barcode", "kind": "code128", "value": "PARCEL-0042", "align": "center" }
+    { "type": "barcode", "kind": "code128", "value": "PARCEL-0042", "align": "center", "show_value": true }
   ]
 }
 ```

@@ -2146,7 +2146,7 @@ fn codes_are_drawn_and_described() {
             "/content/0/value",
         ),
         (
-            r#"{"type":"barcode","kind":"pdf417","value":"1"}"#,
+            r#"{"type":"barcode","kind":"maxicode","value":"1"}"#,
             "/content/0/kind",
         ),
     ] {

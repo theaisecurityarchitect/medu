@@ -1,7 +1,14 @@
 //! QR codes and bar codes, from the text to the outline of the dark parts.
 //!
-//! The tables and rules are those of ISO/IEC 18004 (QR), 15417 (Code 128) and
-//! 15420 (EAN).
+//! The tables and rules are those of ISO/IEC 18004 (QR), 16022 (Data Matrix),
+//! 24778 (Aztec), 15438 (PDF417), 15417 (Code 128), 15420 (EAN and UPC), 16388
+//! (Code 39) and 16390 (Interleaved 2 of 5), and the General Specifications of
+//! GS1.
+
+mod aztec;
+mod data_matrix;
+mod field;
+mod pdf417;
 
 use crate::frame::PathItem;
 use crate::geom::{Point, Size};
@@ -17,9 +24,27 @@ pub enum Kind {
     Ean13,
     /// EAN-8, the short number of an article.
     Ean8,
+    /// UPC-A, the number of an article in North America.
+    UpcA,
+    /// Code 39: capitals, digits and a few signs.
+    Code39,
+    /// Interleaved 2 of 5: digits in pairs.
+    Itf,
+    /// ITF-14, the number of a trading unit.
+    Itf14,
+    /// GS1-128: Code 128 with marked parts, as on pallets.
+    Gs1128,
+    /// Data Matrix.
+    DataMatrix,
+    /// Data Matrix with marked parts of GS1, as on packs of medicine.
+    Gs1DataMatrix,
+    /// Aztec, as on tickets.
+    Aztec,
+    /// PDF417, as on boarding passes.
+    Pdf417,
 }
 
-/// How much of a QR code may be lost: about 7, 15, 25 or 30 percent.
+/// How much of a square code may be lost: about 7, 15, 25 or 30 percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     /// About 7 %.
@@ -45,18 +70,86 @@ pub struct Symbol {
     /// What it says, for those who cannot see it.
     pub words: String,
     /// The outlines of the dark parts; of bars their start and end.
-    loops: Vec<Vec<(u8, u8)>>,
+    loops: Vec<Vec<(u16, u16)>>,
     bars: Vec<(usize, usize)>,
+    /// What people read under the bars: texts, each with the middle of its
+    /// place, and whether the bars at its place are shorter.
+    pub below: Vec<(f64, String)>,
+    /// Between which places bars are shorter to leave room for the digits.
+    short: Vec<(usize, usize)>,
 }
 
 impl Symbol {
     /// Makes the code for a text.
     pub fn new(kind: Kind, level: Level, value: &str) -> Result<Self, String> {
+        let matrix = |m: Matrix, quiet: usize| Self::of_matrix(&m, quiet);
         let (name, mut symbol) = match kind {
-            Kind::Qr => ("QR code", Self::of_matrix(&qr(value, level)?)),
-            Kind::Code128 => ("Code 128", Self::of_bars(&code128(value)?, (10, 10))),
-            Kind::Ean13 => ("EAN-13", Self::of_bars(&ean::<13>(value)?, (11, 7))),
-            Kind::Ean8 => ("EAN-8", Self::of_bars(&ean::<8>(value)?, (7, 7))),
+            Kind::Qr => ("QR code", matrix(qr(value, level)?, 4)),
+            Kind::DataMatrix => (
+                "Data Matrix code",
+                matrix(data_matrix::data_matrix(value, false)?, 1),
+            ),
+            Kind::Gs1DataMatrix => (
+                "GS1 Data Matrix code",
+                matrix(data_matrix::data_matrix(&gs1(value)?.0, true)?, 1),
+            ),
+            Kind::Aztec => ("Aztec code", matrix(aztec::aztec(value, level)?, 1)),
+            Kind::Pdf417 => ("PDF417 code", matrix(pdf417::pdf417(value, level)?, 2)),
+            Kind::Code128 => (
+                "Code 128",
+                Self::of_bars(&code128(value, false)?, (10, 10)).with_text(value),
+            ),
+            Kind::Gs1128 => {
+                let (data, shown) = gs1(value)?;
+                (
+                    "GS1-128",
+                    Self::of_bars(&code128(&data, true)?, (10, 10)).with_text(&shown),
+                )
+            }
+            Kind::Code39 => (
+                "Code 39",
+                Self::of_bars(&code39(value)?, (10, 10)).with_text(value),
+            ),
+            Kind::Itf => (
+                "Interleaved 2 of 5",
+                Self::of_bars(&itf(&even_digits(value)?), (10, 10)).with_text(value),
+            ),
+            Kind::Itf14 => {
+                let digits = digits_with_check::<14>("ITF-14", value)?;
+                let d = written(&digits);
+                let shown = [&d[..1], &d[1..3], &d[3..8], &d[8..13], &d[13..]].join(" ");
+                (
+                    "ITF-14",
+                    Self::of_bars(&itf(&digits), (10, 10)).with_text(&shown),
+                )
+            }
+            Kind::Ean13 => {
+                let d = digits_with_check::<13>("EAN-13", value)?;
+                let mut s = Self::of_bars(&ean(&d), (11, 7));
+                s.digits(-7.0, &d[..1]);
+                s.digits(3.0, &d[1..7]);
+                s.digits(50.0, &d[7..]);
+                s.short = vec![(3, 45), (50, 92)];
+                ("EAN-13", s)
+            }
+            Kind::UpcA => {
+                let d = digits_with_check::<12>("UPC-A", value)?;
+                let mut s = Self::of_bars(&ean(&upc(&d)), (9, 9));
+                s.digits(-8.0, &d[..1]);
+                s.digits(10.0, &d[1..6]);
+                s.digits(50.0, &d[6..11]);
+                s.digits(96.0, &d[11..]);
+                s.short = vec![(10, 45), (50, 85)];
+                ("UPC-A", s)
+            }
+            Kind::Ean8 => {
+                let d = digits_with_check::<8>("EAN-8", value)?;
+                let mut s = Self::of_bars(&ean(&d), (7, 7));
+                s.digits(3.0, &d[..4]);
+                s.digits(36.0, &d[4..]);
+                s.short = vec![(3, 31), (36, 64)];
+                ("EAN-8", s)
+            }
         };
         let mut shown: String = value.chars().take(200).collect();
         if shown.len() < value.len() {
@@ -71,15 +164,36 @@ impl Symbol {
         self.width * self.height.unwrap_or(1)
     }
 
-    fn of_matrix(m: &Matrix) -> Self {
+    fn of_matrix(m: &Matrix, quiet: usize) -> Self {
         Self {
             width: m.size,
-            height: Some(m.size),
-            quiet: (4, 4, 4),
+            height: Some(m.dark.len() / m.size),
+            quiet: (quiet, quiet, quiet),
             words: String::new(),
             loops: outline(m),
             bars: Vec::new(),
+            below: Vec::new(),
+            short: Vec::new(),
         }
+    }
+
+    /// Writes digits below their bars, from a place on.
+    fn digits(&mut self, from: f64, digits: &[u8]) {
+        for (i, d) in digits.iter().enumerate() {
+            let middle = from + 7.0 * i as f64 + 3.5;
+            self.below.push((middle, d.to_string()));
+        }
+    }
+
+    /// Writes a text below the middle.
+    fn with_text(mut self, text: &str) -> Self {
+        self.below = vec![(self.width as f64 / 2.0, text.trim().to_owned())];
+        self
+    }
+
+    /// Whether the text below is made of digits that each have their place.
+    pub fn has_digits(&self) -> bool {
+        !self.short.is_empty()
     }
 
     /// `widths` are those of bars and gaps in turn, beginning with a bar.
@@ -100,12 +214,15 @@ impl Symbol {
             words: String::new(),
             loops: Vec::new(),
             bars,
+            below: Vec::new(),
+            short: Vec::new(),
         }
     }
 
     /// The outline for a module of the given size, with its top-left corner
-    /// at `at`. `height` is the length of bars.
-    pub fn path(&self, at: Point, module: f64, height: f64) -> Vec<PathItem> {
+    /// at `at`. `height` is the length of bars, and `digits` by how much they
+    /// are shorter where digits stand below.
+    pub fn path(&self, at: Point, module: f64, height: f64, digits: f64) -> Vec<PathItem> {
         let mut out = Vec::new();
         for l in &self.loops {
             out.extend(crate::curve::closed(l.iter().map(|(x, y)| {
@@ -113,6 +230,8 @@ impl Symbol {
             })));
         }
         for (a, b) in &self.bars {
+            let short = self.short.iter().any(|(from, to)| a >= from && b <= to);
+            let height = if short { height - digits } else { height };
             let (a, b) = (*a as f64 * module, *b as f64 * module);
             let mut bar = crate::frame::Shape::rect(
                 Size::new(b - a, height),
@@ -127,14 +246,15 @@ impl Symbol {
 }
 
 /// Walks around the dark parts, so that no seams show between modules.
-fn outline(m: &Matrix) -> Vec<Vec<(u8, u8)>> {
+fn outline(m: &Matrix) -> Vec<Vec<(u16, u16)>> {
     let n = m.size;
-    let dark = |x: usize, y: usize| x < n && y < n && m.get(x, y);
+    let high = m.dark.len() / n;
+    let dark = |x: usize, y: usize| x < n && y < high && m.get(x, y);
     // The edges leaving each corner, as bits: right, down, left, up. The dark
     // side is always on the right hand.
-    let mut edges = vec![0u8; (n + 1) * (n + 1)];
+    let mut edges = vec![0u8; (n + 1) * (high + 1)];
     let at = |x: usize, y: usize| y * (n + 1) + x;
-    for y in 0..n {
+    for y in 0..high {
         for x in 0..n {
             if !m.get(x, y) {
                 continue;
@@ -184,7 +304,7 @@ fn outline(m: &Matrix) -> Vec<Vec<(u8, u8)>> {
             loops.push(
                 corners
                     .into_iter()
-                    .map(|c| ((c % (n + 1)) as u8, (c / (n + 1)) as u8))
+                    .map(|c| ((c % (n + 1)) as u16, (c / (n + 1)) as u16))
                     .collect(),
             );
         }
@@ -236,6 +356,7 @@ const LEVELS: [Level; 4] = [Level::Low, Level::Medium, Level::Quartile, Level::H
 const LETTERS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
 struct Matrix {
+    /// The width.
     size: usize,
     dark: Vec<bool>,
     /// Modules that belong to the frame of the code and not to the data.
@@ -243,6 +364,14 @@ struct Matrix {
 }
 
 impl Matrix {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            size: width,
+            dark: vec![false; width * height],
+            fixed: Vec::new(),
+        }
+    }
+
     fn get(&self, x: usize, y: usize) -> bool {
         self.dark[y * self.size + x]
     }
@@ -625,12 +754,18 @@ const CODE128: [[u8; 6]; 106] = {
 /// The longest text in bars; more could not be read in one go.
 const MAX_BARS_TEXT: usize = 80;
 
-fn code128(value: &str) -> Result<Vec<u8>, String> {
+/// `marked` begins with the sign that says that GS1 gave the parts their
+/// meaning. The same sign ends a part.
+fn code128(value: &str, marked: bool) -> Result<Vec<u8>, String> {
+    const FNC1: usize = 102;
     let text = value.as_bytes();
     if text.is_empty() {
         return Err("a bar code needs a text".into());
     }
-    if let Some(c) = value.chars().find(|c| !matches!(c, ' '..='~')) {
+    if let Some(c) = value
+        .chars()
+        .find(|c| !matches!(c, ' '..='~') && !(marked && *c == PART))
+    {
         return Err(format!(
             "\"{}\" cannot stand in Code 128, which knows the letters A to Z, digits and simple signs; a \"qr\" code can hold it",
             c.escape_debug()
@@ -665,12 +800,18 @@ fn code128(value: &str) -> Result<Vec<u8>, String> {
         let want = !pairs && worth && (run % 2 == 0 || at == 0);
         if at == 0 {
             values.push(if want { 105 } else { 104 });
+            if marked {
+                values.push(FNC1);
+            }
         } else if want != pairs {
             values.push(if want { 99 } else { 100 });
         }
         pairs = want;
         if !pairs {
-            values.push(usize::from(text[at] - b' '));
+            values.push(match text[at] {
+                b if b == PART as u8 => FNC1,
+                b => usize::from(b - b' '),
+            });
             at += 1;
         }
     }
@@ -685,32 +826,27 @@ fn code128(value: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// The number with its check digit.
-fn ean_digits<const N: usize>(value: &str) -> Result<[u8; N], String> {
+/// The number with its check digit. All numbers of GS1 have the same kind.
+fn digits_with_check<const N: usize>(name: &str, value: &str) -> Result<[u8; N], String> {
     let given: Vec<u8> = value
         .bytes()
         .filter(|b| !matches!(b, b' ' | b'-'))
         .collect();
     if !given.iter().all(u8::is_ascii_digit) || !(given.len() == N || given.len() == N - 1) {
         return Err(format!(
-            "an EAN-{N} has {N} digits, or {} without the check digit",
+            "an {name} has {N} digits, or {} without the check digit",
             N - 1
-        ));
+        )
+        .replace("an UPC", "a UPC"));
     }
     let mut out = [0; N];
     for (o, g) in out.iter_mut().zip(&given) {
         *o = g - b'0';
     }
-    let sum: u32 = out[..N - 1]
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(i, d)| u32::from(*d) * if i % 2 == 0 { 3 } else { 1 })
-        .sum();
-    let check = ((10 - sum % 10) % 10) as u8;
+    let check = check_digit(&out[..N - 1]);
     if given.len() == N && out[N - 1] != check {
         return Err(format!(
-            "the check digit of the EAN-{N} is wrong: it ends in {}, but should end in {check}",
+            "the check digit of the {name} is wrong: it ends in {}, but should end in {check}",
             out[N - 1]
         ));
     }
@@ -718,7 +854,210 @@ fn ean_digits<const N: usize>(value: &str) -> Result<[u8; N], String> {
     Ok(out)
 }
 
-fn ean<const N: usize>(value: &str) -> Result<Vec<u8>, String> {
+fn check_digit(digits: &[u8]) -> u8 {
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, d)| u32::from(*d) * if i % 2 == 0 { 3 } else { 1 })
+        .sum();
+    ((10 - sum % 10) % 10) as u8
+}
+
+fn written(digits: &[u8]) -> String {
+    digits.iter().map(|d| char::from(b'0' + d)).collect()
+}
+
+/// UPC-A is an EAN-13 that begins with a zero.
+fn upc(digits: &[u8; 12]) -> [u8; 13] {
+    let mut out = [0; 13];
+    out[1..].copy_from_slice(digits);
+    out
+}
+
+// ---- GS1 ----
+
+/// Ends a part whose length is not fixed.
+const PART: char = '\u{1d}';
+
+/// The text of a code for parts such as `(01)04012345678901(10)AB1`, and how
+/// people read it. What the numbers in brackets mean is set by GS1; here only
+/// the form is looked at.
+fn gs1(value: &str) -> Result<(String, String), String> {
+    let hint = "write each part with its identifier in brackets, such as \"(01)04012345678901(17)271231(10)AB1\"";
+    let mut rest = value.trim();
+    let (mut data, mut shown) = (String::new(), String::new());
+    if !rest.starts_with('(') {
+        return Err(hint.into());
+    }
+    let mut open = false;
+    while !rest.is_empty() {
+        let Some((id, after)) = rest.strip_prefix('(').and_then(|r| r.split_once(')')) else {
+            return Err(hint.into());
+        };
+        if !(2..=4).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "\"({})\" is no identifier of GS1, which has 2 to 4 digits",
+                id.chars().take(20).collect::<String>()
+            ));
+        }
+        // A bracket may stand in a text; then no identifier follows it.
+        let end = after
+            .match_indices('(')
+            .map(|(i, _)| i)
+            .find(|i| {
+                after[i + 1..].split_once(')').is_some_and(|(id, _)| {
+                    (2..=4).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .unwrap_or(after.len());
+        let (text, next) = after.split_at(end);
+        rest = next;
+        let digits = text.bytes().all(|b| b.is_ascii_digit());
+        let two = &id[..2];
+        // How long the parts are that need no end.
+        let fixed = match two {
+            "00" => Some(18),
+            "01" | "02" | "03" => Some(14),
+            "04" => Some(16),
+            "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19" | "31" | "32" | "33"
+            | "34" | "35" | "36" => Some(6),
+            "20" => Some(2),
+            "41" => Some(13),
+            _ => None,
+        };
+        let wrong = match fixed {
+            Some(len) if !digits || text.len() != len => Some(format!("has {len} digits")),
+            None if text.is_empty() || text.len() > 90 => Some("has 1 to 90 characters".into()),
+            _ if !text.bytes().all(|b| matches!(b, b'!'..=b'~')) => {
+                Some("has letters, digits and simple signs without spaces".into())
+            }
+            _ => None,
+        };
+        if let Some(wrong) = wrong {
+            return Err(format!("the part ({id}) {wrong}"));
+        }
+        if matches!(two, "00" | "01" | "02" | "03" | "41") {
+            let d: Vec<u8> = text.bytes().map(|b| b - b'0').collect();
+            let check = check_digit(&d[..d.len() - 1]);
+            if d[d.len() - 1] != check {
+                return Err(format!(
+                    "the check digit of the part ({id}) is wrong: it should end in {check}"
+                ));
+            }
+        }
+        if open {
+            data.push(PART);
+        }
+        data.push_str(id);
+        data.push_str(text);
+        shown.push_str(&format!("({id}){text}"));
+        open = fixed.is_none();
+    }
+    if data.len() > 2000 {
+        return Err("a code of GS1 cannot hold so much".into());
+    }
+    Ok((data, shown))
+}
+
+// ---- Code 39 and Interleaved 2 of 5 ----
+
+/// How wide the wide bars are, in modules.
+const WIDE: u8 = 3;
+
+fn code39(value: &str) -> Result<Vec<u8>, String> {
+    const SIGNS: &[u8] = b"1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ-. *";
+    /// Which of five bars are wide, for the place in a row of ten.
+    const BARS: [u8; 10] = [
+        0b10001, 0b01001, 0b11000, 0b00101, 0b10100, 0b01100, 0b00011, 0b10010, 0b01010, 0b00110,
+    ];
+    /// Which of four gaps is wide, for each row of ten.
+    const GAPS: [u8; 4] = [0b0100, 0b0010, 0b0001, 0b1000];
+    if value.is_empty() {
+        return Err("a bar code needs a text".into());
+    }
+    if value.chars().count() > MAX_BARS_TEXT {
+        return Err(format!(
+            "a bar code holds at most {MAX_BARS_TEXT} characters"
+        ));
+    }
+    let mut out = Vec::new();
+    for c in std::iter::once('*')
+        .chain(value.chars())
+        .chain(std::iter::once('*'))
+    {
+        let inner = !out.is_empty();
+        let sign = |c: char| SIGNS.iter().position(|s| char::from(*s) == c);
+        let (bars, gaps) = match (sign(c), c) {
+            (None, '$') => (0, 0b1110),
+            (None, '/') => (0, 0b1101),
+            (None, '+') => (0, 0b1011),
+            (None, '%') => (0, 0b0111),
+            (Some(i), _) => (BARS[i % 10], GAPS[i / 10]),
+            (None, c) => {
+                let hint = if c.is_ascii_lowercase() {
+                    "; it has no small letters"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "\"{}\" cannot stand in Code 39, which knows A to Z, digits and - . $ / + % with spaces{hint}; \"code128\" knows more",
+                    c.escape_debug()
+                ));
+            }
+        };
+        if c == '*' && inner && out.len() < value.chars().count() * 10 {
+            return Err("a \"*\" cannot stand in Code 39, where it ends the code".into());
+        }
+        if inner {
+            out.push(1);
+        }
+        for i in 0..5 {
+            out.push(if bars >> (4 - i) & 1 == 1 { WIDE } else { 1 });
+            if i < 4 {
+                out.push(if gaps >> (3 - i) & 1 == 1 { WIDE } else { 1 });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn even_digits(value: &str) -> Result<Vec<u8>, String> {
+    let digits: Vec<u8> = value
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'-'))
+        .collect();
+    if digits.is_empty()
+        || digits.len() % 2 == 1
+        || digits.len() > MAX_BARS_TEXT
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
+        return Err(format!(
+            "an \"itf\" code holds an even number of digits, at most {MAX_BARS_TEXT}; a 0 in front makes it even"
+        ));
+    }
+    Ok(digits.iter().map(|d| d - b'0').collect())
+}
+
+/// Digits in pairs: the first one in the bars, the second in the gaps.
+fn itf(digits: &[u8]) -> Vec<u8> {
+    const WIDES: [u8; 10] = [
+        0b00110, 0b10001, 0b01001, 0b11000, 0b00101, 0b10100, 0b01100, 0b00011, 0b10010, 0b01010,
+    ];
+    let mut out = vec![1; 4];
+    for pair in digits.as_chunks::<2>().0 {
+        for i in (0..5).rev() {
+            for d in pair {
+                let wide = WIDES[usize::from(*d)] >> i & 1 == 1;
+                out.push(if wide { WIDE } else { 1 });
+            }
+        }
+    }
+    out.extend([WIDE, 1, 1]);
+    out
+}
+
+fn ean<const N: usize>(digits: &[u8; N]) -> Vec<u8> {
     /// Widths of gap, bar, gap, bar.
     const DIGITS: [[u8; 4]; 10] = [
         [3, 2, 1, 1],
@@ -737,7 +1076,6 @@ fn ean<const N: usize>(value: &str) -> Result<Vec<u8>, String> {
         0b000000, 0b001011, 0b001101, 0b001110, 0b010011, 0b011001, 0b011100, 0b010101, 0b010110,
         0b011010,
     ];
-    let digits = ean_digits::<N>(value)?;
     // The first digit of a long number is not drawn, but shown by the others.
     let (mirrored, drawn) = if N == 13 {
         (FIRST[usize::from(digits[0])], &digits[1..])
@@ -757,7 +1095,7 @@ fn ean<const N: usize>(value: &str) -> Result<Vec<u8>, String> {
         out.extend(widths);
     }
     out.extend([1, 1, 1]);
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -776,13 +1114,21 @@ mod tests {
 
     #[test]
     fn check_digits() {
-        assert_eq!(ean_digits::<13>("400638133393").map(|d| d[12]), Ok(1));
-        assert_eq!(ean_digits::<13>("4006381333931").map(|d| d[12]), Ok(1));
-        assert_eq!(ean_digits::<8>("7351353").map(|d| d[7]), Ok(7));
-        assert!(ean_digits::<13>("4006381333932").is_err());
-        assert!(ean_digits::<13>("40063813339").is_err());
-        assert!(ean_digits::<8>("7351353x").is_err());
-        assert_eq!(ean::<13>("4006381333931").map(|w| w.len()), Ok(59));
+        assert_eq!(
+            digits_with_check::<13>("EAN-13", "400638133393").map(|d| d[12]),
+            Ok(1)
+        );
+        assert_eq!(
+            digits_with_check::<13>("EAN-13", "4006381333931").map(|d| d[12]),
+            Ok(1)
+        );
+        assert_eq!(
+            digits_with_check::<8>("EAN-8", "7351353").map(|d| d[7]),
+            Ok(7)
+        );
+        assert!(digits_with_check::<13>("EAN-13", "4006381333932").is_err());
+        assert!(digits_with_check::<13>("EAN-13", "40063813339").is_err());
+        assert!(digits_with_check::<8>("EAN-8", "7351353x").is_err());
         for (value, kind, width) in [
             ("4006381333931", Kind::Ean13, 95),
             ("73513537", Kind::Ean8, 67),
@@ -860,6 +1206,116 @@ mod tests {
                     }
                     assert_eq!(turns != 0, m.get(x, y), "{text} at {x},{y}");
                 }
+            }
+        }
+    }
+
+    /// A number that changes with every module.
+    fn print_of(kind: Kind, text: &str) -> (usize, usize, u64) {
+        let s = Symbol::new(kind, Level::Medium, text).expect("code");
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for (x, y) in s.loops.iter().flatten() {
+            hash = (hash ^ u64::from(*x) << 16 ^ u64::from(*y)).wrapping_mul(0x100_0000_01b3);
+        }
+        for (a, b) in &s.bars {
+            hash = (hash ^ (*a as u64) << 16 ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        (s.width, s.height.unwrap_or(0), hash)
+    }
+
+    /// Codes like these, in all sizes, were read back by a scanner that has
+    /// nothing to do with Medu. They have to stay as they were.
+    #[test]
+    fn codes_stay_as_a_scanner_read_them() {
+        let long = "Zeile 12, Grüße! ".repeat(40);
+        let found: Vec<_> = [
+            (Kind::DataMatrix, "Hallo Welt 123456"),
+            (Kind::DataMatrix, &long),
+            (Kind::DataMatrix, "привет"),
+            (Kind::Gs1DataMatrix, "(01)04012345678901(10)AB1(17)271231"),
+            (Kind::Aztec, "Hallo Welt 123456, aber auch: Zeichen!"),
+            (Kind::Aztec, &long),
+            (Kind::Aztec, "привет"),
+            (Kind::Pdf417, "Hallo Welt 123456, Zeichen! 1234567890123456"),
+            (Kind::Pdf417, &long[..600]),
+            (Kind::Pdf417, "привет"),
+            (Kind::Code39, "HALLO-39 $/+%"),
+            (Kind::Itf, "12345678"),
+            (Kind::Itf14, "1540014128876"),
+            (Kind::UpcA, "03600029145"),
+            (Kind::Gs1128, "(01)04012345678901(10)AB1(17)271231"),
+        ]
+        .into_iter()
+        .map(|(kind, text)| print_of(kind, text))
+        .collect();
+        let known: &[(usize, usize, u64)] = &[
+            (18, 18, 16804637344874270771),
+            (96, 96, 15368742679929966889),
+            (18, 18, 7720112503060232463),
+            (18, 18, 6537340701505539597),
+            (23, 23, 10219513848553867617),
+            (87, 87, 13414812782645872695),
+            (19, 19, 913603494311473609),
+            (120, 33, 18068258546272700793),
+            (324, 108, 8223730105236440819),
+            (103, 33, 10604558656236256307),
+            (239, 0, 13700809376128498662),
+            (81, 0, 17299668683747163719),
+            (135, 0, 12359433870404715256),
+            (95, 0, 648682172355087787),
+            (255, 0, 13120283609431622936),
+        ];
+        assert_eq!(found, known);
+    }
+
+    #[test]
+    fn parts_of_gs1() {
+        let (data, shown) = gs1("(10)A(1)B(17)271231(21)9").expect("parts");
+        assert_eq!(data, "10A(1)B\u{1d}17271231219");
+        assert_eq!(shown, "(10)A(1)B(17)271231(21)9");
+        for (bad, says) in [
+            ("", "identifier"),
+            ("0104012345678901", "identifier"),
+            ("(1)23", "2 to 4 digits"),
+            ("(01)04012345678902", "should end in 1"),
+            ("(01)123", "14 digits"),
+            ("(17)27123", "6 digits"),
+            ("(10)", "1 to 90"),
+            ("(10)a b", "without spaces"),
+            ("(10)ä", "simple signs"),
+        ] {
+            let err = gs1(bad).expect_err(bad);
+            assert!(err.contains(says), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn what_codes_cannot_hold() {
+        let err =
+            |kind, text: &str| Symbol::new(kind, Level::High, text).expect_err("too much or wrong");
+        for kind in [
+            Kind::Code39,
+            Kind::Itf,
+            Kind::DataMatrix,
+            Kind::Aztec,
+            Kind::Pdf417,
+        ] {
+            err(kind, "");
+            err(kind, &"1".repeat(6001));
+        }
+        assert!(err(Kind::Code39, "abc").contains("small letters"));
+        err(Kind::Code39, "A*B");
+        err(Kind::Code39, "*");
+        err(Kind::Itf, "123");
+        err(Kind::Itf, "12a4");
+        err(Kind::UpcA, "036000291453");
+        err(Kind::Itf14, "15400141288764");
+        for n in 1..400 {
+            let text: String = (0..n)
+                .map(|i| char::from(b' ' + (i * 7 % 95) as u8))
+                .collect();
+            for kind in [Kind::DataMatrix, Kind::Aztec, Kind::Pdf417] {
+                Symbol::new(kind, Level::Low, &text).expect("code");
             }
         }
     }

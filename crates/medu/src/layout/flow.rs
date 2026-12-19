@@ -2487,7 +2487,8 @@ fn layout_barcode(
     const MAX: Abs = 1.0e5;
     // Sizes usual for reading from close by: 0.42 mm for the squares of a QR
     // code, 0.33 mm for the thinnest bar.
-    let natural = if symbol.height.is_some() { 1.2 } else { 0.935 };
+    let square = symbol.height == Some(symbol.width);
+    let natural = if square { 1.2 } else { 0.935 };
     let base = if region.is_finite() { region } else { 0.0 };
     let given =
         |r: Option<crate::geom::Rel>| r.map(|r| r.resolve(style.size, base).clamp(0.0, MAX));
@@ -2495,21 +2496,81 @@ fn layout_barcode(
     let across = (symbol.width + left + right) as f64;
     let width = given(b.width)
         // The height of a square code gives its width as well.
-        .or_else(|| given(b.height).filter(|_| symbol.height.is_some()))
+        .or_else(|| {
+            let high = symbol.height? + 2 * above;
+            given(b.height).map(|h| h * across / high as f64)
+        })
         .unwrap_or_else(|| (across * natural).min(region));
     let module = width / across;
     let height = match symbol.height {
         Some(h) => (h + 2 * above) as f64 * module,
         None => given(b.height).unwrap_or(2.0 * 72.0 / 2.54),
     };
-    let mut frame = Frame::new(Size::new(width, height));
+    // People read what the bars say below them.
+    let shown = symbol.height.is_none()
+        && b.show_value.unwrap_or(symbol.has_digits())
+        && width > 0.0
+        && height > 0.0;
+    let mut texts = Vec::new();
+    let mut high = height;
+    let mut shorter = 0.0;
+    if shown {
+        let mut size = if symbol.has_digits() {
+            shorter = (5.0 * module).min(height / 2.0);
+            11.0 * module
+        } else {
+            style.size.min(10.0)
+        };
+        let mut at = |engine: &mut Engine, size: Abs| -> Result<Abs> {
+            let st = Rc::new(style.clone()).with(|s| {
+                s.size = size;
+                s.align = HAlign::Start;
+                s.smart_quotes = model::SmartQuotes::Off;
+                s.hyphenate = Some(false);
+            });
+            texts.clear();
+            let mut widest: Abs = 0.0;
+            for (middle, text) in &symbol.below {
+                // It is one line, whatever stands in it.
+                let text = text.replace(' ', "\u{a0}");
+                let regions = Regions {
+                    expand: false,
+                    ..Regions::unbounded(f64::INFINITY)
+                };
+                let frame = layout_inline_block(engine, &[Node::Text(text)], &st, regions)?;
+                widest = widest.max(frame.size.w);
+                let x = (left as f64 + middle) * module - frame.size.w / 2.0;
+                texts.push((x, frame));
+            }
+            Ok(widest)
+        };
+        let widest = at(engine, size)?;
+        if !symbol.has_digits() && widest > width {
+            size *= width / widest;
+            at(engine, size)?;
+        }
+        let base = height - shorter
+            + if symbol.has_digits() {
+                module
+            } else {
+                0.3 * size
+            };
+        for (x, frame) in &mut texts {
+            // Figures are about two thirds of the size high.
+            let y = base + 0.67 * size - frame.baseline();
+            high = high.max(base + 0.95 * size);
+            *x = x.max(0.0);
+            frame.translate(Point::new(*x, y));
+        }
+    }
+    let mut frame = Frame::new(Size::new(width, high));
     if width > 0.0 && height > 0.0 {
         if let Some(paint) = &b.background {
             let back = Shape::rect(frame.size, paint.clone());
             frame.push(Point::ZERO, Item::Shape(back));
         }
         let at = Point::new(left as f64 * module, above as f64 * module);
-        let path = symbol.path(at, module, height);
+        let path = symbol.path(at, module, height, shorter);
         engine.spend(std::mem::size_of_val(path.as_slice()))?;
         let black = crate::paint::Paint::Solid(crate::geom::Color::BLACK);
         frame.push(
@@ -2521,6 +2582,9 @@ fn layout_barcode(
                 stroke: None,
             }),
         );
+    }
+    for (_, text) in texts {
+        frame.push_frame(Point::ZERO, text);
     }
     if !engine.in_figure {
         let tags = engine.tag(match b.alt.as_deref().map(str::trim) {
