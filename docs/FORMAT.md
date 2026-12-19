@@ -1517,8 +1517,9 @@ Texts, pictures, fonts, attachments and what `info` says are encrypted with AES
 and a key of 256 bits (PDF 2.0, or 1.7 with the extension that all common
 programs know). That is as safe as the password is hard to guess. What `allow`
 leaves out is only a request: whoever can open a file can also copy it with a
-program that does not care. How many pages the file has and how large its parts
-are can be seen without the password.
+program that does not care. Without the password it can still be seen of which
+kind the parts of the file are (contents, fonts, pictures with their size in
+pixels, attachments with their media type), how many and how large.
 
 A password has at most 127 bytes. Some programs, such as Preview on a Mac, open
 a file only if its password is made of plain letters, digits and signs without
@@ -1551,8 +1552,9 @@ then those of the offices that vouch for it. Whether others trust them is for
 their programs to say. The signature follows PAdES (level B-B) and goes together
 with all standards for archives and with `"ua-1"`. Its time is that of the
 computer, or `--date`; a proof of the time from a trusted office is not part of
-it, for Medu never uses the network. Only files that Medu wrote can be signed,
-and none that are encrypted.
+it, for Medu never uses the network. Only files can be
+signed that are just as Medu wrote them, not ones that another program saved
+anew, and none that are encrypted.
 
 ### Attachments
 
@@ -1708,7 +1710,7 @@ A document that worked may still bring warnings, for things that are probably
 not as meant: a label that does not exist, a word wider than its column, or
 text that is in the file but cannot be seen on the page, because it stands
 outside of it, is cut off, see-through, smaller than one point or in the colour
-of the paper. Look at them before the document goes out; `medu render --json`
+of what is behind it. Look at them before the document goes out; `medu render --json`
 gives them as data.
 
 ## Limits

@@ -1472,6 +1472,19 @@ fn scanned_pictures_that_paint_too_much_are_left_out() {
     );
     let itself = shown(&[part(&own, &scan(1)), shared]);
     assert!(itself[0].contains("is left out"), "{itself:?}");
+    // The same part named very often is read once, and many parts not at all.
+    let zeros = part("/Filter/FlateDecode", &packed(&vec![0; 30 << 20]));
+    let named = |n: usize, many: bool| {
+        let one = |i: usize| format!("<</JBIG2Globals {} 0 R>>", if many { 6 + i } else { 6 });
+        let all: String = (0..n).map(one).collect();
+        about(&format!("/DecodeParms[{all}]"))
+    };
+    let often = shown(&[part(&named(5000, false), &scan(1)), zeros.clone()]);
+    assert_eq!(often, Vec::<String>::new());
+    let mut objects = vec![part(&named(3, true), &scan(1))];
+    objects.extend([zeros.clone(), zeros.clone(), zeros]);
+    let many = shown(&objects);
+    assert!(many[0].contains("is left out"), "{many:?}");
 }
 
 /// A picture in JPEG 2000 may bring its own colours.

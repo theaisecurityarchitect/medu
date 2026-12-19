@@ -22,6 +22,8 @@ fn doc(pdf: Value) -> Value {
             { "type": "heading", "text": "SECRET heading" },
             "SECRET words",
             { "type": "field", "name": "SECRET", "value": "SECRET", "description": "SECRET" },
+            [{ "type": "field", "kind": "radio", "name": "r", "value": "SECRET", "checked": true },
+             { "type": "field", "kind": "checkbox", "name": "c", "value": "SECRET" }],
             { "type": "heading", "text": "Größe", "label": "g" }, { "type": "ref", "to": "g" },
             { "type": "link", "to": "https://example.org/SECRET", "text": "link" }
         ] })
@@ -51,7 +53,14 @@ fn encrypted_files_open_with_their_password() {
             assert_eq!(content(&file, "owner"), Some(plain.clone()));
             assert_eq!(content(&file, "wrong"), None);
             assert_eq!(content(&file, ""), None);
-            assert_eq!(has(&file, "/ExtensionLevel 8"), version == "1.7");
+            assert!(has(
+                &file,
+                if version == "1.7" {
+                    "%PDF-1.7"
+                } else {
+                    "%PDF-2.0"
+                }
+            ));
         }
     }
     // Without a password everybody can open it, but not change it.
@@ -69,9 +78,28 @@ fn nothing_readable_is_left_in_an_encrypted_file() {
     let set = doc(json!({ "encryption": { "password": "open me" },
         "attachments": [{ "file": "data:text/plain;base64,U0VDUkVU", "name": "SECRET.txt" }] }));
     let file = render(&set).unwrap();
-    for word in ["SECRET", "open me", "example.org", "<FEFF", "pdf:Producer"] {
+    for word in [
+        "/Widths",
+        "/DW",
+        "/FontDescriptor",
+        "/Kids",
+        "SECRET",
+        "open me",
+        "example.org",
+        "<FEFF",
+        "pdf:Producer",
+    ] {
         assert!(!has(&file, word), "{word}");
     }
+    // The number of the file tells nothing: without a password it is a sum
+    // over what the file says, by which guesses could be tried.
+    let id = |file: &[u8]| {
+        let at = file.windows(3).rposition(|w| w == b"/ID").unwrap();
+        file[at..at + 70].to_vec()
+    };
+    let same = render(&doc(json!({}))).unwrap();
+    assert_eq!(id(&same), id(&render(&doc(json!({}))).unwrap()));
+    assert_ne!(id(&file), id(&render(&set).unwrap()));
     // Each time with other keys.
     assert_ne!(file, render(&set).unwrap());
 }

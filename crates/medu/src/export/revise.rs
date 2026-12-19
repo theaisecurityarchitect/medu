@@ -2,6 +2,11 @@
 //! and the table of all parts is written anew, or the changes are put behind
 //! the file. It reads only what Medu writes itself: tables as text, and no
 //! parts within others.
+//!
+//! Who signs a file hands over one from elsewhere. Then every byte has to
+//! belong to something that is known, and nothing may be there twice, as
+//! programs could otherwise read it in another way than this one, and show
+//! something else once more was put behind it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_ID: u32 = 10_000_000;
 /// How often a file may have been changed.
 const MAX_CHANGES: usize = 1000;
+/// What the end of a file that Medu wrote may say of it.
+#[cfg(feature = "signatures")]
+const KNOWN: [&[u8]; 6] = [b"Size", b"Root", b"Info", b"ID", b"Prev", b"Encrypt"];
 
 /// A PDF taken apart.
 pub struct Revision<'a> {
@@ -127,27 +135,90 @@ pub fn after_value(data: &[u8], at: usize) -> Option<usize> {
 /// The entries of the dictionary at the beginning of a part: where each name
 /// and its value begins and ends.
 fn entries(part: &[u8]) -> Vec<(usize, usize, usize, usize)> {
+    all_entries(part).0
+}
+
+/// The same, and whether nothing else stands in the dictionary.
+fn all_entries(part: &[u8]) -> (Vec<(usize, usize, usize, usize)>, bool) {
     let mut out = Vec::new();
     let mut at = after_blanks(part, 0);
     if !part[at..].starts_with(b"<<") {
-        return out;
+        return (out, false);
     }
     at += 2;
     loop {
         at = after_blanks(part, at);
         if part.get(at) != Some(&b'/') {
-            return out;
+            return (out, part[at..].starts_with(b">>"));
         }
         let Some(name) = after_value(part, at) else {
-            return out;
+            return (out, false);
         };
         let from = after_blanks(part, name);
         let Some(to) = after_value(part, from) else {
-            return out;
+            return (out, false);
         };
         out.push((at, name, from, to));
         at = to;
     }
+}
+
+/// Whether every program reads the dictionary at the beginning of a part in
+/// the same way: each name is there once and written as it is, and there are
+/// no remarks.
+#[cfg(feature = "signatures")]
+fn is_plain(part: &[u8]) -> bool {
+    let (all, is_whole) = all_entries(part);
+    let mut names = std::collections::HashSet::new();
+    is_whole
+        && all.iter().all(|(from, to, value, end)| {
+            let name = &part[from + 1..*to];
+            !name.contains(&b'#') && names.insert(name) && !has_remark(&part[*value..*end])
+        })
+}
+
+/// Whether there is a remark in a value, outside of its texts.
+#[cfg(feature = "signatures")]
+fn has_remark(value: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(b) = value.get(at) {
+        at = match b {
+            b'%' => return true,
+            b'(' => match after_string(value, at) {
+                Some(end) => end,
+                None => return true,
+            },
+            _ => at + 1,
+        };
+    }
+    false
+}
+
+/// Whether a part holds one value, with the bytes of a stream if it is one,
+/// and nothing else. `whole` goes from its number to the next part.
+#[cfg(feature = "signatures")]
+fn is_whole(whole: &[u8], id: u32) -> bool {
+    let read = || {
+        let rest = whole.strip_prefix(format!("{id} 0 obj").as_bytes())?;
+        let from = after_blanks(rest, 0);
+        let end = after_value(rest, from)?;
+        let mut after = rest[end..].trim_ascii_start();
+        if let Some(stream) = after.strip_prefix(b"stream") {
+            let stream = stream.strip_prefix(b"\r").unwrap_or(stream);
+            let stream = stream.strip_prefix(b"\n")?;
+            if !is_plain(&rest[from..end]) {
+                return None;
+            }
+            let len: usize = std::str::from_utf8(get(&rest[from..end], "Length")?)
+                .ok()?
+                .parse()
+                .ok()?;
+            after = stream.get(len..)?.trim_ascii_start();
+            after = after.strip_prefix(b"endstream")?.trim_ascii_start();
+        }
+        Some(after.strip_prefix(b"endobj")?.trim_ascii().is_empty())
+    };
+    read() == Some(true)
 }
 
 /// What the dictionary at the beginning of a part says about a name, which is
@@ -249,8 +320,19 @@ fn number(data: &[u8], at: usize) -> Option<(usize, usize)> {
 }
 
 impl<'a> Revision<'a> {
-    /// Takes a file apart.
+    /// Takes a file apart that Medu just wrote.
     pub fn read(pdf: &'a [u8]) -> Option<Self> {
+        Self::read_as(pdf, false)
+    }
+
+    /// The same for a file from elsewhere. It is refused if anything in it
+    /// is not as Medu writes it.
+    #[cfg(feature = "signatures")]
+    pub fn read_strictly(pdf: &'a [u8]) -> Option<Self> {
+        Self::read_as(pdf, true)
+    }
+
+    fn read_as(pdf: &'a [u8], strict: bool) -> Option<Self> {
         let start = find_last(pdf, b"startxref")?;
         let (last, _) = number(pdf, start + 9)?;
         // The newest table comes first, and what it says counts.
@@ -258,11 +340,18 @@ impl<'a> Revision<'a> {
         let mut known = BTreeMap::new();
         let mut trailer = None;
         let mut next = Some(last);
+        // Every place that a table names, with the number of the part.
+        let mut spots: Vec<(usize, u32)> = Vec::new();
+        let mut after_tables = Vec::new();
         while let Some(table) = next {
-            if tables.contains(&table) || tables.len() >= MAX_CHANGES {
+            // Each table lies before the one that names it, and ends there.
+            let limit = tables.last().copied().unwrap_or(pdf.len());
+            if table >= limit || tables.len() >= MAX_CHANGES {
                 return None;
             }
             tables.push(table);
+            let pdf = &pdf[..limit];
+            let mut here = std::collections::HashSet::new();
             let mut at = table.checked_add(4)?;
             if pdf.get(table..at)? != b"xref" {
                 return None;
@@ -277,11 +366,17 @@ impl<'a> Revision<'a> {
                 at = next;
                 for i in 0..count {
                     let (place, next) = number(pdf, at)?;
-                    let (_, next) = number(pdf, next)?;
+                    let (age, next) = number(pdf, next)?;
                     let kind = after_blanks(pdf, next);
                     let id = u32::try_from(first.checked_add(i)?).ok()?;
-                    if id > MAX_ID {
+                    if id > MAX_ID || (strict && !here.insert(id)) {
                         return None;
+                    }
+                    if pdf.get(kind)? == &b'n' {
+                        if strict && age != 0 {
+                            return None;
+                        }
+                        spots.push((place, id));
                     }
                     known
                         .entry(id)
@@ -290,17 +385,69 @@ impl<'a> Revision<'a> {
                 }
             }
             let from = after_blanks(pdf, at + 7);
-            let about = pdf.get(from..after_value(pdf, from)?)?;
+            let end = after_value(pdf, from)?;
+            let about = pdf.get(from..end)?;
+            #[cfg(feature = "signatures")]
+            if strict {
+                // Parts beyond the size do not exist for some programs.
+                let (size, _) = number(get(about, "Size")?, 0)?;
+                let is_known =
+                    |e: &(usize, usize, usize, usize)| KNOWN.contains(&&about[e.0 + 1..e.1]);
+                if !is_plain(about)
+                    || !entries(about).iter().all(is_known)
+                    || here.iter().any(|id| *id as usize >= size)
+                {
+                    return None;
+                }
+            }
+            after_tables.push((table, end));
             next = match get(about, "Prev") {
                 Some(before) => Some(number(before, 0)?.0),
                 None => None,
             };
             trailer.get_or_insert(about);
         }
-        // A part ends before the next part or table.
-        let mut ends: Vec<usize> = known.values().flatten().copied().collect();
+        // A part ends before the next part or table, also before one that is
+        // no longer used.
+        let mut ends: Vec<usize> = spots.iter().map(|s| s.0).collect();
         ends.extend(&tables);
         ends.sort_unstable();
+        ends.dedup();
+        #[cfg(feature = "signatures")]
+        if strict {
+            let end_of = |place: usize| {
+                let next = ends.get(ends.partition_point(|e| *e <= place));
+                next.copied().unwrap_or(pdf.len())
+            };
+            spots.sort_unstable();
+            spots.dedup();
+            // Two numbers for one place would be refused here as well.
+            let whole = |(place, id): &(usize, u32)| {
+                pdf.get(*place..end_of(*place))
+                    .is_some_and(|w| is_whole(w, *id))
+            };
+            let close = |(table, end): &(usize, usize)| {
+                let said = format!("startxref\n{table}\n%%EOF");
+                let rest = pdf.get(*end..end_of(*table));
+                rest.is_some_and(|r| r.trim_ascii() == said.as_bytes())
+            };
+            let first = *ends.first()?;
+            let begin = pdf.get(..first)?;
+            let is_header = first < 64
+                && begin.starts_with(b"%PDF-")
+                && begin
+                    .trim_ascii_end()
+                    .split(|b| *b == b'\n')
+                    .all(|line| line.starts_with(b"%") && !line.contains(&b'\r'));
+            let size = trailer.and_then(|t| number(get(t, "Size")?, 0));
+            let (size, _) = size?;
+            if known.keys().any(|id| *id as usize >= size) {
+                return None;
+            }
+            if !is_header || !spots.iter().all(whole) || !after_tables.iter().all(close) {
+                return None;
+            }
+        }
         let header = pdf.get(..*ends.first()?)?;
         let mut parts = BTreeMap::new();
         for (id, place) in known {
@@ -357,6 +504,12 @@ impl<'a> Revision<'a> {
         self.parts.insert(id, Cow::Owned(part));
     }
 
+    /// Whether all programs read the dictionary of a part in the same way.
+    #[cfg(feature = "signatures")]
+    pub fn is_plain(&self, id: u32) -> bool {
+        self.part(id).is_some_and(is_plain)
+    }
+
     /// Sets a value in the dictionary of a part.
     pub fn set(&mut self, id: u32, name: &str, value: &str) -> Option<()> {
         let changed = set(self.part(id)?, name, Some(value.as_bytes()));
@@ -407,6 +560,60 @@ impl<'a> Revision<'a> {
         out.extend_from_slice(&trailer);
         out.extend_from_slice(format!("\nstartxref\n{table}\n%%EOF\n").as_bytes());
         (out, places)
+    }
+
+    /// Writes the file with a table that is a stream. `within` says which
+    /// parts lie in others: their numbers, those of the others, and which one
+    /// within it each is.
+    #[cfg(feature = "encryption")]
+    pub fn write_packed<E>(
+        &self,
+        within: &[(u32, u32, u16)],
+        pack: impl Fn(&[u8]) -> Result<Vec<u8>, E>,
+    ) -> Option<Vec<u8>> {
+        let size: usize = self.parts.values().map(|p| p.len() + 48).sum();
+        let mut out = Vec::with_capacity(self.header.len() + size + 1024);
+        out.extend_from_slice(self.header);
+        let last = self.parts.keys().copied();
+        let last = last.chain(within.iter().map(|w| w.0)).max()?;
+        let table = last + 1;
+        // The kind, and two numbers for each part. Those not used are free.
+        let mut rows = vec![(0_u8, 0_u32, 0_u16); table as usize + 1];
+        for (id, part) in &self.parts {
+            rows[*id as usize] = (1, u32::try_from(out.len()).ok()?, 0);
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(part);
+            out.extend_from_slice(b"\nendobj\n\n");
+        }
+        for (id, stream, i) in within {
+            rows[*id as usize] = (2, *stream, *i);
+        }
+        let at = out.len();
+        rows[table as usize] = (1, u32::try_from(at).ok()?, 0);
+        let mut data = Vec::with_capacity(7 * rows.len());
+        for (kind, a, b) in &rows {
+            data.push(*kind);
+            data.extend(a.to_be_bytes());
+            data.extend(b.to_be_bytes());
+        }
+        let data = pack(&data).ok()?;
+        let mut about = self.trailer.clone();
+        for (name, value) in [
+            ("Length", data.len().to_string()),
+            ("Filter", "/FlateDecode".into()),
+            ("W", "[1 4 2]".into()),
+            ("Size", rows.len().to_string()),
+            ("Type", "/XRef".into()),
+        ] {
+            about = set(&about, name, Some(value.as_bytes()));
+        }
+        out.extend_from_slice(format!("{table} 0 obj\n").as_bytes());
+        out.extend_from_slice(&set(&about, "Prev", None));
+        out.extend_from_slice(b"\nstream\n");
+        out.extend_from_slice(&data);
+        out.extend_from_slice(b"\nendstream\nendobj\n\n");
+        out.extend_from_slice(format!("startxref\n{at}\n%%EOF").as_bytes());
+        Some(out)
     }
 
     /// Writes the file.

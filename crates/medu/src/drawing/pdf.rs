@@ -256,11 +256,10 @@ fn scan_work(stream: &Stream<'_>, data: &[u8]) -> Option<u64> {
             hayro_jbig2::DecodeError::Cancelled | hayro_jbig2::DecodeError::MemoryLimitExceeded
         )
     };
-    let shared = shared_scans(stream);
+    let shared = shared_scans(stream)?;
     // There is one place for what is shared. Whichever is used, all are tried.
     let mut globals = Vec::new();
     for part in &shared {
-        shared_size(part)?;
         let part = part.decoded_data().ok()?;
         match hayro_jbig2::Globals::new(&part, &settings) {
             Ok(g) => globals.push(Some(g)),
@@ -534,27 +533,34 @@ fn from_guesses(data: &[u8], dict: &Dict<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// What a scanned picture shares with others.
-fn shared_scans<'a>(picture: &Stream<'a>) -> Vec<Stream<'a>> {
-    let mut found = Vec::new();
+/// What a scanned picture shares with others, each part once. `None` if that is
+/// more than is sound.
+fn shared_scans<'a>(picture: &Stream<'a>) -> Option<Vec<Stream<'a>>> {
+    /// More filters than this are not followed either.
+    const MOST: usize = 8;
+    let mut found: Vec<Stream<'a>> = Vec::new();
+    let mut bytes = 0;
     for key in ["DP", "DecodeParms"] {
         let dict = picture.dict();
         let one = dict.get::<Dict<'_>>(key);
         let all = dict.get::<Array<'_>>(key);
         let all = all.iter().flat_map(|a| a.iter::<Object<'_>>());
-        found.extend(
-            one.into_iter()
-                .chain(all.filter_map(Object::into_dict))
-                .filter_map(|d| d.get::<Stream<'_>>("JBIG2Globals")),
-        );
+        let parts = one
+            .into_iter()
+            .chain(all.filter_map(Object::into_dict))
+            .filter_map(|d| d.get::<Stream<'_>>("JBIG2Globals"));
+        for part in parts {
+            if found.iter().any(|f| f.obj_id() == part.obj_id()) {
+                continue;
+            }
+            bytes += shared_size(&part)?.bytes;
+            if found.len() == MOST || bytes > MAX_PART {
+                return None;
+            }
+            found.push(part);
+        }
     }
-    found
-}
-
-/// Whether what a picture shares with others is of a sound size.
-fn shared_fits(picture: &Stream<'_>) -> bool {
-    let shared = shared_scans(picture);
-    shared.iter().all(|part| shared_size(part).is_some())
+    Some(found)
 }
 
 /// How large a part is that scanned pictures share. If it was packed as such a
@@ -1893,7 +1899,8 @@ impl<'a> Painter<'_, '_, '_> {
         });
         let all = std::iter::once((stream, u64::from(w) * u64::from(h))).chain(masks);
         for (part, mut pixels) in all {
-            let inner = unpacked(part, MAX_UNPACKED).filter(|_| shared_fits(part));
+            self.look_at_clock();
+            let inner = unpacked(part, MAX_UNPACKED).filter(|_| shared_scans(part).is_some());
             let Some(inner) = inner else {
                 self.notes.insert(TOO_MANY);
                 return false;

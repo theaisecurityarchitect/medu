@@ -442,6 +442,9 @@ fn values_stay_one_part_of_a_formula() {
             json!(0),
             r"\left( y \right)",
         ),
+        // Two backslashes are a new line, and what follows are letters.
+        (r"x\\frac{{a}}y", json!("+"), json!(0), r"x\\frac+y"),
+        (r"x\\\frac{{a}}y", json!("+"), json!(0), r"x\\\frac{+}y"),
         (r"{{ 'a' }}{{ '+' }}{{a}}", json!(2), json!(0), r"a+2"),
         (r"\frac1{{b}}", json!(0), json!(34), r"\frac{1}{34}"),
         (r"\binom n{{b}}", json!(0), json!("ab"), r"\binom{n}{ab}"),
@@ -616,5 +619,146 @@ fn text_of_the_colour_of_a_tight_or_mixed_ground_is_reported() {
     ];
     for content in seen {
         assert_eq!(warned(json!([content])), Vec::<String>::new(), "{content}");
+    }
+}
+
+/// What lies behind a text may be drawn in many ways: as an outline with many
+/// points, as a line, as parts side by side, or mixed with what is below.
+#[test]
+fn text_is_compared_with_what_is_really_behind_it() {
+    let warned = |content: Value| layout(&json!({ "medu": 1, "content": content })).warnings;
+    let place = |x: &str, y: &str, content: Value| json!({ "type": "place", "align": "top left", "dx": x, "dy": y, "content": [content] });
+    let text =
+        |color: &str| json!({ "type": "paragraph", "text": "Geheim ist das", "color": color });
+    let rect = |w: &str, fill: Value| json!({ "type": "rect", "width": w, "height": "2cm", "fill": fill, "stroke": "none" });
+    let on = |ground: Value, color: &str| {
+        json!([
+            place("0pt", "0pt", ground),
+            place("5mm", "5mm", text(color))
+        ])
+    };
+    let side = |i: usize| -> Vec<Value> {
+        (0..20)
+            .map(|n| {
+                let (x, y) = [(n, 0), (20, n), (20 - n, 20), (0, 20 - n)][i];
+                json!([format!("{}pt", x * 20), format!("{}pt", y * 3)])
+            })
+            .collect()
+    };
+    let points: Vec<Value> = (0..4).flat_map(side).collect();
+    let polygon =
+        json!({ "type": "polygon", "points": points, "fill": "#0000ff", "stroke": "none" });
+    let line = json!({ "type": "line", "length": "8cm", "angle": 0.01, "stroke": { "thickness": "4cm", "paint": "#0000ff" } });
+    let dashed = json!({ "type": "line", "length": "8cm", "stroke": { "thickness": "4cm", "paint": "#0000ff", "dash": ["5cm", "1pt"] } });
+    let checks =
+        json!({ "pattern": "checks", "color": "#ffffff", "background": "#f8f8f8", "gap": "2pt" });
+    let pale = json!({ "gradient": "linear", "stops": ["#ffffff", "#f0f0f0"] });
+    let frame = |path: Value| {
+        place(
+            "0pt",
+            "1cm",
+            json!({ "type": "curve", "path": path, "stroke": { "thickness": "1cm", "paint": "#0000ff" } }),
+        )
+    };
+    // The side along the text is the one that closes the outline.
+    let closed = frame(
+        json!([{ "move": ["8cm", "0cm"] }, { "line": ["8cm", "3cm"] }, { "line": ["0cm", "3cm"] }, { "line": ["0cm", "0cm"] }, { "close": true }]),
+    );
+    let halves = |color: &str| {
+        json!([
+            place("0pt", "0pt", rect("3cm", json!("#0000fffb"))),
+            place("3cm", "0pt", rect("5cm", json!("#0000fffb"))),
+            place("5mm", "5mm", text(color))
+        ])
+    };
+    let svg = |body: &str| {
+        let body = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"300\" height=\"100\">{body}</svg>"
+        );
+        let code: String = body.bytes().map(|b| format!("%{b:02X}")).collect();
+        json!([{ "type": "image", "src": format!("data:image/svg+xml,{code}"), "alt": "x" }])
+    };
+    let words = |color: &str| {
+        format!("<text x=\"20\" y=\"50\" font-size=\"20\" fill=\"{color}\">Geheim ist das</text>")
+    };
+    let ground = |style: &str| {
+        format!("<rect width=\"300\" height=\"100\" fill=\"blue\" style=\"{style}\"/>")
+    };
+    let (blue, white) = (words("blue"), words("white"));
+    let sliver = format!(
+        "<clipPath id=\"c\"><path d=\"M0 0L300 99.9L300 100Z\"/></clipPath><g clip-path=\"url(#c)\">{}</g>",
+        words("black")
+    );
+    let shut = |more: &str| {
+        format!(
+            "<mask id=\"m\"><rect width=\"300\" height=\"100\" fill=\"{more}\"/></mask><g mask=\"url(#m)\">{}</g>",
+            ground("")
+        )
+    };
+    let hidden = [
+        ("many points", on(polygon.clone(), "#0000ff")),
+        ("slanted line", on(line.clone(), "#0000ff")),
+        ("dashed line", on(dashed, "#0000ff")),
+        ("checks", on(rect("8cm", checks), "white")),
+        ("pale gradient", on(rect("8cm", pale), "#f8f8f8")),
+        (
+            "closed outline",
+            json!([closed, place("12mm", "8mm", text("#0000ff"))]),
+        ),
+        ("halves", halves("#0000ff")),
+        (
+            "multiplied",
+            svg(&(ground("mix-blend-mode:multiply") + &blue)),
+        ),
+        ("sliver", svg(&sliver)),
+        ("mask", svg(&(shut("white") + &blue))),
+        (
+            "in a group",
+            svg(&format!("<g opacity=\"0.5\">{}{blue}</g>", ground(""))),
+        ),
+        (
+            "in a mixed group",
+            svg(&format!(
+                "<g style=\"mix-blend-mode:multiply\">{}{blue}</g>",
+                ground("")
+            )),
+        ),
+        (
+            "two lines that go around nothing",
+            svg(&format!("<path d=\"M0 0H300M300 0V100\"/>{white}")),
+        ),
+    ];
+    for (name, content) in hidden {
+        let warnings = warned(content);
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("Geheim"),
+            "{name}: {warnings:?}"
+        );
+    }
+    let shadow = words("black").replace("\"50\"", "\"51\"");
+    let seen = [
+        ("many points", on(polygon, "white")),
+        ("slanted line", on(line, "white")),
+        (
+            "closed outline",
+            json!([closed, place("12mm", "8mm", text("white"))]),
+        ),
+        ("halves", halves("white")),
+        (
+            "multiplied",
+            svg(&(ground("mix-blend-mode:multiply") + &white)),
+        ),
+        ("half a mask", svg(&(shut("#888") + &blue))),
+        (
+            "in a mixed group",
+            svg(&format!(
+                "<g style=\"mix-blend-mode:multiply\">{}{white}</g>",
+                ground("")
+            )),
+        ),
+        ("shadow", svg(&(shadow + &white))),
+    ];
+    for (name, content) in seen {
+        assert_eq!(warned(content), Vec::<String>::new(), "{name}");
     }
 }

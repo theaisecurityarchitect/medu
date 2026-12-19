@@ -1466,10 +1466,11 @@ pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
     let start = before
         .trim_end_matches('*')
         .trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let command = start
-        .strip_suffix('\\')
-        .map(|_| before[start.len()..].trim_end_matches('*'))
-        .unwrap_or_default();
+    let command = if begins_command(start) {
+        before[start.len()..].trim_end_matches('*')
+    } else {
+        ""
+    };
     if !command.is_empty() && is_bracket(command, text) {
         return text.into();
     }
@@ -1499,12 +1500,18 @@ fn is_second(before: &str) -> bool {
     }
     let start = signs.as_str().trim_end();
     let name = start.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    name.ends_with('\\')
+    begins_command(name)
         && match &start[name.len()..] {
             "sqrt" => false,
             "overset" | "underset" | "stackrel" => true,
             command => takes_parts(command),
         }
+}
+
+/// Whether the letters behind a text are the name of a command. Two backslashes
+/// are a new line, and what follows them are only letters.
+fn begins_command(text: &str) -> bool {
+    (text.len() - text.trim_end_matches('\\').len()) % 2 == 1
 }
 
 /// Whether a text is the bracket that a command such as `\left` asks for.

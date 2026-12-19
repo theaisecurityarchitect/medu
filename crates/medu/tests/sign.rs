@@ -268,6 +268,11 @@ fn signatures_that_cannot_be_are_refused() {
         ("2026-01-01T00:00:00+99:00", "written as"),
         ("", "written as"),
         ("ä-é-üT1:2Z", "written as"),
+        ("2026-04-31T12:00:00Z", "written as"),
+        ("2027-02-29T12:00:00Z", "written as"),
+        ("2026-01-01T00:00:00Z01:00", "written as"),
+        ("2026-01-01T00:00:00+01:99", "written as"),
+        ("2026-01-01T00:00:00.abcZ", "written as"),
     ] {
         let about = Signing {
             date: date.into(),
@@ -325,4 +330,98 @@ fn signatures_that_cannot_be_are_refused() {
         }
         let _ = sign(&changed, signer, &about(None));
     }
+}
+
+/// Another file with its table, as a program of somebody else might write it.
+fn file(parts: &[&str], more: &str) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut places = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        places.push(out.len());
+        out.extend(format!("{} 0 obj\n{part}\nendobj\n\n", i + 1).into_bytes());
+    }
+    let table = out.len();
+    let size = parts.len() + 1;
+    out.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").into_bytes());
+    for place in places {
+        out.extend(format!("{place:010} 00000 n \n").into_bytes());
+    }
+    out.extend(
+        format!("trailer\n<</Size {size}/Root 1 0 R{more}>>\nstartxref\n{table}\n%%EOF")
+            .into_bytes(),
+    );
+    out
+}
+
+#[test]
+fn files_that_can_be_read_in_two_ways_are_not_signed() {
+    let all = signers();
+    let sign = |file: &[u8]| sign(file, &all[1].0, &about(None));
+    let parts = [
+        "<</Type/Catalog/Pages 2 0 R/AcroForm 4 0 R>>",
+        "<</Type/Pages/Count 1/Kids[3 0 R]>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>",
+        "<</Fields[]>>",
+    ];
+    let good = file(&parts, "");
+    let once = sign(&good).unwrap();
+    assert!(sign(&once).is_ok());
+    // Another table, the same name twice or written in another way, a size
+    // that hides parts, and what nobody knows.
+    for more in [
+        "/XRefStm 9",
+        "/Prev 9/Prev 9",
+        "/Pr#65v 9",
+        "/Size 2",
+        "/Other 1",
+        " % remark\n",
+        "/Info[%\n]",
+    ] {
+        assert!(sign(&file(&parts, more)).is_err(), "{more}");
+    }
+    for (i, part) in [
+        (
+            0,
+            "<</Type/Catalog/Pages 2 0 R/Pages 3 0 R/AcroForm 4 0 R>>",
+        ),
+        (0, "<</Type/Catalog/Pages 2 0 R/Acro#46orm 4 0 R>>"),
+        // One that is written within the catalog would be lost.
+        (
+            0,
+            "<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[3 0 R]>>>>",
+        ),
+        (
+            2,
+            "<</Type/Page/Parent 2 0 R/Contents 3 0 R/#43ontents 4 0 R>>",
+        ),
+        (3, "<</Fields[3 0 R 3 0 R]>>"),
+        (3, "<</Fields[]>>\nendobj\n9 0 obj 1"),
+        (1, "<</Type/Pages/Count 1/Kids[2 0 R]>>"),
+    ] {
+        let mut parts = parts;
+        parts[i] = part;
+        assert!(sign(&file(&parts, "")).is_err(), "{part}");
+    }
+    // Words between the parts, before and after them.
+    for (at, word) in [
+        (9, "x"),
+        (good.len(), "\n1 0 obj 2 endobj"),
+        (good.len() - 5, "5"),
+    ] {
+        let mut changed = good.clone();
+        changed.splice(at..at, word.bytes());
+        assert!(sign(&changed).is_err(), "{word}");
+    }
+}
+
+#[test]
+fn a_second_signature_does_not_repeat_the_first_field() {
+    let field = |name: &str| json!({ "type": "field", "name": name, "kind": "signature" });
+    let start = render(json!({}), json!([field("buyer"), field("seller")]));
+    let all = signers();
+    let once = sign(&start, &all[1].0, &about(Some("seller"))).unwrap();
+    let twice = sign(&once, &all[1].0, &about(Some("buyer"))).unwrap();
+    let more = &twice[once.len()..];
+    assert!(find(more, b"(buyer)").is_some());
+    assert!(find(more, b"(seller)").is_none());
 }

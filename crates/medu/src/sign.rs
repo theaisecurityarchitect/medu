@@ -5,6 +5,8 @@
 //! the file, so that earlier signatures stay whole. There is no time from a
 //! trusted source in it, since Medu never uses the network.
 
+use std::collections::HashSet;
+
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::pkcs8::EncodePublicKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
@@ -192,8 +194,15 @@ fn common_name(mut subject: &[u8]) -> Option<String> {
 
 /// The minutes since the beginning of 1970.
 fn minutes(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Option<i64> {
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if is_leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || !(1..=days).contains(&day)
         || !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
     {
@@ -252,7 +261,10 @@ fn date(text: &str) -> Result<(String, i64), String> {
         let (h, min) = (clock.next()?, clock.next()?);
         let s = clock.next().unwrap_or("00");
         // Parts of a second have no place in a PDF.
-        let s = s.split('.').next()?;
+        let (s, part) = s.split_once('.').unwrap_or((s, "0"));
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         if clock.next().is_some() || y.len() != 4 || [m, d, h, min, s].iter().any(|p| p.len() != 2)
         {
             return None;
@@ -263,8 +275,17 @@ fn date(text: &str) -> Result<(String, i64), String> {
             (0, "Z".to_owned())
         } else {
             let (hours, rest) = zone[1..].split_once(':')?;
-            let both = numbers(hours, hours.len())?[0] * 60 + numbers(rest, rest.len())?[0];
-            if hours.len() != 2 || rest.len() != 2 || both > 14 * 60 {
+            let (more, least) = (
+                numbers(hours, hours.len())?[0],
+                numbers(rest, rest.len())?[0],
+            );
+            let both = more * 60 + least;
+            if zone.starts_with('Z')
+                || hours.len() != 2
+                || rest.len() != 2
+                || least > 59
+                || both > 14 * 60
+            {
                 return None;
             }
             let sign = &zone[..1];
@@ -477,23 +498,31 @@ fn list(value: &[u8]) -> Vec<u32> {
 
 /// The signature fields of a file: their parts, names, and whether they are
 /// free.
-fn fields(file: &Revision<'_>, form: &[u8]) -> Vec<(u32, Vec<u8>, bool)> {
+fn fields(file: &Revision<'_>, form: &[u8]) -> Option<Vec<(u32, Vec<u8>, bool)>> {
     let all = get(form, "Fields").map(list).unwrap_or_default();
-    all.into_iter()
-        .filter_map(|id| {
-            let part = file.part(id)?;
-            (get(part, "FT")? == b"/Sig").then(|| {
-                let name = get(part, "T").unwrap_or_default().to_vec();
-                (id, name, get(part, "V").is_none())
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for id in all {
+        // A field that is there twice is none of Medu's.
+        if !seen.insert(id) {
+            return None;
+        }
+        let Some(part) = file.part(id) else {
+            continue;
+        };
+        if get(part, "FT") == Some(b"/Sig") {
+            let name = get(part, "T").unwrap_or_default().to_vec();
+            out.push((id, name, get(part, "V").is_none()));
+        }
+    }
+    Some(out)
 }
 
 /// The first page.
 fn first_page(file: &Revision<'_>, root: u32) -> Option<u32> {
     let mut at = file.leads_to(root, "Pages")?;
-    for _ in 0..64 {
+    let mut seen = HashSet::new();
+    while seen.len() < 64 && seen.insert(at) {
         let part = file.part(at)?;
         if get(part, "Type")? == b"/Page" {
             return Some(at);
@@ -506,13 +535,16 @@ fn first_page(file: &Revision<'_>, root: u32) -> Option<u32> {
 /// Puts a field that nobody sees on the first page.
 fn add_field(file: &mut Revision<'_>, root: u32, form: u32) -> Option<u32> {
     let page = first_page(file, root)?;
-    let taken: Vec<&[u8]> = list(get(file.part(form)?, "Fields")?)
+    if !file.is_plain(page) {
+        return None;
+    }
+    let taken: HashSet<&[u8]> = list(get(file.part(form)?, "Fields")?)
         .into_iter()
         .filter_map(|id| get(file.part(id)?, "T"))
         .collect();
     let name = (1..=taken.len() + 1)
         .map(|n| text(&format!("Signature{n}")))
-        .find(|name| !taken.contains(&name.as_bytes()))?;
+        .find(|name| !taken.contains(name.as_bytes()))?;
     // Some standards want to know how every field looks.
     let look = "<</Type/XObject/Subtype/Form/BBox[0 0 0 0]/Length 0>>\nstream\n\nendstream";
     let look = file.add(look.into());
@@ -540,6 +572,21 @@ fn add_field(file: &mut Revision<'_>, root: u32, form: u32) -> Option<u32> {
     Some(id)
 }
 
+/// Whether the end of a file says that it is encrypted.
+fn is_encrypted(pdf: &[u8]) -> bool {
+    let read = || {
+        let end = &pdf[pdf.len().saturating_sub(64)..];
+        let at = end.windows(9).rposition(|w| w == b"startxref")? + 9;
+        let at = std::str::from_utf8(&end[at..]).ok()?;
+        let at: usize = at.split_ascii_whitespace().next()?.parse().ok()?;
+        // Medu writes such a file with a table that is a stream.
+        let about = pdf.get(at..)?.get(..1024).unwrap_or(&pdf[at..]);
+        let from = about.windows(2).position(|w| w == b"<<")?;
+        get(&about[from..], "Encrypt")
+    };
+    read().is_some()
+}
+
 /// Signs a PDF that Medu wrote, and gives it back with the signature behind
 /// it. It may be signed several times, by one after the other.
 pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, String> {
@@ -552,13 +599,18 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
     if pdf.len() > MAX_BYTES / 2 {
         return Err("the file is too large to be signed".into());
     }
-    let mut file = Revision::read(pdf).ok_or(FOREIGN)?;
-    if get(&file.trailer, "Encrypt").is_some() {
+    if is_encrypted(pdf) {
         return Err("a file that is encrypted cannot be signed".into());
     }
+    let mut file = Revision::read_strictly(pdf).ok_or(FOREIGN)?;
     let root = file.catalog().ok_or(FOREIGN)?;
-    let form = match file.leads_to(root, "AcroForm") {
-        Some(form) => form,
+    if !file.is_plain(root) {
+        return Err(FOREIGN.into());
+    }
+    let form = match file.part(root).and_then(|part| get(part, "AcroForm")) {
+        Some(form) => named(form)
+            .filter(|form| file.is_plain(*form))
+            .ok_or(FOREIGN)?,
         None => {
             let form = file.add(b"<</Fields[]>>".to_vec());
             file.set(root, "AcroForm", &format!("{form} 0 R"))
@@ -566,7 +618,7 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
             form
         }
     };
-    let there = fields(&file, file.part(form).ok_or(FOREIGN)?);
+    let there = fields(&file, file.part(form).ok_or(FOREIGN)?).ok_or(FOREIGN)?;
     let field = match &about.field {
         Some(name) => {
             let wanted = text(name.trim());
@@ -596,6 +648,9 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
             }
         },
     };
+    if !file.is_plain(field) {
+        return Err(FOREIGN.into());
+    }
     // It has signatures, and may only be added to.
     file.set(form, "SigFlags", "3").ok_or(FOREIGN)?;
 

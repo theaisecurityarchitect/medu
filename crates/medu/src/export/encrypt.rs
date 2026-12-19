@@ -3,9 +3,7 @@
 //!
 //! Everything people see or wrote is encrypted: contents, texts, pictures,
 //! fonts, attachments and what is known about the document. What stays readable
-//! is how the file is built, such as how many pages it has.
-
-use std::collections::HashSet;
+//! is how many streams there are, how long they are and of which kind.
 
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
@@ -14,6 +12,8 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use super::revise::{Revision, after_string, after_value, get, set};
 use crate::model::{Encryption, Permission};
 
+/// How many parts one stream holds.
+const PACKED: usize = 100;
 /// The most bytes of a password that count.
 const MAX_PASSWORD: usize = 127;
 
@@ -318,10 +318,53 @@ pub fn encrypt(pdf: &[u8], setup: &Encryption, is_new: bool) -> Result<Vec<u8>, 
         )
         .ok_or(UNREADABLE)?;
     }
-    let ids: HashSet<u32> = file.ids().collect();
+    // What is no stream goes into streams of its own, as names and numbers
+    // would stay readable otherwise: what somebody chose in a form, and how
+    // wide the letters of each font are in the order in which they come.
+    let mut small: Vec<(u32, Vec<u8>)> = Vec::new();
+    // The catalog stays outside, with its texts encrypted: Apple's programs
+    // look at it before they have a key.
+    let root = file.catalog().ok_or(UNREADABLE)?;
+    let ids: Vec<u32> = file.ids().collect();
     for id in ids {
-        let part = locker.part(file.part(id).unwrap_or_default())?;
-        file.replace(id, part);
+        let part = file.part(id).unwrap_or_default();
+        let end = after_value(part, 0).ok_or(UNREADABLE)?;
+        if id != root && part[end..].trim_ascii().is_empty() {
+            small.push((id, part[..end].to_vec()));
+            file.remove(id);
+        } else {
+            let part = locker.part(part)?;
+            file.replace(id, part);
+        }
+    }
+    // The places in which they are found: the number of the stream, and which
+    // one within it.
+    let mut within: Vec<(u32, u32, u16)> = Vec::new();
+    let first = 1 + small
+        .iter()
+        .map(|s| s.0)
+        .chain(file.ids())
+        .max()
+        .unwrap_or(0);
+    for (next, some) in (first..).zip(small.chunks(PACKED)) {
+        let (mut places, mut data) = (String::new(), Vec::new());
+        for (i, (id, part)) in some.iter().enumerate() {
+            places.push_str(&format!("{id} {} ", data.len()));
+            data.extend_from_slice(part);
+            data.push(b'\n');
+            within.push((*id, next, i as u16));
+        }
+        let first = places.len();
+        let data = locker.sealed(&packed(&[places.as_bytes(), &data].concat())?)?;
+        let mut part = format!(
+            "<</Type/ObjStm/N {}/First {first}/Filter/FlateDecode/Length {}>>\nstream\n",
+            some.len(),
+            data.len()
+        )
+        .into_bytes();
+        part.extend(data);
+        part.extend(b"\nendstream");
+        file.replace(next, part);
     }
     let text = |data: &[u8]| String::from_utf8_lossy(&hex(data)).into_owned();
     let about = format!(
@@ -335,14 +378,20 @@ pub fn encrypt(pdf: &[u8], setup: &Encryption, is_new: bool) -> Result<Vec<u8>, 
         text(&sealed),
     );
     let id = file.add(about.into_bytes());
-    file.trailer = set(
-        &file.trailer,
-        "Encrypt",
-        Some(format!("{id} 0 R").as_bytes()),
-    );
-    if get(&file.trailer, "ID").is_none() {
-        let id = text(&random::<16>()?);
-        file.trailer = set(&file.trailer, "ID", Some(format!("[{id}{id}]").as_bytes()));
-    }
-    Ok(file.write())
+    let mut trailer = file.trailer.clone();
+    trailer = set(&trailer, "Encrypt", Some(format!("{id} 0 R").as_bytes()));
+    // The one that is there was counted from what the file says, so that it
+    // would tell whether a guess at its content is right.
+    let id = text(&random::<16>()?);
+    trailer = set(&trailer, "ID", Some(format!("[{id}{id}]").as_bytes()));
+    file.trailer = trailer;
+    file.write_packed(&within, packed)
+        .ok_or_else(|| UNREADABLE.into())
+}
+
+fn packed(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    use std::io::Write;
+    let mut out = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    out.write_all(data).map_err(|_| UNREADABLE)?;
+    out.finish().map_err(|_| UNREADABLE)
 }
