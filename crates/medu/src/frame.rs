@@ -507,7 +507,10 @@ impl Frame {
         let inner = |item: &Item| match item {
             Item::Text(run) => std::mem::size_of_val(run.glyphs.as_slice()) + run.text.len(),
             Item::Shape(shape) => std::mem::size_of_val(shape.path.as_slice()),
-            Item::Group(group) => group.frame.weight(),
+            Item::Group(group) => {
+                let clip = group.clip.as_deref().map_or(0, std::mem::size_of_val);
+                clip + group.frame.weight()
+            }
             _ => 0,
         };
         std::mem::size_of_val(self.items.as_slice())

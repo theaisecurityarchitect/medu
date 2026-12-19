@@ -378,13 +378,20 @@ pub fn expand(
                 .max_time
                 .and_then(|t| std::time::Instant::now().checked_add(t));
         }
-        return medu_template::expand_with(&value, data, &bounds, &|at| {
-            Ok(match at.key {
-                "tex" if !at.whole => math::plain(at.before, at.text),
-                _ => at.text.into(),
-            })
-        })
-        .map_err(Error::Invalid);
+        let rules = medu_template::Rules {
+            guard: Some(&|at| {
+                Ok(match at.key {
+                    "tex" if at.own => math::as_one(at.before, at.text),
+                    "tex" if !at.whole => math::plain(at.before, at.text),
+                    _ => at.text.into(),
+                })
+            }),
+            every: Some(&|at| at.key == "tex"),
+            ..medu_template::Rules::default()
+        };
+        return medu_template::expand_by(&value, data, &bounds, rules)
+            .map(|(filled, _)| filled)
+            .map_err(Error::Invalid);
     }
     Ok(value)
 }

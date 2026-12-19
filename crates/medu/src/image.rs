@@ -372,7 +372,23 @@ pub fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The bytes of a `data:` address with base64 content, if it is one.
+/// The bytes of text in which `%3C` stands for one of them.
+fn percent(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(if b == b'%' {
+            let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+            (digit(bytes.next())? * 16 + digit(bytes.next())?) as u8
+        } else {
+            b
+        });
+    }
+    Some(out)
+}
+
+/// The bytes of a `data:` address, if it is one. Text without base64 is taken
+/// for drawings.
 pub fn data_uri(src: &str) -> Option<Result<Vec<u8>, String>> {
     let rest = src.strip_prefix("data:")?;
     let Some((head, body)) = rest.split_once(',') else {
@@ -381,6 +397,11 @@ pub fn data_uri(src: &str) -> Option<Result<Vec<u8>, String>> {
         ));
     };
     if !head.ends_with(";base64") {
+        if head.trim_start().starts_with("image/svg+xml") {
+            return Some(percent(body).ok_or_else(|| {
+                "a % in the data: address is not followed by two digits; write %25 for it".into()
+            }));
+        }
         return Some(Err(
             "a data: address must be base64, as in \"data:image/png;base64,...\"".into(),
         ));
@@ -404,6 +425,19 @@ mod tests {
         assert!(base64("TWVkd*==").is_none());
         assert!(base64("TQ==TQ==").is_none());
         assert!(base64("T").is_none());
+    }
+
+    #[test]
+    fn drawings_may_be_written_as_text() {
+        let read = |s: &str| data_uri(s).expect("an address");
+        assert_eq!(
+            read("data:image/svg+xml;utf8,%3Csvg%20a='é'/>"),
+            Ok("<svg a='é'/>".as_bytes().to_vec())
+        );
+        for odd in ["%", "%4", "%+1", "%é1"] {
+            assert!(read(&format!("data:image/svg+xml,{odd}")).is_err(), "{odd}");
+        }
+        assert!(read("data:image/png,abc").is_err() && data_uri("a.svg").is_none());
     }
 
     #[test]

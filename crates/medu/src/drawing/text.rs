@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use roxmltree::Node;
 
-use super::{Look, Own, Reader, css, measure, tag};
+use super::{Look, Own, Reader, css, measure, put, tag};
 use crate::frame::{Frame, Item};
-use crate::geom::{Length, Point};
+use crate::geom::{Length, Point, Transform};
 use crate::layout::Result;
 use crate::layout::inline::layout_par;
 use crate::model;
@@ -120,20 +120,40 @@ impl Type {
     /// Takes over what an element says.
     pub(super) fn read(&mut self, own: &Own) {
         let outer = self.size;
-        if let Some(font) = own.get("font") {
-            self.short(font, outer);
-        }
-        if let Some(v) = own.get("font-size").and_then(|v| size(v, outer)) {
+        // The short form says everything about the font at once; only what
+        // weighs more than it changes that again.
+        let short = own.place("font", |v| {
+            let mut all = self.clone();
+            all.short(v, outer).then_some(all)
+        });
+        let now = self.weight;
+        let over = match short {
+            Some((place, all)) => {
+                *self = all;
+                place
+            }
+            None => usize::MAX,
+        };
+        if let Some((i, v)) = own.place("font-size", |v| size(v, outer))
+            && i <= over
+        {
             self.size = v;
         }
-        if let Some(v) = own.get("font-family") {
-            self.fonts = families(v);
+        if let Some((i, v)) = own.place("font-family", |v| Some(families(v)))
+            && i <= over
+        {
+            self.fonts = v;
         }
-        if let Some(v) = own.get("font-weight").and_then(|v| weight(v, self.weight)) {
+        if let Some((i, v)) = own.place("font-weight", |v| weight(v, now))
+            && i <= over
+        {
             self.weight = v;
         }
-        if let Some(v) = own.get("font-style") {
-            self.italic = v.starts_with("italic") || v.starts_with("oblique");
+        if let Some((i, v)) = own.place("font-style", |v| {
+            Some(v.starts_with("italic") || v.starts_with("oblique"))
+        }) && i <= over
+        {
+            self.italic = v;
         }
         match own.get("text-anchor") {
             Some("start") => self.anchor = Anchor::Start,
@@ -145,11 +165,12 @@ impl Type {
             ("letter-spacing", &mut self.letter),
             ("word-spacing", &mut self.word),
         ] {
-            match own.get(name) {
-                Some("normal") => *to = 0.0,
-                Some(v) => *to = css::length(v, self.size, self.size).unwrap_or(*to),
-                None => {}
-            }
+            let size = self.size;
+            let found = own.read(name, |v| match v {
+                "normal" => Some(0.0),
+                _ => css::length(v, size, size),
+            });
+            *to = found.unwrap_or(*to);
         }
         match own.get("baseline-shift") {
             None | Some("baseline" | "0") => {}
@@ -205,12 +226,12 @@ impl Type {
     }
 
     /// The property `font`, such as `italic bold 12px/1.5 Georgia, serif`.
-    fn short(&mut self, text: &str, outer: f64) {
+    fn short(&mut self, text: &str, outer: f64) -> bool {
         let mut rest = text.trim();
         (self.italic, self.weight) = (false, 400);
         for _ in 0..8 {
             let Some((word, after)) = rest.split_once(char::is_whitespace) else {
-                return;
+                return false;
             };
             let after = after.trim_start();
             if word.starts_with("italic") || word.starts_with("oblique") {
@@ -220,10 +241,11 @@ impl Type {
             } else if let Some(v) = size(word.split('/').next().unwrap_or(word), outer) {
                 self.size = v;
                 self.fonts = families(after);
-                return;
+                return true;
             }
             rest = after;
         }
+        false
     }
 
     fn style(&self) -> Rc<Style> {
@@ -269,7 +291,7 @@ fn size(text: &str, outer: f64) -> Option<f64> {
         "larger" => outer * 1.2,
         _ => css::length(text, outer, outer)?,
     };
-    (v > 0.0).then_some(v)
+    (v >= 0.0).then_some(v)
 }
 
 /// Letters that stand together.
@@ -342,6 +364,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             letters: 0,
         };
         self.collect(node, look, &mut all, depth)?;
+        self.left_out(own);
         // A space at the end is not seen, but would move what is centred.
         if let Some(last) = all.runs.last_mut()
             && !last.look.type_.keep
@@ -350,6 +373,34 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         }
         let mut runs = all.runs;
         runs.retain(|r| !r.text.is_empty());
+        // Letters that are to fill a length are moved apart or stretched.
+        let told = own
+            .node
+            .attribute("textLength")
+            .filter(|_| !runs.is_empty());
+        let told = told.and_then(|v| css::length(v, look.type_.size, look.view.w));
+        let mut told = told.filter(|v| *v > 0.0);
+        if told.is_some() && runs[1..].iter().any(|r| r.x.is_some() || r.y.is_some()) {
+            self.note("has text with a length and several places; the length is left out");
+            told = None;
+        }
+        let mut stretch = None;
+        let mut stretched = Transform::IDENTITY;
+        if let Some(told) = told {
+            let mut width = 0.0;
+            for run in &runs {
+                width += run.dx + self.run(run)?.size.w;
+            }
+            let gaps = runs.iter().map(|r| r.text.chars().count()).sum::<usize>();
+            if own.node.attribute("lengthAdjust") == Some("spacingAndGlyphs") {
+                stretch = (width > 0.0).then_some(told / width);
+            } else if gaps > 1 {
+                let more = (told - width) / (gaps - 1) as f64;
+                for run in &mut runs {
+                    run.look.type_.letter += more;
+                }
+            }
+        }
         let mut drawn: Vec<(Frame, Point, usize)> = Vec::new();
         let mut pen = Point::ZERO;
         let mut from = 0;
@@ -367,12 +418,16 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 width += run.dx + line.size.w;
                 laid.push(line);
             }
+            if let Some(told) = told {
+                width = told;
+            }
             let first = &runs[from].look.type_;
             place.x -= match (first.anchor, first.rtl) {
                 (Anchor::Middle, _) => width / 2.0,
                 (Anchor::Start, false) | (Anchor::End, true) => 0.0,
                 _ => width,
             };
+            let begin = place;
             // From right to left the first run stands at the right.
             let mut right = place.x + width;
             for (i, line) in laid.into_iter().enumerate() {
@@ -390,6 +445,11 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 place.x += line.size.w;
                 drawn.push((line, Point::new(x, top), from + i));
             }
+            if let Some(by) = stretch {
+                stretched = Transform::translate(begin.x, 0.0)
+                    .pre_concat(Transform::scale(by, 1.0))
+                    .pre_concat(Transform::translate(-begin.x, 0.0));
+            }
             pen = place;
             from = to;
         }
@@ -401,6 +461,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         let Some(bounds) = measure(&whole) else {
             return Ok(());
         };
+        let mut all = Frame::new(look.view);
         for (mut line, at, i) in drawn {
             let look = &runs[i].look;
             if !look.visible {
@@ -412,9 +473,22 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 continue;
             }
             repaint(&mut line, at, fill.as_ref(), stroke.as_ref(), 0);
-            out.push_frame(at, line);
+            all.push_frame(at, line);
         }
+        put(out, all, stretched, None, None);
         Ok(())
+    }
+
+    /// Says what is not done with the letters of an element.
+    fn left_out(&mut self, own: &Own) {
+        let turned = own.node.attribute("rotate").map(css::numbers);
+        if turned.is_some_and(|v| v.iter().any(|v| *v != 0.0)) {
+            self.note("has letters that are turned one by one; they stand upright");
+        }
+        let way = own.get("writing-mode").unwrap_or("");
+        if way.starts_with("tb") || way.starts_with("vertical") || way.starts_with("sideways") {
+            self.note("has text that runs from top to bottom; it is written across");
+        }
     }
 
     fn collect(
@@ -432,11 +506,15 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             match tag(child) {
                 Some("tspan" | "a") => {
                     self.count(depth)?;
-                    let own = self.own(child);
-                    if own.get("display") == Some("none") {
+                    let own = self.own(child)?;
+                    if own.is_hidden() {
                         continue;
                     }
                     let look = self.look(look, &own);
+                    self.left_out(&own);
+                    if child.attribute("textLength").is_some() {
+                        self.note("says how long a part of a text is, which is left out");
+                    }
                     all.places.push(Places::of(&own, &look));
                     self.collect(child, &look, all, depth + 1)?;
                     all.places.pop();
@@ -498,10 +576,41 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
 
     /// The line a run makes.
     fn run(&mut self, run: &Run) -> Result<Frame> {
+        if run.look.type_.size <= 0.0 {
+            return Ok(Frame::default());
+        }
         let style = run.look.type_.style();
         let nodes = [model::Node::Text(run.text.as_str().into())];
         let lines = layout_par(self.engine, &nodes, &style, f64::INFINITY, false, false)?;
-        Ok(lines.into_iter().next().unwrap_or_default())
+        let mut line = lines.into_iter().next().unwrap_or_default();
+        with_spaces(&mut line, 0);
+        Ok(line)
+    }
+}
+
+/// Spaces were kept from being cut off by letters that look the same. In the
+/// text of the document they are spaces again, so that it can be searched.
+fn with_spaces(frame: &mut Frame, depth: usize) {
+    for (_, item) in &mut frame.items {
+        match item {
+            Item::Text(run) if run.text.contains('\u{a0}') => {
+                // Every one of them takes a byte less.
+                let mut less = vec![0_u32; run.text.len() + 1];
+                let mut count = 0;
+                for (i, b) in run.text.bytes().enumerate() {
+                    less[i] = count;
+                    count += u32::from(b == 0xc2 && run.text[i..].starts_with('\u{a0}'));
+                }
+                less[run.text.len()] = count;
+                let place = |at: u32| at - less.get(at as usize).copied().unwrap_or(0).min(at);
+                for g in &mut run.glyphs {
+                    g.range = place(g.range.start)..place(g.range.end);
+                }
+                run.text = run.text.replace('\u{a0}', " ");
+            }
+            Item::Group(g) if depth < 64 => with_spaces(&mut g.frame, depth + 1),
+            _ => {}
+        }
     }
 }
 

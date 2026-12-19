@@ -28,6 +28,14 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             Ink::None => None,
             Ink::Color(c) => Some(Paint::Solid(faded(*c))),
             Ink::Current => Some(Paint::Solid(faded(look.color))),
+            Ink::Context(i) => {
+                let found = look.context.as_ref().map(|c| c[(*i).min(1)].clone());
+                return match found {
+                    // What an element is drawn for has no context itself.
+                    None | Some(Ink::Context(_)) => Ok(None),
+                    Some(ink) => self.ink(&ink, opacity, bounds, look, depth),
+                };
+            }
             Ink::Named(name, other) => {
                 let found = self.ids.get(&**name).copied();
                 match found.and_then(tag) {
@@ -88,23 +96,19 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         let Some(holder) = holder.copied() else {
             return Ok(None);
         };
-        let around = self.look_there(holder, look.view);
+        let around = self.look_there(holder, look.view)?;
         let mut stops: Vec<(f64, Color)> = Vec::new();
         for stop in holder.children().filter(|c| tag(*c) == Some("stop")) {
             if stops.len() >= MAX_STOPS {
                 break;
             }
-            let own = self.own(stop);
-            let color = match own.get("stop-color") {
-                None => Color::BLACK,
-                Some(v) if v.eq_ignore_ascii_case("currentcolor") => own
-                    .get("color")
-                    .and_then(css::color)
-                    .unwrap_or(around.color),
-                Some(v) => css::color(v).unwrap_or(Color::BLACK),
-            };
-            let seen = own.get("stop-opacity").and_then(css::share).unwrap_or(1.0) * opacity;
-            let at = own.get("offset").and_then(css::share).unwrap_or(0.0);
+            let own = self.own(stop)?;
+            let current = own.read("color", css::color).unwrap_or(around.color);
+            let color = own
+                .read("stop-color", |v| css::color_or(v, current))
+                .unwrap_or(Color::BLACK);
+            let seen = own.read("stop-opacity", css::share).unwrap_or(1.0) * opacity;
+            let at = own.read("offset", css::share).unwrap_or(0.0);
             let at = at.max(stops.last().map_or(0.0, |s| s.0));
             // All in one colour space.
             let [r, g, b, a] = color.to_rgba();
@@ -145,7 +149,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             box_transform(bounds)
         };
         if let Some(own) = get("gradientTransform") {
-            match css::transform(own, em) {
+            match css::transform(own, em, look.view) {
                 Some(own) => ts = ts.pre_concat(own),
                 None => return Ok(None),
             }
@@ -223,12 +227,12 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         if depth >= MAX_DEPTH {
             return Ok(None);
         }
-        let around = self.look_there(holder, look.view);
+        let around = self.look_there(holder, look.view)?;
         // The numbers of the area, from whoever says them first.
-        let mut area = self.own(node);
+        let mut area = self.own(node)?;
         for name in ["x", "y", "width", "height"] {
             if let Some(v) = get(name) {
-                area.said.push((name.to_owned(), v.to_owned()));
+                area.said.insert(0, (name, v.into()));
             }
         }
         let units = chain.iter().find(|n| n.attribute("patternUnits").is_some());
@@ -239,7 +243,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         }
         let turn = match get("patternTransform") {
             None => Transform::IDENTITY,
-            Some(text) => match css::transform(text, around.type_.size) {
+            Some(text) => match css::transform(text, around.type_.size, look.view) {
                 Some(ts) if ts.is_drawable() => ts,
                 _ => return Ok(None),
             },
@@ -248,14 +252,12 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         let boxed = chain.iter().find_map(|n| super::view_box(*n));
         let inside = match boxed {
             Some((corner, frame)) => fitted(get("preserveAspectRatio"), corner, frame, size),
-            None => {
-                let back = Transform::translate(-at.x, -at.y);
-                if by_box {
-                    back.pre_concat(box_transform(bounds))
-                } else {
-                    back
-                }
+            // It begins at the corner of the area.
+            None if by_box => {
+                let (a, b) = bounds;
+                Transform::scale(b.x - a.x, b.y - a.y)
             }
+            None => Transform::IDENTITY,
         };
         let key = format!(
             "{:?} {:?} {:?} {opacity} {:?} {by_box}",

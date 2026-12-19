@@ -845,3 +845,15 @@ fn lines_go_on_on_the_next_page() {
     ])));
     assert!(whole.warnings.iter().any(|w| w.contains("breakable")));
 }
+
+#[test]
+fn numbers_of_the_data_stay_together() {
+    let doc = json!({ "medu": 1, "data": { "v": 12, "a": 3 },
+        "content": [{ "type": "equation",
+            "tex": r"x^{{v}} + \sqrt{{v}} + y_{{a}} + {{v}} = \frac{{v}}{{v}}" }] });
+    let filled = medu::expand(&doc.to_string(), None, &Limits::default()).expect("fills");
+    assert_eq!(
+        filled["content"][0]["tex"],
+        r"x^{12} + \sqrt{12} + y_3 + 12 = \frac{12}{12}"
+    );
+}

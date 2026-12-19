@@ -228,7 +228,8 @@ fn guess_delimiter(text: &str) -> Result<char, String> {
         // Commas in amounts of money can divide every line evenly, while
         // one line has a cell too few or too many.
         (Some((c, cells, _)), None)
-            if let Some((other, more, _)) = most.filter(|m| m.1 > *cells) =>
+            if let Some((other, more, _)) =
+                most.filter(|m| m.1 > *cells && goes_on(text, m.0, m.1)) =>
         {
             Err(format!(
                 "{} divides the first line into {more} cells, but not all other lines; {} divides every line into {cells}. Say which it is (--separator <sign>), or repair the lines",
@@ -249,6 +250,29 @@ fn guess_delimiter(text: &str) -> Result<char, String> {
             .max_by_key(|(_, cells, _)| *cells)
             .map_or(',', |(c, ..)| *c)),
     }
+}
+
+/// Whether lines after the first have about as many of a sign as the first one
+/// has. If not, it only stands in the names of the columns.
+fn goes_on(text: &str, delimiter: char, cells: usize) -> bool {
+    let mut lines = Lines {
+        rest: text,
+        line: 1,
+        delimiter,
+    };
+    let (mut all, mut near, mut same) = (0_usize, 0_usize, false);
+    let _ = lines.next_row(MAX_COLUMNS, true);
+    for _ in 0..ROWS_LOOKED_AT {
+        match lines.next_row(MAX_COLUMNS, true) {
+            Ok(Some((_, row))) => {
+                all += 1;
+                same |= row.len() == cells;
+                near += usize::from(row.len() > 1 && row.len() + 1 >= cells);
+            }
+            _ => break,
+        }
+    }
+    same && near * 2 >= all
 }
 
 /// A name of a column that a path in a placeholder can hold.
@@ -594,6 +618,15 @@ mod tests {
         };
         let e = read(text, told).expect_err("a cell is missing");
         assert!(e.contains("line 3"), "{e}");
+    }
+
+    #[test]
+    fn signs_in_the_names_of_columns_do_not_count() {
+        for (amount, read) in [("100", json!(100)), ("1,50", json!(1.5))] {
+            let text = format!("Kunde;Umsatz (netto, gerundet, EUR)\nA;{amount}\nB;{amount}\n");
+            let rows = auto(&text);
+            assert_eq!(rows[1]["Umsatz_netto_gerundet_EUR"], read, "{rows}");
+        }
     }
 
     #[test]

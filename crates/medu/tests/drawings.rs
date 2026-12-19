@@ -394,3 +394,322 @@ fn changed_drawings_never_break_the_reader() {
         }
     }
 }
+
+const GREEN: [u8; 4] = [0, 128, 0, 255];
+
+#[test]
+fn what_is_not_understood_does_not_hide_what_is() {
+    // As draw.io and Figma write it.
+    check(
+        r##"<rect width="50" height="50" fill="#f00" style="fill: light-dark(#ff0000, #121212)"/>
+        <rect x="50" width="50" height="50" style="fill:blue;fill:color(rec9999 0 0 1)"/>
+        <rect y="50" width="50" height="50" fill="red" style="fill:strange(1)"/>
+        <rect x="50" y="50" width="50" height="50" style="fill:color(srgb 0 0 1 / 100%)"/>"##,
+        &[(25, 25, RED), (75, 25, BLUE), (25, 75, RED), (75, 75, BLUE)],
+    );
+    check(
+        r#"<rect width="100" height="100" style="fill:color(display-p3 0.9176 0.2003 0.1386)"/>"#,
+        &[(50, 50, RED)],
+    );
+}
+
+#[test]
+fn important_and_short_declarations() {
+    check(
+        r#"<style>.i{fill:green !important} .m{marker:none} @media screen{.s{fill:blue}}</style>
+        <rect width="50" height="50" class="i" style="fill:red"/>
+        <rect x="50" width="50" height="50" class="s"/>"#,
+        &[(25, 25, GREEN), (75, 25, BLUE)],
+    );
+    // The short form weighs more than the attribute, but less than what
+    // follows it.
+    let wide = |text: &str| {
+        let (data, _) = drawn(text);
+        (0..100)
+            .filter(|x| (0..100).any(|y| data[y * 100 + x] != WHITE))
+            .count()
+    };
+    let plain = wide(r#"<text y="50" font-size="10">mmm</text>"#);
+    let short = wide(
+        r#"<style>.t{font:10px serif}</style><text y="50" class="t" font-size="30">mmm</text>"#,
+    );
+    let long = wide(r#"<text y="50" style="font:10px serif;font-size:20px">mmm</text>"#);
+    assert_eq!(plain, short);
+    assert!(long > short + 10, "{long} {short}");
+}
+
+#[test]
+fn the_content_of_a_pattern_begins_at_its_corner() {
+    check(
+        r##"<defs><pattern id="p" width="1" height="1"><rect width="60" height="60" fill="red"/></pattern>
+        <pattern id="q" x="60" y="60" width="20" height="20" patternUnits="userSpaceOnUse">
+          <rect width="20" height="20" fill="blue"/></pattern></defs>
+        <rect x="35" y="5" width="60" height="50" fill="url(#p)"/>
+        <rect x="60" y="60" width="40" height="40" fill="url(#q)"/>"##,
+        &[(37, 7, RED), (92, 50, RED), (70, 70, BLUE), (95, 95, BLUE)],
+    );
+}
+
+#[test]
+fn lines_without_a_length_are_dots() {
+    check(
+        r#"<g stroke="red" stroke-width="20" stroke-linecap="round"><path d="M20 20h0"/>
+        <path d="M50 20L50 20M10 90L40 90"/></g>
+        <line x1="80" y1="20" x2="80" y2="20" stroke="blue" stroke-width="20" stroke-linecap="square"/>
+        <path d="M20 60h0" stroke="red" stroke-width="20"/><path d="M50 60" stroke="red"
+          stroke-width="20" stroke-linecap="round"/>"#,
+        &[
+            (20, 20, RED),
+            (50, 20, RED),
+            (12, 12, WHITE),
+            (72, 12, BLUE),
+            (25, 90, RED),
+            (20, 60, WHITE),
+            (50, 60, WHITE),
+        ],
+    );
+}
+
+#[test]
+fn lines_that_keep_their_width_and_elements_turned_about_themselves() {
+    check(
+        r#"<g transform="scale(10 2)"><path d="M1 10H9" stroke="red" stroke-width="10"
+          vector-effect="non-scaling-stroke"/></g>
+        <rect x="60" y="60" width="30" height="10" fill="blue"
+          style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"/>"#,
+        &[
+            (50, 20, RED),
+            (50, 13, WHITE),
+            (50, 27, WHITE),
+            (75, 52, BLUE),
+            (75, 78, BLUE),
+            (62, 65, WHITE),
+        ],
+    );
+}
+
+#[test]
+fn markers_take_the_colors_of_their_line() {
+    check(
+        r##"<marker id="m" markerWidth="4" markerHeight="4" refX="2" refY="2"><rect width="4"
+          height="4" fill="context-stroke"/></marker>
+        <path d="M10 50H50" stroke="red" stroke-width="5" marker-end="url(#m)"/>
+        <path d="M60 50H90" stroke="blue" stroke-width="5" style="marker-end:url(#m)"/>"##,
+        &[(50, 42, RED), (90, 42, BLUE)],
+    );
+}
+
+#[test]
+fn several_outlines_with_holes_cut_off_together() {
+    check(
+        r##"<clipPath id="o"><rect x="60" y="60" width="20" height="40"/></clipPath>
+        <clipPath id="c"><path clip-rule="evenodd" d="M0 0H50V50H0zM15 15H35V35H15z"/>
+          <rect x="60" y="60" width="40" height="40" clip-path="url(#o)"/></clipPath>
+        <rect width="100" height="100" fill="red" clip-path="url(#c)"/>"##,
+        &[
+            (5, 5, RED),
+            (25, 25, WHITE),
+            (70, 70, RED),
+            (90, 70, WHITE),
+            (70, 20, WHITE),
+        ],
+    );
+}
+
+#[test]
+fn round_corners_copies_and_letters_without_a_size() {
+    check(
+        r##"<defs><svg id="s" x="10" y="10" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>
+        <symbol id="y" transform="scale(2)"><rect width="10" height="10" fill="blue"/></symbol></defs>
+        <use href="#s" x="10"/><use href="#y" x="60" y="0" width="10" height="10"/>
+        <rect y="40" width="12" height="60" rx="50" fill="red"/>
+        <text x="50" y="80" font-size="0">hidden</text>"##,
+        &[
+            (30, 20, RED),
+            (15, 20, WHITE),
+            (78, 18, BLUE),
+            (85, 5, WHITE),
+            (6, 70, RED),
+            // An ellipse, not a pill.
+            (1, 45, WHITE),
+            (55, 78, WHITE),
+        ],
+    );
+}
+
+#[test]
+fn text_fills_the_length_it_is_given() {
+    for adjust in ["spacing", "spacingAndGlyphs"] {
+        let (data, warnings) = drawn(&format!(
+            r#"<text x="90" y="50" font-size="10" text-anchor="end" textLength="80" lengthAdjust="{adjust}">HiiiiH</text>"#
+        ));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let used: Vec<usize> = (0..100)
+            .filter(|x| (0..100).any(|y| data[y * 100 + x] != WHITE))
+            .collect();
+        let (first, last) = (used[0], used[used.len() - 1]);
+        assert!(
+            (9..=12).contains(&first) && (87..=91).contains(&last),
+            "{first} {last}"
+        );
+    }
+}
+
+#[test]
+fn what_is_left_out_is_said() {
+    for (svg, word) in [
+        (r#"<text y="9" rotate="20">a</text>"#, "turned one by one"),
+        (
+            r#"<text y="9" writing-mode="vertical-rl">a</text>"#,
+            "top to bottom",
+        ),
+        (
+            "<style>@media (min-width: 5cm){rect{fill:red}}</style><rect width='9' height='9'/>",
+            "style sheet",
+        ),
+        (
+            "<style>rect:is(.a){fill:red}</style><rect width='9' height='9'/>",
+            "style sheet",
+        ),
+        (
+            "<style>@font-face{font-family:x;src:url(x)}</style><rect width='9' height='9'/>",
+            "fonts of its own",
+        ),
+    ] {
+        let (_, warnings) = drawn(svg);
+        assert!(warnings.iter().any(|w| w.contains(word)), "{warnings:?}");
+    }
+}
+
+#[test]
+fn files_of_all_kinds_are_read() {
+    let check = |data: &[u8]| {
+        let (file, warnings) = pages(&page(), data, PageFormat::Svg).expect("readable");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(String::from_utf8_lossy(&file).contains("#ff0000"));
+    };
+    let inside = r#"width="9" height="9"><rect width="9" height="9" fill="red"/>"#;
+    let plain = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {inside}</svg>"#);
+    check(
+        format!(
+            "<!DOCTYPE svg [<!-- don't --> <!ENTITY a \"b\">]>{}<!-- -->",
+            plain
+        )
+        .as_bytes(),
+    );
+    check(
+        br#"<?xml version="1.0"?><s:svg xmlns:s="http://www.w3.org/2000/svg" width="9" height="9"><s:rect width="9" height="9" fill="red"/></s:svg>"#,
+    );
+    let mut wide = vec![0xff, 0xfe];
+    wide.extend(plain.encode_utf16().flat_map(u16::to_le_bytes));
+    check(&wide);
+    let mut west = br#"<?xml version="1.0" encoding="ISO-8859-1"?><!-- "#.to_vec();
+    west.push(0xfc);
+    west.extend(b" -->");
+    west.extend(plain.as_bytes());
+    check(&west);
+    let pack = |data: &[u8]| {
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut out, data).unwrap();
+        out.finish().unwrap()
+    };
+    check(&pack(plain.as_bytes()));
+    // A small file that becomes a huge one.
+    let bomb = pack(&vec![b' '; 40 << 20]);
+    let e = pages(&page(), &bomb, PageFormat::Svg).map_or_else(|e| e, |p| p.1.join(" "));
+    assert!(e.contains("larger than 32 MB"), "{e}");
+}
+
+// Too slow without optimization; run with --release.
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn many_shadows_are_drawn_coarser_and_never_fail() {
+    use std::fmt::Write;
+    let mut svg = String::from(
+        r#"<filter id="f"><feGaussianBlur in="SourceAlpha" stdDeviation="1"/><feOffset dx="1" dy="1"/>
+        <feFlood/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
+    );
+    for i in 0..40 {
+        let _ = write!(
+            svg,
+            r##"<rect x="{i}" y="{i}" width="60" height="60" fill="red" filter="url(#f)"/>"##
+        );
+    }
+    let (data, warnings) = drawn(&svg);
+    assert_eq!(data[50 * 100 + 50], RED);
+    assert!(
+        warnings.iter().any(|w| w.contains("filters")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn heavy_style_sheets_and_markers_end_in_time() {
+    use std::fmt::Write;
+    let start = std::time::Instant::now();
+    let mut rules = String::new();
+    for i in 0..5000 {
+        let _ = write!(rules, ".x{i}.y{i}{{fill:red}}");
+    }
+    let many = "a ".repeat(1_000_000);
+    let svg = format!(
+        r##"<style>{rules}</style><g id="g"><rect class="{many}" width="9" height="9"/></g>{}"##,
+        r##"<use href="#g"/>"##.repeat(60)
+    );
+    drawn(&svg);
+    let lines = "fill:red;".repeat(400_000);
+    drawn(&format!(
+        "<style>rect{{{lines}}}</style>{}",
+        "<rect width='9' height='9'/>".repeat(300)
+    ));
+    // Each marker would copy the whole outline it is cut off at.
+    let outline = "1 1 ".repeat(50_000);
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><clipPath id="c"><polygon points="{outline}"/></clipPath>
+        <marker id="m"><g clip-path="url(#c)"><rect width="3" height="3"/></g></marker>
+        <polyline points="{outline}" marker-mid="url(#m)" stroke="red"/></svg>"##
+    );
+    let e = pages(&page(), svg.as_bytes(), PageFormat::Svg).expect_err("too much");
+    assert!(e.contains("too many pieces"), "{e}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// A PDF of a document.
+fn pdf(doc: &Value, svg: &[u8]) -> Vec<u8> {
+    let json = doc.to_string();
+    let files = files(svg);
+    let (fonts, limits) = (FontBook::new(), Limits::default());
+    let input = Input {
+        json: &json,
+        data: None,
+        fonts: &fonts,
+        files: &files,
+        limits: &limits,
+    };
+    medu::render(&input).expect("a PDF").pdf
+}
+
+#[test]
+fn a_drawing_is_written_once() {
+    use std::fmt::Write;
+    let mut svg =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90">"#);
+    for i in 0..400 {
+        let _ = write!(
+            svg,
+            r#"<path d="M{i} 3L{} 77.{i}Q3 {i} 4 {i}z" fill="red"/>"#,
+            i * 7 % 90
+        );
+    }
+    svg.push_str("</svg>");
+    let of = |pages: usize| {
+        let content: Vec<Value> = (0..pages)
+            .flat_map(|_| [json!("a"), json!({ "type": "pagebreak" })])
+            .collect();
+        let doc = json!({ "medu": 1, "page": { "header": { "type": "image", "src": "a.svg", "width": "10mm", "alt": "x" } },
+            "content": content });
+        pdf(&doc, svg.as_bytes()).len()
+    };
+    let (one, many) = (of(2), of(50));
+    assert!(many < one + 48 * 2500, "{one} {many}");
+}

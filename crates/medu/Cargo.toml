@@ -23,6 +23,8 @@ read-fonts = "0.47"
 # Reads and writes pictures; krilla brings all four along as well.
 png = "0.18.1"
 zune-jpeg = "0.5.5"
+# Unpacks .svgz files.
+flate2 = "1.1.11"
 gif = "0.14.2"
 image-webp = "0.2.1"
 hypher = "0.1.8"

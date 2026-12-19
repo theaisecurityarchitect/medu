@@ -90,12 +90,14 @@ fn most(v: &[f64]) -> f64 {
 /// A gradient that repeats, written out as one from `from` to `to` or a
 /// little beyond: where it begins and ends and its colours. A PDF could only
 /// repeat it with a program, which archives do not allow. `None` if it does
-/// not repeat or would become too long.
+/// not repeat or would become too long. `exact` says that it must not begin
+/// before `from`.
 fn repeated(
     stops: &[(f64, Color)],
     spread: Spread,
     from: f64,
     to: f64,
+    exact: bool,
 ) -> Option<(f64, f64, Vec<Stop>)> {
     const MOST: f64 = 4000.0;
     let (start, end) = (stops.first()?.0, stops.last()?.0);
@@ -122,7 +124,24 @@ fn repeated(
         }
     }
     let place = |turn: f64| start + turn * len;
-    Some((place(first), place(last), stops_of(&out)))
+    let (begin, end) = (place(first), place(last));
+    let cut = (from - begin) / (end - begin);
+    if !exact || cut <= 1.0e-9 {
+        return Some((begin, end, stops_of(&out)));
+    }
+    // The first turn begins at a colour in between.
+    let next = out.iter().position(|s| s.0 > cut)?;
+    let (b, a) = (out[next], out[next.saturating_sub(1)]);
+    let share = ((cut - a.0) / (b.0 - a.0).max(1.0e-12)).clamp(0.0, 1.0) as f32;
+    let (low, high) = (a.1.to_rgba(), b.1.to_rgba());
+    let [r, g, b, a] = std::array::from_fn(|i| low[i] + (high[i] - low[i]) * share);
+    let mut rest = vec![(0.0, Color::Rgb(r, g, b, a))];
+    rest.extend(
+        out[next..]
+            .iter()
+            .map(|(at, c)| ((at - cut) / (1.0 - cut), *c)),
+    );
+    Some((from, end, stops_of(&rest)))
 }
 
 fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint {
@@ -274,7 +293,8 @@ fn join_links(links: Vec<([Point; 4], Destination, usize)>) -> Vec<([f64; 4], De
 /// The most items written for tiles, all uses together.
 const MAX_IN_TILES: usize = 500_000;
 
-/// The most parts of drawings from files, all uses together.
+/// The most parts of drawings from files. A drawing is written once, however
+/// often it is used.
 const MAX_IN_DRAWINGS: usize = 3_000_000;
 
 fn blend_of(mix: Mix) -> BlendMode {
@@ -301,6 +321,9 @@ fn blend_of(mix: Mix) -> BlendMode {
 struct Exporter {
     in_tiles: usize,
     in_drawings: usize,
+    /// The drawings written already, by the address of their content, which
+    /// is kept here so that no other can get the same one.
+    drawings: HashMap<usize, (Arc<Frame>, krilla::graphic::Graphic)>,
     fonts: HashMap<usize, krilla::text::Font>,
     /// Pictures by the address of their data, so that one file is embedded once.
     images: HashMap<(usize, bool), krilla::image::Image>,
@@ -376,7 +399,7 @@ impl Exporter {
                             ((p - *from).x * d.x + (p - *from).y * d.y) / (d.x * d.x + d.y * d.y)
                         })
                     })
-                    .and_then(|t| repeated(stops, *s, least(&t), most(&t)));
+                    .and_then(|t| repeated(stops, *s, least(&t), most(&t), false));
                 let (first, last, stops, method) = match written {
                     Some((first, last, stops)) => (first, last, stops, SpreadMethod::Pad),
                     None => (0.0, 1.0, stops_of(stops), spread(s)),
@@ -409,11 +432,8 @@ impl Exporter {
                 let written = corners
                     .map(|c| c.map(|p| ((p - from.0).x.hypot((p - from.0).y) - from.1) / grows))
                     .filter(|_| grows > 0.0)
-                    .and_then(|t| {
-                        // Inwards the circles end at a point.
-                        repeated(stops, *s, -from.1 / dr, most(&t))
-                            .filter(|(first, ..)| from.1 + first * dr >= -1.0e-9)
-                    });
+                    // Inwards the circles end at a point.
+                    .and_then(|t| repeated(stops, *s, -from.1 / dr, most(&t), true));
                 let (first, last, stops, method) = match written {
                     Some((first, last, stops)) => (first, last, stops, SpreadMethod::Pad),
                     None => (0.0, 1.0, stops_of(stops), spread(s)),
@@ -598,7 +618,9 @@ impl Exporter {
         let Some(drawing) = &item.picture.drawing else {
             return Ok(());
         };
-        self.in_drawings += 1 + drawing.items;
+        let key = Arc::as_ptr(&drawing.frame) as usize;
+        let known = self.drawings.get(&key).cloned();
+        self.in_drawings += 1 + if known.is_some() { 0 } else { drawing.items };
         if self.in_drawings > MAX_IN_DRAWINGS {
             return Err(PdfError("its drawings have too many parts".into()));
         }
@@ -609,14 +631,37 @@ impl Exporter {
         let (true, Some(edge)) = (ts.is_drawable(), path_of(&rect_path(size))) else {
             return Ok(());
         };
+        let graphic = if let Some(graphic) = known {
+            graphic
+        } else {
+            let bare = std::mem::replace(&mut self.structure.bare, true);
+            let page = std::mem::replace(&mut self.page, size);
+            let mut builder = surface.stream_builder();
+            let mut inner = builder.surface();
+            let done = self.frame(
+                &mut inner,
+                &drawing.frame,
+                Point::ZERO,
+                Transform::IDENTITY,
+                place,
+                depth + 1,
+            );
+            inner.finish();
+            let stream = builder.finish();
+            self.page = page;
+            self.structure.bare = bare;
+            done?;
+            let graphic = krilla::graphic::Graphic::new(stream, false);
+            self.drawings
+                .insert(key, (drawing.frame.clone(), graphic.clone()));
+            (drawing.frame.clone(), graphic)
+        };
         surface.push_transform(&ktransform(local));
         surface.push_clip_path(&edge, &FillRule::NonZero);
-        let bare = std::mem::replace(&mut self.structure.bare, true);
-        let done = self.frame(surface, &drawing.frame, Point::ZERO, ts, place, depth + 1);
-        self.structure.bare = bare;
+        surface.draw_graphic(graphic.1);
         surface.pop();
         surface.pop();
-        done
+        Ok(())
     }
 
     fn font(&mut self, font: &crate::font::Font) -> Result<krilla::text::Font, PdfError> {
@@ -1320,6 +1365,7 @@ pub fn export_pdf(
     let mut ex = Exporter {
         in_tiles: 0,
         in_drawings: 0,
+        drawings: HashMap::new(),
         fonts: HashMap::new(),
         images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),

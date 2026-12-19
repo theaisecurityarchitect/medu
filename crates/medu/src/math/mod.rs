@@ -5,7 +5,7 @@ pub mod json;
 mod parse;
 mod symbols;
 
-pub use parse::{parse, plain};
+pub use parse::{as_one, parse, plain};
 
 use crate::geom::Color;
 

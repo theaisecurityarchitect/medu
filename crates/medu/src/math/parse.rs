@@ -1454,6 +1454,18 @@ fn length(s: &str) -> Option<(f64, bool)> {
     (w.is_finite() && w.abs() <= 2000.0).then_some((w, points))
 }
 
+/// A number, or a part of a formula, as it stands after `before`: in `x^` and
+/// after a command only the first sign would count without braces.
+pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
+    let before = before.trim_end();
+    let name = before.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let command = name.len() < before.len() && name.ends_with('\\');
+    if text.chars().nth(1).is_some() && (command || before.ends_with(['^', '_', '}', ']'])) {
+        return format!("{{{text}}}").into();
+    }
+    text.into()
+}
+
 /// A text from the data as it stands in a formula after `before`, so that it
 /// is shown as it is and commands in it mean nothing.
 pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {

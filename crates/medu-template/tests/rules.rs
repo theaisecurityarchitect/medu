@@ -236,3 +236,27 @@ fn rounded_numbers_calculate() {
     assert!(is_name("größe_2") && !is_name("2x") && !is_name("a-b") && !is_name(""));
     assert!(Filler::new(&json!([]), None, &Limits::default()).is_err());
 }
+
+#[test]
+fn the_guard_sees_every_value_where_it_is_asked() {
+    let doc = json!({ "data": { "v": 12, "t": "ab" }, "components": { "c": { "params": { "p": null },
+        "content": [{ "equation": "y^{{p}}" }] } },
+        "content": [{ "equation": "x^{{v}} {{t}} {{v | number:1}} {{v}}", "title": "{{v}}!" },
+            { "type": "use", "component": "c", "with": { "p": "no {{v}}" } }] });
+    let seen = std::cell::RefCell::new(Vec::new());
+    let rules = Rules {
+        guard: Some(&|at| {
+            seen.borrow_mut().push((at.text.to_owned(), at.own));
+            Ok(format!("[{}]", at.text).into())
+        }),
+        every: Some(&|at| at.key == "equation"),
+        ..Rules::default()
+    };
+    let filled = expand_by(&doc, None, &Limits::default(), rules).expect("fills");
+    assert_eq!(
+        filled.0["content"],
+        json!([{ "equation": "x^[12] [ab] [12.0] [12]", "title": "12!" }, { "equation": "y^[no 12]" }])
+    );
+    let own: Vec<bool> = seen.borrow().iter().map(|s| s.1).collect();
+    assert_eq!(own, [true, false, false, true, true]);
+}

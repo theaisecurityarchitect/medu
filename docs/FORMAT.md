@@ -717,13 +717,18 @@ from the name.
 An **SVG** stays a drawing: it is sharp at every size, and its letters are text
 in the PDF. Read are shapes, strokes and markers, groups and `use`, gradients
 and patterns, clipping and masks, opacity and the mixing of colours, text with
-`tspan`, style sheets with simple selectors, and the common filters (blur,
+`tspan` and `textLength`, style sheets with the usual selectors, `!important`
+and `@media` (a page counts as a light screen), and the common filters (blur,
 shadow, colours, offset, merging; these become pixels). Text uses the fonts
-Medu was given, not those of the computer. Left out with a warning are text
-along a path, HTML in a drawing and rarer filters; scripts and animations are
-ignored. A picture in an SVG has to be written into it as a `data:` address, or
-be handed over like the others; nothing is fetched. A width without a unit
-counts 96 to the inch, as in a browser.
+Medu was given, not those of the computer or of the drawing. Left out with a
+warning are text along a path or from top to bottom, letters turned one by one,
+HTML in a drawing, the basic shapes of CSS, variables of CSS, and rarer filters
+and selectors; scripts and animations are ignored. A picture in an SVG has to
+be written into it as a `data:` address, or be handed over like the others;
+nothing is fetched. A width without a unit counts 96 to the inch, as in a
+browser. The file may be packed (`.svgz`) and is in UTF-8, UTF-16 or, if it
+says so, ISO 8859-1. In a PDF a drawing is written once, however often it is
+used, so that a logo on every page costs little.
 
 ```json
 {
@@ -744,7 +749,10 @@ than the space; `alt` describes it for those who cannot see it.
 
 A picture may have 40 million pixels, all pictures of a document together
 250 million (`Limits::max_image_pixels`, `max_total_image_pixels`). An SVG may
-have 32 MB, a million nodes and 500 000 drawn things.
+have 32 MB (unpacked), a million nodes, 500 000 drawn things, 10 million
+pieces of outlines and 5000 rules of style. With many or large filters they are
+drawn coarser and in the end left out, with a warning. All different drawings
+of a PDF together may have 3 million parts.
 
 ## Figures, references and contents
 

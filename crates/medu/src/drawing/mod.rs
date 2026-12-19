@@ -10,7 +10,9 @@ mod filter;
 mod paint;
 mod text;
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -42,14 +44,95 @@ const MAX_NESTED: usize = 3;
 const XLINK: &str = "http://www.w3.org/1999/xlink";
 const SVG: &str = "http://www.w3.org/2000/svg";
 
+/// The text of a file: packed or not, in UTF-8, UTF-16 or the letters of
+/// Western Europe, as it says itself.
+fn text_of(data: &[u8]) -> std::result::Result<Cow<'_, str>, String> {
+    if data.starts_with(b"\x1f\x8b") {
+        // Never more than is allowed, whatever the file says.
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(data)
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| "it is packed and damaged")?;
+        if out.len() > MAX_BYTES {
+            return Err(format!("it is larger than {} MB", MAX_BYTES >> 20));
+        }
+        if out.starts_with(b"\x1f\x8b") {
+            return Err("it is packed more than once".into());
+        }
+        return text_of(&out).map(|t| Cow::Owned(t.into_owned()));
+    }
+    for (mark, big) in [(b"\xff\xfe", false), (b"\xfe\xff", true)] {
+        if let Some(rest) = data.strip_prefix(mark) {
+            let units = rest.as_chunks::<2>().0.iter().map(|b| {
+                if big {
+                    u16::from_be_bytes(*b)
+                } else {
+                    u16::from_le_bytes(*b)
+                }
+            });
+            let text: std::result::Result<String, _> = char::decode_utf16(units).collect();
+            return text
+                .map(Cow::Owned)
+                .map_err(|_| "it is not sound UTF-16".into());
+        }
+    }
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let Err(error) = std::str::from_utf8(data) else {
+        return Ok(String::from_utf8_lossy(data));
+    };
+    let head = String::from_utf8_lossy(&data[..data.len().min(200)]).to_ascii_lowercase();
+    let head = head.split("?>").next().unwrap_or("");
+    if ["iso-8859-1", "latin1", "windows-1252", "iso-8859-15"]
+        .iter()
+        .any(|name| head.contains(name))
+    {
+        return Ok(Cow::Owned(data.iter().map(|b| western(*b)).collect()));
+    }
+    Err(format!(
+        "it is not written in UTF-8 (byte {})",
+        error.valid_up_to()
+    ))
+}
+
+/// A letter of Windows-1252, which everyone takes for ISO 8859-1.
+fn western(byte: u8) -> char {
+    const ODD: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9f => ODD[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
 /// Whether a file looks like SVG.
 pub fn is_svg(data: &[u8]) -> bool {
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
-    let start = data.trim_ascii_start();
-    start.starts_with(b"<")
-        && start[..start.len().min(65_536)]
-            .windows(4)
-            .any(|w| w == b"<svg")
+    // A packed file is nothing else that can be shown.
+    if data.starts_with(b"\x1f\x8b") {
+        return true;
+    }
+    let head = &data[..data.len().min(65_536)];
+    // In UTF-16 every other byte of the signs is zero.
+    let plain: Vec<u8>;
+    let head = if data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff") {
+        plain = head[2..].iter().copied().filter(|b| *b != 0).collect();
+        &plain
+    } else {
+        head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head)
+    };
+    // The name of the root may have another one before it, as in <s:svg>.
+    head.trim_ascii_start().starts_with(b"<")
+        && head.windows(4).enumerate().any(|(i, w)| {
+            w == b"<svg"
+                || w == b":svg" && {
+                    let before = head[..i].iter().rev().take(64);
+                    let mut before = before.skip_while(|b| b.is_ascii_alphanumeric());
+                    before.next() == Some(&b'<')
+                }
+        })
 }
 
 /// Takes the document type out and fills in the entities it names. Their
@@ -58,12 +141,22 @@ fn without_doctype(text: &str) -> std::result::Result<String, String> {
     let Some(start) = text.find("<!DOCTYPE") else {
         return Ok(text.to_owned());
     };
-    // The end is the first > outside of quotes and square brackets.
+    // The end is the first > outside of quotes, square brackets and remarks.
     let (mut end, mut inside, mut quote) = (None, false, None);
-    for (i, b) in text.bytes().enumerate().skip(start + 9) {
+    let mut remarks: Vec<std::ops::Range<usize>> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = start + 9;
+    while let Some(&b) = bytes.get(i) {
         match (quote, b) {
             (Some(q), _) if q == b => quote = None,
             (Some(_), _) => {}
+            (None, b'<') if bytes[i..].starts_with(b"<!--") => {
+                let after = text[i + 4..].find("-->");
+                let to = after.map_or(bytes.len(), |n| i + 4 + n + 3);
+                remarks.push(i..to);
+                i = to;
+                continue;
+            }
             (None, b'"' | b'\'') => quote = Some(b),
             (None, b'[') => inside = true,
             (None, b']') => inside = false,
@@ -73,10 +166,18 @@ fn without_doctype(text: &str) -> std::result::Result<String, String> {
             }
             _ => {}
         }
+        i += 1;
     }
     let end = end.ok_or("its document type does not end")?;
     let mut entities: HashMap<&str, &str> = HashMap::new();
-    for part in text[start..end].split("<!ENTITY").skip(1) {
+    let mut kind = String::new();
+    let mut from = start;
+    for remark in remarks {
+        kind.push_str(&text[from..remark.start]);
+        from = remark.end;
+    }
+    kind.push_str(&text[from..end]);
+    for part in kind.split("<!ENTITY").skip(1) {
         let part = part.trim_start();
         let Some((name, rest)) = part.split_once(char::is_whitespace) else {
             continue;
@@ -140,9 +241,8 @@ pub fn read(engine: &mut Engine, data: &[u8], name: &str) -> Result<Drawing> {
     if engine.drawings >= MAX_NESTED {
         return Err(bad("drawings stand in each other too deeply".into()));
     }
-    let text = std::str::from_utf8(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data))
-        .map_err(|_| bad("it is not written in UTF-8".into()))?;
-    let text = without_doctype(text).map_err(bad)?;
+    let text = text_of(data).map_err(bad)?;
+    let text = without_doctype(&text).map_err(bad)?;
     let options = ParsingOptions {
         allow_dtd: false,
         nodes_limit: MAX_NODES,
@@ -182,8 +282,15 @@ pub fn read(engine: &mut Engine, data: &[u8], name: &str) -> Result<Drawing> {
         grain: 1.0,
         filtered: 0,
         tiles: HashMap::new(),
+        open: 0,
         active: Vec::new(),
     };
+    if reader.sheet.unknown {
+        reader.note("has a style sheet of which something is not understood and left out");
+    }
+    if reader.sheet.fonts {
+        reader.note("brings fonts of its own, which are not used");
+    }
     let frame = reader.root(root);
     let (notes, drawn) = (reader.notes, reader.drawn);
     engine.drawings = nested;
@@ -240,6 +347,9 @@ enum Ink {
     Color(Color),
     /// The colour called `currentColor`.
     Current,
+    /// The area (0) or the line (1) of the element that a marker or a copy
+    /// belongs to.
+    Context(usize),
     /// An element with a name, and what is used where there is none.
     Named(Rc<str>, Option<Box<Self>>),
 }
@@ -253,7 +363,8 @@ impl Ink {
         }
         match text {
             "none" => Some(Self::None),
-            "context-fill" | "context-stroke" => Some(Self::Current),
+            "context-fill" => Some(Self::Context(0)),
+            "context-stroke" => Some(Self::Context(1)),
             _ if text.eq_ignore_ascii_case("currentcolor") => Some(Self::Current),
             _ => css::color(text).map(Self::Color),
         }
@@ -286,6 +397,14 @@ struct Look {
     grain: f64,
     /// The area that percentages refer to.
     view: Size,
+    /// How the drawing as a whole scales and turns what is drawn here; where
+    /// it moves it to is not kept.
+    full: Transform,
+    /// Whether lines keep their width however the element is scaled.
+    fixed: bool,
+    /// What the area and the line of the element are painted with that this
+    /// one is drawn for.
+    context: Option<Rc<[Ink; 2]>>,
     type_: text::Type,
 }
 
@@ -311,8 +430,25 @@ impl Look {
             markers: [None, None, None],
             grain: 1.0,
             view,
+            full: Transform::IDENTITY,
+            fixed: false,
+            context: None,
             type_: text::Type::default(),
         }
+    }
+
+    /// What an element drawn for this one calls its context.
+    fn as_context(&self) -> Rc<[Ink; 2]> {
+        Rc::new([&self.fill, &self.stroke].map(|ink| {
+            match ink {
+                Ink::Current => Ink::Color(self.color),
+                Ink::Context(i) => self
+                    .context
+                    .as_ref()
+                    .map_or(Ink::None, |c| c[(*i).min(1)].clone()),
+                ink => ink.clone(),
+            }
+        }))
     }
 
     /// The length percentages refer to that are neither of the width nor of
@@ -325,24 +461,54 @@ impl Look {
 /// The properties written for one element.
 struct Own<'a, 'i> {
     node: Node<'a, 'i>,
-    said: Vec<(String, String)>,
+    /// What style sheets and the attribute `style` say, the weightiest first.
+    said: css::Values,
 }
 
 impl Own<'_, '_> {
+    /// The weightiest value that `f` understands, and its place among all. An
+    /// attribute weighs less than everything that is said in CSS.
+    fn place<T>(&self, name: &str, f: impl Fn(&str) -> Option<T>) -> Option<(usize, T)> {
+        let said = self.said.iter().enumerate();
+        let said = said
+            .filter(|(_, (n, _))| *n == name)
+            .map(|(i, v)| (i, &*v.1));
+        let written = self.node.attribute(name).map(|v| (usize::MAX, v));
+        for (i, value) in said.chain(written) {
+            let value = filled_in(value.trim());
+            if matches!(value, "inherit" | "unset" | "revert") {
+                return None;
+            }
+            if let Some(found) = f(value) {
+                return Some((i, found));
+            }
+        }
+        None
+    }
+
+    /// The weightiest value that `f` understands.
+    fn read<T>(&self, name: &str, f: impl Fn(&str) -> Option<T>) -> Option<T> {
+        self.place(name, f).map(|v| v.1)
+    }
+
+    /// The value as it is written.
     fn get(&self, name: &str) -> Option<&str> {
-        self.said
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-            .or_else(|| self.node.attribute(name))
-            .map(|v| filled_in(v.trim()))
-            .filter(|v| *v != "inherit")
+        let i = self.place(name, |v| (!v.is_empty()).then_some(()))?.0;
+        let value = match self.said.get(i) {
+            Some((_, value)) => value,
+            None => self.node.attribute(name)?,
+        };
+        Some(filled_in(value.trim()))
+    }
+
+    /// Whether the element is not drawn at all.
+    fn is_hidden(&self) -> bool {
+        self.get("display") == Some("none")
     }
 
     /// A length of the element, such as its width.
     fn length(&self, name: &str, look: &Look, whole: f64) -> Option<f64> {
-        css::length(self.get(name)?, look.type_.size, whole)
+        self.read(name, |v| css::length(v, look.type_.size, whole))
     }
 }
 
@@ -362,6 +528,8 @@ struct Reader<'a, 'i, 'e, 'f> {
     filtered: usize,
     /// Patterns that are finished.
     tiles: HashMap<String, Arc<Tile>>,
+    /// Work of comparing selectors that the clock does not know of yet.
+    open: usize,
     /// The elements being used right now, so that none contains itself.
     active: Vec<roxmltree::NodeId>,
 }
@@ -429,16 +597,15 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         found
     }
 
-    fn own(&self, node: Node<'a, 'i>) -> Own<'a, 'i> {
-        let mut said = Vec::new();
-        self.sheet
-            .of(node, |n, v| said.push((n.to_owned(), v.to_owned())));
-        if let Some(style) = node.attribute("style") {
-            said.extend(
-                css::declarations(style).map(|(n, v)| (n.to_ascii_lowercase(), v.to_owned())),
-            );
-        }
-        Own { node, said }
+    fn own(&mut self, node: Node<'a, 'i>) -> Result<Own<'a, 'i>> {
+        let engine = &mut *self.engine;
+        let mut work = css::Work {
+            tick: &mut |n| engine.ticks(n),
+            open: self.open,
+        };
+        let said = self.sheet.of(node, &mut work)?;
+        self.open = work.open;
+        Ok(Own { node, said })
     }
 
     /// The look of an element whose surroundings look like `outer`.
@@ -446,59 +613,66 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         let mut look = outer.clone();
         look.type_.read(own);
         let em = look.type_.size;
-        if let Some(c) = own.get("color").and_then(css::color) {
+        if let Some(c) = own.read("color", css::color) {
             look.color = c;
         }
-        if let Some(ink) = own.get("fill").and_then(Ink::read) {
+        if let Some(ink) = own.read("fill", Ink::read) {
             look.fill = ink;
         }
-        if let Some(ink) = own.get("stroke").and_then(Ink::read) {
+        if let Some(ink) = own.read("stroke", Ink::read) {
             look.stroke = ink;
         }
-        if let Some(v) = own.get("fill-opacity").and_then(css::share) {
+        if let Some(v) = own.read("fill-opacity", css::share) {
             look.fill_opacity = v;
         }
-        if let Some(v) = own.get("stroke-opacity").and_then(css::share) {
+        if let Some(v) = own.read("stroke-opacity", css::share) {
             look.stroke_opacity = v;
         }
-        if let Some(v) = own.get("fill-rule") {
-            look.even_odd = v == "evenodd";
+        let rule = |v: &str| match v {
+            "evenodd" => Some(true),
+            "nonzero" => Some(false),
+            _ => None,
+        };
+        if let Some(v) = own.read("fill-rule", rule) {
+            look.even_odd = v;
         }
-        if let Some(v) = own.get("clip-rule") {
-            look.clip_even_odd = v == "evenodd";
+        if let Some(v) = own.read("clip-rule", rule) {
+            look.clip_even_odd = v;
         }
         let diagonal = look.diagonal();
-        if let Some(v) = own
-            .get("stroke-width")
-            .and_then(|v| css::length(v, em, diagonal))
-            && v >= 0.0
-        {
+        let width = |v: &str| css::length(v, em, diagonal).filter(|v| *v >= 0.0);
+        if let Some(v) = own.read("stroke-width", width) {
             look.width = v;
         }
-        match own.get("stroke-linecap") {
-            Some("butt") => look.cap = LineCap::Butt,
-            Some("round") => look.cap = LineCap::Round,
-            Some("square") => look.cap = LineCap::Square,
-            _ => {}
+        let cap = |v: &str| match v {
+            "butt" => Some(LineCap::Butt),
+            "round" => Some(LineCap::Round),
+            "square" => Some(LineCap::Square),
+            _ => None,
+        };
+        if let Some(v) = own.read("stroke-linecap", cap) {
+            look.cap = v;
         }
-        match own.get("stroke-linejoin") {
-            Some("round") => look.join = LineJoin::Round,
-            Some("bevel") => look.join = LineJoin::Bevel,
-            Some(_) => look.join = LineJoin::Miter,
-            None => {}
+        let join = |v: &str| match v {
+            "round" => Some(LineJoin::Round),
+            "bevel" => Some(LineJoin::Bevel),
+            "miter" | "miter-clip" | "arcs" => Some(LineJoin::Miter),
+            _ => None,
+        };
+        if let Some(v) = own.read("stroke-linejoin", join) {
+            look.join = v;
         }
-        if let Some((v, "")) = own.get("stroke-miterlimit").and_then(css::number)
-            && v >= 1.0
-        {
+        let limit = |v: &str| match css::number(v) {
+            Some((v, "")) if v >= 1.0 => Some(v),
+            _ => None,
+        };
+        if let Some(v) = own.read("stroke-miterlimit", limit) {
             look.miter = v;
         }
         if let Some(v) = own.get("stroke-dasharray") {
             look.dash = dashes(v, em, diagonal);
         }
-        if let Some(v) = own
-            .get("stroke-dashoffset")
-            .and_then(|v| css::length(v, em, diagonal))
-        {
+        if let Some(v) = own.read("stroke-dashoffset", |v| css::length(v, em, diagonal)) {
             look.dash_offset = v;
         }
         if let Some(v) = own.get("paint-order") {
@@ -515,15 +689,27 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             .iter()
             .enumerate()
         {
-            if let Some(v) = own.get(name).or_else(|| own.get("marker")) {
-                look.markers[i] = url(v).map(|(name, _)| name.into());
+            let read = |v: &str| match v {
+                "none" => Some(None),
+                _ => url(v).map(|(name, _)| Some(name.into())),
+            };
+            // The short form counts unless the long one weighs more.
+            let (long, short) = (own.place(name, read), own.place("marker", read));
+            let found = match (long, short) {
+                (Some(l), Some(s)) if l.0 > s.0 => Some(s),
+                (l, s) => l.or(s),
+            };
+            if let Some((_, v)) = found {
+                look.markers[i] = v;
             }
         }
+        // This one is not inherited.
+        look.fixed = own.get("vector-effect") == Some("non-scaling-stroke");
         look
     }
 
     /// The look of an element from where it stands in the file.
-    fn look_there(&mut self, node: Node<'a, 'i>, view: Size) -> Look {
+    fn look_there(&mut self, node: Node<'a, 'i>, view: Size) -> Result<Look> {
         let mut above: Vec<_> = node
             .ancestors()
             .filter(Node::is_element)
@@ -533,13 +719,14 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         let mut look = Look::new(view);
         look.grain = self.grain;
         for node in above {
-            look = self.look(&look, &self.own(node));
+            let own = self.own(node)?;
+            look = self.look(&look, &own);
         }
-        look
+        Ok(look)
     }
 
     fn root(&mut self, node: Node<'a, 'i>) -> Result<Frame> {
-        let own = self.own(node);
+        let own = self.own(node)?;
         let frame = view_box(node).map(|b| b.1);
         let look = Look::new(frame.unwrap_or(Size::new(300.0, 150.0)));
         let side = |name: &str| {
@@ -561,7 +748,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         self.grain = 2000.0 / size.w.max(size.h);
         look.grain = self.grain;
         let mut inner = Frame::new(size);
-        if own.get("display") != Some("none") {
+        if !own.is_hidden() {
             self.view(node, &own, &look, Size::ZERO, size, true, &mut inner, 0)?;
             self.finish(inner, &own, &look, Transform::IDENTITY, &mut out, 0)?;
         }
@@ -604,6 +791,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         let mut look = look.clone();
         look.view = view;
         look.grain *= scale_of(ts);
+        look.full = look.full.pre_concat(straight(ts));
         let mut inner = Frame::new(view);
         for child in node.children() {
             self.node(child, &look, &mut inner, depth + 1)?;
@@ -647,16 +835,17 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             return Ok(());
         }
         self.count(depth)?;
-        let own = self.own(node);
-        if own.get("display") == Some("none") {
+        let own = self.own(node)?;
+        if own.is_hidden() {
             return Ok(());
         }
         let mut look = self.look(outer, &own);
-        let ts = self.moved(&own, &look);
+        let mut ts = self.moved(&own, &look, None);
         if !ts.is_drawable() {
             return Ok(());
         }
         look.grain *= scale_of(ts);
+        look.full = look.full.pre_concat(straight(ts));
         let mut inner = Frame::new(look.view);
         match name {
             "g" | "a" => {
@@ -702,6 +891,9 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 }
             }
         }
+        if by_itself(&own) {
+            ts = self.moved(&own, &look, measure(&inner));
+        }
         self.finish(inner, &own, &look, ts, out, depth)
     }
 
@@ -731,30 +923,55 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             own.length("x", look, look.view.w).unwrap_or(0.0),
             own.length("y", look, look.view.h).unwrap_or(0.0),
         );
+        let mut look = look.clone();
+        look.context = Some(look.as_context());
+        let look = &look;
         self.within(target, |this| {
             let kind = tag(target);
+            let mut moved = Frame::new(look.view);
             if !matches!(kind, Some("symbol" | "svg")) {
-                let mut inner = Frame::new(look.view);
-                this.node(target, look, &mut inner, depth + 1)?;
-                put(out, inner, Transform::translate(at.w, at.h), None, None);
+                this.node(target, look, &mut moved, depth + 1)?;
+                put(out, moved, Transform::translate(at.w, at.h), None, None);
                 return Ok(());
             }
             this.count(depth)?;
-            let its = this.own(target);
-            if its.get("display") == Some("none") {
+            let its = this.own(target)?;
+            if its.is_hidden() {
                 return Ok(());
             }
-            let mut inner = Frame::new(look.view);
-            let look = this.look(look, &its);
+            let mut look = this.look(look, &its);
+            let mut ts = this.moved(&its, &look, None);
+            if !ts.is_drawable() {
+                return Ok(());
+            }
+            look.grain *= scale_of(ts);
+            look.full = look.full.pre_concat(straight(ts));
             let side = |name: &str, whole: f64| {
                 own.length(name, &look, whole)
                     .or_else(|| its.length(name, &look, whole))
                     .unwrap_or(whole)
             };
             let size = Size::new(side("width", look.view.w), side("height", look.view.h));
-            this.view(target, &its, &look, at, size, false, &mut inner, depth + 1)?;
-            let ts = this.moved(&its, &look);
-            this.finish(inner, &its, &look, ts, out, depth)
+            // Its own place counts within the place of the copy.
+            let place = |name: &str, whole: f64| its.length(name, &look, whole).unwrap_or(0.0);
+            let inside = Size::new(place("x", look.view.w), place("y", look.view.h));
+            let mut inner = Frame::new(look.view);
+            this.view(
+                target,
+                &its,
+                &look,
+                inside,
+                size,
+                false,
+                &mut inner,
+                depth + 1,
+            )?;
+            if by_itself(&its) {
+                ts = this.moved(&its, &look, measure(&inner));
+            }
+            this.finish(inner, &its, &look, ts, &mut moved, depth)?;
+            put(out, moved, Transform::translate(at.w, at.h), None, None);
+            Ok(())
         })?;
         Ok(())
     }
@@ -834,8 +1051,8 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                     side("rx", w).filter(|v| *v >= 0.0),
                     side("ry", h).filter(|v| *v >= 0.0),
                 );
-                let rx = rx.or(ry).unwrap_or(0.0).min(size.w / 2.0);
-                let ry = ry.or(rx.into()).unwrap_or(0.0).min(size.h / 2.0);
+                let (rx, ry) = (rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0));
+                let (rx, ry) = (rx.min(size.w / 2.0), ry.min(size.h / 2.0));
                 let mut path = if rx > 0.0 && ry > 0.0 {
                     // Round corners in a box that is stretched to the size.
                     let tall = Size::new(size.w, size.h * rx / ry);
@@ -923,23 +1140,110 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         };
         let fill = self.ink(&look.fill, look.fill_opacity, bounds, look, depth)?;
         let stroke = self.stroke(look, bounds, depth)?;
-        let shape = |fill: Option<Paint>, stroke: Option<Stroke>| {
+        // Lines without a length are the dots of their ends. Not all that
+        // show a PDF draw them, so that they become areas.
+        let dots = match &stroke {
+            Some(s) if s.cap != LineCap::Butt => dots(&path),
+            _ => Vec::new(),
+        };
+        self.pieces(dots.len() * 6)?;
+        let apart = look.fixed || !dots.is_empty() || look.stroke_first;
+        let shape = |path: Vec<PathItem>, fill: Option<Paint>, stroke: Option<Stroke>| {
             Item::Shape(Shape {
-                path: path.clone(),
+                path,
                 fill,
                 even_odd: look.even_odd,
                 stroke,
             })
         };
-        if look.stroke_first && fill.is_some() && stroke.is_some() {
-            out.push(Point::ZERO, shape(None, stroke));
-            out.push(Point::ZERO, shape(fill, None));
-        } else if fill.is_some() || stroke.is_some() {
-            out.push(Point::ZERO, shape(fill, stroke));
+        match (fill, stroke) {
+            (fill, Some(stroke)) if apart => {
+                let mut lines = Frame::new(look.view);
+                let ts = if look.fixed {
+                    look.full
+                } else {
+                    Transform::IDENTITY
+                };
+                let back = ts.invert();
+                if let Some(back) = back.filter(|b| b.is_drawable()) {
+                    self.lines(&path, &dots, stroke, ts, back, &mut lines)?;
+                }
+                let area = fill.map(|fill| shape(path.clone(), Some(fill), None));
+                if look.stroke_first {
+                    out.items.append(&mut lines.items);
+                }
+                out.items.extend(area.map(|a| (Point::ZERO, a)));
+                out.items.append(&mut lines.items);
+            }
+            (None, None) => {}
+            (fill, stroke) => out.push(Point::ZERO, shape(path.clone(), fill, stroke)),
         }
         if marked && look.markers.iter().any(Option::is_some) {
             self.markers(&path, look, out, depth)?;
         }
+        Ok(())
+    }
+
+    /// Draws the line of an outline without its area. `ts` leads to where the
+    /// line has its width, and `back` from there.
+    fn lines(
+        &mut self,
+        path: &[PathItem],
+        dots: &[(usize, usize, Point)],
+        mut stroke: Stroke,
+        ts: Transform,
+        back: Transform,
+        out: &mut Frame,
+    ) -> Result<()> {
+        if let Paint::Placed(p) = &mut stroke.paint {
+            let mut moved = (**p).clone();
+            moved.ts = ts.pre_concat(moved.ts);
+            *p = Arc::new(moved);
+        }
+        let mut inner = Frame::new(out.size);
+        let mut rest = Vec::with_capacity(path.len());
+        let mut from = 0;
+        for (a, b, _) in dots {
+            rest.extend_from_slice(&path[from..*a]);
+            from = *b;
+        }
+        rest.extend_from_slice(&path[from..]);
+        apply(&mut rest, ts);
+        let w = stroke.thickness;
+        for (i, (.., at)) in dots.iter().enumerate() {
+            if i % 64 == 63 {
+                self.engine.tick()?;
+            }
+            let side = Size::new(w, w);
+            let mut path = if stroke.cap == LineCap::Round {
+                ellipse_path(side)
+            } else {
+                rect_path(side)
+            };
+            let at = ts.apply(*at);
+            curve::shift(&mut path, Point::new(at.x - w / 2.0, at.y - w / 2.0));
+            inner.push(
+                Point::ZERO,
+                Item::Shape(Shape {
+                    path,
+                    fill: Some(stroke.paint.clone()),
+                    even_odd: false,
+                    stroke: None,
+                }),
+            );
+        }
+        if rest.len() > 1 {
+            inner.push(
+                Point::ZERO,
+                Item::Shape(Shape {
+                    path: rest,
+                    fill: None,
+                    even_odd: false,
+                    stroke: Some(stroke),
+                }),
+            );
+        }
+        put(out, inner, back, None, None);
         Ok(())
     }
 
@@ -980,9 +1284,10 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             if tag(node) != Some("marker") {
                 continue;
             }
-            let own = self.own(node);
-            let its = self.look_there(node, look.view);
-            let get = |name: &str, whole: f64| css::length(own.get(name)?, its.type_.size, whole);
+            let own = self.own(node)?;
+            let mut its = self.look_there(node, look.view)?;
+            its.context = Some(look.as_context());
+            let get = |name: &str, whole: f64| own.length(name, &its, whole);
             let size = Size::new(
                 get("markerWidth", its.view.w).unwrap_or(3.0),
                 get("markerHeight", its.view.h).unwrap_or(3.0),
@@ -1026,7 +1331,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             let Some(drawn) = drawn.filter(|d| !d.is_empty()) else {
                 continue;
             };
-            let parts = drawn.weight() / 256 + 1;
+            let parts = drawn.weight() / std::mem::size_of::<PathItem>() + 1;
             let chosen = match kind {
                 0 => 0..1.min(corners.len()),
                 1 => 1.min(last)..last,
@@ -1074,7 +1379,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             return Ok(());
         }
         let mut effect = Effect::default();
-        if let Some(v) = own.get("opacity").and_then(css::share) {
+        if let Some(v) = own.read("opacity", css::share) {
             effect.opacity = v;
         }
         if let Some(v) = own.get("mix-blend-mode") {
@@ -1135,18 +1440,10 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         if let Some(text) = clip {
             match self.named(text) {
                 Some(node) if tag(node) == Some("clipPath") => {
-                    let Some(clips) = self.clips(node, box_of, look, depth)? else {
+                    let Some(cut) = self.clips(node, box_of, look, depth)? else {
                         return Ok(());
                     };
-                    for (path, even_odd) in clips {
-                        let effect = even_odd.then(|| Effect {
-                            even_odd,
-                            ..Effect::default()
-                        });
-                        let mut cut = Frame::new(inner.size);
-                        put(&mut cut, inner, Transform::IDENTITY, Some(path), effect);
-                        inner = cut;
-                    }
+                    inner = cut.apply(inner);
                 }
                 Some(_) => {}
                 None if url(text).is_none() => {
@@ -1159,57 +1456,65 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         Ok(())
     }
 
-    /// How an element is moved, turned or scaled.
-    fn moved(&mut self, own: &Own, look: &Look) -> Transform {
-        let mut ts = Transform::IDENTITY;
-        if let Some(text) = own.get("transform") {
-            match css::transform(text, look.type_.size) {
-                Some(t) => ts = t,
-                None => self.note("has a transformation that is not known; it is left out"),
+    /// How an element is moved, turned or scaled. `bounds` is the box around
+    /// what it draws, as far as that is known.
+    fn moved(&mut self, own: &Own, look: &Look, bounds: Option<(Point, Point)>) -> Transform {
+        let Some(text) = own.get("transform") else {
+            return Transform::IDENTITY;
+        };
+        let em = look.type_.size;
+        // Percentages and the middle refer to the element or to the drawing.
+        let (corner, whole) = match bounds.filter(|_| by_itself(own)) {
+            Some((a, b)) => (a, Size::new(b.x - a.x, b.y - a.y)),
+            None => (Point::ZERO, look.view),
+        };
+        let Some(ts) = own.read("transform", |t| css::transform(t, em, whole)) else {
+            if !text.is_empty() {
+                self.note("has a transformation that is not known; it is left out");
             }
-            if let Some(origin) = own.get("transform-origin") {
-                let side = |v: Option<&str>, whole: f64| match v {
-                    Some("left" | "top") => 0.0,
-                    Some("right" | "bottom") => whole,
-                    Some("center") | None => whole / 2.0,
-                    Some(v) => css::length(v, look.type_.size, whole).unwrap_or(0.0),
-                };
-                let mut parts = origin.split_ascii_whitespace();
-                let x = side(parts.next(), look.view.w);
-                let y = side(parts.next(), look.view.h);
-                ts = Transform::translate(x, y)
-                    .pre_concat(ts)
-                    .pre_concat(Transform::translate(-x, -y));
+            return Transform::IDENTITY;
+        };
+        let mut about = corner;
+        if let Some(origin) = own.get("transform-origin") {
+            let side = |v: Option<&str>, whole: f64| match v {
+                Some("left" | "top") => 0.0,
+                Some("right" | "bottom") => whole,
+                Some("center") | None => whole / 2.0,
+                Some(v) => css::length(v, em, whole).unwrap_or(0.0),
+            };
+            let mut parts = origin.split_ascii_whitespace();
+            let (mut x, mut y) = (parts.next(), parts.next());
+            if matches!(x, Some("top" | "bottom")) || matches!(y, Some("left" | "right")) {
+                (x, y) = (y, x);
             }
+            about = corner + Point::new(side(x, whole.w), side(y, whole.h));
         }
-        ts
+        Transform::translate(about.x, about.y)
+            .pre_concat(ts)
+            .pre_concat(Transform::translate(-about.x, -about.y))
     }
 
-    /// The outlines something is cut off at, each of them in turn. `None` if
-    /// nothing is left.
+    /// What something is cut off at. `None` if nothing is left.
     fn clips(
         &mut self,
         node: Node<'a, 'i>,
         bounds: (Point, Point),
         look: &Look,
         depth: usize,
-    ) -> Result<Option<Vec<Outline>>> {
+    ) -> Result<Option<Cut>> {
         self.count(depth)?;
         let found = self.within(node, |this| {
-            let own = this.own(node);
-            let its = this.look_there(node, look.view);
-            let mut base = own
-                .get("transform")
-                .and_then(|t| css::transform(t, its.type_.size))
-                .unwrap_or(Transform::IDENTITY);
+            let own = this.own(node)?;
+            let its = this.look_there(node, look.view)?;
+            let mut base = this.moved(&own, &its, None);
             if own.get("clipPathUnits") == Some("objectBoundingBox") {
                 base = base.pre_concat(box_transform(bounds));
             }
-            let mut parts: Vec<(Vec<PathItem>, bool)> = Vec::new();
+            let mut parts: Vec<Part> = Vec::new();
             for child in node.children() {
                 this.clip_part(child, &its, base, &mut parts, depth + 1)?;
             }
-            let mut out = Vec::new();
+            let mut out = Cut::default();
             if let Some(text) = own.get("clip-path").filter(|v| *v != "none")
                 && let Some(other) = this.named(text)
                 && tag(other) == Some("clipPath")
@@ -1219,32 +1524,40 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                     None => return Ok(None),
                 }
             }
-            if parts.is_empty() {
-                return Ok(None);
-            }
-            let one = parts.len() == 1;
-            let even_odd = one && parts[0].1;
-            if !one && parts.iter().any(|p| p.1) {
-                this.note(
-                    "cuts off at several outlines of which one has holes; they may be filled",
-                );
-            }
-            // Outlines that run in the same direction do not cancel out.
-            let path = parts
-                .into_iter()
-                .flat_map(|(p, _)| {
-                    if one || area(&p) >= 0.0 {
-                        p
-                    } else {
-                        reversed(&p)
+            match parts.as_mut_slice() {
+                [] => return Ok(None),
+                [Part::Outline(path, even_odd)] => {
+                    out.outlines.push((std::mem::take(path), *even_odd));
+                }
+                parts if parts.iter().all(|p| matches!(p, Part::Outline(_, false))) => {
+                    // Outlines that run in the same direction do not cancel
+                    // out.
+                    let mut all = Vec::new();
+                    for part in parts {
+                        if let Part::Outline(path, _) = part {
+                            if area(path) >= 0.0 {
+                                all.append(path);
+                            } else {
+                                all.append(&mut reversed(path));
+                            }
+                        }
                     }
-                })
-                .collect();
-            out.push((path, even_odd));
+                    out.outlines.push((all, false));
+                }
+                // Outlines with holes, or cut off themselves, cannot become
+                // one; what they cover together is a mask.
+                _ => {
+                    let mut frame = Frame::new(look.view);
+                    for mut part in parts {
+                        part.draw(&mut frame);
+                    }
+                    out.masks.push(frame);
+                }
+            }
             Ok(Some(out))
         })?;
         // What contains itself is as if it were not there.
-        Ok(found.unwrap_or_else(|| Some(Vec::new())))
+        Ok(found.unwrap_or_else(|| Some(Cut::default())))
     }
 
     fn clip_part(
@@ -1252,23 +1565,20 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         node: Node<'a, 'i>,
         outer: &Look,
         base: Transform,
-        out: &mut Vec<(Vec<PathItem>, bool)>,
+        out: &mut Vec<Part>,
         depth: usize,
     ) -> Result<()> {
         let Some(name) = tag(node) else {
             return Ok(());
         };
         self.count(depth)?;
-        let own = self.own(node);
+        let own = self.own(node)?;
         let look = self.look(outer, &own);
-        if own.get("display") == Some("none") || !look.visible {
+        if own.is_hidden() || !look.visible {
             return Ok(());
         }
-        let ts = own
-            .get("transform")
-            .and_then(|t| css::transform(t, look.type_.size))
-            .unwrap_or(Transform::IDENTITY);
-        let ts = base.pre_concat(ts);
+        // The parts in the coordinates of this element.
+        let mut parts: Vec<Part> = Vec::new();
         match name {
             "use" => {
                 let target = href(node)
@@ -1279,7 +1589,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                     let at = |n: &str, whole: f64| own.length(n, &look, whole).unwrap_or(0.0);
                     let at = Transform::translate(at("x", look.view.w), at("y", look.view.h));
                     self.within(target, |this| {
-                        this.clip_part(target, &look, ts.pre_concat(at), out, depth + 1)
+                        this.clip_part(target, &look, at, &mut parts, depth + 1)
                     })?;
                 }
             }
@@ -1287,17 +1597,43 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 let mut frame = Frame::new(look.view);
                 self.text(node, &own, &look, &mut frame, depth)?;
                 let mut path = Vec::new();
-                self.letters(&frame, ts, &mut path, 0)?;
+                self.letters(&frame, Transform::IDENTITY, &mut path, 0)?;
                 if !path.is_empty() {
-                    out.push((path, false));
+                    parts.push(Part::Outline(path, false));
                 }
             }
             _ => {
-                if let Some(mut path) = self.outline(name, &own, &look)? {
-                    apply(&mut path, ts);
-                    out.push((path, look.clip_even_odd));
+                if let Some(path) = self.outline(name, &own, &look)? {
+                    parts.push(Part::Outline(path, look.clip_even_odd));
                 }
             }
+        }
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let clip = own.get("clip-path").filter(|v| *v != "none");
+        let bounds = (clip.is_some() || by_itself(&own)).then(|| {
+            let mut frame = Frame::new(look.view);
+            for part in &mut parts {
+                part.clone().draw(&mut frame);
+            }
+            measure(&frame)
+        });
+        let bounds = bounds.flatten();
+        if let Some(clip) = clip
+            && let Some(other) = self.named(clip)
+            && tag(other) == Some("clipPath")
+        {
+            let whole = bounds.unwrap_or((Point::ZERO, Point::ZERO));
+            match self.clips(other, whole, &look, depth + 1)? {
+                Some(cut) => parts = vec![Part::Cut(parts, Box::new(cut))],
+                None => return Ok(()),
+            }
+        }
+        let ts = base.pre_concat(self.moved(&own, &look, bounds));
+        for mut part in parts {
+            part.shift(ts);
+            out.push(part);
         }
         Ok(())
     }
@@ -1341,8 +1677,8 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
     ) -> Result<Option<Mask>> {
         self.count(depth)?;
         let frame = self.within(node, |this| {
-            let own = this.own(node);
-            let its = this.look_there(node, look.view);
+            let own = this.own(node)?;
+            let its = this.look_there(node, look.view)?;
             let (at, size) = region(&own, "maskUnits", &its, bounds, true);
             if !(size.w > 0.0 && size.h > 0.0) {
                 return Ok(None);
@@ -1373,6 +1709,135 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         })?;
         Ok(frame.flatten())
     }
+}
+
+/// What something is cut off at: outlines and masks, each of them in turn.
+#[derive(Debug, Clone, Default)]
+struct Cut {
+    outlines: Vec<Outline>,
+    masks: Vec<Frame>,
+}
+
+impl Cut {
+    /// Cuts off what a frame draws.
+    fn apply(self, mut inner: Frame) -> Frame {
+        for (path, even_odd) in self.outlines {
+            let effect = even_odd.then(|| Effect {
+                even_odd,
+                ..Effect::default()
+            });
+            let mut cut = Frame::new(inner.size);
+            put(&mut cut, inner, Transform::IDENTITY, Some(path), effect);
+            inner = cut;
+        }
+        for frame in self.masks {
+            let effect = Effect {
+                mask: Some(Mask {
+                    frame: Arc::new(frame),
+                    alpha: true,
+                }),
+                ..Effect::default()
+            };
+            let mut cut = Frame::new(inner.size);
+            put(&mut cut, inner, Transform::IDENTITY, None, Some(effect));
+            inner = cut;
+        }
+        inner
+    }
+}
+
+/// A part of what something is cut off at.
+#[derive(Debug, Clone)]
+enum Part {
+    Outline(Vec<PathItem>, bool),
+    /// Parts that are cut off themselves.
+    Cut(Vec<Self>, Box<Cut>),
+}
+
+impl Part {
+    /// Moves the part.
+    fn shift(&mut self, ts: Transform) {
+        match self {
+            Self::Outline(path, _) => apply(path, ts),
+            Self::Cut(parts, cut) => {
+                for part in parts {
+                    part.shift(ts);
+                }
+                for (path, _) in &mut cut.outlines {
+                    apply(path, ts);
+                }
+                for frame in &mut cut.masks {
+                    let mut moved = Frame::new(frame.size);
+                    put(&mut moved, std::mem::take(frame), ts, None, None);
+                    *frame = moved;
+                }
+            }
+        }
+    }
+
+    /// Draws the area it covers.
+    fn draw(&mut self, out: &mut Frame) {
+        match self {
+            Self::Outline(path, even_odd) => out.push(
+                Point::ZERO,
+                Item::Shape(Shape {
+                    path: std::mem::take(path),
+                    fill: Some(Paint::Solid(Color::BLACK)),
+                    even_odd: *even_odd,
+                    stroke: None,
+                }),
+            ),
+            Self::Cut(parts, cut) => {
+                let mut inner = Frame::new(out.size);
+                for part in parts {
+                    part.draw(&mut inner);
+                }
+                let inner = std::mem::take(&mut **cut).apply(inner);
+                put(out, inner, Transform::IDENTITY, None, None);
+            }
+        }
+    }
+}
+
+/// Whether an element is turned and scaled about its own box.
+fn by_itself(own: &Own) -> bool {
+    matches!(
+        own.get("transform-box"),
+        Some("fill-box" | "content-box" | "stroke-box" | "border-box")
+    )
+}
+
+/// A transformation without where it moves things to.
+fn straight(ts: Transform) -> Transform {
+    Transform {
+        tx: 0.0,
+        ty: 0.0,
+        ..ts
+    }
+}
+
+/// The parts of an outline that go nowhere, such as `M 5 5 h 0`: from which
+/// item to which, and their place.
+fn dots(path: &[PathItem]) -> Vec<(usize, usize, Point)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(PathItem::Move(at)) = path.get(from).copied() {
+        let same = |p: &Point| (p.x - at.x).abs() < 1e-9 && (p.y - at.y).abs() < 1e-9;
+        let to = path[from + 1..]
+            .iter()
+            .position(|i| matches!(i, PathItem::Move(_)))
+            .map_or(path.len(), |n| from + 1 + n);
+        let still = path[from + 1..to].iter().all(|i| match i {
+            PathItem::Move(p) | PathItem::Line(p) => same(p),
+            PathItem::Cubic(a, b, c) => same(a) && same(b) && same(c),
+            PathItem::Close => true,
+        });
+        if still && to > from + 1 {
+            out.push((from, to, at));
+        }
+        from = to;
+    }
+    out
 }
 
 /// The area of a mask or pattern: where it begins and its size.

@@ -355,8 +355,8 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         };
         let (at, size) = match node {
             Some(node) => {
-                let own = self.own(node);
-                let its = self.look_there(node, look.view);
+                let own = self.own(node)?;
+                let its = self.look_there(node, look.view)?;
                 region(&own, "filterUnits", &its, bounds, true)
             }
             None => {
@@ -382,8 +382,23 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         }
         let mut grain = look.grain.clamp(1e-6, 1e6);
         let pixels = size.w * grain * size.h * grain;
-        if pixels > MAX_PIXELS {
-            grain *= (MAX_PIXELS / pixels).sqrt();
+        // The more work is done already, the coarser the filters become.
+        let steps = node.map_or(functions.len(), |n| {
+            let steps = n.children().filter(Node::is_element);
+            steps.take(MAX_STEPS).count()
+        });
+        let room = MAX_WORK.saturating_sub(self.filtered) as f64 / (8 * (4 * steps + 1)) as f64;
+        let most = room.min(MAX_PIXELS);
+        if pixels > most {
+            let by = (most / pixels).sqrt();
+            if by < 0.05 && most < MAX_PIXELS {
+                self.note("has too many filters; some are left out");
+                return Ok(Some(inner));
+            }
+            if by < 0.4 && most < MAX_PIXELS {
+                self.note("has many filters; some are drawn coarser");
+            }
+            grain *= by;
         }
         let side = |v: f64| (v * grain).ceil().clamp(1.0, 20_000.0);
         let (w, h) = (side(size.w), side(size.h));
@@ -478,7 +493,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         bounds: (Point, Point),
         look: &Look,
     ) -> Result<Sheet> {
-        let its = self.look_there(node, look.view);
+        let its = self.look_there(node, look.view)?;
         let boxed = node.attribute("primitiveUnits") == Some("objectBoundingBox");
         let (bw, bh) = if boxed {
             (bounds.1.x - bounds.0.x, bounds.1.y - bounds.0.y)
@@ -487,7 +502,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         };
         let mut named: HashMap<&str, Sheet> = HashMap::new();
         let mut last: Option<Sheet> = None;
-        let filter_own = self.own(node);
+        let filter_own = self.own(node)?;
         let linear_usual = filter_own.get("color-interpolation-filters") != Some("sRGB");
         for step in node.children().filter(Node::is_element).take(MAX_STEPS) {
             let Some(kind) = tag(step) else { continue };
@@ -495,7 +510,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 continue;
             }
             self.work(area, 4)?;
-            let own = self.own(step);
+            let own = self.own(step)?;
             let linear = match own.get("color-interpolation-filters") {
                 Some("sRGB") => false,
                 Some("linearRGB") => true,
@@ -535,12 +550,10 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 )
             };
             let flood = || {
-                let color = match own.get("flood-color") {
-                    Some(v) if v.eq_ignore_ascii_case("currentcolor") => its.color,
-                    Some(v) => css::color(v).unwrap_or(Color::BLACK),
-                    None => Color::BLACK,
-                };
-                let seen = own.get("flood-opacity").and_then(css::share).unwrap_or(1.0);
+                let color = own
+                    .read("flood-color", |v| css::color_or(v, its.color))
+                    .unwrap_or(Color::BLACK);
+                let seen = own.read("flood-opacity", css::share).unwrap_or(1.0);
                 (color, seen)
             };
             let mut out = match kind {

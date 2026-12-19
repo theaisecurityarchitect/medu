@@ -139,12 +139,13 @@ medu_template::expand(&document, Some(&data), &Limits::default())
 medu_template::expand_with(&document, Some(&data), &Limits::default(), &|at| ...)
 
 // The same with rules: the function above is `guard`; `raw` says where braces are
-// text, as in the source of a diagram; `objects` says where the data may put in
+// text, as in the source of a diagram; `every` says where the guard also sees
+// numbers and texts of the document itself within a text; `objects` says where the data may put in
 // objects, for documents in which every object may be an element. They know the
 // path, the property and the type of the object it belongs to. Besides the
 // document it gives a filler with the same values and what is left of the limits.
 medu_template::expand_by(&document, Some(&data), &limits,
-    Rules { guard, raw, objects }) -> Result<(Value, Filler), Vec<Problem>>
+    Rules { guard, raw, objects, every }) -> Result<(Value, Filler), Vec<Problem>>
 
 // Single texts, for documents that are not JSON:
 let mut filler = Filler::new(&words, Some(&data), &Limits::default())?;

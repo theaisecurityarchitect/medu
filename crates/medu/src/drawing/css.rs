@@ -1,21 +1,133 @@
 //! What drawings need of CSS: rules with simple selectors, lengths, colours.
 
+use std::rc::Rc;
+
 use roxmltree::Node;
 
-use crate::geom::{Angle, Color, Transform};
+use crate::geom::{Angle, Color, Size, Transform};
+use crate::layout::Result;
+use crate::values::{linear_to_srgb, srgb_to_linear};
 
 /// The most rules of all style sheets of a drawing.
 const MAX_RULES: usize = 5_000;
 /// The most parts of one selector.
 const MAX_PARTS: usize = 8;
+/// How often one property is kept for an element or a rule. More than one is
+/// kept because the last may be written in a way that is not understood.
+const MAX_SAID: u8 = 8;
+/// How many bytes of the attribute `class` are looked at.
+const MAX_CLASSES: usize = 4096;
+
+/// The properties that are read, sorted. All others are not kept.
+const PROPERTIES: &[&str] = &[
+    "alignment-baseline",
+    "baseline-shift",
+    "clip-path",
+    "clip-rule",
+    "color",
+    "color-interpolation-filters",
+    "cx",
+    "cy",
+    "direction",
+    "display",
+    "dominant-baseline",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "filter",
+    "flood-color",
+    "flood-opacity",
+    "font",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "height",
+    "image-rendering",
+    "isolation",
+    "letter-spacing",
+    "marker",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask",
+    "mask-type",
+    "mix-blend-mode",
+    "opacity",
+    "overflow",
+    "paint-order",
+    "r",
+    "rx",
+    "ry",
+    "stop-color",
+    "stop-opacity",
+    "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "stroke-width",
+    "text-anchor",
+    "text-decoration",
+    "text-decoration-line",
+    "transform",
+    "transform-box",
+    "transform-origin",
+    "vector-effect",
+    "visibility",
+    "white-space",
+    "width",
+    "word-spacing",
+    "writing-mode",
+    "x",
+    "y",
+];
+
+/// How a part of a selector stands to the one before it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Link {
+    /// Anywhere within it.
+    #[default]
+    Within,
+    /// Its child.
+    Child,
+    /// The element right after it.
+    Next,
+    /// An element after it with the same parent.
+    After,
+}
+
+/// How the value of an attribute is compared.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Compare {
+    Is,
+    Begins,
+    Ends,
+    Contains,
+    /// One of the words is it.
+    Word,
+    /// It, or it with a hyphen after it.
+    Language,
+}
 
 /// One condition of a selector.
 #[derive(Debug, Clone, PartialEq)]
 enum Test {
     Class(String),
     Id(String),
-    Attribute(String, Option<String>),
-    FirstChild,
+    Attribute(String, Option<(Compare, String)>),
+    /// The place among the children: every `a`th from `b` on, counted from
+    /// the end if `last` is set, and only those of its name if `named` is.
+    Place {
+        a: i64,
+        b: i64,
+        last: bool,
+        named: bool,
+    },
+    Root,
+    Not(Box<Part>),
     Never,
 }
 
@@ -24,32 +136,115 @@ enum Test {
 struct Part {
     name: Option<String>,
     tests: Vec<Test>,
-    /// Whether the part before it is its parent, not any element above.
-    child: bool,
+    link: Link,
 }
+
+/// A declaration: the property, its value, and whether it is `!important`.
+type Said = (&'static str, Rc<str>, bool);
 
 #[derive(Debug, Clone)]
 struct Rule {
     parts: Vec<Part>,
     weight: (usize, usize, usize),
-    declarations: std::rc::Rc<[(String, String)]>,
+    declarations: Rc<[Said]>,
 }
 
 /// The style sheets of a drawing.
 #[derive(Debug, Clone, Default)]
 pub struct Sheet {
     rules: Vec<Rule>,
+    /// Whether something was left out that could change how the drawing looks.
+    pub unknown: bool,
+    /// Whether it brings fonts of its own.
+    pub fonts: bool,
 }
 
-/// Declarations such as `fill: red; stroke: none`.
-pub fn declarations(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    text.split(';').filter_map(|d| {
-        let (name, value) = d.split_once(':')?;
-        let value = value.trim();
-        let value = value.strip_suffix("!important").unwrap_or(value).trim_end();
-        let name = name.trim();
-        (!name.is_empty() && !value.is_empty()).then_some((name, value))
+/// The values that hold for an element, the weightiest first.
+pub type Values = Vec<(&'static str, Rc<str>)>;
+
+/// Collects values and keeps only a few for each property.
+struct Kept {
+    values: Values,
+    counts: [u8; PROPERTIES.len()],
+}
+
+impl Kept {
+    fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            counts: [0; PROPERTIES.len()],
+        }
+    }
+
+    /// Whether there is room for one more of this property.
+    fn room(&mut self, name: &str) -> bool {
+        let count = PROPERTIES
+            .binary_search(&name)
+            .ok()
+            .and_then(|i| self.counts.get_mut(i));
+        count.is_some_and(|n| {
+            *n += 1;
+            let room = *n <= MAX_SAID;
+            *n = (*n).min(MAX_SAID);
+            room
+        })
+    }
+}
+
+/// Where the next of these signs stands outside of brackets and quotes.
+fn outside(text: &str, sign: u8) -> Option<usize> {
+    let (mut depth, mut quote) = (0_usize, None);
+    for (i, b) in text.bytes().enumerate() {
+        match (quote, b) {
+            (Some(q), _) if q == b => quote = None,
+            (Some(_), _) => {}
+            (None, b) if b == sign && depth == 0 => return Some(i),
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'(') => depth += 1,
+            (None, b')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parts of a text between signs that stand outside of brackets.
+fn parts_at(text: &str, sign: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let now = rest?;
+        let at = outside(now, sign);
+        rest = at.and_then(|i| now.get(i + 1..));
+        Some(&now[..at.unwrap_or(now.len())])
     })
+}
+
+/// The known ones of declarations such as `fill: red; stroke: none`, with
+/// whether they are `!important`; the last first.
+fn declarations(text: &str) -> Vec<(&'static str, &str, bool)> {
+    let mut all: Vec<(&'static str, &str, bool)> = parts_at(text, b';')
+        .filter_map(|d| {
+            let (name, value) = d.split_once(':')?;
+            let name = name.trim();
+            if name.len() > 40 {
+                return None;
+            }
+            let name = name.to_ascii_lowercase();
+            let name = PROPERTIES[PROPERTIES.binary_search(&name.as_str()).ok()?];
+            let value = value.trim();
+            let (value, important) = match value.rsplit_once('!') {
+                Some((v, word)) if word.trim().eq_ignore_ascii_case("important") => {
+                    (v.trim_end(), true)
+                }
+                _ => (value, false),
+            };
+            (!value.is_empty()).then_some((name, value, important))
+        })
+        .collect();
+    all.reverse();
+    let (mut usual, mut important) = (Kept::new(), Kept::new());
+    all.retain(|(name, _, i)| if *i { &mut important } else { &mut usual }.room(name));
+    all
 }
 
 fn without_comments(text: &str) -> String {
@@ -63,7 +258,8 @@ fn without_comments(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    // Signs from the time when old browsers did not know style sheets.
+    out.replace("<!--", "").replace("-->", "")
 }
 
 /// The place of the bracket that closes the block `text` begins within.
@@ -84,7 +280,38 @@ fn is_name(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
 }
 
-fn selector(text: &str) -> Option<Vec<Part>> {
+/// Which children `2n+1`, `odd` or `3` mean: every `a`th from `b` on.
+fn places(text: &str) -> Option<(i64, i64)> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(24)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let small = |v: &str| {
+        v.parse::<i64>()
+            .ok()
+            .filter(|v| v.unsigned_abs() <= 1_000_000)
+    };
+    match text.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    let Some((a, b)) = text.split_once('n') else {
+        return Some((0, small(&text)?));
+    };
+    let a = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        _ => small(a)?,
+    };
+    Some((a, if b.is_empty() { 0 } else { small(b)? }))
+}
+
+/// Reads a selector. `unknown` is set if it has something that is not
+/// understood and that does not merely wait for a hand or a mouse.
+fn selector(text: &str, unknown: &mut bool) -> Option<Vec<Part>> {
     let mut parts = vec![Part::default()];
     let mut empty = true;
     let mut rest = text.trim();
@@ -94,15 +321,22 @@ fn selector(text: &str) -> Option<Vec<Part>> {
             .map_or(text.len(), |(i, _)| i)
     };
     while let Some(c) = rest.chars().next() {
-        if c.is_whitespace() || c == '>' {
-            let trimmed = rest.trim_start();
-            let child = trimmed.starts_with('>');
-            rest = trimmed.trim_start_matches('>').trim_start();
+        if c.is_whitespace() || matches!(c, '>' | '+' | '~') {
+            rest = rest.trim_start();
+            let link = match rest.as_bytes().first() {
+                Some(b'>') => Link::Child,
+                Some(b'+') => Link::Next,
+                Some(b'~') => Link::After,
+                _ => Link::Within,
+            };
+            if link != Link::Within {
+                rest = rest[1..].trim_start();
+            }
             if empty || parts.len() >= MAX_PARTS {
                 return None;
             }
             parts.push(Part {
-                child,
+                link,
                 ..Part::default()
             });
             empty = true;
@@ -128,15 +362,25 @@ fn selector(text: &str) -> Option<Vec<Part>> {
                 let end = after.find(']')?;
                 let inner = &after[..end];
                 let (name, value) = match inner.split_once('=') {
-                    Some((n, v)) => (
-                        n.trim(),
-                        Some(v.trim().trim_matches(['"', '\'']).to_owned()),
-                    ),
+                    Some((n, v)) => {
+                        let n = n.trim_end();
+                        let (n, how) = match n.as_bytes().last() {
+                            Some(b'^') => (&n[..n.len() - 1], Compare::Begins),
+                            Some(b'$') => (&n[..n.len() - 1], Compare::Ends),
+                            Some(b'*') => (&n[..n.len() - 1], Compare::Contains),
+                            Some(b'~') => (&n[..n.len() - 1], Compare::Word),
+                            Some(b'|') => (&n[..n.len() - 1], Compare::Language),
+                            _ => (n, Compare::Is),
+                        };
+                        let v = v.trim().trim_matches(['"', '\'']).to_owned();
+                        (n.trim(), Some((how, v)))
+                    }
                     None => (inner.trim(), None),
                 };
                 part.tests.push(if name.chars().all(is_name) {
                     Test::Attribute(name.to_owned(), value)
                 } else {
+                    *unknown = true;
                     Test::Never
                 });
                 rest = &after[end + 1..];
@@ -144,15 +388,57 @@ fn selector(text: &str) -> Option<Vec<Part>> {
             ':' => {
                 let after = after.trim_start_matches(':');
                 let n = name_of(after);
-                part.tests.push(if &after[..n] == "first-child" {
-                    Test::FirstChild
-                } else {
-                    Test::Never
-                });
+                let name = after[..n].to_ascii_lowercase();
                 rest = &after[n..];
-                if rest.starts_with('(') {
-                    rest = &rest[rest.find(')')? + 1..];
+                let mut inside = "";
+                if let Some(open) = rest.strip_prefix('(') {
+                    let end = outside(open, b')')?;
+                    inside = open[..end].trim();
+                    rest = &open[end + 1..];
                 }
+                let at = |a, b, last, named| Test::Place { a, b, last, named };
+                let nth =
+                    |last, named| places(inside).map(|(a, b)| Test::Place { a, b, last, named });
+                let test = match name.as_str() {
+                    "first-child" => Some(at(0, 1, false, false)),
+                    "last-child" => Some(at(0, 1, true, false)),
+                    "first-of-type" => Some(at(0, 1, false, true)),
+                    "last-of-type" => Some(at(0, 1, true, true)),
+                    "nth-child" => nth(false, false),
+                    "nth-last-child" => nth(true, false),
+                    "nth-of-type" => nth(false, true),
+                    "nth-last-of-type" => nth(true, true),
+                    "only-child" => {
+                        part.tests.push(at(0, 1, false, false));
+                        Some(at(0, 1, true, false))
+                    }
+                    "root" => Some(Test::Root),
+                    "not" if !inside.contains(":not") => {
+                        let mut all = Vec::new();
+                        for one in parts_at(inside, b',') {
+                            match selector(one, unknown).as_deref() {
+                                Some([one]) => all.push(Test::Not(Box::new(one.clone()))),
+                                _ => all.push(Test::Never),
+                            }
+                        }
+                        let known = !all.contains(&Test::Never);
+                        part.tests.append(&mut all);
+                        if !known {
+                            *unknown = true;
+                        }
+                        empty = false;
+                        continue;
+                    }
+                    "hover" | "focus" | "active" | "visited" | "target" | "focus-visible"
+                    | "focus-within" | "link" | "before" | "after" | "selection" => {
+                        Some(Test::Never)
+                    }
+                    _ => None,
+                };
+                part.tests.push(test.unwrap_or_else(|| {
+                    *unknown = true;
+                    Test::Never
+                }));
             }
             _ if is_name(c) => {
                 let n = name_of(rest);
@@ -166,20 +452,86 @@ fn selector(text: &str) -> Option<Vec<Part>> {
     (!empty).then_some(parts)
 }
 
+/// How much the parts of a selector weigh: identifiers, other conditions and
+/// names.
+fn weight(parts: &[Part]) -> (usize, usize, usize) {
+    let mut out = (0, 0, 0);
+    for part in parts {
+        out.2 += usize::from(part.name.is_some());
+        for test in &part.tests {
+            match test {
+                Test::Id(_) => out.0 += 1,
+                Test::Not(inner) => {
+                    let w = weight(std::slice::from_ref(inner));
+                    out = (out.0 + w.0, out.1 + w.1, out.2 + w.2);
+                }
+                _ => out.1 += 1,
+            }
+        }
+    }
+    out
+}
+
+/// Whether a question such as `screen and (min-width: 5cm)` is answered with
+/// yes for a drawing in a document. `None` if it cannot be said.
+fn is_shown(query: &str) -> Option<bool> {
+    let mut sure = true;
+    for one in query.split(',') {
+        let one = one.trim().to_ascii_lowercase();
+        let one = one.strip_prefix("only ").unwrap_or(&one);
+        let mut all = Some(true);
+        for part in one.split(" and ") {
+            let part: String = part.chars().filter(|c| !c.is_whitespace()).collect();
+            match part.as_str() {
+                "" | "all" | "screen" | "(prefers-color-scheme:light)" => {}
+                "print"
+                | "speech"
+                | "(prefers-color-scheme:dark)"
+                | "(prefers-reduced-motion:reduce)"
+                | "(prefers-reduced-motion)"
+                | "(prefers-contrast:more)"
+                | "(forced-colors:active)" => {
+                    all = Some(false);
+                    break;
+                }
+                _ => all = None,
+            }
+        }
+        match all {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => sure = false,
+        }
+    }
+    sure.then_some(false)
+}
+
 impl Sheet {
     /// Adds the rules of a style sheet. What is not understood is left out.
     pub fn add(&mut self, text: &str) {
-        let text = without_comments(text);
+        self.block(&without_comments(text), 0);
+        self.rules.sort_by_key(|r| r.weight);
+    }
+
+    fn block(&mut self, text: &str, depth: usize) {
         let mut rest = text.trim();
-        while !rest.is_empty() && self.rules.len() < MAX_RULES {
+        while !rest.is_empty() {
+            if self.rules.len() >= MAX_RULES {
+                self.unknown = true;
+                return;
+            }
             if rest.starts_with('@') {
                 // A rule such as @import ends with a semicolon, one such as
                 // @media or @font-face with its block.
-                let block = rest.find('{').unwrap_or(rest.len());
+                let open = rest.find('{').unwrap_or(rest.len());
                 let line = rest.find(';').unwrap_or(rest.len());
-                let end = if block < line {
-                    block + 1 + block_end(&rest[block + 1..])
+                let end = if open < line {
+                    let body = &rest[open + 1..];
+                    let end = block_end(body);
+                    self.special(&rest[1..open], &body[..end], depth);
+                    open + 1 + end
                 } else {
+                    self.unknown |= rest.starts_with("@import");
                     line
                 };
                 rest = rest.get(end + 1..).unwrap_or("").trim_start();
@@ -188,83 +540,237 @@ impl Sheet {
             let Some(open) = rest.find('{') else { break };
             let body = &rest[open + 1..];
             let end = block_end(body);
-            let found: std::rc::Rc<[(String, String)]> = declarations(&body[..end])
-                .map(|(n, v)| (n.to_ascii_lowercase(), v.to_owned()))
+            let found: Rc<[Said]> = declarations(&body[..end])
+                .into_iter()
+                .map(|(n, v, i)| (n, v.into(), i))
                 .collect();
-            for one in rest[..open].split(',') {
-                let Some(parts) = selector(one) else { continue };
-                let count = |f: &dyn Fn(&Test) -> bool| {
-                    parts.iter().flat_map(|p| &p.tests).filter(|t| f(t)).count()
-                };
-                let ids = count(&|t| matches!(t, Test::Id(_)));
-                let weight = (
-                    ids,
-                    count(&|_| true) - ids,
-                    parts.iter().filter(|p| p.name.is_some()).count(),
-                );
-                if self.rules.len() < MAX_RULES {
-                    self.rules.push(Rule {
-                        parts,
-                        weight,
-                        declarations: found.clone(),
-                    });
+            // A value kept under a name of one's own is not looked up.
+            self.unknown |= found.iter().any(|(_, v, _)| super::filled_in(v).is_empty());
+            if !found.is_empty() {
+                for one in parts_at(&rest[..open], b',') {
+                    let Some(parts) = selector(one, &mut self.unknown) else {
+                        self.unknown = true;
+                        continue;
+                    };
+                    if self.rules.len() < MAX_RULES {
+                        self.rules.push(Rule {
+                            weight: weight(&parts),
+                            parts,
+                            declarations: found.clone(),
+                        });
+                    }
                 }
             }
             rest = body.get(end + 1..).unwrap_or("").trim_start();
         }
-        self.rules.sort_by_key(|r| r.weight);
     }
 
-    /// What the rules say about an element, the weightiest last.
-    pub fn of(&self, node: Node, mut f: impl FnMut(&str, &str)) {
-        for rule in &self.rules {
-            if fits(&rule.parts, node) {
-                for (name, value) in rule.declarations.iter() {
-                    f(name, value);
+    /// A rule that begins with an `@`, and its block.
+    fn special(&mut self, head: &str, body: &str, depth: usize) {
+        let (name, query) = head
+            .split_once(|c: char| c.is_whitespace() || c == '(')
+            .map_or((head, ""), |(name, _)| (name, &head[name.len()..]));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "media" if depth < 4 => match is_shown(query) {
+                Some(true) => self.block(body, depth + 1),
+                Some(false) => {}
+                None => self.unknown = true,
+            },
+            "layer" if depth < 4 => self.block(body, depth + 1),
+            "font-face" => self.fonts = true,
+            "keyframes" | "-webkit-keyframes" | "page" | "property" => {}
+            _ => self.unknown = true,
+        }
+    }
+
+    /// What holds for an element, from the rules and its attribute `style`,
+    /// the weightiest first, and how much work it was to find out.
+    pub fn of(&self, node: Node, work: &mut Work) -> Result<Values> {
+        let mut out = Kept::new();
+        let style = node.attribute("style").unwrap_or("");
+        work.add(1 + style.len() / 64)?;
+        let style = declarations(style);
+        let mut fitting: Vec<&[Said]> = Vec::new();
+        // Most rules ask for a class the element does not have, which is
+        // faster to see in a sorted list.
+        let mut classes: Vec<&str> = classes(node).collect();
+        classes.sort_unstable();
+        work.add(1 + classes.len() / 8)?;
+        for rule in self.rules.iter().rev() {
+            let class = rule.parts.last().and_then(|p| {
+                p.tests.iter().find_map(|t| match t {
+                    Test::Class(c) => Some(c.as_str()),
+                    _ => None,
+                })
+            });
+            work.add(1)?;
+            if class.is_none_or(|c| classes.binary_search(&c).is_ok())
+                && fits(&rule.parts, node, work)?
+            {
+                work.add(rule.declarations.len() / 16)?;
+                fitting.push(&rule.declarations);
+            }
+        }
+        for important in [true, false] {
+            for (name, value, i) in &style {
+                if *i == important && out.room(name) {
+                    out.values.push((name, (*value).into()));
                 }
             }
+            for (name, value, i) in fitting.iter().copied().flatten() {
+                if *i == important && out.room(name) {
+                    out.values.push((name, value.clone()));
+                }
+            }
+        }
+        Ok(out.values)
+    }
+}
+
+/// Counts the work of comparing and stops when the time is up.
+pub struct Work<'e> {
+    /// What knows how late it is.
+    pub tick: &'e mut dyn FnMut(usize) -> Result<()>,
+    /// The work that is not counted there yet.
+    pub open: usize,
+}
+
+impl Work<'_> {
+    fn add(&mut self, n: usize) -> Result<()> {
+        self.open += n;
+        let whole = self.open / 256;
+        self.open %= 256;
+        (self.tick)(whole)
+    }
+}
+
+fn fits(parts: &[Part], node: Node, work: &mut Work) -> Result<bool> {
+    let Some((last, before)) = parts.split_last() else {
+        return Ok(true);
+    };
+    if !fits_one(last, node, work)? {
+        return Ok(false);
+    }
+    let Some(next) = before.last() else {
+        return Ok(true);
+    };
+    match last.link {
+        Link::Child => match node.parent_element() {
+            Some(p) => fits(before, p, work),
+            None => Ok(false),
+        },
+        Link::Next => match node.prev_sibling_element() {
+            Some(p) => fits(before, p, work),
+            None => Ok(false),
+        },
+        // The nearest element that fits is enough unless something else is
+        // asked for further up, which is tried for a few.
+        link => {
+            let mut left = if before.iter().skip(1).any(|p| p.link != Link::Within) {
+                8
+            } else {
+                1
+            };
+            let mut at = node;
+            while left > 0 {
+                let above = if link == Link::After {
+                    at.prev_sibling_element()
+                } else {
+                    at.parent_element()
+                };
+                let Some(above) = above else { break };
+                at = above;
+                if fits_one(next, at, work)? {
+                    if fits(before, at, work)? {
+                        return Ok(true);
+                    }
+                    left -= 1;
+                }
+            }
+            Ok(false)
         }
     }
 }
 
-fn fits(parts: &[Part], node: Node) -> bool {
-    let Some((last, before)) = parts.split_last() else {
-        return true;
-    };
-    if !fits_one(last, node) {
-        return false;
-    }
-    if before.is_empty() {
-        return true;
-    }
-    if last.child {
-        return node.parent_element().is_some_and(|p| fits(before, p));
-    }
-    // The nearest element that fits is enough unless a parent is asked for
-    // further up, which is tried for a few.
-    node.ancestors()
-        .skip(1)
-        .filter(Node::is_element)
-        .filter(|a| before.last().is_some_and(|p| fits_one(p, *a)))
-        .take(if before.iter().any(|p| p.child) { 4 } else { 1 })
-        .any(|a| fits(before, a))
+/// The classes of an element.
+fn classes<'n>(node: Node<'n, '_>) -> impl Iterator<Item = &'n str> {
+    let all = node.attribute("class").unwrap_or("");
+    all[..all.floor_char_boundary(MAX_CLASSES)].split_ascii_whitespace()
 }
 
-fn fits_one(part: &Part, node: Node) -> bool {
-    part.name
+fn fits_one(part: &Part, node: Node, work: &mut Work) -> Result<bool> {
+    work.add(1)?;
+    if part
+        .name
         .as_ref()
-        .is_none_or(|n| n == node.tag_name().name())
-        && part.tests.iter().all(|t| match t {
-            Test::Class(c) => node
-                .attribute("class")
-                .is_some_and(|all| all.split_ascii_whitespace().any(|one| one == c)),
+        .is_some_and(|n| n != node.tag_name().name())
+    {
+        return Ok(false);
+    }
+    for test in &part.tests {
+        work.add(1 + node.attributes().len() / 8)?;
+        let holds = match test {
+            Test::Class(c) => {
+                let mut count = 0;
+                let found = classes(node).any(|one| {
+                    count += 1;
+                    one == c
+                });
+                work.add(count / 8)?;
+                found
+            }
             Test::Id(id) => node.attribute("id") == Some(id),
-            Test::Attribute(name, value) => node
-                .attribute(name.as_str())
-                .is_some_and(|v| value.as_ref().is_none_or(|w| v == w)),
-            Test::FirstChild => node.prev_sibling_element().is_none(),
+            Test::Attribute(name, value) => match (node.attribute(name.as_str()), value) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(v), Some((how, w))) => {
+                    work.add(v.len() / 64)?;
+                    let empty = w.is_empty();
+                    match how {
+                        Compare::Is => v == w,
+                        Compare::Begins => !empty && v.starts_with(w.as_str()),
+                        Compare::Ends => !empty && v.ends_with(w.as_str()),
+                        Compare::Contains => !empty && v.contains(w.as_str()),
+                        Compare::Word => v.split_ascii_whitespace().any(|one| one == w),
+                        Compare::Language => v
+                            .strip_prefix(w.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+                    }
+                }
+            },
+            Test::Place { a, b, last, named } => {
+                // Only as far as it matters.
+                let most = if *a > 0 { i64::MAX } else { (*b).max(0) };
+                let (mut place, mut at) = (1, node);
+                while let Some(next) = if *last {
+                    at.next_sibling_element()
+                } else {
+                    at.prev_sibling_element()
+                } {
+                    work.add(1)?;
+                    at = next;
+                    if !*named || next.tag_name() == node.tag_name() {
+                        place += 1;
+                    }
+                    if place > most {
+                        break;
+                    }
+                }
+                let far = place - b;
+                match a {
+                    0 => far == 0,
+                    a => far % a == 0 && far / a >= 0,
+                }
+            }
+            Test::Root => node.parent_element().is_none(),
+            Test::Not(inner) => !fits_one(inner, node, work)?,
             Test::Never => false,
-        })
+        };
+        if !holds {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A number at the start of a text, and what follows it.
@@ -352,8 +858,8 @@ pub fn share(text: &str) -> Option<f64> {
 }
 
 /// A list of transformations such as `translate(10 5) rotate(45)`. `None` if
-/// one of them is not understood.
-pub fn transform(text: &str, em: f64) -> Option<Transform> {
+/// one of them is not understood. Percentages are taken of `whole`.
+pub fn transform(text: &str, em: f64, whole: Size) -> Option<Transform> {
     let mut all = Transform::IDENTITY;
     let mut rest = text.trim();
     let mut count = 0;
@@ -378,7 +884,15 @@ pub fn transform(text: &str, em: f64) -> Option<Transform> {
                 "rad" => v.to_degrees(),
                 "grad" => v * 0.9,
                 "turn" => v * 360.0,
-                _ => length_at(inner, em, 0.0)?.0,
+                "%" if name.starts_with("scale") => v / 100.0,
+                _ => {
+                    let side = if name == "translateY" || !values.is_empty() {
+                        whole.h
+                    } else {
+                        whole.w
+                    };
+                    length_at(inner, em, side)?.0
+                }
             });
             inner = after[n..].trim_start_matches([',', ' ', '\t', '\n', '\r']);
         }
@@ -416,6 +930,13 @@ pub fn transform(text: &str, em: f64) -> Option<Transform> {
 /// A colour as CSS writes it.
 pub fn color(text: &str) -> Option<Color> {
     let text = text.trim();
+    if let Some(inner) = function(text, "light-dark") {
+        // A page is light.
+        return color(parts_at(inner, b',').next()?);
+    }
+    if let Some(inner) = function(text, "color") {
+        return in_space(inner);
+    }
     if text.starts_with('#') || text.contains('(') {
         return crate::values::parse_color(text).ok();
     }
@@ -431,6 +952,55 @@ pub fn color(text: &str) -> Option<Color> {
             let hex = NAMES[i].1;
             Color::rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
         })
+}
+
+/// A colour, or `current` where `currentColor` is written.
+pub fn color_or(text: &str, current: Color) -> Option<Color> {
+    if text.eq_ignore_ascii_case("currentcolor") {
+        return Some(current);
+    }
+    color(text)
+}
+
+/// What stands in the brackets of a function with this name.
+fn function<'t>(text: &'t str, name: &str) -> Option<&'t str> {
+    let head = text.get(..name.len())?;
+    let inner = text[name.len()..].strip_prefix('(')?.strip_suffix(')')?;
+    head.eq_ignore_ascii_case(name).then_some(inner)
+}
+
+/// A colour such as `display-p3 1 0.5 0 / 50%`. One that a usual screen cannot
+/// show becomes the nearest it can.
+fn in_space(text: &str) -> Option<Color> {
+    let (text, seen) = match text.split_once('/') {
+        Some((text, seen)) => (text, share(seen)?),
+        None => (text, 1.0),
+    };
+    let mut words = text.split_ascii_whitespace();
+    let space = words.next()?.to_ascii_lowercase();
+    let mut one = || match words.next()? {
+        "none" => Some(0.0),
+        word => share(word),
+    };
+    let c = [one()?, one()?, one()?];
+    if words.next().is_some() {
+        return None;
+    }
+    let [r, g, b] = match space.as_str() {
+        "srgb" => c.map(|v| v as f32),
+        "srgb-linear" => c.map(linear_to_srgb),
+        "display-p3" => {
+            let [r, g, b] = c.map(srgb_to_linear);
+            [
+                1.224_940_2 * r - 0.224_940_2 * g,
+                1.042_057_2 * g - 0.042_057_2 * r,
+                1.098_273_5 * b - 0.019_637_6 * r - 0.078_635_9 * g,
+            ]
+            .map(|v| linear_to_srgb(v.clamp(0.0, 1.0)))
+        }
+        _ => return None,
+    };
+    Some(Color::Rgb(r, g, b, seen as f32))
 }
 
 /// The names of colours in CSS, sorted.
@@ -599,12 +1169,17 @@ mod tests {
         assert_eq!(length("5 5", 10.0, 80.0), None);
         assert_eq!(length("1e2", 10.0, 80.0), Some(100.0));
         assert_eq!(numbers("1,2 -3.5-4e1,"), [1.0, 2.0, -3.5, -40.0]);
-        let t = transform("translate(10,20)scale(2)", 1.0).expect("known");
+        let whole = Size::new(50.0, 20.0);
+        let t = transform("translate(50%, 50%)", 1.0, whole).expect("known");
+        assert_eq!((t.tx, t.ty), (25.0, 10.0));
+        let t = transform("translate(10,20)scale(2)", 1.0, whole).expect("known");
         assert_eq!((t.tx, t.ty, t.sx, t.sy), (10.0, 20.0, 2.0, 2.0));
-        let t = transform("rotate(90 10 10)", 1.0).expect("known");
+        let t = transform("rotate(90 10 10)", 1.0, whole).expect("known");
         assert!((t.apply(crate::geom::Point::new(10.0, 0.0)).x - 20.0).abs() < 1e-9);
-        assert!(transform("turn(5)", 1.0).is_none() && transform("scale(", 1.0).is_none());
-        assert!(transform(")(", 1.0).is_none());
+        assert!(
+            transform("turn(5)", 1.0, whole).is_none() && transform("scale(", 1.0, whole).is_none()
+        );
+        assert!(transform(")(", 1.0, whole).is_none());
     }
 
     #[test]
@@ -618,10 +1193,42 @@ mod tests {
             sheet.add(css);
             let is = |n: &Node| n.attribute("id") == Some(id) || n.attribute("class") == Some(id);
             let node = xml.descendants().find(is).expect("an element");
-            let mut out = String::new();
-            sheet.of(node, |_, v| out = v.to_owned());
-            out
+            let mut work = Work {
+                tick: &mut |_| Ok(()),
+                open: 0,
+            };
+            let found = sheet.of(node, &mut work).expect("in time");
+            found
+                .first()
+                .map_or(String::new(), |v| v.1.as_ref().to_owned())
         };
+        for (css, holds) in [
+            ("g > :nth-child(2)", true),
+            ("rect:nth-child(odd)", false),
+            ("rect:nth-child(2n)", true),
+            ("rect:nth-last-child(-n + 1)", true),
+            ("rect:last-of-type", true),
+            ("rect:first-child", false),
+            ("rect + rect", true),
+            ("#r ~ rect", true),
+            ("g + rect", false),
+            ("rect:not(#r)", true),
+            ("rect:not(.c, .d)", false),
+            ("[class^=c]", true),
+            ("[class$='x']", false),
+            ("g[class~=b] rect", true),
+            (":root rect", true),
+            ("rect:root", false),
+            ("rect:hover", false),
+        ] {
+            let found = of(&format!("{css} {{ x: 7 }}"), "c");
+            assert_eq!(found == "7", holds, "{css}");
+        }
+        assert_eq!(
+            of("@media screen{rect{x:1}} @media print{rect{x:2}}", "r"),
+            "1"
+        );
+        assert_eq!(of("rect{x:1 !important} #r{x:2}", "r"), "1");
         assert_eq!(of("rect{x:1} #r{x:2} .b rect{x:3}", "r"), "2");
         assert_eq!(
             of("/* } */ @media print{rect{x:9}} g > .c, p{x:4;;y}", "c"),

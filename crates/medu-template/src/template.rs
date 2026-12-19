@@ -801,6 +801,10 @@ pub struct Insertion<'i> {
     /// Whether the placeholder is the whole text, or the text lies inside a
     /// list or an object that comes from the data.
     pub whole: bool,
+    /// Whether it is no text made from the data, but a plain number, or a text
+    /// of the document itself, such as what it hands to a component.
+    /// These are shown only where [`Rules::every`] asks for them.
+    pub own: bool,
 }
 
 /// Looks at the texts that data puts into a document, for places that have a
@@ -839,6 +843,11 @@ pub struct Rules<'r> {
     /// document in which objects without a `type` are elements as well has to
     /// answer it.
     pub objects: Option<&'r Asked<'r>>,
+    /// Whether the guard sees everything that is put into the middle of a text
+    /// here, also numbers and texts of the document itself: `x^{{n}}` with 12
+    /// is another formula than one with 1. Without this question it sees only
+    /// the texts of the data.
+    pub every: Option<&'r Asked<'r>>,
 }
 
 /// Where a value comes from.
@@ -1135,6 +1144,7 @@ impl<'a> Expander<'a> {
                     path: &self.path.clone(),
                     kind,
                     whole: true,
+                    own: false,
                 };
                 if let Some(safe) = self.guarded(&insertion) {
                     *text = safe;
@@ -1848,12 +1858,18 @@ impl<'a> Expander<'a> {
                         Ok((self.display(&value)?, own))
                     });
                     match found {
-                        Ok((text, true)) => out.push_str(&text),
+                        Ok((text, true))
+                            if self.handing
+                                || self.rules.guard.is_none()
+                                || !self.rules.every.is_some_and(|every| self.ask(every)) =>
+                        {
+                            out.push_str(&text);
+                        }
                         Ok((text, false)) if self.handing => {
                             self.loose = true;
                             out.push_str(&text);
                         }
-                        Ok((text, false)) => {
+                        Ok((text, own)) => {
                             let insertion = Insertion {
                                 key: &self.key(),
                                 before: &out,
@@ -1861,6 +1877,7 @@ impl<'a> Expander<'a> {
                                 path: &self.path.clone(),
                                 kind: self.kind,
                                 whole: false,
+                                own,
                             };
                             if let Some(safe) = self.guarded(&insertion) {
                                 out.push_str(&safe);
