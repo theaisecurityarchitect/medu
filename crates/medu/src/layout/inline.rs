@@ -402,13 +402,7 @@ fn collect(
                     // stand on; a mark finds that out for the next round.
                     let anchor: std::sync::Arc<str> =
                         std::sync::Arc::from(format!("\u{1}page-{}", p.serial.0));
-                    let mut mark = Frame::new(crate::geom::Size::ZERO);
-                    mark.push(
-                        crate::geom::Point::ZERO,
-                        crate::frame::Item::Anchor(anchor.clone()),
-                    );
-                    out.push_object(mark);
-                    out.push_text("\u{2060}", style);
+                    push_anchor(&anchor, style, out);
                     engine.page_number_at(&anchor, p.numbering.as_deref())
                 };
                 out.push_text(&text, style);
@@ -485,20 +479,49 @@ fn collect(
             }
             Node::Cited(runs, anchor) => {
                 if let Some(anchor) = anchor {
-                    let mut mark = Frame::new(crate::geom::Size::ZERO);
-                    mark.push(
-                        crate::geom::Point::ZERO,
-                        crate::frame::Item::Anchor(anchor.clone()),
-                    );
-                    out.push_object(mark);
-                    out.push_text("\u{2060}", style);
+                    push_anchor(anchor, style, out);
                 }
                 super::cites::push(engine, runs, style, out);
             }
             Node::RunningHeading(h) => {
-                let text = engine.running_heading(h.level, h.numbered);
+                let text = engine.running_heading(h);
                 out.push_text(&text, style);
             }
+            Node::Running(r) => {
+                if let Some(nodes) = engine.running(r) {
+                    let st = style.apply(&r.style);
+                    out.push_text(r.prefix.as_deref().unwrap_or_default(), &st);
+                    collect(engine, nodes, &st, width, out)?;
+                }
+            }
+            Node::Counter(c) => {
+                let info = engine.info;
+                let Some(known) = info.counters.get(&c.serial.0) else {
+                    if !engine.hidden {
+                        engine.warn(
+                            "a counter in a header, a footer or a list marker has no place and is left out; a \"mark\" can bring its number there".into(),
+                        );
+                    }
+                    continue;
+                };
+                if c.label.is_some() && !known.anchor.is_empty() {
+                    push_anchor(&known.anchor, style, out);
+                }
+                if !c.hidden {
+                    let st = style.apply(&c.style);
+                    out.push_text(known.number.as_deref().unwrap_or_default(), &st);
+                }
+            }
+            Node::Mark(m) => match engine.info.mark_anchors.get(&m.serial.0) {
+                Some(anchor) => push_anchor(anchor, style, out),
+                None => {
+                    if !engine.hidden {
+                        engine.warn(
+                            "a mark in a header, a footer or a list marker has no place and is left out".into(),
+                        );
+                    }
+                }
+            },
             Node::Quote(q) if !q.block => {
                 let st = style.apply(&q.style);
                 let marks = if q.quotes.unwrap_or(true) {
@@ -553,6 +576,17 @@ fn collect(
 }
 
 /// Writes the number of a footnote, and the mark that calls it.
+/// Places an anchor that stays with what follows.
+fn push_anchor(anchor: &std::sync::Arc<str>, style: &Rc<Style>, out: &mut Collector) {
+    let mut mark = Frame::new(crate::geom::Size::ZERO);
+    mark.push(
+        crate::geom::Point::ZERO,
+        crate::frame::Item::Anchor(anchor.clone()),
+    );
+    out.push_object(mark);
+    out.push_text("\u{2060}", style);
+}
+
 fn push_note(
     engine: &mut Engine,
     id: u32,

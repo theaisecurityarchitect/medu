@@ -673,6 +673,72 @@ Every citation is a link to its entry.
 A key that no source has is written as `key??`, with a warning that names the
 closest one. A citation in a header or footer is left out with a warning.
 
+## Numbers, counters and running texts
+
+A **numbering pattern** is a text with signs that count, such as `"1."`,
+`"(a)"` or `"A.1"`; a number of several levels uses one sign for each, and the
+last one again for deeper levels.
+
+| Sign | Counts |
+| --- | --- |
+| `1` | 1, 2, 3; `001` writes at least three digits |
+| `a` `A` | letters |
+| `i` `I` | Roman numbers |
+| `*` | `*`, `†`, `‡`, `§` and on |
+| `α` `Α` `א` `أ` `ক` | Greek, Hebrew, Arabic and Bengali letters |
+| `١` `۱` `१` `১` | Arabic, Persian, Hindi and Bengali digits |
+| `一` `壹` | Chinese numbers, and those used on cheques |
+| `あ` `い` `ア` `イ` | Japanese letters in both orders |
+| `ㄱ` `가` | Korean letters |
+| `①` `⓵` | circled numbers, up to 50 and up to 10 |
+
+Every other character stands as it is. Letters in words would count too, so a
+word stands between two apostrophes: `"'Annex' A.1"`. The bundled fonts do not
+have the letters of all these scripts.
+
+`within` on a `figure`, `equation`, `footnote` or `counter` counts it anew
+under each numbered heading down to that level. Figures, equations and
+counters then show the number of the heading first: with `"within": 1` the
+figures of chapter 2 are 2.1, 2.2 and so on. To have it for all figures, put it into
+the style: `"styles": { "figure": { "within": 1 } }`.
+
+A **`counter`** counts something of your own in a line of text: `name` says
+what. It counts on by `step` (1) and shows the number by `numbering`; `set`
+gives it a number, `level` counts a deeper level, `hidden` shows nothing, and
+`total` shows the number at the end of the document instead. With a `label` it can be
+referenced. `"heading"`, `"figure"`, `"table"`, `"equation"` and `"footnote"`
+are the counters of these elements, so a hidden counter can change what comes
+next. A counter in a heading is shown there and in the table of contents, but
+not in the bookmarks.
+
+A **`mark`** remembers a `text` at its place without showing it, and
+**`running`** shows it in a header or footer: the `"first"` mark of that name
+on the page or else the last one before it, the `"last"` up to the end of the
+page, or the last one `"before"` the page. Its `prefix` is shown only if there
+is a mark. This gives names as in a dictionary, or the sum that is carried to
+the next page:
+
+```json
+{
+  "medu": 1,
+  "page": { "width": "12cm", "height": "6cm", "margin": "1.5cm",
+    "header": [[{ "type": "running", "name": "sum", "pick": "before", "prefix": "Carried over: " }]] },
+  "content": [
+    { "type": "table", "columns": ["1fr", "auto"], "rows": [
+      ["Paper", ["20", { "type": "mark", "name": "sum", "text": "20" }]],
+      ["Ink", ["30", { "type": "mark", "name": "sum", "text": "50" }]],
+      ["Glue", ["15", { "type": "mark", "name": "sum", "text": "65" }]],
+      ["Tape", ["10", { "type": "mark", "name": "sum", "text": "75" }]],
+      ["Wax", ["25", { "type": "mark", "name": "sum", "text": "100" }]]
+    ] },
+    ["Exhibit ", { "type": "counter", "name": "exhibit", "numbering": "A" }, " of ",
+     { "type": "counter", "name": "exhibit", "numbering": "A", "total": true }]
+  ]
+}
+```
+
+`running_heading` does the same with the headings of a `level`.
+
 ## Quotes
 
 A `quote` in a line gets the quotation marks of the language. With

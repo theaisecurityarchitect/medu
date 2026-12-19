@@ -46,7 +46,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Table of contents, lists of figures and tables
 - [x] Labels, references, links inside and outside the document
 - [ ] Quotes, dividers
-- [ ] Counters, numbering patterns in all number systems, document state such as the running chapter in the header
+- [x] Counters, numbering patterns in many number systems, numbers within chapters, texts and sums carried to headers and footers
 - [ ] Metadata and document information
 - [x] Bibliography and citations: BibTeX and CSL-JSON sources, works in the document, four own styles, CSL files
 

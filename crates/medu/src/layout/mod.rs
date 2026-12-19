@@ -8,7 +8,7 @@ pub mod inline;
 pub mod math;
 pub mod pages;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use crate::Limits;
 use crate::font::{Font, FontBook};
 use crate::frame::{Destination, Frame};
 use crate::geom::Abs;
-use crate::model::Node;
+use crate::model::{Node, RunningPick};
 use crate::numbering::Numbering;
 use crate::style::Style;
 
@@ -290,6 +290,9 @@ pub struct Engine<'a> {
     pub used_total: bool,
     /// Where anchors were in the last round.
     pub positions: Option<&'a pages::Positions>,
+    /// On which pages headings of a level and marks of a name stand: the
+    /// first and the last one of each page.
+    running: HashMap<String, BTreeMap<usize, (usize, usize)>>,
     /// Whether the page of an anchor was asked for, so that it has to settle.
     pub used_positions: bool,
     started: Instant,
@@ -358,6 +361,7 @@ impl<'a> Engine<'a> {
             used_total: false,
             positions: None,
             used_positions: false,
+            running: HashMap::new(),
             started: Instant::now(),
             ticks: 0,
             note_work: 0,
@@ -655,33 +659,78 @@ impl<'a> Engine<'a> {
         (text, dest)
     }
 
-    /// The heading current on the page being set: the first one of the
-    /// level that starts on it, or else the last one before it.
-    pub fn running_heading(&mut self, level: u8, numbered: bool) -> String {
+    /// Which of some places in the document counts on the page being set.
+    /// `places` gives the anchors with their index, in the order of the
+    /// document; they are looked at once for each `name`.
+    fn picked<'p>(
+        &mut self,
+        name: String,
+        places: impl Iterator<Item = (usize, &'p Arc<str>)>,
+        pick: RunningPick,
+    ) -> Option<usize> {
         self.used_positions = true;
-        let Some(positions) = self.positions else {
-            return String::new();
-        };
+        let positions = self.positions?;
         let page = self.page.place.saturating_sub(1);
-        let mut current: Option<&pages::OutlineEntry> = None;
-        for entry in &self.info.outline {
-            if entry.figure || entry.level != level {
-                continue;
-            }
-            match positions.page.get(&entry.anchor) {
-                Some(&p) if p < page => current = Some(entry),
-                Some(&p) if p == page => {
-                    current = Some(entry);
-                    break;
+        let on_pages = self.running.entry(name).or_insert_with(|| {
+            let mut out: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for (i, anchor) in places {
+                if let Some(&p) = positions.page.get(anchor) {
+                    out.entry(p).or_insert((i, i)).1 = i;
                 }
-                _ => {}
             }
+            out
+        });
+        let before = || {
+            on_pages
+                .range(..page)
+                .next_back()
+                .map(|(_, (_, last))| *last)
+        };
+        let here = on_pages.get(&page);
+        match pick {
+            RunningPick::First => here.map(|h| h.0).or_else(before),
+            RunningPick::Last => here.map(|h| h.1).or_else(before),
+            RunningPick::Before => before(),
         }
-        match current {
-            Some(entry) if numbered => entry.title.clone(),
-            Some(entry) => entry.text.clone(),
+    }
+
+    /// The heading current on the page being set.
+    pub fn running_heading(&mut self, h: &crate::model::RunningHeading) -> String {
+        let outline = &self.info.outline;
+        let of_level = outline
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.figure && e.level == h.level)
+            .map(|(i, e)| (i, &e.anchor));
+        let found = self.picked(format!("\u{1}heading-{}", h.level), of_level, h.pick);
+        match found.map(|i| &outline[i]) {
+            Some(e) if h.numbered => e.title.clone(),
+            Some(e) => e.text.clone(),
             None => String::new(),
         }
+    }
+
+    /// The text of the mark that counts on the page being set.
+    pub fn running(&mut self, r: &crate::model::Running) -> Option<&'a [crate::model::Node]> {
+        let marks = &self.info.marks;
+        if !self.running.contains_key(&r.name) && !marks.iter().any(|m| m.name == r.name) {
+            let mut names: Vec<&str> = marks.iter().map(|m| m.name.as_str()).take(2000).collect();
+            names.sort_unstable();
+            names.dedup();
+            let hint =
+                crate::decode::suggest(&r.name, &names).map_or(String::new(), |h| format!("; {h}"));
+            let shown: String = r.name.chars().take(80).collect();
+            self.warn(format!("there is no mark with the name \"{shown}\"{hint}"));
+            self.running.insert(r.name.clone(), BTreeMap::new());
+            return None;
+        }
+        let named = marks
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.name == r.name)
+            .map(|(i, m)| (i, &m.anchor));
+        let i = self.picked(r.name.clone(), named, r.pick)?;
+        Some(marks[i].body.as_slice())
     }
 
     /// The text of the page count.

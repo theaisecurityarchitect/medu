@@ -100,6 +100,10 @@ struct Flow<'e, 'a, 'n> {
     body: bool,
     /// The footnotes of the region, if this flow is the body of a page.
     notes: Option<NoteArea>,
+    /// The first node whose invisible marks have no place yet, and which
+    /// nodes got marks since which one.
+    marks_from: usize,
+    marked: Vec<(usize, usize)>,
 }
 
 /// The footnotes at the foot of a region.
@@ -218,6 +222,32 @@ fn draw_floats<'a>(
         if !bottom {
             y += f.clearance;
         }
+    }
+}
+
+/// Whether a node shows nothing and takes no room.
+fn invisible(node: &Node) -> bool {
+    match node {
+        Node::Mark(_) => true,
+        Node::Counter(c) => c.hidden,
+        Node::Cite(c) => c.show == model::CiteShow::None,
+        Node::Par(p) => !p.text.0.is_empty() && p.text.0.iter().all(invisible),
+        _ => false,
+    }
+}
+
+/// The anchors of a node that shows nothing, the last one first.
+fn anchors_of(info: &super::pages::DocInfo, node: &Node, out: &mut Vec<Arc<str>>) {
+    match node {
+        Node::Mark(m) => out.extend(info.mark_anchors.get(&m.serial.0).cloned()),
+        Node::Counter(c) if c.label.is_some() => out.extend(
+            info.counters
+                .get(&c.serial.0)
+                .map(|c| c.anchor.clone())
+                .filter(|a| !a.is_empty()),
+        ),
+        Node::Par(p) => p.text.0.iter().for_each(|n| anchors_of(info, n, out)),
+        _ => {}
     }
 }
 
@@ -1176,9 +1206,59 @@ impl Flow<'_, '_, '_> {
         if self.notes.is_some() {
             note_marks(&frame, &mut marks, 0);
         }
+        let mut frame = frame;
+        for anchor in self.marks_before(node_idx) {
+            frame.prepend(Point::ZERO, Item::Anchor(anchor));
+        }
         self.items.push(FItem::Frame { frame, x, valign });
         self.frames += 1;
         self.take_notes(marks, self.items.len() - 1)
+    }
+
+    /// The invisible marks that stand before a node and have no place yet.
+    /// They go with the first frame that follows them.
+    fn marks_before(&mut self, node: usize) -> Vec<Arc<str>> {
+        let from = self.marks_from;
+        if from > node {
+            return Vec::new();
+        }
+        self.marks_from = node + 1;
+        let mut found = Vec::new();
+        for n in self.nodes.get(from..node).unwrap_or_default() {
+            if invisible(n) {
+                anchors_of(self.engine.info, n, &mut found);
+            }
+        }
+        if !found.is_empty() {
+            self.marked.push((node, from));
+        }
+        found
+    }
+
+    /// Takes back the marks of nodes that are laid out again.
+    fn forget_marks(&mut self, node: usize) {
+        self.marks_from = self.marks_from.min(node);
+        while let Some((_, from)) = self.marked.pop_if(|(at, _)| *at >= node) {
+            self.marks_from = self.marks_from.min(from);
+        }
+    }
+
+    /// Marks after which nothing follows stand at the end.
+    fn last_marks(&mut self) {
+        let mut frame = Frame::new(Size::ZERO);
+        for anchor in self.marks_before(self.nodes.len()) {
+            frame.push(Point::ZERO, Item::Anchor(anchor));
+        }
+        if !frame.items.is_empty() {
+            self.items.push(FItem::Placed {
+                frame,
+                x: 0.0,
+                y: None,
+                dx: crate::geom::Rel::default(),
+                dy: crate::geom::Rel::default(),
+                size: self.style.size,
+            });
+        }
     }
 
     fn child_regions(&self) -> Regions {
@@ -1471,6 +1551,8 @@ impl Flow<'_, '_, '_> {
         let was_par = self.after_par;
         self.after_par = false;
         match node {
+            // It is placed with what follows.
+            n if invisible(n) => self.after_par = was_par,
             Node::Par(p) => {
                 self.after_par = was_par;
                 let st = style.apply(&p.style);
@@ -2744,6 +2826,8 @@ fn run_flow(
         rollback: None,
         after_par: false,
         max_width: 0.0,
+        marks_from: 0,
+        marked: Vec::new(),
     };
     let has_wide = columns > 1 && nodes.iter().any(|n| floats_wide(n));
     let mut i = 0;
@@ -2751,6 +2835,7 @@ fn run_flow(
     loop {
         if let Some(page) = flow.again.take() {
             i = flow.resume(page)?;
+            flow.forget_marks(i);
             rollbacks = 0;
         }
         if has_wide {
@@ -2762,6 +2847,7 @@ fn run_flow(
             let waiting =
                 flow.floats_wait() || flow.notes.as_ref().is_some_and(|n| !n.pending.is_empty());
             if !waiting {
+                flow.last_marks();
                 break;
             }
             flow.engine.tick()?;
@@ -2784,6 +2870,7 @@ fn run_flow(
                 return Err(Error::Limit("layout does not settle".into()));
             }
             i = j;
+            flow.forget_marks(i);
             continue;
         }
         if flow.out.len() > flow.engine.limits.max_pages * 8 + 64 {

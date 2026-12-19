@@ -73,7 +73,12 @@ fn for_contents(nodes: &[Node]) -> Vec<Node> {
         nodes.retain(|n| {
             !matches!(
                 n,
-                Node::Footnote(_) | Node::Outline(_) | Node::Cite(_) | Node::Bibliography(_)
+                Node::Footnote(_)
+                    | Node::Outline(_)
+                    | Node::Cite(_)
+                    | Node::Bibliography(_)
+                    | Node::Mark(_)
+                    | Node::Running(_)
             )
         });
         for node in nodes {
@@ -81,6 +86,8 @@ fn for_contents(nodes: &[Node]) -> Vec<Node> {
                 Node::Heading(h) => h.serial = model::Serial::default(),
                 Node::Figure(f) => f.serial = model::Serial::default(),
                 Node::Equation(e, _) => e.serial = model::Serial::default(),
+                // It keeps its number, but is not the place to link to.
+                Node::Counter(c) => c.label = None,
                 Node::Table(t) => {
                     t.serial = model::Serial::default();
                     t.label = None;
@@ -203,6 +210,96 @@ pub struct HeadingInfo {
     pub anchor: Arc<str>,
 }
 
+/// A text remembered for headers and footers.
+#[derive(Debug, Clone)]
+pub struct MarkInfo {
+    /// What it is remembered as.
+    pub name: String,
+    /// The anchor at its place.
+    pub anchor: Arc<str>,
+    /// The text.
+    pub body: Vec<Node>,
+}
+
+/// The counters of a document while it is read.
+#[derive(Debug, Default)]
+struct Counts {
+    by_name: HashMap<String, Count>,
+    /// How headings were last numbered.
+    heads: Option<Numbering>,
+    /// Whether something was to be counted within headings without a number.
+    astray: bool,
+}
+
+/// One counter: its numbers, and the heading they belong to.
+#[derive(Debug, Default)]
+struct Count {
+    numbers: Vec<u64>,
+    under: Vec<u64>,
+}
+
+impl Counts {
+    /// Counts on, and gives the numbers with those of the headings they
+    /// stand under.
+    fn count(
+        &mut self,
+        name: &str,
+        level: usize,
+        within: u8,
+        change: impl FnOnce(&mut u64),
+    ) -> (Vec<u64>, usize) {
+        let under = self.under(within);
+        let c = self.by_name.entry(name.to_owned()).or_default();
+        if c.under != under {
+            c.numbers.clear();
+            c.under.clone_from(&under);
+        }
+        c.numbers.resize(level.max(1), 0);
+        if let Some((last, before)) = c.numbers.split_last_mut() {
+            for n in before {
+                // A skipped level counts as its first.
+                *n = (*n).max(1);
+            }
+            change(last);
+        }
+        let count = under.len();
+        let mut all = under;
+        all.extend(&c.numbers);
+        (all, count)
+    }
+
+    /// The numbers as they are.
+    fn current(&mut self, name: &str, within: u8) -> (Vec<u64>, usize) {
+        let mut all = self.under(within);
+        let count = all.len();
+        match self.by_name.get(name) {
+            Some(c) if !c.numbers.is_empty() && (within == 0 || c.under == all) => {
+                all.extend(&c.numbers);
+            }
+            _ => all.push(0),
+        }
+        (all, count)
+    }
+
+    fn under(&mut self, within: u8) -> Vec<u64> {
+        let mut under = self
+            .by_name
+            .get("heading")
+            .map_or(Vec::new(), |c| c.numbers.clone());
+        under.truncate(usize::from(within));
+        self.astray |= within > 0 && under.is_empty();
+        under
+    }
+
+    /// Writes numbers by a pattern.
+    fn written(&self, pattern: Option<Numbering>, (numbers, under): &(Vec<u64>, usize)) -> String {
+        match pattern {
+            Some(p) => p.within(self.heads.as_ref(), *under).apply(numbers),
+            None => numbers.last().copied().unwrap_or(0).to_string(),
+        }
+    }
+}
+
 /// Facts gathered from the document before layout.
 #[derive(Debug, Default)]
 pub struct DocInfo {
@@ -225,6 +322,14 @@ pub struct DocInfo {
     pub footnotes: Vec<NoteInfo>,
     /// Footnotes by the number they were given when the document was read.
     pub footnote_ids: HashMap<u32, u32>,
+    /// What counters show, by the number they were given when the document
+    /// was read.
+    pub counters: HashMap<u32, HeadingInfo>,
+    /// Texts remembered for headers and footers, in document order.
+    pub marks: Vec<MarkInfo>,
+    /// The anchors of these by the number they were given when the document
+    /// was read.
+    pub mark_anchors: HashMap<u32, Arc<str>>,
     /// The citations and the list of works.
     pub literature: Option<super::cites::Literature>,
     /// What was odd about the labels, for the warnings.
@@ -334,6 +439,9 @@ macro_rules! inside {
             | Node::Cite(_)
             | Node::Cited(..)
             | Node::RunningHeading(_)
+            | Node::Counter(_)
+            | Node::Mark(_)
+            | Node::Running(_)
             | Node::PageNumber(_)
             | Node::PageCount(_) => {}
         }
@@ -485,10 +593,10 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
         ..DocInfo::default()
     };
     let lang = info.lang.clone();
-    let mut counters: Vec<u64> = Vec::new();
-    let mut figure_counts: HashMap<String, u64> = HashMap::new();
+    let mut counts = Counts::default();
+    // Numbers that are only known at the end.
+    let mut totals: Vec<&model::Counter> = Vec::new();
     let mut index = 0usize;
-    let mut equations = 0u64;
     // Citations that stand in a footnote already.
     let mut noted: std::collections::HashSet<u32> = std::collections::HashSet::new();
     walk(&doc.content.0, &mut |node| match node {
@@ -508,16 +616,10 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             let level = usize::from(h.level.clamp(1, 6));
             let pattern = h.numbering.as_deref();
             let number = pattern.and_then(|p| counting(&mut info, p)).map(|n| {
-                counters.resize(level.max(counters.len()), 0);
-                counters.truncate(level);
-                counters[level - 1] += 1;
-                for c in &mut counters {
-                    // A skipped level counts as its first heading.
-                    if *c == 0 {
-                        *c = 1;
-                    }
-                }
-                n.apply(&counters)
+                let (numbers, _) = counts.count("heading", level, 0, |n| *n += 1);
+                let text = n.apply(&numbers);
+                counts.heads = Some(n);
+                text
             });
             let label = claim(&mut info, &h.label);
             let anchor: Arc<str> = match &label {
@@ -576,11 +678,8 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             let usual = label.as_ref().map(|_| "(1)");
             let pattern = e.numbering.as_deref().or(usual);
             let number = pattern.filter(|p| *p != "none").map(|pattern| {
-                equations += 1;
-                match counting(&mut info, pattern) {
-                    Some(n) => n.apply(&[equations]),
-                    None => equations.to_string(),
-                }
+                let numbers = counts.count("equation", 1, e.within, |n| *n += 1);
+                counts.written(counting(&mut info, pattern), &numbers)
             });
             let anchor: Arc<str> = match &label {
                 Some(l) => Arc::from(l.as_str()),
@@ -623,8 +722,9 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             let at = info.footnotes.len();
             if let Ok(id) = u32::try_from(at) {
                 info.footnote_ids.insert(c.serial.0, id);
+                let counts_note = counts.count("footnote", 1, 0, |n| *n += 1);
                 info.footnotes.push(NoteInfo {
-                    number: (at + 1).to_string(),
+                    number: counts.written(None, &counts_note),
                     anchor: Arc::from(format!("\u{1}note-{at}")),
                     // It is written when all citations are known.
                     body: Vec::new(),
@@ -641,12 +741,10 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             if let Ok(id) = u32::try_from(at)
                 && !info.footnote_ids.contains_key(&n.serial.0)
             {
-                let count = at as u64 + 1;
+                let (numbers, under) = counts.count("footnote", 1, n.within, |n| *n += 1);
+                let numbers = (numbers[under..].to_vec(), 0);
                 let pattern = n.numbering.as_deref().unwrap_or("1");
-                let number = match counting(&mut info, pattern) {
-                    Some(pattern) => pattern.apply(&[count]),
-                    None => count.to_string(),
-                };
+                let number = counts.written(counting(&mut info, pattern), &numbers);
                 info.footnote_ids.insert(n.serial.0, id);
                 info.footnotes.push(NoteInfo {
                     number,
@@ -668,13 +766,8 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             let number = if pattern == "none" {
                 None
             } else {
-                let count = figure_counts.entry(kind.clone()).or_insert(0);
-                *count += 1;
-                let count = *count;
-                Some(match counting(&mut info, pattern) {
-                    Some(n) => n.apply(&[count]),
-                    None => count.to_string(),
-                })
+                let numbers = counts.count(&kind, 1, fig.within, |n| *n += 1);
+                Some(counts.written(counting(&mut info, pattern), &numbers))
             };
             let supplement = fig
                 .supplement
@@ -741,8 +834,67 @@ pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
             info.figures
                 .insert(fig.serial.0, FigureInfo { prefix, anchor });
         }
+        Node::Counter(c) if c.total => totals.push(c),
+        Node::Counter(c) => {
+            let numbers = if c.step == 0 && c.set.is_none() {
+                counts.current(&c.name, c.within)
+            } else {
+                counts.count(&c.name, usize::from(c.level), c.within, |n| match c.set {
+                    Some(to) => *n = u64::from(to),
+                    None => *n += u64::from(c.step),
+                })
+            };
+            let pattern = counting(&mut info, c.numbering.as_deref().unwrap_or("1"));
+            let number = counts.written(pattern, &numbers);
+            let label = claim(&mut info, &c.label);
+            let anchor: Arc<str> = Arc::from(label.as_deref().unwrap_or_default());
+            if let Some(label) = label {
+                info.targets.insert(
+                    label,
+                    Target {
+                        supplement: c.supplement.clone().unwrap_or_default(),
+                        number: Some(number.replace(' ', "\u{a0}")),
+                        title: number.clone(),
+                        anchor: anchor.clone(),
+                    },
+                );
+            }
+            info.counters.insert(
+                c.serial.0,
+                HeadingInfo {
+                    number: Some(number),
+                    anchor,
+                },
+            );
+        }
+        Node::Mark(m) => {
+            let anchor: Arc<str> = Arc::from(format!("\u{1}mark-{}", info.marks.len()));
+            info.mark_anchors.insert(m.serial.0, anchor.clone());
+            info.marks.push(MarkInfo {
+                name: m.name.clone(),
+                anchor,
+                body: for_contents(&m.text.0),
+            });
+        }
         _ => {}
     });
+    for c in totals {
+        let numbers = counts.current(&c.name, c.within);
+        let pattern = counting(&mut info, c.numbering.as_deref().unwrap_or("1"));
+        let number = counts.written(pattern, &numbers);
+        info.counters.insert(
+            c.serial.0,
+            HeadingInfo {
+                number: Some(number),
+                anchor: Arc::from(""),
+            },
+        );
+    }
+    if counts.astray {
+        info.notes.push(
+            "\"within\" counts by the numbers of headings, but there is something to count before the first heading with a number".into(),
+        );
+    }
     info
 }
 
@@ -1279,11 +1431,12 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             let f = layout_marginal(engine, &fg.0, &base, size, VAlign::Top, ArtifactKind::Page)?;
             frame.push_frame(Point::ZERO, f);
         }
-        let label = setup.numbering.as_ref().map(|_| {
-            engine.page_number_text(Some(
-                // The label is the page's own number, without the total.
-                first_symbol(setup.numbering.as_deref().unwrap_or("1")),
-            ))
+        // The label is the page's own number, without the total.
+        let label = setup.numbering.as_deref().map(|pattern| {
+            Numbering::parse(pattern).map_or_else(
+                || number.to_string(),
+                |n| n.first_alone().apply(&[number as u64]),
+            )
         });
         pages.push(Page {
             frame,
@@ -1297,17 +1450,6 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         });
     }
     Ok(pages)
-}
-
-/// The part of a page numbering pattern up to its first counting symbol:
-/// "1 / 1" labels pages as "1", "i" as "i".
-fn first_symbol(pattern: &str) -> &str {
-    for (i, c) in pattern.char_indices() {
-        if matches!(c, '1' | 'a' | 'A' | 'i' | 'I' | '*') {
-            return &pattern[i..i + c.len_utf8()];
-        }
-    }
-    "1"
 }
 
 /// Lays out a header, footer, background or foreground into its area. The

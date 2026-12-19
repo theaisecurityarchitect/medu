@@ -1853,6 +1853,8 @@ object! {
         pub supplement: Option<String>,
         /// The numbering pattern, "1" by default. "none" leaves the figure uncounted.
         pub numbering: Option<String>,
+        /// How many levels of heading numbers stand before the number, which then starts anew with each of these headings: with 1 the figures of chapter 2 are 2.1, 2.2 and so on.
+        pub within: u8,
         /// A name by which the figure can be referenced.
         pub label: Option<String>,
         /// Where the caption stands.
@@ -2121,6 +2123,8 @@ object! {
         pub level: u8 = 1,
         /// Whether the number of the heading is shown with it.
         pub numbered: bool = true,
+        /// Which heading: the "first" on the page or else the last before it, the "last" up to the end of the page, or the last one "before" the page.
+        pub pick: RunningPick,
     }
 }
 
@@ -2160,8 +2164,69 @@ object! {
         pub content: Inline,
         /// The numbering pattern, "1" by default.
         pub numbering: Option<String>,
+        /// How many levels of heading numbers the notes are counted within: with 1 they start anew in each chapter. The chapter is not shown.
+        pub within: u8,
     }
     flatten(style: StyleProps, serial: Serial)
+}
+
+object! {
+    /// Counts something of your own, such as exhibits, and shows the number.
+    pub struct Counter {
+        /// What is counted. "heading", "figure", "table", "equation" and "footnote" are the counters of these elements, and a kind of figure is that of its figures.
+        pub name: String,
+        /// By how much it counts on before it is shown. With 0 it only shows the number.
+        pub step: u32 = 1,
+        /// The number it gets instead of counting on.
+        pub set: Option<u32>,
+        /// Which level of the number is counted. Deeper levels start anew.
+        pub level: u8 = 1,
+        /// The numbering pattern, such as "1", "A.1" or "'Exhibit' 1". What stands between two apostrophes does not count.
+        pub numbering: Option<String>,
+        /// How many levels of heading numbers stand before the number, which then starts anew with each of these headings: with 1 the figures of chapter 2 are 2.1, 2.2 and so on.
+        pub within: u8,
+        /// Whether it only counts and shows nothing.
+        pub hidden: bool,
+        /// Whether the number at the end of the document is shown, as in "1 of 7". It does not count then.
+        pub total: bool,
+        /// A name by which the number can be referenced.
+        pub label: Option<String>,
+        /// The word in front of the number in references.
+        pub supplement: Option<String>,
+    }
+    flatten(style: StyleProps, serial: Serial)
+    required(name)
+}
+
+object! {
+    /// Remembers a text at its place, without showing it, so that headers and footers can show the one of their page with "running".
+    pub struct Mark {
+        /// What the text is remembered as.
+        pub name: String,
+        /// The text.
+        pub text: Inline,
+    }
+    flatten(serial: Serial)
+    required(name, text)
+}
+
+keyword! {
+    /// Which place on a page counts.
+    pub enum RunningPick { First = "first", Last = "last", Before = "before" }
+}
+
+object! {
+    /// The text of a "mark", for headers and footers.
+    pub struct Running {
+        /// The name of the marks.
+        pub name: String,
+        /// Which mark: the "first" on the page or else the last before it, the "last" up to the end of the page, or the last one "before" the page.
+        pub pick: RunningPick,
+        /// Text before it, shown only if there is a mark.
+        pub prefix: Option<String>,
+    }
+    flatten(style: StyleProps)
+    required(name)
 }
 
 object! {
@@ -2328,6 +2393,8 @@ object! {
         pub tex: String,
         /// The numbering pattern, such as "(1)". An equation with a label is numbered unless this is "none".
         pub numbering: Option<String>,
+        /// How many levels of heading numbers stand before the number, which then starts anew with each of these headings: with 1 the figures of chapter 2 are 2.1, 2.2 and so on.
+        pub within: u8,
         /// A name by which the equation can be referenced.
         pub label: Option<String>,
         /// The word in front of the number in references, such as "Equation". By default it follows from the language.
@@ -2413,6 +2480,9 @@ pub enum Node {
     Bibliography(Box<Bibliography>),
     Outline(Outline),
     RunningHeading(RunningHeading),
+    Counter(Counter),
+    Mark(Mark),
+    Running(Running),
     Quote(Quote),
     Footnote(Footnote),
     PageNumber(PageNumber),
@@ -2445,6 +2515,9 @@ impl Node {
                 | Self::Footnote(_)
                 | Self::Repeat(_)
                 | Self::RunningHeading(_)
+                | Self::Counter(_)
+                | Self::Mark(_)
+                | Self::Running(_)
                 | Self::Pieces(_)
                 | Self::Math(..)
         ) || matches!(self, Self::Quote(q) if !q.block)
@@ -2495,6 +2568,9 @@ const ELEMENTS: &[(&str, &str)] = &[
     ),
     ("outline", "A table of contents or list of figures."),
     ("running_heading", "The heading current on a page."),
+    ("counter", "A number that counts something of your own."),
+    ("mark", "A text remembered for headers and footers."),
+    ("running", "The text of a mark, in a header or footer."),
     ("quote", "A quotation."),
     ("footnote", "A footnote."),
     ("page_number", "The number of the current page."),
@@ -2723,6 +2799,14 @@ pub const NOT_FOR_STYLES: &[&str] = &[
     "description",
 ];
 
+fn within_at_most_6(within: u8, cx: &mut Cx) {
+    if within > 6 {
+        cx.key("within", |cx| {
+            cx.error("headings have 1 to 6 levels", None);
+        });
+    }
+}
+
 fn value_weight(v: &Value) -> usize {
     match v {
         Value::String(s) => 1 + s.len(),
@@ -2848,6 +2932,7 @@ impl Node {
             "equation" => {
                 let mut e: Equation = decode_map(m, cx);
                 e.serial = Serial(cx.serial());
+                within_at_most_6(e.within, cx);
                 let formula = read_formula(&e.tex, m, cx)?;
                 Self::Equation(Box::new(e), formula)
             }
@@ -2855,6 +2940,7 @@ impl Node {
             "figure" => {
                 let mut f: Figure = decode_map(m, cx);
                 f.serial = Serial(cx.serial());
+                within_at_most_6(f.within, cx);
                 Self::Figure(f)
             }
             "ref" => Self::Ref(decode_map(m, cx)),
@@ -2900,10 +2986,39 @@ impl Node {
                 Self::Bibliography(Box::new(b))
             }
             "running_heading" => Self::RunningHeading(decode_map(m, cx)),
+            "counter" => {
+                let mut c: Counter = decode_map(m, cx);
+                c.serial = Serial(cx.serial());
+                if !(1..=6).contains(&c.level) {
+                    cx.key("level", |cx| {
+                        cx.error("the level of a counter is from 1 to 6", None);
+                    });
+                }
+                within_at_most_6(c.within, cx);
+                if matches!(c.name.as_str(), "page" | "pages") {
+                    cx.key("name", |cx| {
+                        cx.error(
+                            "pages are not counted this way",
+                            Some("use \"page_number\" to show the number, and \"number\" of a \"pagebreak\" to change it".into()),
+                        );
+                    });
+                }
+                if c.total && (c.set.is_some() || c.label.is_some()) {
+                    cx.error("a total neither counts nor has a label", None);
+                }
+                Self::Counter(c)
+            }
+            "mark" => {
+                let mut mark: Mark = decode_map(m, cx);
+                mark.serial = Serial(cx.serial());
+                Self::Mark(mark)
+            }
+            "running" => Self::Running(decode_map(m, cx)),
             "quote" => Self::Quote(decode_map(m, cx)),
             "footnote" => {
                 let mut note: Footnote = decode_map(m, cx);
                 note.serial = Serial(cx.serial());
+                within_at_most_6(note.within, cx);
                 Self::Footnote(note)
             }
             "ellipse" | "circle" => {
@@ -3086,6 +3201,9 @@ impl Decode for Node {
             el!("bibliography", Bibliography);
             el!("outline", Outline);
             el!("running_heading", RunningHeading);
+            el!("counter", Counter);
+            el!("mark", Mark);
+            el!("running", Running);
             el!("quote", Quote);
             el!("footnote", Footnote);
             el!("page_number", PageNumber);
