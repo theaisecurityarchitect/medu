@@ -263,6 +263,32 @@ pub fn block(
     Ok(piece.into_frame())
 }
 
+/// Sets the lines of a formula of its own one by one, each with the space
+/// before it. All are equally wide, so that they stay aligned. `None` if the
+/// formula has no lines.
+pub fn lines(
+    engine: &mut Engine,
+    formula: &Formula,
+    style: &Rc<Style>,
+    fonts: Option<&[String]>,
+) -> Result<Option<Vec<(Abs, Frame)>>> {
+    let Math::Table(table) = &formula.body else {
+        return Ok(None);
+    };
+    if !table.lines || table.open.is_some() || table.close.is_some() {
+        return Ok(None);
+    }
+    let mut s = Setter::new(engine, style, fonts)?;
+    let mut rows = Vec::new();
+    s.table(
+        table,
+        Place::of(Level::Display),
+        &mut Vec::new(),
+        Some(&mut rows),
+    )?;
+    Ok(Some(rows))
+}
+
 /// Sets a formula in a line of text, in parts between which the line may
 /// end.
 pub fn inline(
@@ -888,7 +914,7 @@ impl<'e, 'a> Setter<'e, 'a> {
                     ..self.limited(base, above, below, place)
                 }
             }
-            Math::Table(table) => return self.table(table, place, out),
+            Math::Table(table) => return self.table(table, place, out, None),
             Math::Class(body, class, limits) => Piece {
                 class: *class,
                 limits: *limits,
@@ -1471,7 +1497,15 @@ impl<'e, 'a> Setter<'e, 'a> {
         Ok(())
     }
 
-    fn table(&mut self, t: &Table, place: Place, out: &mut Vec<Piece>) -> Result<()> {
+    /// Sets rows and columns. With `apart` each row goes there instead, with
+    /// the space before it.
+    fn table(
+        &mut self,
+        t: &Table,
+        place: Place,
+        out: &mut Vec<Piece>,
+        mut apart: Option<&mut Vec<(Abs, Frame)>>,
+    ) -> Result<()> {
         let em = self.em(place);
         let cell = match t.size {
             Some(level) => place.at(level),
@@ -1560,12 +1594,15 @@ impl<'e, 'a> Setter<'e, 'a> {
         }
         let mut baselines = Vec::with_capacity(count);
         let mut above: Abs = 0.0;
+        let mut before: Abs = 0.0;
         for (r, (a, d, cells)) in rows.into_iter().enumerate() {
             if r > 0 {
                 let more = t.extra.iter().find(|(row, ..)| row + 1 == r);
                 let more = more.map_or(0.0, |(_, v, points)| if *points { *v } else { v * em });
                 // Rows may come closer, but not change places.
-                y += (row_gap + more).max(-above);
+                let gap = (row_gap + more).max(-above);
+                y += gap;
+                before = gap;
                 if t.horizontal.contains(&r) {
                     flat.push(y - row_gap / 2.0);
                 }
@@ -1584,6 +1621,12 @@ impl<'e, 'a> Setter<'e, 'a> {
                 items.extend(piece.items.into_iter().map(|(p, item)| (p + at, item)));
             }
             y += d;
+            if let Some(rows) = apart.as_deref_mut() {
+                let mut row = Piece::new(std::mem::take(&mut items), width, 0.0, a + d);
+                row.lower(-(y - d));
+                (row.ascent, row.descent) = (a, d);
+                rows.push((before, row.into_frame()));
+            }
         }
         if count > 0 && t.horizontal.contains(&count) {
             y += 0.25 * em;

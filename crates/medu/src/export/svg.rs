@@ -152,10 +152,15 @@ struct Writer<'a> {
     /// Pictures named by their address, held so that it stays theirs.
     held: Vec<Arc<Picture>>,
     clock: Clock,
+    /// What went wrong where nothing can be handed back.
+    failed: Option<String>,
 }
 
 impl Writer<'_> {
     fn check(&self) -> Result<(), String> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
         if self.body.len() + self.defs.len() > MAX_BYTES {
             return Err(format!(
                 "a page is larger than {} MB as SVG",
@@ -267,6 +272,32 @@ impl Writer<'_> {
                     "pattern",
                     format!(
                         " patternUnits=\"userSpaceOnUse\" width=\"{side}\" height=\"{side}\" patternTransform=\"{}\">{inner}",
+                        transform(*ts)
+                    ),
+                )
+            }
+            Brush::Own { ts, tile } => {
+                let Some(frame) = &tile.frame else {
+                    return Some(format!(" {what}=\"none\""));
+                };
+                let key = format!("tile {:p}", Arc::as_ptr(tile));
+                let content = match self.known.get(&key) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let outer = std::mem::take(&mut self.body);
+                        let clock = self.clock;
+                        if let Err(e) = draw::content(self, frame, clock) {
+                            self.failed.get_or_insert(e);
+                        }
+                        let inner = std::mem::replace(&mut self.body, outer);
+                        self.define(key, |name| format!("<g id=\"{name}\">\n{inner}</g>\n"))
+                    }
+                };
+                let [w, h] = [frame.size.w, frame.size.h].map(|v| nums(&[v], 4));
+                (
+                    "pattern",
+                    format!(
+                        " patternUnits=\"userSpaceOnUse\" width=\"{w}\" height=\"{h}\" patternTransform=\"{}\"><use href=\"#{content}\"/>",
                         transform(*ts)
                     ),
                 )
@@ -724,6 +755,7 @@ pub fn write_page(
         links: BTreeMap::new(),
         held: Vec::new(),
         clock,
+        failed: None,
     };
     if setup.white {
         let ground = Brush::Solid([1.0; 4]);

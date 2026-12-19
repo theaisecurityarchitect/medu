@@ -46,6 +46,10 @@ pub struct Cx<'a> {
     /// How many more modules the codes to scan may have, for the same reason.
     /// `None` once it was said that there are too many.
     pub barcode_room: Option<usize>,
+    /// How many more tiles the document may have; each is laid out.
+    pub tile_room: usize,
+    /// Whether the content of a tile is read.
+    pub in_tile: bool,
     serial: u32,
 }
 
@@ -64,6 +68,8 @@ impl<'a> Cx<'a> {
             style_room: 64 << 20,
             gradient_room: 1 << 20,
             barcode_room: Some(3 << 20),
+            tile_room: 1000,
+            in_tile: false,
             serial: 0,
         }
     }
@@ -207,6 +213,20 @@ impl Defs {
             self.defs.insert(name.to_owned(), schema);
         }
         serde_json::json!({ "$ref": format!("#/$defs/{name}") })
+    }
+
+    /// Says more about a property of a named schema, or with an empty name
+    /// about the object itself.
+    pub fn refine(&mut self, name: &str, property: &str, more: Value) {
+        let Some(mut at) = self.defs.get_mut(name) else {
+            return;
+        };
+        if !property.is_empty() {
+            at = &mut at["properties"][property];
+        }
+        if let (Value::Object(at), Value::Object(more)) = (at, more) {
+            at.extend(more);
+        }
     }
 
     /// The collected schemas.

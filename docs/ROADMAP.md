@@ -21,7 +21,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Paragraphs with optimised line breaking, justification, hyphenation by language, widow, orphan and runt costs
 - [x] First line indent, hanging indent, leading, spacing, tracking, character-level justification
 - [x] Right-to-left and mixed text; Chinese, Japanese and Korean text with their spacing rules; complex scripts
-- [ ] Lines that end between words in Thai, Lao, Khmer and Burmese, which write no spaces: these need a dictionary
+- [x] Lines that end between words in Thai, Lao, Khmer and Burmese, which write no spaces
 - [x] Smart quotes by language, dashes, non-breaking and soft characters, explicit line breaks
 - [x] Emphasis, strong, underline, overline, strike, highlight, sub- and superscript, upper and lower case
 - [x] Fill and stroke of text, gradients on text, baseline shift, colour emoji
@@ -37,7 +37,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Stack, grid, alignment, padding, horizontal and vertical space, repeat
 - [x] Placement and floating elements, page-wide floats in columns
 - [x] Move, rotate, scale, skew, hide
-- [ ] Sizes that depend on the available space
+- [x] Sizes that depend on the available space: shares, percentages, content that shrinks or grows to fit, the first of several versions that fits
 
 ## 4. Document elements
 - [x] Title, headings with numbering and outline control
@@ -49,7 +49,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Labels, references, links inside and outside the document
 - [x] Quotes, dividers
 - [x] Counters, numbering patterns in many number systems, numbers within chapters, texts and sums carried to headers and footers
-- [ ] Metadata and document information
+- [x] Metadata and document information
 - [x] Bibliography and citations: BibTeX and CSL-JSON sources, works in the document, four own styles, CSL files
 
 ## 5. Drawing and pictures
@@ -58,16 +58,16 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Strokes: dashes, caps, joins
 - [x] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB
 - [x] Gradients: linear, radial, conic
-- [ ] Tilings: stripes, grid, dots and checks work; tiles with content of their own are missing
+- [x] Tilings: stripes, grid, dots and checks, and content of one's own
 - [x] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
 - [ ] Diagrams of nodes and connections: not drawn by Medu; they are to come from the sister project iteru
 - [x] QR codes, Data Matrix, Aztec and PDF417; bar codes Code 128, Code 39, EAN-13, EAN-8, UPC-A, ITF, ITF-14 and GS1-128, with their digits; all kinds and sizes were read back by the scanner of macOS
 
 ## 6. Mathematics
 - [x] The formula notation of LaTeX in a string
-- [ ] Formulas as structured JSON
+- [x] Formulas as structured JSON
 - [x] Inline and block equations, numbering, references, alignment over lines
-- [ ] Equations of several lines that break over pages, with a number for each line
+- [x] Equations of several lines that break over pages, with a number for each line
 - [x] OpenType math fonts: attachments, limits, fractions, roots, primes, accents, stretched brackets
 - [x] Matrices, vectors, cases, binomials, cancel, under- and overbraces
 - [x] Styles and alphabets, operators, spacing classes, symbols by name

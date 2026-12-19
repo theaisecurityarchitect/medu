@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::{Engine, Result, cjk};
+use super::{Engine, Result, cjk, words};
 use crate::font::Font;
 use crate::frame::{Frame, Glyph, Item, Shape, TextRun, rounded_rect_path};
 use crate::geom::{Abs, Color, Corners, Point, Size, Stroke};
@@ -1182,6 +1182,8 @@ struct Prepared {
     gaps: HashMap<usize, Abs>,
     rtl: bool,
     any_rtl: bool,
+    /// Where web addresses are.
+    addresses: Vec<Range<usize>>,
     /// For every byte offset, the item and the glyph that end at or span
     /// over it (`u32::MAX` if none).
     cover: Vec<(u32, u32)>,
@@ -1214,6 +1216,8 @@ impl Prepared {
         let hyphenate = self.style.hyphenates();
         let quotes = text.contains(['“', '”', '‘', '’']) && text.chars().any(cjk::is_sign);
         let mut last = 0;
+        let inner = words::inner_breaks(text);
+        let mut inner = inner.into_iter().peekable();
         let mut points = unicode_linebreak::linebreaks(text).peekable();
         loop {
             // The rules for text know nothing of web addresses.
@@ -1226,6 +1230,14 @@ impl Prepared {
                 while points.peek().is_some_and(|(point, _)| *point < last) {
                     points.next();
                 }
+            }
+            let next = points.peek().map_or(text.len(), |(point, _)| *point);
+            if let Some(point) = inner.next_if(|point| *point < next) {
+                if point > last {
+                    f(point, Breakpoint::Normal);
+                    last = point;
+                }
+                continue;
             }
             let Some((point, kind)) = points.next() else {
                 break;
@@ -1344,7 +1356,13 @@ impl Prepared {
             && self
                 .style_at(start - 1)
                 .is_some_and(|s| repeats_hyphen(&s.lang, &self.text[start..end]))
-            && !in_address(&self.text[..start])
+            && !self.in_address(start)
+    }
+
+    /// Whether a place lies within a web address, where nothing may be added.
+    fn in_address(&self, at: usize) -> bool {
+        let next = self.addresses.partition_point(|a| a.end < at);
+        self.addresses.get(next).is_some_and(|a| a.start <= at)
     }
 
     /// The glyph that ends right before `offset`, with its style.
@@ -1406,16 +1424,23 @@ fn repeats_hyphen(lang: &str, following: &str) -> bool {
     }
 }
 
-/// Whether a text ends within a web address, where nothing may be added.
-fn in_address(text: &str) -> bool {
-    let word = text
-        .char_indices()
-        .rev()
-        .take(4096)
-        .take_while(|(_, c)| !c.is_whitespace())
-        .last()
-        .map_or("", |(i, _)| &text[i..]);
-    word.contains("://") || word.contains("www.")
+/// The parts of words that are web addresses, from the sign that says so.
+fn addresses(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    if !text.contains("://") && !text.contains("www.") {
+        return out;
+    }
+    let mut from = 0;
+    for word in text.split(char::is_whitespace) {
+        let sign = |s: &str| word.find(s).map(|i| i + s.len());
+        let first = [sign("://"), sign("www.")].into_iter().flatten().min();
+        if let Some(i) = first {
+            out.push(from + i..from + word.len());
+        }
+        from += word.len();
+        from += text[from..].chars().next().map_or(0, char::len_utf8);
+    }
+    out
 }
 
 /// The web address a text begins with, without the punctuation after it.
@@ -2637,14 +2662,46 @@ pub fn layout_par(
         || col.text.chars().any(|c| {
             matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff | 0x202b | 0x202e | 0x2067)
         });
+    // Of every gap in turn.
+    let mut gap_levels = Vec::new();
     let levels: Vec<u8> = if any_rtl {
         let base = if rtl {
             unicode_bidi::Level::rtl()
         } else {
             unicode_bidi::Level::ltr()
         };
-        let info = unicode_bidi::BidiInfo::new(&col.text, Some(base));
-        info.levels.iter().map(|l| l.number()).collect()
+        // A gap counts as a space, so that a number before one is no part of
+        // the words after it. One that fills the line divides it as a tab
+        // would: here a sign that runs with the paragraph says so.
+        let mark = if rtl { '\u{200f}' } else { '\u{200e}' };
+        let gaps: Vec<(usize, char)> = col
+            .segs
+            .iter()
+            .filter_map(|(range, seg)| match seg {
+                Seg::Space(_, fr, _) => Some((range.start, if *fr > 0.0 { mark } else { ' ' })),
+                _ => None,
+            })
+            .collect();
+        let mut text = String::with_capacity(col.text.len() + 3 * gaps.len());
+        let mut from = 0;
+        for (at, sign) in &gaps {
+            text.push_str(&col.text[from..*at]);
+            text.push(*sign);
+            from = *at;
+        }
+        text.push_str(&col.text[from..]);
+        let info = unicode_bidi::BidiInfo::new(&text, Some(base));
+        let mut levels = Vec::with_capacity(col.text.len());
+        let mut from = 0;
+        let mut more = 0;
+        for (at, sign) in &gaps {
+            levels.extend_from_slice(&info.levels[from + more..at + more]);
+            gap_levels.push(info.levels[at + more].number());
+            more += sign.len_utf8();
+            from = *at;
+        }
+        levels.extend_from_slice(&info.levels[from + more..]);
+        levels.iter().map(|l| l.number()).collect()
     } else {
         Vec::new()
     };
@@ -2654,22 +2711,14 @@ pub fn layout_par(
     // Shape.
     let text = col.text;
     let mut items = Vec::with_capacity(col.segs.len());
+    let mut gap_levels = gap_levels.into_iter();
     for (range, seg) in col.segs {
         match seg {
             Seg::Space(width, fr, leader) => items.push(PItem::Space {
                 fr,
                 leader,
                 at: range.start,
-                // A gap runs with the text on both sides of it, if they agree.
-                level: {
-                    let before = range.start.checked_sub(1).map_or(base_level, level_at);
-                    let after = if range.start < text.len() {
-                        level_at(range.start)
-                    } else {
-                        base_level
-                    };
-                    if before == after { after } else { base_level }
-                },
+                level: gap_levels.next().unwrap_or(base_level),
                 width,
             }),
             Seg::Object(frame, after) => items.push(PItem::Object {
@@ -2707,17 +2756,22 @@ pub fn layout_par(
             Some(PItem::Text {
                 glyphs: ga,
                 style: sa,
+                level: la,
                 ..
             }),
             Some(PItem::Text {
                 glyphs: gb,
                 style: sb,
+                level: lb,
                 ..
             }),
         ) = (a.last_mut(), b.first_mut())
         {
             let tracking = sa.abs(sa.tracking);
-            let last = if rtl { gb.last_mut() } else { ga.last_mut() };
+            // The one of the two that stands on the left.
+            let (la, lb) = (*la % 2, *lb % 2);
+            let turned = if la == lb { la == 1 } else { rtl };
+            let last = if turned { gb.last_mut() } else { ga.last_mut() };
             if tracking == sb.abs(sb.tracking)
                 && let Some(last) = last
                 && !last.hidden
@@ -2832,6 +2886,7 @@ pub fn layout_par(
     }
 
     let p = Prepared {
+        addresses: addresses(&text),
         text,
         items,
         style: style.clone(),
@@ -2875,6 +2930,11 @@ pub fn layout_par(
         engine.tick()?;
         lines.push(p.line(engine, start, end, bp)?);
         start = end;
+    }
+    if width.is_finite() {
+        let least = |m: &Metrics| m.width - if m.justify { m.shrink } else { 0.0 };
+        let widest = lines.iter().map(|l| least(&l.metrics)).fold(0.0, f64::max);
+        engine.overflow = engine.overflow.max(widest + hang - width);
     }
     // Without a width to fill, the paragraph is as wide as its widest line.
     let final_width = if !width.is_finite() || !expand {

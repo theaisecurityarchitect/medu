@@ -56,6 +56,9 @@ pub struct Structure {
     own: u64,
     /// The language of the document.
     lang: String,
+    /// Whether what is drawn is a part of something else, such as a pattern,
+    /// and has no structure of its own.
+    pub bare: bool,
 }
 
 /// The outermost element.
@@ -76,6 +79,7 @@ impl Structure {
             link_texts: HashMap::new(),
             own: u64::MAX,
             lang: lang.to_owned(),
+            bare: false,
         }
     }
 
@@ -105,7 +109,7 @@ impl Structure {
     /// The place within the elements that `tags` name, outermost first.
     pub fn enter(&mut self, mut place: Place, tags: &[Tag]) -> Place {
         for tag in tags {
-            if place.artifact.is_some() {
+            if self.bare || place.artifact.is_some() {
                 break;
             }
             match tag.role {
@@ -160,6 +164,9 @@ impl Structure {
         lang: &str,
         text: &str,
     ) {
+        if self.bare {
+            return;
+        }
         let place = self.text_place(place, link);
         // The text of a link in a header is no part of the document, but it
         // tells where the link leads.
@@ -192,6 +199,9 @@ impl Structure {
     /// Says that lines, areas or a picture follow. They are decoration unless
     /// they stand in a figure.
     pub fn drawing(&mut self, surface: &mut Surface, place: Place) {
+        if self.bare {
+            return;
+        }
         if place.artifact.is_none()
             && let Some(node) = place.figure
         {
@@ -228,7 +238,7 @@ impl Structure {
     /// Ends what was said to follow. Needed before the state of the surface
     /// is changed and at the end of a page.
     pub fn finish(&mut self, surface: &mut Surface) {
-        if self.open.take().is_some() {
+        if !self.bare && self.open.take().is_some() {
             surface.end_tagged();
         }
     }

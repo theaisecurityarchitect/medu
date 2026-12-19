@@ -8,6 +8,7 @@ pub mod grid;
 pub mod inline;
 pub mod math;
 pub mod pages;
+mod words;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -291,6 +292,9 @@ pub struct Engine<'a> {
     pub limits: &'a Limits,
     /// Notes for the author of the document; layout went on.
     pub warnings: Vec<String>,
+    /// By how much the widest line reached beyond its room since this was
+    /// last set to 0.
+    pub overflow: Abs,
     /// Page facts for headers and footers.
     pub page: PageCx,
     /// Facts gathered from the document before layout.
@@ -400,6 +404,7 @@ impl<'a> Engine<'a> {
             font_lists: HashMap::new(),
             told: std::collections::HashSet::new(),
             wishes: HashMap::new(),
+            overflow: 0.0,
             instances: HashMap::new(),
             outlines: HashMap::new(),
             drawing_room: DRAWING_ROOM,
@@ -550,7 +555,8 @@ impl<'a> Engine<'a> {
     /// Notes which features and axes a text asks for, and whether a font it
     /// is set in has them.
     fn note_wishes(&mut self, font: &Font, style: &Style) {
-        let features = style.features.iter().map(|(tag, _)| (false, *tag));
+        let on = style.features.iter().filter(|(_, value)| *value != 0);
+        let features = on.map(|(tag, _)| (false, *tag));
         let axes = style.variations.iter().map(|(tag, _)| (true, *tag));
         for wish in features.chain(axes) {
             if self.wishes.get(&wish) == Some(&true) {

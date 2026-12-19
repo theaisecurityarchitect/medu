@@ -1,6 +1,7 @@
 //! Formulas: the tree a formula is read into, and the letters of the
 //! mathematical alphabets. How it is drawn is in `layout/math.rs`.
 
+pub mod json;
 mod parse;
 mod symbols;
 
@@ -109,6 +110,8 @@ pub struct Table {
     /// Whether these are lines of a formula that are aligned with each
     /// other, rather than a matrix.
     pub lines: bool,
+    /// What is said about each of these lines.
+    pub marks: Vec<LineMark>,
     /// Room added below the rows with these numbers: a multiple of the font
     /// size, or points.
     pub extra: Vec<(usize, f64, bool)>,
@@ -249,6 +252,122 @@ pub struct Formula {
     pub body: Math,
     /// What it says in plain characters.
     pub words: String,
+    /// What is said about its lines; at least one.
+    pub lines: Vec<LineMark>,
+}
+
+/// What is said about a line of a formula.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineMark {
+    /// Whether it has a number, if the lines are numbered.
+    pub number: bool,
+    /// A name by which it can be referenced.
+    pub label: Option<String>,
+    /// What stands in the brackets instead of a number.
+    pub tag: Option<String>,
+}
+
+impl Default for LineMark {
+    fn default() -> Self {
+        Self {
+            number: true,
+            label: None,
+            tag: None,
+        }
+    }
+}
+
+impl LineMark {
+    /// Whether nothing was said.
+    pub fn is_usual(&self) -> bool {
+        self.number && self.label.is_none() && self.tag.is_none()
+    }
+}
+
+impl Formula {
+    /// The formula made of these parts.
+    fn of(body: Math) -> Self {
+        let mut body = body;
+        // A part that holds nothing but another is that other.
+        while let Math::Row(parts) = &mut body
+            && parts.len() == 1
+        {
+            body = parts.remove(0);
+        }
+        let lines = match &body {
+            Math::Table(t) if t.lines => {
+                let mut marks = t.marks.clone();
+                marks.resize(t.rows.len().max(1), LineMark::default());
+                marks
+            }
+            _ => vec![LineMark::default()],
+        };
+        Self {
+            words: words(&body),
+            body,
+            lines,
+        }
+    }
+}
+
+impl Math {
+    /// Calls `f` for the parts directly in this one.
+    fn inside<'a>(&'a mut self, f: &mut dyn FnMut(&'a mut Math)) {
+        match self {
+            Self::Symbol(..)
+            | Self::Text(..)
+            | Self::Operator(..)
+            | Self::Space(..)
+            | Self::Sized(..) => {}
+            Self::Row(parts) => parts.iter_mut().for_each(f),
+            Self::Group(b)
+            | Self::Line(b, _)
+            | Self::Class(b, ..)
+            | Self::Size(b, _)
+            | Self::Color(b, _)
+            | Self::Cancel(b, ..)
+            | Self::Boxed(b)
+            | Self::Phantom(b, ..)
+            | Self::Smash(b, ..) => f(b),
+            Self::Fraction { above, below, .. } => {
+                f(above);
+                f(below);
+            }
+            Self::Root { body, index } => {
+                f(body);
+                index.iter_mut().for_each(|m| f(m));
+            }
+            Self::Scripts { base, below, above }
+            | Self::Stack {
+                base, below, above, ..
+            } => {
+                f(base);
+                below.iter_mut().chain(above).for_each(|m| f(m));
+            }
+            Self::Accent { base, .. } => f(base),
+            Self::Fenced { parts, .. } => parts.iter_mut().for_each(f),
+            Self::Arrow { above, below, .. } => {
+                f(above);
+                below.iter_mut().for_each(|m| f(m));
+            }
+            Self::Table(t) => t.rows.iter_mut().flatten().for_each(f),
+        }
+    }
+
+    /// Changes the letters of all parts.
+    fn restyle(&mut self, change: &dyn Fn(&mut Variant)) {
+        if let Self::Symbol(_, _, v, _) | Self::Operator(_, _, v) = self {
+            change(v);
+        }
+        self.inside(&mut |m| m.restyle(change));
+    }
+
+    /// How deep parts lie in each other.
+    fn depth(&mut self) -> usize {
+        let mut most = 0;
+        self.inside(&mut |m| most = most.max(m.depth()));
+        most + 1
+    }
 }
 
 /// The class of a character that is used as it is.

@@ -9,6 +9,7 @@ use crate::decode::{Cx, Decode, Defs, Object, OneOrMany, decode_map, suggest};
 use crate::geom::{
     Align, Angle, Color, Corners, Dir, Length, LineCap, LineJoin, Rel, Sides, Sizing, Spacing,
 };
+use crate::math::json::Part;
 use crate::paint::Paint;
 use crate::{keyword, object};
 
@@ -794,7 +795,14 @@ impl Decode for LineNumbering {
     }
 
     fn schema(defs: &mut Defs) -> Value {
-        json!({ "anyOf": [{ "type": "boolean" }, { "type": "null" }, { "type": "string" }, LineNumbers::schema(defs)] })
+        let numbers = LineNumbers::schema(defs);
+        defs.refine("LineNumbers", "every", json!({ "minimum": 1 }));
+        defs.refine(
+            "LineNumbers",
+            "side",
+            json!({ "not": { "const": "center" } }),
+        );
+        json!({ "anyOf": [{ "type": "boolean" }, { "type": "null" }, { "type": "string" }, numbers] })
     }
 }
 
@@ -1388,6 +1396,10 @@ impl Decode for CellSpec {
                 cx.error("colspan and rowspan must be at least 1", None);
                 return None;
             }
+            if cell.column == Some(0) {
+                cx.key("column", |cx| cx.error("columns are counted from 1", None));
+                return None;
+            }
             return Some(Self(cell));
         }
         Content::decode(v, cx).map(|content| {
@@ -1401,6 +1413,9 @@ impl Decode for CellSpec {
     fn schema(defs: &mut Defs) -> Value {
         let content = Content::schema(defs);
         let cell = Cell::schema(defs);
+        for key in ["column", "colspan", "rowspan"] {
+            defs.refine("Cell", key, json!({ "minimum": 1 }));
+        }
         json!({ "anyOf": [content, cell] })
     }
 }
@@ -1456,12 +1471,26 @@ impl Decode for RowSpec {
                 cx.error("a row has a height or \"auto\", not a share", None);
             });
         }
+        if let Sizing::Rel(rel) = row.height
+            && (rel.ratio < 0.0 || rel.length.abs < 0.0 || rel.length.em < 0.0)
+            && rel.ratio <= 0.0
+            && rel.length.abs <= 0.0
+            && rel.length.em <= 0.0
+        {
+            cx.key("height", |cx| cx.error("a height cannot be negative", None));
+        }
         Some(Self(row))
     }
 
     fn schema(defs: &mut Defs) -> Value {
         let cells = Vec::<CellSpec>::schema(defs);
         let row = Row::schema(defs);
+        defs.refine("Row", "header", json!({ "minimum": 1, "maximum": 6 }));
+        defs.refine(
+            "Row",
+            "height",
+            json!({ "not": { "type": "string", "pattern": "fr\\s*$" } }),
+        );
         json!({ "anyOf": [cells, row] })
     }
 }
@@ -1703,6 +1732,7 @@ impl Decode for EnumItem {
     fn schema(defs: &mut Defs) -> Value {
         let content = Content::schema(defs);
         let item = NumberedItem::schema(defs);
+        defs.refine("NumberedItem", "", json!({ "required": ["number"] }));
         json!({ "anyOf": [content, item] })
     }
 }
@@ -2951,11 +2981,12 @@ object! {
     pub struct InlineMath {
         /// The formula in the notation of LaTeX, such as "\\frac{a}{b}".
         pub tex: String,
+        /// The formula put together from parts, instead of "tex".
+        pub formula: Part,
         /// The formula in words, for those who cannot see it. By default it is written in plain characters.
         pub alt: Option<String>,
     }
     flatten(style: StyleProps)
-    required(tex)
 }
 
 object! {
@@ -2963,6 +2994,12 @@ object! {
     pub struct Equation {
         /// The formula in the notation of LaTeX. "&" aligns several lines, "\\\\" ends a line.
         pub tex: String,
+        /// The formula put together from parts, instead of "tex".
+        pub formula: Part,
+        /// Whether every line has a number of its own. "\\notag" leaves a line without one, "\\label{…}" names it and "\\tag{…}" says what stands there instead.
+        pub number_lines: bool,
+        /// Whether the lines may go on the next page.
+        pub breakable: bool,
         /// The numbering pattern, such as "(1)". An equation with a label is numbered unless this is "none".
         pub numbering: Option<String>,
         /// How many levels of heading numbers stand before the number, which then starts anew with each of these headings: with 1 the figures of chapter 2 are 2.1, 2.2 and so on.
@@ -2979,15 +3016,34 @@ object! {
         pub below: Option<Length>,
     }
     flatten(style: StyleProps, serial: Serial)
-    required(tex)
 }
 
 /// Reads the formula of an element.
 fn read_formula(
     tex: &str,
+    parts: &Part,
     m: &Map<String, Value>,
     cx: &mut Cx,
 ) -> Option<std::sync::Arc<crate::math::Formula>> {
+    match (m.contains_key("tex"), m.contains_key("formula")) {
+        (true, true) => {
+            cx.error(
+                "a formula is given by \"tex\" or by \"formula\", not by both",
+                None,
+            );
+            return None;
+        }
+        (false, false) => {
+            cx.error("a formula needs \"tex\" or \"formula\"", None);
+            return None;
+        }
+        (false, true) => {
+            return cx
+                .key("formula", |cx| crate::math::json::formula(parts, cx))
+                .map(std::sync::Arc::new);
+        }
+        (true, false) => {}
+    }
     // A formula that is missing or no text was reported already.
     if !m.get("tex").is_some_and(Value::is_string) {
         return None;
@@ -3356,6 +3412,7 @@ pub const NOT_FOR_STYLES: &[&str] = &[
     "items",
     "src",
     "tex",
+    "formula",
     "sources",
     "locator",
     "prefix",
@@ -3514,14 +3571,44 @@ impl Node {
             }
             "math" => {
                 let e: InlineMath = decode_map(m, cx);
-                let formula = read_formula(&e.tex, m, cx)?;
+                let formula = read_formula(&e.tex, &e.formula, m, cx)?;
+                if formula
+                    .lines
+                    .iter()
+                    .any(|l| l.label.is_some() || l.tag.is_some())
+                {
+                    cx.error(
+                        "a formula in a line of text has no label and no tag",
+                        Some("use an \"equation\"".into()),
+                    );
+                }
                 Self::Math(e, formula)
             }
             "equation" => {
                 let mut e: Equation = decode_map(m, cx);
                 e.serial = Serial(cx.serial());
                 within_at_most_6(e.within, cx);
-                let formula = read_formula(&e.tex, m, cx)?;
+                let formula = read_formula(&e.tex, &e.formula, m, cx)?;
+                let named = |l: &crate::math::LineMark| l.label.is_some() || l.tag.is_some();
+                if !e.number_lines && formula.lines.iter().any(named) {
+                    let key = if m.contains_key("tex") {
+                        "tex"
+                    } else {
+                        "formula"
+                    };
+                    cx.key(key, |cx| cx.error(
+                        "labels and tags of lines need numbers of lines",
+                        Some("set \"number-lines\": true; for the formula as a whole use \"label\" and \"numbering\" of the equation".into()),
+                    ));
+                }
+                if e.number_lines && e.label.is_some() {
+                    cx.key("label", |cx| {
+                        cx.error(
+                            "with \"number-lines\" every line has a label of its own",
+                            Some("write \\label{…} in the line".into()),
+                        );
+                    });
+                }
                 Self::Equation(Box::new(e), formula)
             }
             "repeat" => Self::Repeat(decode_map(m, cx)),
@@ -3693,7 +3780,7 @@ impl Node {
                 }
                 for option in &c.options {
                     tried_once(option, cx);
-                    only_here(option, cx);
+                    only_here(option, "one of several versions", cx);
                 }
                 Self::Choose(c)
             }
@@ -3725,7 +3812,7 @@ fn tried_once(content: &Content, cx: &mut Cx) {
 
 /// Of several versions one is shown. What is counted or referred to would
 /// be there for all of them.
-fn only_here(content: &Content, cx: &mut Cx) {
+pub(crate) fn only_here(content: &Content, place: &str, cx: &mut Cx) {
     let mut counted = None;
     crate::layout::pages::walk(&content.0, &mut |n| {
         let name = match n {
@@ -3738,7 +3825,9 @@ fn only_here(content: &Content, cx: &mut Cx) {
             Node::Outline(_) => "outline",
             Node::Counter(_) => "counter",
             Node::Mark(_) => "mark",
-            Node::Equation(e, _) if e.numbering.is_some() || e.label.is_some() => {
+            Node::Equation(e, _)
+                if e.numbering.is_some() || e.label.is_some() || e.number_lines =>
+            {
                 "equation with a number"
             }
             Node::Table(t) if t.label.is_some() => "table with a label",
@@ -3748,8 +3837,8 @@ fn only_here(content: &Content, cx: &mut Cx) {
     });
     if let Some(name) = counted {
         cx.error(
-            format!("a {name} cannot stand in one of several versions"),
-            Some("put it before or after \"choose\"".into()),
+            format!("a {name} cannot stand in {place}"),
+            Some("put it before or after".into()),
         );
     }
 }
@@ -3863,6 +3952,13 @@ impl Decode for Node {
             el!("fit", Fit);
             el!("choose", Choose);
             el!("hide", Hide);
+            defs.refine("Choose", "options", json!({ "minItems": 1, "maxItems": 16 }));
+            let one = |a: &str, b: &str| json!({ "required": [a], "not": { "required": [b] } });
+            defs.refine(
+                "Rule",
+                "",
+                json!({ "oneOf": [one("under", "after"), one("after", "under")] }),
+            );
             json!({
                 "description": "An element. Every element may also carry \"style\": the name of a style, or an array of names.",
                 "oneOf": variants

@@ -6,8 +6,8 @@
 
 use super::symbols::{ACCENTS, ARROWS, COMMANDS, ENVIRONMENTS, NEGATED, OPERATORS, SYMBOLS};
 use super::{
-    Alphabet, Class, ColumnAlign, Edge, Formula, Limits, Math, Size, Table, TextStyle, Variant,
-    class_of, limits_of, words,
+    Alphabet, Class, ColumnAlign, Edge, Formula, Limits, LineMark, Math, Size, Table, TextStyle,
+    Variant, class_of, limits_of,
 };
 use std::borrow::Cow;
 
@@ -50,9 +50,14 @@ pub fn parse(tex: &str) -> Result<Formula> {
         depth: 0,
         variant: Variant::default(),
         in_brackets: false,
+        mark: LineMark::default(),
+        named: 0,
     };
     let Cells {
-        mut rows, extra, ..
+        mut rows,
+        extra,
+        marks,
+        ..
     } = p.cells(Some("a formula"))?;
     if p.at < p.chars.len() {
         return p.stray();
@@ -64,14 +69,31 @@ pub fn parse(tex: &str) -> Result<Formula> {
             .unwrap_or(Math::Row(Vec::new()))
     } else {
         let aligned = rows.iter().any(|row| row.len() > 1);
-        Math::Table(lines(rows, extra, aligned))
+        Math::Table(lines(rows, extra, marks.clone(), aligned))
     };
-    let words = words(&body);
-    Ok(Formula { body, words })
+    let mut formula = Formula::of(body);
+    if single && formula.lines.len() <= 1 {
+        // The mark of a formula of one line.
+        let inner = formula.lines.pop().filter(|m| !m.is_usual());
+        formula.lines = inner.map_or(marks, |m| vec![m]);
+    }
+    let named = |m: &LineMark| usize::from(m.label.is_some()) + usize::from(m.tag.is_some());
+    if p.named > formula.lines.iter().map(named).sum() {
+        return wrong_hint(
+            "\\label and \\tag belong to the lines of a whole formula, once each",
+            "they do not work in a matrix or inside of brackets",
+        );
+    }
+    Ok(formula)
 }
 
 /// Lines of a formula below each other.
-fn lines(mut rows: Vec<Vec<Math>>, extra: Extra, aligned: bool) -> Table {
+pub(super) fn lines(
+    mut rows: Vec<Vec<Math>>,
+    extra: Extra,
+    marks: Vec<LineMark>,
+    aligned: bool,
+) -> Table {
     if aligned {
         for row in &mut rows {
             for cell in row.iter_mut().skip(1).step_by(2) {
@@ -97,11 +119,28 @@ fn lines(mut rows: Vec<Vec<Math>>, extra: Extra, aligned: bool) -> Table {
         vertical: Vec::new(),
         horizontal: Vec::new(),
         lines: true,
+        marks,
         extra,
         on_line: None,
         size: None,
         open: None,
         close: None,
+    }
+}
+
+/// Rows and columns between brackets.
+pub(super) fn matrix(
+    rows: Vec<Vec<Math>>,
+    align: ColumnAlign,
+    open: Option<char>,
+    close: Option<char>,
+) -> Table {
+    Table {
+        align: vec![align],
+        lines: false,
+        open,
+        close,
+        ..lines(rows, Extra::new(), Vec::new(), false)
     }
 }
 
@@ -114,13 +153,12 @@ struct Cells {
     /// The rows that have a line above.
     ruled: Vec<usize>,
     extra: Extra,
+    marks: Vec<LineMark>,
 }
 
 /// Commands that say where a line may end or a number goes, which the
 /// document decides.
 const NOTHING: &[&str] = &[
-    "nonumber",
-    "notag",
     "strut",
     "mathstrut",
     "allowbreak",
@@ -147,6 +185,10 @@ struct Parser {
     variant: Variant,
     /// Whether a square bracket ends what is being read.
     in_brackets: bool,
+    /// What was said about the line that is being read.
+    mark: LineMark,
+    /// How many labels and tags were read.
+    named: usize,
 }
 
 impl Parser {
@@ -245,6 +287,8 @@ impl Parser {
         let mut rows: Vec<Vec<Math>> = vec![Vec::new()];
         let mut ruled = Vec::new();
         let mut extra = Extra::new();
+        let outer = std::mem::take(&mut self.mark);
+        let mut marks = Vec::new();
         loop {
             self.skip_space();
             while self.take_command("hline") {
@@ -282,6 +326,7 @@ impl Parser {
                     }
                 }
                 rows.push(Vec::new());
+                marks.push(std::mem::take(&mut self.mark));
             } else {
                 break;
             }
@@ -293,10 +338,26 @@ impl Parser {
                     .first()
                     .is_none_or(|m| matches!(m, Math::Row(parts) if parts.is_empty()))
         };
+        let last = std::mem::replace(&mut self.mark, outer);
         if rows.len() > 1 && rows.last().is_some_and(empty) {
             rows.pop();
+            // What follows the last line still belongs to it.
+            if let Some(mark) = marks.last_mut()
+                && !last.is_usual()
+            {
+                mark.number &= last.number;
+                mark.label = last.label.or(mark.label.take());
+                mark.tag = last.tag.or(mark.tag.take());
+            }
+        } else {
+            marks.push(last);
         }
-        Ok(Cells { rows, ruled, extra })
+        Ok(Cells {
+            rows,
+            ruled,
+            extra,
+            marks,
+        })
     }
 
     /// The parts up to what ends them, which is not taken.
@@ -850,10 +911,31 @@ impl Parser {
                     Limits::Display,
                 )));
             }
-            "tag" | "label" | "ref" | "eqref" => {
+            "notag" | "nonumber" => {
+                self.mark.number = false;
+                return Ok(None);
+            }
+            "label" | "tag" => {
+                let given = self.raw(name)?;
+                let given = given.trim();
+                if given.is_empty() || given.chars().any(char::is_control) {
+                    return wrong(format!("\\{name} needs something in braces"));
+                }
+                let slot = if name == "tag" {
+                    &mut self.mark.tag
+                } else {
+                    &mut self.mark.label
+                };
+                if slot.replace(given.to_owned()).is_some() {
+                    return wrong(format!("a line has a second \\{name}"));
+                }
+                self.named += 1;
+                return Ok(None);
+            }
+            "ref" | "eqref" => {
                 return wrong_hint(
                     format!("\\{name} is not used in Medu"),
-                    "give the \"equation\" a \"label\" and a \"numbering\", and refer to it with a \"ref\" element",
+                    "refer to a formula with a \"ref\" element in the text",
                 );
             }
             "newcommand" | "renewcommand" | "def" | "let" | "DeclareMathOperator" => {
@@ -1117,7 +1199,7 @@ impl Parser {
                     return self.unclosed("a brace");
                 }
                 self.at += 1;
-                Math::Table(lines(cells.rows, cells.extra, false))
+                Math::Table(lines(cells.rows, cells.extra, Vec::new(), false))
             }
             "begin" => self.environment()?,
             "phantom" => Math::Phantom(boxed(self.argument(name)?), true, true),
@@ -1280,6 +1362,7 @@ impl Parser {
             rows,
             ruled: horizontal,
             extra,
+            marks,
         } = read?;
         if !self.take_command("end") {
             if self.at >= self.chars.len() {
@@ -1296,7 +1379,7 @@ impl Parser {
             "aligned" | "align" | "align*" | "alignedat" | "split" => {
                 return Ok(Math::Table(Table {
                     on_line,
-                    ..lines(rows, extra, true)
+                    ..lines(rows, extra, marks, true)
                 }));
             }
             "gathered" | "gather" | "gather*" | "equation" | "equation*" => {
@@ -1308,7 +1391,7 @@ impl Parser {
                 }
                 return Ok(Math::Table(Table {
                     on_line,
-                    ..lines(rows, extra, false)
+                    ..lines(rows, extra, marks, false)
                 }));
             }
             _ => {}
@@ -1339,6 +1422,7 @@ impl Parser {
             vertical,
             horizontal,
             lines: false,
+            marks: Vec::new(),
             extra,
             on_line,
             size: match name {

@@ -694,3 +694,54 @@ fn the_background_knows_the_height_of_the_page() {
     assert!((at("horizon") - 100.0).abs() < 10.0);
     assert!((at("bottom") - 200.0).abs() < 1.0);
 }
+
+#[test]
+fn numbers_stand_before_words_from_right_to_left() {
+    let doc = |content: Value| json!({ "medu": 1, "dir": "rtl", "page": { "width": 300, "height": 300, "margin": 20 }, "content": content });
+    let x = |all: &[Piece], t: &str| {
+        let found = all.iter().find(|p| p.text.trim() == t);
+        found.unwrap_or_else(|| panic!("{t} in {all:?}")).x
+    };
+    let gap = |amount: &str| json!({ "type": "space", "amount": amount });
+    let all = pieces(&doc(
+        json!([{ "type": "heading", "numbering": "1", "text": "One" }]),
+    ));
+    assert!(x(&all, "1") > x(&all, "One"));
+    let all = pieces(&doc(json!([["Name", gap("1fr"), "12"]])));
+    assert!(x(&all, "Name") > x(&all, "12"));
+    // Words of one language keep their order around a gap in the sentence.
+    let all = pieces(&doc(json!([["Name", gap("2em"), "Other"]])));
+    assert!(x(&all, "Name") < x(&all, "Other"));
+}
+
+#[test]
+fn long_texts_with_many_hyphens_take_no_longer() {
+    let start = std::time::Instant::now();
+    let word = format!("https://{}", "ab-".repeat(60_000));
+    let text = json!([{ "type": "paragraph", "lang": "pl", "text": word }]);
+    let doc = json!({ "medu": 1, "content": text });
+    assert!(!pieces(&doc).is_empty());
+    assert!(start.elapsed().as_secs() < 25, "{:?}", start.elapsed());
+}
+
+#[test]
+fn features_switched_off_are_no_wish() {
+    let doc = |value: u32| json!({ "medu": 1, "content": [{ "type": "paragraph", "text": "a", "features": { "zzzz": value } }] });
+    let warnings = |value| {
+        let doc = parse(&doc(value));
+        let out = medu::layout(&doc, &FontBook::new(), &Limits::default()).expect("layout");
+        out.warnings.len()
+    };
+    assert_eq!((warnings(0), warnings(1)), (0, 1));
+}
+
+#[test]
+fn numbers_of_lines_shrink_with_them() {
+    let doc = |content: Value| json!({ "medu": 1, "line-numbers": true, "page": { "width": 300, "height": 300, "margin": 40 }, "content": content });
+    let whole = pieces(&doc(json!(["word"])));
+    let small = pieces(&doc(
+        json!([{ "type": "fit", "width": 5, "content": [{ "type": "paragraph", "hyphenate": false, "text": "word" }] }]),
+    ));
+    let number = |all: &[Piece]| all.iter().find(|p| p.text == "1").expect("a number").width;
+    assert!(number(&small) < 0.5 * number(&whole));
+}

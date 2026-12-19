@@ -27,6 +27,9 @@ gif = "0.14.2"
 image-webp = "0.2.1"
 hypher = "0.1.8"
 unicode-linebreak = "0.1.5"
+# Finds the words of Thai, Lao, Khmer and Burmese, which are written without
+# spaces. Pure Rust; its models add about 300 KB.
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data", "lstm"] }
 roxmltree = { version = "0.21.3", default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 

@@ -28,7 +28,7 @@ use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::invoice::EInvoice;
 use crate::layout::pages::{Layout, anchor_positions};
 use crate::model::Info;
-use crate::paint::{Gradient, GradientShape, Paint, Pattern};
+use crate::paint::{Gradient, GradientShape, Paint, Pattern, Tile};
 
 /// Why a PDF could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,23 +59,6 @@ fn solid_of(color: Color) -> (krilla::color::Color, NormalizedF32) {
 fn color_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
     let (color, opacity) = solid_of(color);
     (color.into(), opacity)
-}
-
-fn paint_of(
-    surface: &mut Surface,
-    paint: &Paint,
-    canvas: &Canvas,
-) -> (krilla::paint::Paint, NormalizedF32) {
-    let varied = match paint {
-        Paint::Solid(_) => None,
-        Paint::Gradient(g, area) => canvas
-            .fit(g.base, *area)
-            .map(|(ts, size)| gradient_of(g, ts, size)),
-        Paint::Pattern(p, area) => canvas
-            .fit(p.base, *area)
-            .map(|(ts, _)| pattern_of(surface, p, ts)),
-    };
-    varied.map_or_else(|| color_of(paint.color()), |p| (p, NormalizedF32::ONE))
 }
 
 fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint {
@@ -174,48 +157,6 @@ fn pattern_of(surface: &mut Surface, p: &Pattern, ts: Transform) -> krilla::pain
     .into()
 }
 
-fn fill_of(surface: &mut Surface, paint: &Paint, even_odd: bool, canvas: &Canvas) -> Fill {
-    let (paint, opacity) = paint_of(surface, paint, canvas);
-    Fill {
-        paint,
-        opacity,
-        rule: if even_odd {
-            FillRule::EvenOdd
-        } else {
-            FillRule::NonZero
-        },
-    }
-}
-
-fn stroke_of(surface: &mut Surface, s: &Stroke, canvas: &Canvas) -> KStroke {
-    let (paint, opacity) = paint_of(surface, &s.paint, canvas);
-    KStroke {
-        paint,
-        width: s.thickness as f32,
-        miter_limit: s.miter_limit as f32,
-        line_cap: match s.cap {
-            LineCap::Butt => KCap::Butt,
-            LineCap::Round => KCap::Round,
-            LineCap::Square => KCap::Square,
-        },
-        line_join: match s.join {
-            LineJoin::Miter => KJoin::Miter,
-            LineJoin::Round => KJoin::Round,
-            LineJoin::Bevel => KJoin::Bevel,
-        },
-        opacity,
-        dash: s.dash.as_ref().and_then(|(array, offset)| {
-            // A pattern without any length draws nothing sensible.
-            let sum: f64 = array.iter().sum();
-            let sound = array.iter().all(|v| v.is_finite() && *v >= 0.0) && offset.is_finite();
-            (sound && sum > 0.0).then(|| StrokeDash {
-                array: array.iter().map(|v| *v as f32).collect(),
-                offset: *offset as f32,
-            })
-        }),
-    }
-}
-
 fn path_of(items: &[PathItem]) -> Option<krilla::geom::Path> {
     let mut pb = PathBuilder::new();
     for item in items {
@@ -277,7 +218,11 @@ fn join_links(links: Vec<([Point; 4], Destination, usize)>) -> Vec<([f64; 4], De
     out
 }
 
+/// The most items written for tiles, all uses together.
+const MAX_IN_TILES: usize = 500_000;
+
 struct Exporter {
+    in_tiles: usize,
     fonts: HashMap<usize, krilla::text::Font>,
     /// Pictures by the address of their data, so that one file is embedded once.
     images: HashMap<(usize, bool), krilla::image::Image>,
@@ -296,6 +241,121 @@ struct Exporter {
 }
 
 impl Exporter {
+    fn paint_of(
+        &mut self,
+        surface: &mut Surface,
+        paint: &Paint,
+        canvas: &Canvas,
+    ) -> Result<(krilla::paint::Paint, NormalizedF32), PdfError> {
+        let varied = match paint {
+            Paint::Solid(_) => None,
+            Paint::Gradient(g, area) => canvas
+                .fit(g.base, *area)
+                .map(|(ts, size)| gradient_of(g, ts, size)),
+            Paint::Pattern(p, area) => canvas
+                .fit(p.base, *area)
+                .map(|(ts, _)| pattern_of(surface, p, ts)),
+            Paint::Tile(t, area) => match (canvas.fit(t.base, *area), &t.frame) {
+                (Some((ts, _)), Some(frame)) => Some(self.tile_of(surface, t, frame, ts)?),
+                _ => None,
+            },
+        };
+        Ok(varied.map_or_else(|| color_of(paint.color()), |p| (p, NormalizedF32::ONE)))
+    }
+
+    /// Repeated content.
+    fn tile_of(
+        &mut self,
+        surface: &mut Surface,
+        tile: &Tile,
+        frame: &Frame,
+        ts: Transform,
+    ) -> Result<krilla::paint::Paint, PdfError> {
+        let before = self.written;
+        let page = std::mem::replace(&mut self.page, frame.size);
+        self.structure.bare = true;
+        let mut builder = surface.stream_builder();
+        let mut inner = builder.surface();
+        let drawn = self.frame(
+            &mut inner,
+            frame,
+            Point::ZERO,
+            Transform::IDENTITY,
+            Structure::root(),
+            0,
+        );
+        inner.finish();
+        let stream = builder.finish();
+        self.structure.bare = false;
+        self.page = page;
+        drawn?;
+        // Every use is written again.
+        self.in_tiles += 1 + self.written.wrapping_sub(before) as usize;
+        if self.in_tiles > MAX_IN_TILES {
+            return Err(PdfError("its tiles are used too often".into()));
+        }
+        Ok(krilla::paint::Pattern {
+            stream,
+            transform: ktransform(ts.pre_concat(Transform::rotate(tile.angle))),
+            width: frame.size.w as f32,
+            height: frame.size.h as f32,
+        }
+        .into())
+    }
+
+    fn fill_of(
+        &mut self,
+        surface: &mut Surface,
+        paint: &Paint,
+        even_odd: bool,
+        canvas: &Canvas,
+    ) -> Result<Fill, PdfError> {
+        let (paint, opacity) = self.paint_of(surface, paint, canvas)?;
+        Ok(Fill {
+            paint,
+            opacity,
+            rule: if even_odd {
+                FillRule::EvenOdd
+            } else {
+                FillRule::NonZero
+            },
+        })
+    }
+
+    fn stroke_of(
+        &mut self,
+        surface: &mut Surface,
+        s: &Stroke,
+        canvas: &Canvas,
+    ) -> Result<KStroke, PdfError> {
+        let (paint, opacity) = self.paint_of(surface, &s.paint, canvas)?;
+        Ok(KStroke {
+            paint,
+            width: s.thickness as f32,
+            miter_limit: s.miter_limit as f32,
+            line_cap: match s.cap {
+                LineCap::Butt => KCap::Butt,
+                LineCap::Round => KCap::Round,
+                LineCap::Square => KCap::Square,
+            },
+            line_join: match s.join {
+                LineJoin::Miter => KJoin::Miter,
+                LineJoin::Round => KJoin::Round,
+                LineJoin::Bevel => KJoin::Bevel,
+            },
+            opacity,
+            dash: s.dash.as_ref().and_then(|(array, offset)| {
+                // A pattern without any length draws nothing sensible.
+                let sum: f64 = array.iter().sum();
+                let sound = array.iter().all(|v| v.is_finite() && *v >= 0.0) && offset.is_finite();
+                (sound && sum > 0.0).then(|| StrokeDash {
+                    array: array.iter().map(|v| *v as f32).collect(),
+                    offset: *offset as f32,
+                })
+            }),
+        })
+    }
+
     fn font(&mut self, font: &crate::font::Font) -> Result<krilla::text::Font, PdfError> {
         if let Some(f) = self.fonts.get(&font.id()) {
             return Ok(f.clone());
@@ -349,12 +409,13 @@ impl Exporter {
             origin: pos,
             own: (Point::new(0.0, -size), Size::new(run.width(), size)),
         };
-        let fill = fill_of(surface, &run.fill, false, &canvas);
+        let fill = self.fill_of(surface, &run.fill, false, &canvas)?;
         let stroke = run
             .stroke
             .as_ref()
             .filter(|s| s.thickness > 0.0)
-            .map(|s| stroke_of(surface, s, &canvas));
+            .map(|s| self.stroke_of(surface, s, &canvas))
+            .transpose()?;
         let at = KPoint::from_xy(pos.x as f32, pos.y as f32);
         surface.set_fill(Some(fill));
         surface.set_stroke(None);
@@ -385,36 +446,41 @@ impl Exporter {
         shape: &Shape,
         ts: Transform,
         place: Place,
-    ) {
+    ) -> Result<(), PdfError> {
         let Some(path) = path_of(&shape.path) else {
-            return;
+            return Ok(());
         };
         let translate = pos != Point::ZERO;
+        let page = self.page;
         let canvas = |around: f64| Canvas {
             to_page: ts.pre_concat(Transform::translate(pos.x, pos.y)),
-            page: self.page,
+            page,
             origin: Point::ZERO,
             own: Canvas::of_path(&shape.path, around),
         };
         let line = shape.stroke.as_ref().filter(|s| s.thickness > 0.0);
         if shape.fill.is_none() && line.is_none() {
-            return;
+            return Ok(());
         }
         self.structure.drawing(surface, place);
-        if translate {
-            surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
-        }
         let fill = shape
             .fill
             .as_ref()
-            .map(|p| fill_of(surface, p, shape.even_odd, &canvas(0.0)));
-        let stroke = line.map(|s| stroke_of(surface, s, &canvas(s.thickness / 2.0)));
+            .map(|p| self.fill_of(surface, p, shape.even_odd, &canvas(0.0)))
+            .transpose()?;
+        let stroke = line
+            .map(|s| self.stroke_of(surface, s, &canvas(s.thickness / 2.0)))
+            .transpose()?;
+        if translate {
+            surface.push_transform(&KTransform::from_translate(pos.x as f32, pos.y as f32));
+        }
         surface.set_fill(fill);
         surface.set_stroke(stroke);
         surface.draw_path(&path);
         if translate {
             surface.pop();
         }
+        Ok(())
     }
 
     fn image(
@@ -484,7 +550,7 @@ impl Exporter {
             let p = origin + *pos;
             match item {
                 Item::Text(run) => self.text(surface, p, run, ts, place)?,
-                Item::Shape(shape) => self.shape(surface, p, shape, ts, place),
+                Item::Shape(shape) => self.shape(surface, p, shape, ts, place)?,
                 Item::Image(image) => {
                     self.structure.drawing(surface, place);
                     self.image(surface, p, image)?;
@@ -964,6 +1030,7 @@ pub fn export_pdf(
             )
         });
     let mut ex = Exporter {
+        in_tiles: 0,
         fonts: HashMap::new(),
         images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),
@@ -986,15 +1053,16 @@ pub fn export_pdf(
         let mut surface = kpage.surface();
         ex.page = page.frame.size;
         ex.structure.next_page();
-        if let Some(fill) = &page.fill {
-            ex.shape(
+        let ground = match &page.fill {
+            None => Ok(()),
+            Some(fill) => ex.shape(
                 &mut surface,
                 Point::ZERO,
                 &Shape::rect(page.frame.size, fill.clone()),
                 Transform::IDENTITY,
                 Structure::root(),
-            );
-        }
+            ),
+        };
         ex.links.clear();
         let written = ex.frame(
             &mut surface,
@@ -1006,6 +1074,7 @@ pub fn export_pdf(
         );
         ex.structure.finish(&mut surface);
         surface.finish();
+        ground?;
         written?;
         for (area, dest, node) in join_links(std::mem::take(&mut ex.links)) {
             let Some(rect) = Rect::from_ltrb(

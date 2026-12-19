@@ -312,6 +312,8 @@ pub struct DocInfo {
     /// The numbers and anchors of equations, by the number they were given
     /// when the document was read.
     pub equations: HashMap<u32, HeadingInfo>,
+    /// The same of every line, for equations whose lines are numbered.
+    pub equation_lines: HashMap<u32, Vec<HeadingInfo>>,
     /// The language of the document.
     pub lang: String,
     /// The footnotes in document order.
@@ -550,6 +552,47 @@ fn claim(info: &mut DocInfo, label: &Option<String>) -> Option<String> {
         return None;
     }
     Some(label.clone())
+}
+
+/// Makes an equation, or a line of one, something that can be referenced.
+fn equation_info(
+    info: &mut DocInfo,
+    e: &model::Equation,
+    label: Option<String>,
+    number: Option<String>,
+    lang: &str,
+    index: &mut usize,
+) -> HeadingInfo {
+    let anchor: Arc<str> = match &label {
+        Some(l) => Arc::from(l.as_str()),
+        None => Arc::from(format!("\u{1}equation-{index}")),
+    };
+    *index += 1;
+    if let Some(label) = label {
+        let name = e
+            .supplement
+            .clone()
+            .unwrap_or_else(|| word(lang, "equation").to_owned());
+        let bare = number.as_ref().map(|n| {
+            // "(1)" beside the equation is "Equation 1" in the text.
+            let inner = n
+                .strip_prefix('(')
+                .and_then(|n| n.strip_suffix(')'))
+                .or_else(|| n.strip_prefix('[').and_then(|n| n.strip_suffix(']')))
+                .filter(|n| !n.contains(['(', ')', '[', ']']));
+            inner.unwrap_or(n).to_owned()
+        });
+        info.targets.insert(
+            label,
+            Target {
+                title: name.clone(),
+                supplement: name,
+                number: bare,
+                anchor: anchor.clone(),
+            },
+        );
+    }
+    HeadingInfo { number, anchor }
 }
 
 /// Reads a numbering pattern, and notes one that cannot count.
@@ -830,6 +873,25 @@ pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) 
                 );
             }
         }
+        Node::Equation(e, formula) if e.number_lines => {
+            let pattern = e.numbering.as_deref().unwrap_or("(1)");
+            let mut lines = Vec::with_capacity(formula.lines.len());
+            for line in &formula.lines {
+                let label = claim(&mut info, &line.label);
+                let number = match &line.tag {
+                    Some(tag) => Some(format!("({tag})")),
+                    None if pattern == "none" || !line.number => None,
+                    None => {
+                        let numbers = counts.count("equation", 1, e.within, |n| *n += 1);
+                        Some(counts.written(counting(&mut info, pattern), &numbers))
+                    }
+                };
+                lines.push(equation_info(
+                    &mut info, e, label, number, &lang, &mut index,
+                ));
+            }
+            info.equation_lines.insert(e.serial.0, lines);
+        }
         Node::Equation(e, _) => {
             let label = claim(&mut info, &e.label);
             let usual = label.as_ref().map(|_| "(1)");
@@ -838,37 +900,8 @@ pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) 
                 let numbers = counts.count("equation", 1, e.within, |n| *n += 1);
                 counts.written(counting(&mut info, pattern), &numbers)
             });
-            let anchor: Arc<str> = match &label {
-                Some(l) => Arc::from(l.as_str()),
-                None => Arc::from(format!("\u{1}equation-{index}")),
-            };
-            index += 1;
-            if let Some(label) = label {
-                let name = e
-                    .supplement
-                    .clone()
-                    .unwrap_or_else(|| word(&lang, "equation").to_owned());
-                let bare = number.as_ref().map(|n| {
-                    // "(1)" beside the equation is "Equation 1" in the text.
-                    let inner = n
-                        .strip_prefix('(')
-                        .and_then(|n| n.strip_suffix(')'))
-                        .or_else(|| n.strip_prefix('[').and_then(|n| n.strip_suffix(']')))
-                        .filter(|n| !n.contains(['(', ')', '[', ']']));
-                    inner.unwrap_or(n).to_owned()
-                });
-                info.targets.insert(
-                    label,
-                    Target {
-                        title: name.clone(),
-                        supplement: name,
-                        number: bare,
-                        anchor: anchor.clone(),
-                    },
-                );
-            }
-            info.equations
-                .insert(e.serial.0, HeadingInfo { number, anchor });
+            let known = equation_info(&mut info, e, label, number, &lang, &mut index);
+            info.equations.insert(e.serial.0, known);
         }
         Node::Cite(c)
             if in_notes
@@ -1290,7 +1323,7 @@ pub fn layout_document(
         engine.started = started;
         engine.page.total = total;
         engine.page.numbering = doc.page.numbering.clone();
-        let pages = layout_pages(&mut engine, doc)?;
+        let mut pages = layout_pages(&mut engine, doc)?;
         // Page numbers that the text shows have to be those of this round.
         let now = if engine.used_positions {
             Positions {
@@ -1313,6 +1346,7 @@ pub fn layout_document(
                     "the number of pages did not settle; page counts may be off by one".into(),
                 );
             }
+            finish_tiles(&mut engine, doc, &mut pages)?;
             engine.report_wishes();
             let mut warnings = std::mem::take(&mut engine.warnings);
             for note in info.notes.iter().take(20) {
@@ -1331,6 +1365,100 @@ pub fn layout_document(
         positions = now;
         total = pages.len();
     }
+}
+
+/// Lays out the content of the tiles things are painted with.
+fn finish_tiles(engine: &mut Engine, doc: &Document, pages: &mut [Page]) -> Result<()> {
+    use crate::paint::{Paint, Tile};
+    use std::collections::hash_map::Entry;
+    let style = Rc::new(Style::default()).apply(&doc.style);
+    // By the address of what was read; the document holds it.
+    let mut done: HashMap<usize, Paint> = HashMap::new();
+    let mut failed = Ok(());
+    let mut change = |paint: &mut Paint| {
+        let Paint::Tile(tile, area) = paint else {
+            return;
+        };
+        if failed.is_err() {
+            return;
+        }
+        let key = Arc::as_ptr(tile) as usize;
+        let found = match done.entry(key) {
+            Entry::Occupied(found) => found.get().clone(),
+            Entry::Vacant(place) => {
+                let made = match tile_frame(engine, tile, &style) {
+                    Ok(Some(frame)) => Paint::Tile(
+                        Arc::new(Tile {
+                            frame: Some(frame),
+                            ..(**tile).clone()
+                        }),
+                        None,
+                    ),
+                    Ok(None) => Paint::Solid(paint_nothing()),
+                    Err(e) => {
+                        failed = Err(e);
+                        return;
+                    }
+                };
+                place.insert(made).clone()
+            }
+        };
+        let area = *area;
+        *paint = found;
+        if let Paint::Tile(_, to) = paint {
+            *to = area;
+        }
+    };
+    for page in pages {
+        page.frame.paints(&mut change);
+        if let Some(fill) = &mut page.fill {
+            change(fill);
+        }
+    }
+    failed
+}
+
+fn paint_nothing() -> crate::geom::Color {
+    crate::geom::Color::Luma(1.0, 0.0)
+}
+
+/// The piece that is repeated, its gap included. `None` if it has no size.
+fn tile_frame(
+    engine: &mut Engine,
+    tile: &crate::paint::Tile,
+    style: &Rc<Style>,
+) -> Result<Option<Frame>> {
+    let (width, height) = tile.size;
+    let regions = Regions {
+        expand: width.is_some(),
+        ..Regions::unbounded(width.unwrap_or(f64::INFINITY))
+    };
+    // The height of text is that of its whole line, so that nothing of it
+    // is cut off.
+    let style = &style.with(|s| {
+        s.top_edge = model::TopEdge::Ascender;
+        s.bottom_edge = model::BottomEdge::Descender;
+    });
+    let frames = layout_flow(engine, &tile.content.0, style, regions)?;
+    let Some(mut inner) = frames.into_iter().next() else {
+        return Ok(None);
+    };
+    inner.strip();
+    inner.size.w = width.unwrap_or(inner.size.w);
+    inner.size.h = height.unwrap_or(inner.size.h);
+    let size = Size::new(inner.size.w + tile.gap, inner.size.h + tile.gap);
+    let fits = |v: f64| (0.5..=20_000.0).contains(&v);
+    if !fits(size.w) || !fits(size.h) {
+        engine.warn("the content of a tile has no size, or is too large; it is left out".into());
+        return Ok(None);
+    }
+    inner.size = size;
+    inner.clip(
+        &crate::geom::Sides::splat(None),
+        crate::geom::Sides::splat(0.0),
+        crate::geom::Corners::splat(0.0),
+    );
+    Ok(Some(inner))
 }
 
 /// The measures of a page setup.
@@ -1714,7 +1842,7 @@ impl Lines {
         fn find(
             frame: &Frame,
             to: Transform,
-            out: &mut Vec<(Abs, Abs, Arc<model::LineNumbers>)>,
+            out: &mut Vec<(Abs, Abs, f64, Arc<model::LineNumbers>)>,
             depth: usize,
         ) {
             if depth > 512 {
@@ -1727,7 +1855,12 @@ impl Lines {
                             to.apply(*pos).y,
                             to.apply(Point::new(pos.x, pos.y - height)).y,
                         );
-                        out.push((y, (y - top).abs(), numbers.clone()));
+                        let scale = if *height > 0.0 {
+                            (y - top).abs() / height
+                        } else {
+                            1.0
+                        };
+                        out.push((y, (y - top).abs(), scale, numbers.clone()));
                     }
                     // The headings of a table that come again on the next
                     // page are counted once.
@@ -1750,7 +1883,7 @@ impl Lines {
         let rtl = base.rtl();
         let mut set: Vec<(Abs, Arc<model::LineNumbers>, Frame)> = Vec::new();
         let mut before = f64::NEG_INFINITY;
-        for (y, height, numbers) in found {
+        for (y, height, scale, numbers) in found {
             engine.tick()?;
             // Lines beside each other, as in a table, share one number: the
             // letters of one reach well above the baseline of the other.
@@ -1775,6 +1908,10 @@ impl Lines {
                 s.line_numbers = None;
                 s.first_line_indent = crate::geom::Length::ZERO;
                 s.hanging_indent = crate::geom::Length::ZERO;
+                // Beside lines that were made smaller to fit.
+                if scale < 0.999 {
+                    s.size *= scale.max(0.01);
+                }
             });
             let frame = super::inline::layout_par(
                 engine,

@@ -474,6 +474,47 @@ impl Frame {
         });
     }
 
+    /// Calls `f` for everything the content is painted with.
+    pub fn paints(&mut self, f: &mut dyn FnMut(&mut Paint)) {
+        for (_, item) in &mut self.items {
+            match item {
+                Item::Text(run) => {
+                    f(&mut run.fill);
+                    if let Some(s) = &mut run.stroke {
+                        f(&mut s.paint);
+                    }
+                }
+                Item::Shape(shape) => {
+                    if let Some(fill) = &mut shape.fill {
+                        f(fill);
+                    }
+                    if let Some(s) = &mut shape.stroke {
+                        f(&mut s.paint);
+                    }
+                }
+                Item::Group(g) => g.frame.paints(f),
+                _ => {}
+            }
+        }
+    }
+
+    /// Leaves only what is drawn: no links, no places, no structure.
+    pub fn strip(&mut self) {
+        self.items.retain_mut(|(_, item)| match item {
+            Item::Text(run) => {
+                run.link = None;
+                true
+            }
+            Item::Shape(_) | Item::Image(_) => true,
+            Item::Group(g) => {
+                g.tags.clear();
+                g.frame.strip();
+                true
+            }
+            _ => false,
+        });
+    }
+
     /// Says which elements of the document the content belongs to.
     pub fn tag(&mut self, tags: Vec<Tag>) {
         let cell = matches!(tags.last().map(|t| &t.role), Some(Role::Cell { .. }));

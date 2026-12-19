@@ -30,6 +30,8 @@ pub enum Paint {
     Gradient(Arc<Gradient>, Option<Area>),
     /// A small drawing repeated over the area.
     Pattern(Arc<Pattern>, Option<Area>),
+    /// Content repeated over the area.
+    Tile(Arc<Tile>, Option<Area>),
 }
 
 impl Paint {
@@ -40,6 +42,7 @@ impl Paint {
             Self::Solid(c) => clear(c),
             Self::Gradient(g, _) => g.stops.iter().any(|s| clear(&s.1)),
             Self::Pattern(p, _) => clear(&p.color) || p.background.as_ref().is_none_or(clear),
+            Self::Tile(..) => true,
         }
     }
 }
@@ -57,6 +60,7 @@ impl Paint {
             Self::Solid(c) => *c,
             Self::Gradient(g, _) => g.at(0.5),
             Self::Pattern(p, _) => p.color,
+            Self::Tile(..) => Color::Luma(0.5, 0.0),
         }
     }
 
@@ -69,7 +73,7 @@ impl Paint {
     pub fn fit(&mut self, to: Area) {
         match self {
             Self::Solid(_) => {}
-            Self::Gradient(_, area) | Self::Pattern(_, area) => {
+            Self::Gradient(_, area) | Self::Pattern(_, area) | Self::Tile(_, area) => {
                 area.get_or_insert(to);
             }
         }
@@ -89,6 +93,20 @@ impl Decode for Paint {
                 let spec = PatternSpec::decode(v, cx)?;
                 spec.build(cx).map(|p| Self::Pattern(Arc::new(p), None))
             }
+            Value::Object(m) if m.contains_key("tile") => {
+                if cx.in_tile {
+                    cx.error("a tile cannot hold another one", None);
+                    return None;
+                }
+                cx.in_tile = true;
+                let spec = cx.nested(|cx| TileSpec::decode(v, cx));
+                cx.in_tile = false;
+                let spec = spec?;
+                cx.key("tile", |cx| {
+                    crate::model::only_here(&spec.tile, "a tile", cx)
+                });
+                spec.build(cx).map(|t| Self::Tile(Arc::new(t), None))
+            }
             Value::Object(_) => {
                 let spec = GradientSpec::decode(v, cx)?;
                 spec.build(cx).map(|g| Self::Gradient(Arc::new(g), None))
@@ -98,7 +116,7 @@ impl Decode for Paint {
     }
 
     fn schema(defs: &mut Defs) -> Value {
-        json!({ "anyOf": [Color::schema(defs), GradientSpec::schema(defs), PatternSpec::schema(defs)] })
+        json!({ "anyOf": [Color::schema(defs), GradientSpec::schema(defs), PatternSpec::schema(defs), TileSpec::schema(defs)] })
     }
 }
 
@@ -652,6 +670,78 @@ impl PatternSpec {
             thickness: self.thickness.abs,
             angle: self.angle,
             base: self.relative,
+        })
+    }
+}
+
+object! {
+    /// Content repeated over an area, such as a logo or a word.
+    pub struct TileSpec {
+        /// What is repeated.
+        pub tile: crate::model::Content,
+        /// The width of the content. By default it is as wide as it needs to be.
+        pub width: Option<Length>,
+        /// The height of the content. By default it is as high as it needs to be.
+        pub height: Option<Length>,
+        /// The space between repetitions.
+        pub gap: Length,
+        /// How far the whole is turned.
+        pub angle: Angle,
+        /// What it is fitted to: the shape or paragraph itself, or the page.
+        pub relative: PaintBase,
+    }
+    required(tile)
+}
+
+/// Repeated content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tile {
+    /// What is repeated.
+    pub content: crate::model::Content,
+    /// Its width and height in points, if they are given.
+    pub size: (Option<f64>, Option<f64>),
+    /// The space between repetitions in points.
+    pub gap: f64,
+    /// How far the whole is turned.
+    pub angle: Angle,
+    /// What it is fitted to.
+    pub base: PaintBase,
+    /// The finished content, as large as the piece that is repeated. It is
+    /// made once the pages are.
+    pub frame: Option<crate::frame::Frame>,
+}
+
+impl TileSpec {
+    fn build(self, cx: &mut Cx) -> Option<Tile> {
+        let sides = [
+            ("gap", Some(self.gap), 0.0),
+            ("width", self.width, 0.5),
+            ("height", self.height, 0.5),
+        ];
+        for (key, l, least) in sides {
+            let Some(l) = l else { continue };
+            let wrong = if l.em != 0.0 {
+                "em is not known here; use pt, mm or cm".to_owned()
+            } else if !(least..=2000.0).contains(&l.abs) {
+                format!("this has to be between {least}pt and 2000pt")
+            } else {
+                continue;
+            };
+            cx.key(key, |cx| cx.error(wrong, None));
+            return None;
+        }
+        if cx.tile_room == 0 {
+            cx.error("the document has too many tiles", None);
+            return None;
+        }
+        cx.tile_room -= 1;
+        Some(Tile {
+            content: self.tile,
+            size: (self.width.map(|l| l.abs), self.height.map(|l| l.abs)),
+            gap: self.gap.abs,
+            angle: self.angle,
+            base: self.relative,
+            frame: None,
         })
     }
 }

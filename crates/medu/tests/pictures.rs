@@ -700,3 +700,62 @@ fn boxes_take_the_room_a_line_has_left() {
     s.near(41, 5, black);
     s.near(99, 5, black);
 }
+
+#[test]
+fn content_repeats_as_a_tile() {
+    let dot = json!([{ "type": "rect", "width": "10pt", "height": "10pt", "stroke": "none", "fill": "#ff0000" }]);
+    let s = small(json!([rect(json!({ "tile": dot, "gap": "10pt" }))]));
+    for (x, y) in [(5, 5), (25, 5), (45, 25), (5, 45)] {
+        s.near(x, y, [255, 0, 0, 255]);
+    }
+    for (x, y) in [(15, 5), (5, 15), (15, 15), (65, 5)] {
+        s.near(x, y, WHITE);
+    }
+    // Letters are whole: the ink of one of them is as high as outside.
+    let ink = |s: &Shot, to: usize| {
+        let dark = |y: &usize| (0..70).any(|x| s.at(x, *y)[0] < 100);
+        (0..to).filter(dark).count()
+    };
+    let letter = json!({ "type": "paragraph", "size": "30pt", "text": "Áj" });
+    let room = json!({ "type": "block", "inset": "20pt", "content": [letter] });
+    let plain = small(json!([room]));
+    let tiled = small(
+        json!([{ "type": "rect", "width": "100pt", "height": "100pt", "stroke": "none",
+        "fill": { "tile": [letter], "width": "100pt", "height": "100pt" } }]),
+    );
+    assert!(ink(&plain, 100) > 20);
+    assert!(ink(&tiled, 100).abs_diff(ink(&plain, 100)) <= 1);
+    // The same in SVG and PDF, as something to be repeated.
+    let doc =
+        json!({ "medu": 1, "content": [rect(json!({ "tile": dot, "gap": "1mm", "angle": 30 }))] });
+    assert!(svg(&doc, &FontBook::new()).contains("<pattern"));
+    let out = medu::render_pdf(&doc.to_string(), &FontBook::new(), &Limits::default()).unwrap();
+    assert!(out.warnings.is_empty() && out.pdf.len() > 500);
+}
+
+#[test]
+fn tiles_hold_nothing_that_counts_and_no_other_tiles() {
+    let inner = json!({ "tile": ["b"] });
+    for tile in [
+        json!([{ "type": "heading", "text": "a" }]),
+        json!([["a", { "type": "footnote", "content": "b" }]]),
+        json!([rect(inner)]),
+    ] {
+        let doc = json!({ "medu": 1, "content": [rect(json!({ "tile": tile }))] });
+        let done = pages(&doc, &options(72.0), &FontBook::new(), &Limits::default());
+        assert!(done.is_err(), "{tile}");
+    }
+    for wrong in [
+        json!({ "gap": "-1pt" }),
+        json!({ "width": "2em" }),
+        json!({ "height": "9000pt" }),
+    ] {
+        let mut fill = wrong.clone();
+        fill["tile"] = json!(["a"]);
+        let doc = json!({ "medu": 1, "content": [rect(fill)] });
+        assert!(
+            medu::parse(&doc.to_string(), &Limits::default()).is_err(),
+            "{wrong}"
+        );
+    }
+}

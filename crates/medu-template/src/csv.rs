@@ -12,8 +12,9 @@ use crate::format::Decimal;
 /// How a file is written, as far as the caller knows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CsvOptions {
-    /// What stands between the cells. By default the first line tells: a
-    /// comma, a semicolon, a tab or a bar.
+    /// What stands between the cells. By default it is the comma, semicolon,
+    /// tab or bar that gives every line as many cells as the first one; a
+    /// table that can be divided in two ways is refused.
     pub delimiter: Option<char>,
     /// What stands before the decimal places, `.` or `,`. Once it is known,
     /// the other one may separate thousands.
@@ -38,11 +39,30 @@ pub struct Table {
     /// The names of the columns as the first line has them, without space
     /// around them.
     pub columns: Vec<String>,
-    /// The names made fit for paths, as [`read`] uses them.
+    /// The names made fit for paths, as [`read`] uses them. They may be empty
+    /// or alike where names differ only in signs a path cannot hold; see
+    /// [`Table::check_names`].
     pub names: Vec<String>,
     /// The rows, each with one value for every column: a number, a text, or
     /// `null` for a cell that is empty.
     pub rows: Vec<Vec<Value>>,
+}
+
+impl Table {
+    /// Whether every column has a name of its own that a path can hold. The
+    /// error says which has not. [`read`] refuses such a table.
+    pub fn check_names(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for (i, name) in self.names.iter().enumerate() {
+            if name.is_empty() {
+                return Err(format!("column {} of the table has no name", i + 1));
+            }
+            if !seen.insert(name) {
+                return Err(format!("two columns of the table are named \"{name}\""));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Reads a table as a list with one object for each line. The names of the
@@ -53,7 +73,9 @@ pub struct Table {
 /// assert_eq!(rows, serde_json::json!([{ "item": "Pen", "price": 1.5 }]));
 /// ```
 pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
-    let Table { names, rows, .. } = table(bytes, options)?;
+    let table = table(bytes, options)?;
+    table.check_names()?;
+    let Table { names, rows, .. } = table;
     let rows = rows.into_iter().map(|row| {
         let object: Map<String, Value> = names.iter().cloned().zip(row).collect();
         Value::Object(object)
@@ -94,7 +116,7 @@ pub fn table(bytes: &[u8], options: CsvOptions) -> Result<Table, String> {
             return Err(format!("{c:?} cannot stand between cells"));
         }
         Some(c) => c,
-        None => guess_delimiter(text),
+        None => guess_delimiter(text)?,
     };
 
     let mut lines = Lines {
@@ -102,24 +124,18 @@ pub fn table(bytes: &[u8], options: CsvOptions) -> Result<Table, String> {
         line: 1 + usize::from(told.is_some()),
         delimiter,
     };
-    let Some((_, head)) = lines.next_row(MAX_COLUMNS)? else {
+    let Some((_, head)) = lines.next_row(MAX_COLUMNS, true)? else {
         return Err("the table is empty; its first line names the columns".into());
     };
     let mut names: Vec<String> = Vec::with_capacity(head.len());
     let mut columns: Vec<String> = Vec::with_capacity(head.len());
-    for (i, cell) in head.iter().enumerate() {
-        let name = path_name(cell);
-        if name.is_empty() {
-            return Err(format!("column {} of the table has no name", i + 1));
-        }
-        if names.contains(&name) {
-            return Err(format!("two columns of the table are named \"{name}\""));
-        }
-        names.push(name);
+    for cell in &head {
+        names.push(path_name(cell));
         columns.push(cell.trim().to_owned());
     }
     let mut rows: Vec<Vec<String>> = Vec::new();
-    while let Some((line, row)) = lines.next_row(names.len())? {
+    // In a table of one column an empty line is an empty cell.
+    while let Some((line, row)) = lines.next_row(names.len(), names.len() > 1)? {
         if row.len() != names.len() {
             return Err(format!(
                 "line {line} of the table has {} cells instead of {}",
@@ -133,7 +149,7 @@ pub fn table(bytes: &[u8], options: CsvOptions) -> Result<Table, String> {
         }
     }
 
-    let known = |t: &&String| names.contains(t) || columns.contains(t);
+    let known = |t: &&String| !t.is_empty() && (names.contains(t) || columns.contains(t));
     if let Some(name) = options.texts.iter().find(|t| !known(t)) {
         return Err(format!(
             "the table has no column \"{name}\"; its columns are {}",
@@ -147,7 +163,7 @@ pub fn table(bytes: &[u8], options: CsvOptions) -> Result<Table, String> {
             None
         } else {
             number_column(rows.iter().map(|r| r[i].as_str()), options.decimal)
-                .map_err(|cell| unclear(name, cell))?
+                .map_err(|cell| unclear(name, &columns[i], i, cell))?
         });
     }
     let rows = rows.into_iter().map(|row| {
@@ -168,28 +184,59 @@ pub fn table(bytes: &[u8], options: CsvOptions) -> Result<Table, String> {
     })
 }
 
-/// The separator that is in the first line most often, outside quotes.
-fn guess_delimiter(text: &str) -> char {
-    let mut counts = [(',', 0usize), (';', 0), ('\t', 0), ('|', 0)];
-    let mut quoted = false;
-    for c in text.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            '\n' | '\r' if !quoted => break,
-            _ if !quoted => {
-                for (d, n) in &mut counts {
-                    *n += usize::from(*d == c);
+/// How many rows are looked at to find out what stands between cells.
+const ROWS_LOOKED_AT: usize = 1000;
+
+/// What stands between the cells: the sign that gives every row as many cells
+/// as the first one has.
+fn guess_delimiter(text: &str) -> Result<char, String> {
+    // The sign, the cells it makes of the first line, and whether all rows
+    // have as many.
+    let mut found: Vec<(char, usize, bool)> = Vec::new();
+    for delimiter in [',', ';', '\t', '|'] {
+        let mut lines = Lines {
+            rest: text,
+            line: 1,
+            delimiter,
+        };
+        let Ok(Some((_, head))) = lines.next_row(MAX_COLUMNS, true) else {
+            continue;
+        };
+        if head.len() < 2 {
+            continue;
+        }
+        let mut even = true;
+        for _ in 0..ROWS_LOOKED_AT {
+            match lines.next_row(head.len(), true) {
+                Ok(None) => break,
+                Ok(Some((_, row))) if row.len() == head.len() => {}
+                _ => {
+                    even = false;
+                    break;
                 }
             }
-            _ => {}
         }
+        found.push((delimiter, head.len(), even));
     }
-    // Of several with the same count the first wins.
-    counts
-        .into_iter()
-        .rev()
-        .max_by_key(|(_, n)| *n)
-        .map_or(',', |(d, _)| d)
+    let shown = |c: char| match c {
+        '\t' => "a tab".to_owned(),
+        c => format!("\"{c}\""),
+    };
+    let mut even = found.iter().filter(|(.., even)| *even);
+    match (even.next(), even.next()) {
+        (Some((c, ..)), None) => Ok(*c),
+        (Some((a, ..)), Some((b, ..))) => Err(format!(
+            "the table can be divided at {} or at {}. Say which it is (--separator <sign>), or put cells that hold the other sign in quotation marks",
+            shown(*a),
+            shown(*b)
+        )),
+        // No sign fits; the usual one shows best which line is wrong.
+        _ => Ok(found
+            .iter()
+            .rev()
+            .max_by_key(|(_, cells, _)| *cells)
+            .map_or(',', |(c, ..)| *c)),
+    }
 }
 
 /// A name of a column that a path in a placeholder can hold.
@@ -219,8 +266,13 @@ struct Lines<'a> {
 }
 
 impl Lines<'_> {
-    /// The next row that is not empty, and the line it begins in.
-    fn next_row(&mut self, max_columns: usize) -> Result<Option<(usize, Vec<String>)>, String> {
+    /// The next row and the line it begins in. Empty lines are left out with
+    /// `skip`.
+    fn next_row(
+        &mut self,
+        max_columns: usize,
+        skip: bool,
+    ) -> Result<Option<(usize, Vec<String>)>, String> {
         loop {
             if self.rest.is_empty() {
                 return Ok(None);
@@ -238,7 +290,7 @@ impl Lines<'_> {
                     ));
                 }
             }
-            if row.len() > 1 || row.iter().any(|c| !c.is_empty()) {
+            if !skip || row.len() > 1 || row.iter().any(|c| !c.is_empty()) {
                 return Ok(Some((line, row)));
             }
         }
@@ -293,10 +345,20 @@ impl Lines<'_> {
     }
 }
 
-fn unclear(column: &str, cell: &str) -> String {
+fn unclear(name: &str, written: &str, at: usize, cell: &str) -> String {
     let cell: String = cell.trim().chars().take(40).collect();
+    let column = match (name, written) {
+        ("", "") => (at + 1).to_string(),
+        ("", written) => written.chars().take(64).collect(),
+        (name, _) => name.to_owned(),
+    };
+    let ways = if cell.matches(['.', ',']).count() > 1 {
+        "may be a number with thousands or a code"
+    } else {
+        "may have decimal places or thousands"
+    };
     format!(
-        "the numbers in the column \"{column}\" can be read in two ways: {cell} may have decimal places or thousands. Say what stands before decimal places (--decimal , or --decimal .), or that the column is text (--csv-text <table>.{column})"
+        "the numbers in the column \"{column}\" can be read in two ways: {cell} {ways}. Say what stands before decimal places (--decimal , or --decimal .), or that the column is text (--csv-text <table>.{column})"
     )
 }
 
@@ -507,6 +569,53 @@ mod tests {
                 vec![Value::Null, json!("8")]
             ]
         );
+    }
+
+    #[test]
+    fn the_separator_is_the_one_that_fits_all_rows() {
+        assert_eq!(
+            auto("Name, first;Price\nAnn;1,50\nBob;2\n"),
+            json!([{ "Name_first": "Ann", "Price": 1.5 }, { "Name_first": "Bob", "Price": 2 }])
+        );
+        // Both signs give two cells in every row.
+        let text = "Name, first;Price\nAnn;1,50\n";
+        let err = read(text.as_bytes(), CsvOptions::default()).expect_err("open");
+        assert!(err.contains("\",\" or at \";\""), "{err}");
+        let options = CsvOptions {
+            delimiter: Some(';'),
+            ..CsvOptions::default()
+        };
+        assert_eq!(
+            read(text.as_bytes(), options),
+            Ok(json!([{ "Name_first": "Ann", "Price": 1.5 }]))
+        );
+        assert_eq!(
+            auto("\"Name, first\";Price\nAnn;1,50\n"),
+            json!([{ "Name_first": "Ann", "Price": 1.5 }])
+        );
+    }
+
+    #[test]
+    fn names_alike_matter_only_for_paths() {
+        for (text, names) in [("Net %;Net €\n1;2", ["Net", "Net"]), ("%;€\n1;2", ["", ""])] {
+            assert!(read(text.as_bytes(), CsvOptions::default()).is_err());
+            let got = table(text.as_bytes(), CsvOptions::default()).expect("table");
+            assert!(got.check_names().is_err());
+            assert_eq!(got.names, names);
+            assert_eq!(got.rows, [[json!(1), json!(2)]]);
+        }
+        let err = table("%\n1.234".as_bytes(), CsvOptions::default()).expect_err("two ways");
+        assert!(err.contains("\"%\""), "{err}");
+    }
+
+    #[test]
+    fn empty_lines_are_cells_in_a_single_column() {
+        assert_eq!(
+            auto("n\n1\n\n2\n"),
+            json!([{ "n": 1 }, { "n": null }, { "n": 2 }])
+        );
+        assert_eq!(auto("n\n1\n\"\"\n"), json!([{ "n": 1 }, { "n": null }]));
+        assert_eq!(auto("a,b\n1,2\n\n"), json!([{ "a": 1, "b": 2 }]));
     }
 
     #[test]

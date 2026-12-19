@@ -8,7 +8,7 @@ medu - typeset documents from JSON
 
 Usage:
   medu render <input.json> -o <output.pdf, .svg or .png> [--data <data.json>] [--csv <name>=<table.csv>]...
-              [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
+              [--separator <sign or tab>] [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
               [--format <pdf, svg or png>] [--pages <1,3-5>] [--ppi <number>] [--transparent]
   medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
   medu expand <input.json> [--data <data.json>] [--csv <name>=<table.csv>]...
@@ -25,6 +25,8 @@ them, several pages become name-1.png, name-2.png and so on.
 --transparent leaves out the white ground. All three are for SVG and PNG.
 --data fills the values of a JSON file into the placeholders of a template.
 --csv hands over a table as a list under a name; its first line names the columns.
+--separator says what stands between the cells of these tables; without it, the sign
+that fits all lines is found, and a table that fits two of them is an error.
 --decimal says whether numbers in these tables have a point or a comma before their
 decimal places; without it, a column that could be read in two ways is an error.
 --csv-text <name>.<column> keeps a column as it is written, such as article numbers.
@@ -67,6 +69,7 @@ struct Args {
     data: Option<String>,
     tables: Vec<String>,
     decimal: Option<char>,
+    separator: Option<char>,
     texts: Vec<String>,
     files: Vec<String>,
     json: bool,
@@ -171,6 +174,7 @@ fn parse_args() -> Result<Args, String> {
         data: None,
         tables: Vec::new(),
         decimal: None,
+        separator: None,
         texts: Vec::new(),
         files: Vec::new(),
         json: false,
@@ -189,6 +193,19 @@ fn parse_args() -> Result<Args, String> {
             "--csv" => out
                 .tables
                 .push(args.next().ok_or("--csv needs a name and a file")?),
+            "--separator" => {
+                let given = args.next().unwrap_or_default();
+                let mut chars = given.chars();
+                out.separator = match (given.as_str(), chars.next(), chars.next()) {
+                    ("tab", ..) => Some('\t'),
+                    (_, Some(c), None) => Some(c),
+                    _ => {
+                        return Err(
+                            "--separator is followed by one sign, such as \";\", or by tab".into(),
+                        );
+                    }
+                };
+            }
             "--decimal" => {
                 out.decimal = match args.next().as_deref() {
                     Some(".") => Some('.'),
@@ -301,7 +318,7 @@ fn load_tables(
             .ok_or_else(|| format!("--csv {table} should be written as name=file.csv"))?;
         let options = medu::csv::CsvOptions {
             decimal: args.decimal,
-            delimiter: None,
+            delimiter: args.separator,
             texts: texts
                 .iter()
                 .filter(|(table, _)| *table == name)

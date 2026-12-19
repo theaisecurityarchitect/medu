@@ -643,3 +643,205 @@ fn references_and_patterns_of_equations() {
             .any(|w| w.contains("no sign that counts"))
     );
 }
+
+/// What is wrong with a document of one element.
+fn problems(element: Value) -> String {
+    match medu::parse(&document(json!([element])), &Limits::default()) {
+        Err(Error::Invalid(list)) => list
+            .iter()
+            .map(|p| {
+                let hint = p.hint.as_deref().unwrap_or_default();
+                format!("{} {} {hint}\n", p.path, p.message)
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_formula_from_parts_is_that_of_latex() {
+    for (parts, tex) in [
+        (json!("a+b-c*d"), r"a+b-c*d"),
+        (
+            json!(["x", "=", { "type": "fraction", "above": "ab", "below": ["c", 2] }]),
+            r"x=\frac{ab}{c2}",
+        ),
+        (
+            json!({ "type": "root", "of": { "type": "scripts", "of": "x", "above": 2, "below": "i" }, "index": 3 }),
+            r"\sqrt[3]{x^2_i}",
+        ),
+        (
+            json!([{ "type": "scripts", "of": "∑", "below": "i=1", "above": "n" }, "i"]),
+            r"\sum_{i=1}^n i",
+        ),
+        (
+            json!({ "type": "fenced", "of": { "type": "fraction", "above": 1, "below": 2 }, "open": "[", "close": null }),
+            r"\left[\frac12\right.",
+        ),
+        (
+            json!({ "type": "matrix", "rows": [[1, 2], [3, 4]] }),
+            r"\begin{pmatrix}1&2\\3&4\end{pmatrix}",
+        ),
+        (
+            json!({ "type": "cases", "rows": [["x", { "type": "text", "text": "if so" }], [0, "y"]] }),
+            r"\begin{cases}x&\text{if so}\\0&y\end{cases}",
+        ),
+        (
+            json!({ "type": "lines", "rows": [["a", "=b"], ["", "=c"]] }),
+            r"a&=b\\&=c",
+        ),
+        (
+            json!([{ "type": "accent", "of": "x", "mark": "hat" }, { "type": "accent", "of": "ab", "mark": "overline" }]),
+            r"\hat x\overline{ab}",
+        ),
+        (
+            json!([{ "type": "styled", "of": ["R", { "type": "fraction", "above": "x", "below": "y" }], "letters": "double" }]),
+            r"\mathbb{R}\frac{\mathbb x}{\mathbb y}",
+        ),
+        (
+            json!([{ "type": "styled", "of": "v", "bold": true, "italic": false }, { "type": "cancel", "of": "x" }, { "type": "boxed", "of": "y" }]),
+            r"\mathbf{v}\cancel{x}\boxed{y}",
+        ),
+        (
+            json!({ "type": "fraction", "above": "n", "below": "k", "line": false, "brackets": true }),
+            r"\binom{n}{k}",
+        ),
+        (
+            json!([{ "type": "operator", "name": "sin" }, { "type": "tex", "tex": "\\frac{a}{b}" }]),
+            r"\operatorname{sin}\frac{a}{b}",
+        ),
+    ] {
+        let of = |element: Value| format!("{:?}", runs(&layout_of(&document(json!([element])))));
+        let (ours, theirs) = (
+            of(json!({ "type": "equation", "formula": parts })),
+            of(json!({ "type": "equation", "tex": tex })),
+        );
+        assert_eq!(ours, theirs, "{tex}");
+    }
+}
+
+#[test]
+fn parts_of_a_formula_say_what_is_wrong() {
+    for (element, path, word) in [
+        (json!({ "type": "equation" }), "/content/0 ", "tex"),
+        (
+            json!({ "type": "math", "tex": "a", "formula": "b" }),
+            "/content/0",
+            "both",
+        ),
+        (
+            json!({ "type": "equation", "formula": "x_1" }),
+            "/content/0/formula",
+            "scripts",
+        ),
+        (
+            json!({ "type": "equation", "formula": [{ "type": "fraktion" }] }),
+            "/content/0/formula/0/type",
+            "fraction",
+        ),
+        (
+            json!({ "type": "equation", "formula": { "type": "fraction", "above": 1 } }),
+            "/content/0/formula",
+            "below",
+        ),
+        (
+            json!({ "type": "equation", "formula": { "type": "fenced", "of": "x", "open": "((" } }),
+            "/content/0/formula/open",
+            "bracket",
+        ),
+        (
+            json!({ "type": "equation", "formula": { "type": "accent", "of": "x", "mark": "hut" } }),
+            "/content/0/formula/mark",
+            "hat",
+        ),
+        (
+            json!({ "type": "equation", "formula": { "type": "tex", "tex": "\\frac" } }),
+            "/content/0/formula/tex",
+            "missing",
+        ),
+        (
+            json!({ "type": "equation", "formula": true }),
+            "/content/0/formula",
+            "expected",
+        ),
+    ] {
+        let got = problems(element);
+        assert!(
+            got.contains(path) && got.contains(word),
+            "{path} {word}: {got}"
+        );
+    }
+    let mut deep = json!("x");
+    for _ in 0..60 {
+        deep = json!([deep]);
+    }
+    assert!(problems(json!({ "type": "equation", "formula": deep })).contains("deeper"));
+    // Nothing at all does no harm.
+    for rows in [json!([]), json!([[]]), json!([[], ["x"]])] {
+        for kind in ["lines", "matrix", "cases"] {
+            layout_of(&document(json!([{
+                "type": "equation", "number-lines": kind == "lines", "breakable": true,
+                "formula": { "type": kind, "rows": rows }
+            }])));
+        }
+    }
+}
+
+#[test]
+fn lines_have_numbers_of_their_own() {
+    let layout = layout_of(&document(json!([
+        { "type": "equation", "number-lines": true,
+          "tex": "a &= b \\label{one} \\\\ &= c \\notag \\\\ &= d \\tag{X} \\\\ &= e \\label{last} \\\\" },
+        ["to ", { "type": "ref", "to": "last" }],
+        { "type": "equation", "numbering": "(1)", "tex": "z" }
+    ])));
+    let got = runs(&layout);
+    let at = |text: &str| find(&got, text).at;
+    for (number, letter) in [("(1)", "𝑏"), ("(X)", "𝑑"), ("(2)", "𝑒"), ("(3)", "𝑧")] {
+        assert!(
+            (at(number).y - at(letter).y).abs() < 0.01,
+            "{number}: {got:?}"
+        );
+        assert!(at(number).x > 250.0);
+    }
+    assert!((at("𝑏").x - at("𝑒").x).abs() < 3.0);
+    let text: String = got.iter().map(|r| r.text.as_str()).collect();
+    assert!(text.contains("Equation\u{a0}2"), "{text}");
+
+    let wrong = |number_lines: bool, tex: &str| {
+        problems(json!({ "type": "equation", "number-lines": number_lines, "tex": tex }))
+    };
+    assert!(wrong(false, "a \\\\ b \\label{x}").contains("number-lines"));
+    assert!(wrong(true, "a \\label{x}\\label{y}").contains("second"));
+    assert!(wrong(true, "\\begin{pmatrix} a \\label{x} \\end{pmatrix}").contains("matrix"));
+    assert!(problems(json!({ "type": "math", "tex": "a \\tag{x}" })).contains("tag"));
+}
+
+#[test]
+fn lines_go_on_on_the_next_page() {
+    let tex: Vec<String> = (0..30)
+        .map(|i| format!("x &= \\frac{{{i}}}{{2}}"))
+        .collect();
+    let tex = tex.join(" \\\\ ");
+    for number_lines in [false, true] {
+        let layout = layout_of(&document(json!([{
+            "type": "equation", "breakable": true, "number-lines": number_lines,
+            "numbering": "(1)", "tex": tex
+        }])));
+        assert!(layout.pages.len() > 2);
+        assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+        let runs = runs(&layout);
+        let numbers: Vec<&Run> = runs.iter().filter(|r| r.text.starts_with('(')).collect();
+        assert_eq!(numbers.len(), if number_lines { 30 } else { 1 });
+        let left: Vec<f64> = runs
+            .iter()
+            .filter(|r| r.text == "𝑥")
+            .map(|r| r.at.x)
+            .collect();
+        assert!(left.iter().all(|x| (x - left[0]).abs() < 0.01), "{left:?}");
+    }
+    let whole = layout_of(&document(json!([
+        { "type": "equation", "number-lines": true, "tex": tex }
+    ])));
+    assert!(whole.warnings.iter().any(|w| w.contains("breakable")));
+}

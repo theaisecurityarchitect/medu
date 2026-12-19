@@ -347,3 +347,111 @@ fn what_is_tried_holds_nothing_that_counts() {
         assert!(err.contains(word), "{err}");
     }
 }
+
+#[test]
+fn a_word_wider_than_the_room_does_not_fit() {
+    let long = "Donaudampfschifffahrtsgesellschaft";
+    let word = json!({ "type": "paragraph", "hyphenate": false, "text": long });
+    let choose = json!([{ "type": "choose", "width": 60, "options": [[word], ["short"]] }]);
+    assert_eq!(texts(&layout(choose).0, 0), ["short"]);
+    let s = scale(json!([{ "type": "fit", "width": 60, "content": [word] }]));
+    assert!(s < 0.5, "{s}");
+    let wide = scale(json!([{ "type": "fit", "width": 250, "content": [word] }]));
+    assert!((wide - 1.0).abs() < 1e-9, "{wide}");
+}
+
+#[test]
+fn a_row_under_a_high_heading_uses_the_whole_page() {
+    let (pieces, _) = layout(json!([{ "type": "table", "columns": [60, 200], "rows": [
+        { "type": "row", "header": 1, "height": 90, "cells": ["high"] },
+        ["x", "word ".repeat(300)]] }]));
+    let lines = |page| {
+        let on = pieces
+            .iter()
+            .filter(|p| p.page == page && p.text.contains("word"));
+        let mut ys: Vec<i64> = on.map(|p| p.y.round() as i64).collect();
+        ys.dedup();
+        ys.len()
+    };
+    // The heading is not repeated, and no room is left where it would be.
+    assert!(!texts(&pieces, 1).contains(&"high"));
+    assert!(lines(1) > 2 * lines(0), "{} {}", lines(0), lines(1));
+}
+
+#[test]
+fn a_spanning_cell_is_never_higher_than_its_rows() {
+    let rows = json!([
+        [{ "type": "cell", "rowspan": 2, "content": "word ".repeat(16) }, "a"],
+        { "type": "row", "height": 15, "cells": ["b"] },
+        ["next", "c"]]);
+    let (pieces, _) = layout(json!([{ "type": "table", "columns": [60, 60], "rows": rows }]));
+    let last = pieces.iter().filter(|p| p.text.contains("word"));
+    let last = last.map(|p| p.y).fold(0.0, f64::max);
+    let y = |t: &str| pieces.iter().find(|p| p.text == t).expect("a text").y;
+    assert!(last < y("next") && y("b") - y("a") > 40.0, "{last}");
+}
+
+#[test]
+fn with_gaps_every_cell_has_its_own_lines() {
+    let table = |more: Value| {
+        let mut t = json!({ "type": "table", "columns": [50, 50], "column-gutter": 10, "row-gutter": 10,
+            "stroke": "1pt", "rows": [["a", "b"], ["c", "d"]] });
+        for (k, v) in more.as_object().expect("an object") {
+            t[k] = v.clone();
+        }
+        let pieces = layout(json!([t])).0;
+        let standing = pieces.iter().filter(|p| p.size.1 > 0.0 && p.size.0 == 0.0);
+        (
+            rules(&pieces).iter().map(|r| r.1.round()).collect(),
+            standing.map(|p| p.x.round()).collect(),
+        )
+    };
+    let count = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v.dedup();
+        v.len()
+    };
+    let all: (Vec<f64>, Vec<f64>) = table(json!({}));
+    assert_eq!((count(&all.0), count(&all.1)), (4, 4), "{all:?}");
+    // Taking a rule away takes the lines on both sides of the gap.
+    let less = table(json!({ "rules": [{ "after": 1, "stroke": "none" }] }));
+    assert_eq!((count(&less.0), count(&less.1)), (4, 2), "{less:?}");
+    let less = table(json!({ "rules": [{ "under": 1, "stroke": "none" }] }));
+    assert_eq!((count(&less.0), count(&less.1)), (2, 4), "{less:?}");
+    // The line of one cell is not drawn at the cell across the gap.
+    let one = table(json!({ "stroke": "none", "rows": [
+        ["a", { "type": "cell", "content": "b", "stroke": { "left": "2pt" } }], ["c", "d"]] }));
+    assert_eq!((one.0.len(), one.1.len()), (0, 1), "{one:?}");
+}
+
+#[test]
+fn odd_heights_and_numbers() {
+    let row = |height: &str| json!([{ "type": "table", "columns": 1, "rows": [{ "type": "row", "height": height, "cells": ["a"] }, ["b"]] }]);
+    assert!(parse(&page(row("-5pt"))).is_err());
+    assert!(parse(&page(row("1fr"))).is_err());
+    // A share of a page without a height is as high as needed.
+    let mut doc = page(row("50%"));
+    doc["page"]["height"] = json!("auto");
+    let doc = parse(&doc).expect("a valid document");
+    let out = medu::layout(&doc, &FontBook::new(), &Limits::default()).expect("layout");
+    let mut all = Vec::new();
+    for (_, item) in &out.pages[0].frame.items {
+        if let Item::Group(g) = item {
+            all.push(g.frame.size.h);
+        }
+    }
+    assert!(out.pages[0].frame.size.h > 60.0, "{all:?}");
+    let cell = json!([{ "type": "table", "columns": 1, "rows": [[{ "type": "cell", "column": 0, "content": "a" }]] }]);
+    assert!(parse(&page(cell)).is_err());
+    let (_, warnings) = layout(
+        json!([{ "type": "enum", "reversed": true, "items": ["a", { "number": 1, "content": "b" }, "c"] }]),
+    );
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("below 1"),
+        "{warnings:?}"
+    );
+    let (_, warnings) =
+        layout(json!([{ "type": "enum", "reversed": true, "items": ["a", "b", "c"] }]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}

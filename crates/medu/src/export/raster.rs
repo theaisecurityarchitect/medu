@@ -16,7 +16,7 @@ use crate::frame::Page;
 use crate::frame::{PathItem, TextRun, rect_path};
 use crate::geom::{LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::image::Picture;
-use crate::paint::{Pattern, PatternKind};
+use crate::paint::{Pattern, PatternKind, Tile};
 
 /// How many rows a pixel is measured in.
 const SUB: i32 = 16;
@@ -725,7 +725,7 @@ pub fn conic_at(turn: f64, start: f64, end: f64, stops: &[(f64, Rgba)], spread: 
 /// Gives the colour at a pixel, multiplied by its opacity.
 type Shade<'a> = Box<dyn Fn(i32, i32) -> Rgba + 'a>;
 
-fn shade(brush: &Brush, ts: Transform) -> Option<Shade<'_>> {
+fn shade<'b>(brush: &'b Brush, ts: Transform, own: Option<&'b Drawn>) -> Option<Shade<'b>> {
     let back = |inner: &Transform| ts.pre_concat(*inner).invert();
     let middle = |x: i32, y: i32| Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
     Some(match brush {
@@ -804,6 +804,26 @@ fn shade(brush: &Brush, ts: Transform) -> Option<Shade<'_>> {
                 std::array::from_fn(|i| both[i] * k + ground[i] * (1.0 - k))
             })
         }
+        Brush::Own { ts, tile } => {
+            let back = back(ts)?;
+            let (size, pixels) = (tile.frame.as_ref()?.size, &own?.pixels);
+            let (w, h) = (pixels.width as f64, pixels.height as f64);
+            Box::new(move |x, y| {
+                let mut sum = [0.0_f32; 4];
+                for (dx, dy) in &PLACES {
+                    let p = back.apply(Point::new(f64::from(x) + dx, f64::from(y) + dy));
+                    let col = p.x.rem_euclid(size.w) / size.w * w;
+                    let row = p.y.rem_euclid(size.h) / size.h * h;
+                    let col = (col as usize).min(pixels.width - 1);
+                    let row = (row as usize).min(pixels.height - 1);
+                    let c = pixels.data.get(row * pixels.width + col);
+                    for (s, v) in sum.iter_mut().zip(unit(c.copied().unwrap_or_default())) {
+                        *s += v / PLACES.len() as f32;
+                    }
+                }
+                sum
+            })
+        }
     })
 }
 
@@ -856,7 +876,21 @@ pub struct Store {
     /// itself. The picture itself is kept so that the address stays its own.
     pictures: HashMap<usize, (Arc<Picture>, Vec<Pixels>)>,
     kept: usize,
+    /// Tiles by their address and the size they were drawn in.
+    tiles: HashMap<(usize, usize, usize), Rc<Drawn>>,
 }
+
+/// The content of a tile as pixels.
+struct Drawn {
+    pixels: Pixels,
+    /// Held so that the address stays its own.
+    _tile: Arc<Tile>,
+}
+
+/// The most pixels a tile is drawn with. A larger one is drawn coarser.
+const MAX_TILE_PIXELS: f64 = 4.0e6;
+/// How many of them are remembered.
+const MAX_TILES: usize = 16;
 
 impl Store {
     /// The pixels of a picture, at a size at which no more than two of its
@@ -976,6 +1010,43 @@ impl<'a> Raster<'a> {
         Ok(())
     }
 
+    /// Draws the content of a tile, if the brush is one.
+    fn tile(&mut self, brush: &Brush) -> Result<Option<Rc<Drawn>>, String> {
+        let Brush::Own { ts, tile } = brush else {
+            return Ok(None);
+        };
+        let Some(frame) = &tile.frame else {
+            return Ok(None);
+        };
+        let ts = self.ts().pre_concat(*ts);
+        let size = frame.size;
+        // Twice as fine as the page, so that it stays sharp where its pixels
+        // and those of the page do not meet.
+        let mut w = (size.w * ts.sx.hypot(ts.ky) * 2.0).clamp(1.0, 1.0e5);
+        let mut h = (size.h * ts.kx.hypot(ts.sy) * 2.0).clamp(1.0, 1.0e5);
+        let over = (w * h / MAX_TILE_PIXELS).sqrt();
+        if over > 1.0 {
+            (w, h) = ((w / over).max(1.0), (h / over).max(1.0));
+        }
+        let (w, h) = (w.round() as u32, h.round() as u32);
+        let key = (Arc::as_ptr(tile) as usize, w as usize, h as usize);
+        if let Some(drawn) = self.store.tiles.get(&key) {
+            return Ok(Some(drawn.clone()));
+        }
+        let ts = Transform::scale(f64::from(w) / size.w, f64::from(h) / size.h);
+        let mut raster = Raster::new(w, h, ts, self.store, self.clock);
+        draw::content(&mut raster, frame, self.clock)?;
+        let drawn = Rc::new(Drawn {
+            pixels: finish(raster, w as usize, h as usize)?,
+            _tile: tile.clone(),
+        });
+        if self.store.tiles.len() >= MAX_TILES {
+            self.store.tiles.clear();
+        }
+        self.store.tiles.insert(key, drawn.clone());
+        Ok(Some(drawn))
+    }
+
     fn fill(
         &mut self,
         path: &[PathItem],
@@ -984,7 +1055,8 @@ impl<'a> Raster<'a> {
         brush: &Brush,
     ) -> Result<(), String> {
         let ts = self.ts();
-        let Some(shade) = shade(brush, ts) else {
+        let own = self.tile(brush)?;
+        let Some(shade) = shade(brush, ts, own.as_deref()) else {
             return Ok(());
         };
         let clip = self.clip();
@@ -996,7 +1068,8 @@ impl<'a> Raster<'a> {
 
     fn stroke(&mut self, path: &[PathItem], at: Transform, line: &Line) -> Result<(), String> {
         let ts = self.ts();
-        let Some(shade) = shade(&line.1, ts) else {
+        let own = self.tile(&line.1)?;
+        let Some(shade) = shade(&line.1, ts, own.as_deref()) else {
             return Ok(());
         };
         let clip = self.clip();

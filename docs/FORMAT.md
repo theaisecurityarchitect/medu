@@ -103,7 +103,6 @@ Text within a paragraph: `span` (only carries properties), `strong`, `emph`,
 
 `underline`, `strike` and `overline` are `true`, or an object that says how
 the line looks: `stroke`, `offset` (below the baseline), `extent` (beyond the
-text), `evade` (gaps where letters cross it; on for lines under and over the
 text; negative makes the line shorter), `evade` (gaps where letters cross it;
 on for lines under and over the text) and `background`. `highlight` is a
 colour or an object with `fill`, `stroke`, `radius`, `extent`, `top-edge` and
@@ -499,7 +498,13 @@ A **pattern** has a `pattern` (`"stripes"`, `"grid"`, `"dots"`, `"checks"`),
 a `color`, a `background`, the `gap` from one line to the next, the
 `thickness` of lines or dots, and an `angle`.
 
-Both are fitted to the shape, or on text to the whole paragraph; a box in a
+A **tile** is content of your own that is repeated, such as a word, a logo or
+a few shapes: `tile` is an array of blocks, as large as it needs to be or as
+`width` and `height` say (then the rest is cut off), with a `gap` between
+repetitions and an `angle`. It holds nothing that is counted or listed, such as
+headings and footnotes, and no other tiles; a screen reader leaves it out.
+
+All are fitted to the shape, or on text to the whole paragraph; a box in a
 line has paragraphs of its own. With
 `"relative": "page"` they are fitted to the page, so that several shapes show
 parts of the same gradient. PDF/A does not allow conic gradients.
@@ -515,6 +520,8 @@ parts of the same gradient. PDF/A does not allow conic gradients.
       "fill": { "gradient": "radial", "stops": ["white", { "color": "#225588", "at": "90%" }], "focus": ["35%", "35%"] } },
     { "type": "rect", "width": "100%", "height": "1cm",
       "fill": { "pattern": "stripes", "color": "#0b3d91", "angle": 45 } },
+    { "type": "rect", "width": "100%", "height": "2cm",
+      "fill": { "tile": [{ "type": "paragraph", "text": "DRAFT", "color": "#cccccc" }], "gap": "4mm", "angle": -30 } },
     { "type": "line", "stroke": { "thickness": "3pt", "paint": { "gradient": "linear", "stops": ["navy", "teal"], "steps": 5 } } }
   ]
 }
@@ -598,8 +605,13 @@ a formula becomes four.
 - In a line of text a formula may go on in the next line after a sign such as
   `+` or `=`.
 - `\\\\[2mm]` adds room below a line or row, as in LaTeX.
-- An equation stays on one page. One that is higher than its page, or wider
-  than its column, is reported as a warning.
+- `"number-lines": true` gives every line a number of its own. In a line
+  `\\notag` leaves the number out, `\\label{name}` names the line for a
+  `ref`, and `\\tag{A}` shows (A) instead of a number.
+- An equation stays on one page. With `"breakable": true` its lines may go on
+  on the next one; a number of the whole then stands at the last line. An
+  equation that is higher than its page, or wider than its column, is reported
+  as a warning.
 - `alt` says in words what the formula means, for those who cannot see it.
   Without one it is told in plain characters, such as "a^2 + b^2 = c^2",
   "root(3, x)" or "hat(x)".
@@ -622,6 +634,53 @@ around them. A name that is not known is an error with a suggestion. There
 are no definitions of your own (`\newcommand`); a template repeats things
 instead. `{{` begins a placeholder of a template, also in a formula; write
 `{ {` where two braces are meant.
+
+**From parts.** Instead of `tex` a formula may have `formula`, which puts it
+together from JSON. This suits formulas with data in them and formulas a
+program writes.
+
+```json
+{
+  "medu": 1,
+  "data": { "rate": 0.19, "steps": [1, 2, 3] },
+  "content": [
+    { "type": "equation", "formula": [
+      "x", "=",
+      { "type": "fraction", "above": ["a", "+", "{{rate}}"], "below": "b" }, "+",
+      { "type": "root", "of": [{ "type": "scripts", "of": "y", "above": 2 }, "-", "1"] }, "+",
+      { "type": "scripts", "of": "∑", "below": "i=1", "above": "n" }, "i"
+    ] },
+    { "type": "equation", "formula": [
+      { "type": "styled", "of": "v", "bold": true }, "=",
+      { "type": "matrix", "rows": [[{ "type": "each", "in": "steps", "as": "s", "content": ["{{s}}"] }]] }
+    ] },
+    { "type": "equation", "number-lines": true, "formula": { "type": "lines", "rows": [
+      ["a", "= b + c"],
+      { "cells": ["", "= d"], "label": "result" }
+    ] } }
+  ]
+}
+```
+
+A string holds plain signs: every letter is a variable, `*` and `-` become the
+signs of mathematics, and LaTeX in it is an error. An array puts parts one
+after the other. Words from the data belong in a `text`. The other parts have a
+`type`:
+
+| `type` | |
+|---|---|
+| `fraction` | `above`, `below`; `line` (on), `brackets` (without a line and with brackets it is a binomial) |
+| `root` | `of`, `index` |
+| `scripts` | `of`, `above`, `below`; `limits` puts them above and below |
+| `fenced` | `of` between `open` and `close`, which grow with it; `null` for none |
+| `matrix` | `rows`, `open`, `close`, `align` |
+| `cases` | `rows` of what is so and when |
+| `lines` | `rows`, each an array of cells that meet at the sign the second one begins with, or an object with `cells`, `label`, `tag` and `number` |
+| `accent` | `of`, `mark`: `hat`, `bar`, `vec`, `overbrace`, `underline` and the others of LaTeX |
+| `styled` | `of`; `letters` (`double`, `calligraphic`, `script`, `fraktur`, `sans`, `mono`), `bold`, `italic`, `size`, `color` |
+| `text`, `operator` | ordinary `text`; the `name` of a function, with `limits` as "lim" has them |
+| `cancel`, `boxed` | `of`; `down` turns the line of `cancel` around |
+| `tex` | a part in the notation of LaTeX |
 
 ## Pictures
 
@@ -1027,7 +1086,7 @@ Rows, places and headings can be set one by one:
 }
 ```
 
-- A **row** is an array of cells, or a `row` object with `cells`, `height`,
+- A **row** is an array of cells. In `rows` it may also be a `row` object with `cells`, `height`,
   `fill` and text properties for all its cells.
 - `header` in a row makes it a heading of the rows after it, at a level from
   1 to 6. It stays with the next row, and on further pages it is repeated
@@ -1108,8 +1167,9 @@ named in problems of a filled document refer to that.
 Tables from a spreadsheet come in as CSV: `--csv items=items.csv` makes the
 file the list `items`, with one object for each line. The first line names the
 columns; characters that a path cannot hold become `_`, so "Unit price" is
-`Unit_price`. Comma, semicolon, tab and bar are told apart by the first line,
-and the text has to be UTF-8. A column is a column of numbers if all its cells
+`Unit_price`. Comma, semicolon, tab and bar are told apart by which of them
+gives every line as many cells as the first; if two do, `--separator ";"` (or
+`tab`) has to say which it is. The text has to be UTF-8. A column is a column of numbers if all its cells
 with digits are written like numbers; `007` is always a text. Where `1.234`
 could be a little more than one or a thousand and more, and no other cell of
 the column settles it, reading stops until `--decimal ,` (or `.`) says how the

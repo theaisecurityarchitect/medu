@@ -17,7 +17,7 @@ use crate::frame::Page;
 use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun, ellipse_path, rect_path};
 use crate::geom::{Color, Point, Size, Stroke, Transform};
 use crate::image::{ImageFormat, Picture};
-use crate::paint::{Area, Gradient, GradientShape, Paint, PaintBase, Pattern, PatternKind};
+use crate::paint::{Area, Gradient, GradientShape, Paint, PaintBase, Pattern, PatternKind, Tile};
 
 /// The most steps the drawing of one coloured glyph may have.
 const MAX_GLYPH_STEPS: usize = 4096;
@@ -175,6 +175,8 @@ pub enum Brush {
         ts: Transform,
         pattern: Arc<Pattern>,
     },
+    /// Repeated content.
+    Own { ts: Transform, tile: Arc<Tile> },
 }
 
 fn rgba(color: Color) -> Rgba {
@@ -196,6 +198,10 @@ fn brush_of(paint: &Paint, canvas: &Canvas) -> Brush {
         Paint::Pattern(p, area) => canvas.fit(p.base, *area).map(|(ts, _)| Brush::Tile {
             ts: ts.pre_concat(Transform::rotate(p.angle)),
             pattern: p.clone(),
+        }),
+        Paint::Tile(t, area) => canvas.fit(t.base, *area).map(|(ts, _)| Brush::Own {
+            ts: ts.pre_concat(Transform::rotate(t.angle)),
+            tile: t.clone(),
         }),
     };
     varied.unwrap_or_else(|| Brush::Solid(rgba(paint.color())))
@@ -249,6 +255,7 @@ impl Brush {
             Self::Linear { ts, .. }
             | Self::Radial { ts, .. }
             | Self::Conic { ts, .. }
+            | Self::Own { ts, .. }
             | Self::Tile { ts, .. } => *ts = outer.pre_concat(*ts),
         }
         out
@@ -801,6 +808,17 @@ pub fn page(surface: &mut dyn Surface, page: &Page, clock: Clock) -> Result<(), 
         walker.shape(Point::ZERO, &Shape::rect(all, fill), Transform::IDENTITY)?;
     }
     walker.frame(&page.frame, Point::ZERO, Transform::IDENTITY, 0)
+}
+
+/// Draws the content of a tile.
+pub fn content(surface: &mut dyn Surface, frame: &Frame, clock: Clock) -> Result<(), String> {
+    let mut walker = Walker {
+        surface,
+        page: frame.size,
+        clock,
+        seen: 0,
+    };
+    walker.frame(frame, Point::ZERO, Transform::IDENTITY, 0)
 }
 
 struct Walker<'a> {

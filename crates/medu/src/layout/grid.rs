@@ -415,7 +415,10 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let mut heights = vec![0.0f64; g.rows];
         let mut fixed = vec![false; g.rows];
         for (y, h) in heights.iter_mut().enumerate() {
-            if let Some(Sizing::Rel(rel)) = g.row_sizes.get(y) {
+            if let Some(Sizing::Rel(rel)) = g.row_sizes.get(y)
+                // A share of a page without a height says nothing.
+                && (rel.ratio == 0.0 || regions.full.is_finite())
+            {
                 *h = rel.resolve(g.font_size, regions.full).max(0.0);
                 fixed[y] = true;
             }
@@ -435,12 +438,12 @@ impl<'a, 'g> Layouter<'a, 'g> {
             };
             let h = self.cell_frame(engine, ci)?.size.h + inset_v;
             let last = (y + rowspan - 1).min(g.rows - 1);
-            if fixed[last] {
+            // The last row that may grow takes what is missing.
+            let Some(grows) = (y..=last).rev().find(|y| !fixed[*y]) else {
                 continue;
-            }
-            let before: Abs =
-                heights[y..last].iter().sum::<Abs>() + g.row_gutter * (last - y) as f64;
-            heights[last] = heights[last].max(h - before);
+            };
+            let all: Abs = heights[y..=last].iter().sum::<Abs>() + g.row_gutter * (last - y) as f64;
+            heights[grows] = heights[grows].max(h - (all - heights[grows]));
         }
         Ok(heights)
     }
@@ -628,13 +631,16 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
     // that would fill half a page are not worth it.
     macro_rules! place_headers {
         ($row:expr) => {
+            place_headers!($row, None)
+        };
+        ($row:expr, $keep:expr) => {
             if header > 0 && (g.repeat || header_pending) {
                 place_rows!(0, header);
             }
             if g.repeat {
                 let active = headings.above($row);
                 let h: Abs = active.iter().map(|h| span_height(h.start, h.end)).sum();
-                if h < capacity / 2.0 {
+                if $keep.unwrap_or(h < capacity / 2.0) {
                     for h in active {
                         place_rows!(h.start, h.end);
                     }
@@ -713,11 +719,15 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         }
         // Split the row: every cell flows through the regions.
         let first_h = (capacity - y - reserve_footer(g.repeat)).max(0.0);
-        let above: Abs = headings
-            .above(row)
-            .iter()
-            .map(|h| span_height(h.start, h.end) + g.row_gutter)
-            .sum();
+        let active = headings.above(row);
+        let above: Abs = active.iter().map(|h| span_height(h.start, h.end)).sum();
+        // Decided once, as the parts are made for what is left beside them.
+        let keep = above < cur.rest / 2.0;
+        let above = if keep {
+            above + g.row_gutter * active.len() as f64
+        } else {
+            0.0
+        };
         let repeated = if g.repeat { header_block + above } else { 0.0 };
         let taken = repeated + reserve_footer(g.repeat);
         let rest_h = (cur.rest - taken).max(1.0);
@@ -778,7 +788,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             body_rows_in_region += 1;
             if !is_last {
                 finish_region!(true);
-                place_headers!(row);
+                place_headers!(row, Some(keep));
             }
         }
         row = end;
@@ -959,7 +969,15 @@ impl<'a, 'g> Layouter<'a, 'g> {
 
     /// The stroke of the horizontal line between two rows at column `x`; on
     /// one side there may be nothing. `None` if a cell covers the line.
-    fn hline(&self, upper: Option<usize>, lower: Option<usize>, x: usize) -> Option<Drawn> {
+    /// With a gap between the rows, `top` says whose edge this is: that of
+    /// the lower row or of the upper one.
+    fn hline(
+        &self,
+        upper: Option<usize>,
+        lower: Option<usize>,
+        x: usize,
+        top: Option<bool>,
+    ) -> Option<Drawn> {
         let g = self.g;
         let above = upper.and_then(|y| self.slot(x, y));
         let below = lower.and_then(|y| self.slot(x, y));
@@ -977,12 +995,12 @@ impl<'a, 'g> Layouter<'a, 'g> {
             return Drawn::new(rule, Origin::Rule);
         }
         // A cell's own line wins; the lower cell's top before the upper's bottom.
-        if let Some(b) = below
+        if let Some(b) = below.filter(|_| top != Some(false))
             && let Some(s) = &g.cells[b].stroke.top
         {
             return Drawn::new(s, Origin::Cell);
         }
-        if let Some(a) = above
+        if let Some(a) = above.filter(|_| top != Some(true))
             && let Some(s) = &g.cells[a].stroke.bottom
         {
             return Drawn::new(s, Origin::Cell);
@@ -1013,9 +1031,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
     }
 
     /// The stroke of the vertical line before column `col` in row `row`.
-    /// `before` says whether it is the edge of the column before, where there
-    /// is a gap between the two.
-    fn vline(&self, col: usize, row: usize, before: bool) -> Option<Drawn> {
+    /// With a gap between the columns, `before` says whether it is the edge
+    /// of the column before.
+    fn vline(&self, col: usize, row: usize, before: Option<bool>) -> Option<Drawn> {
         let g = self.g;
         let ncols = g.cols.len();
         let left = if col > 0 {
@@ -1033,10 +1051,17 @@ impl<'a, 'g> Layouter<'a, 'g> {
         {
             return None;
         }
-        let (left, right) = if g.rtl { (right, left) } else { (left, right) };
-        if before && let Some(rule) = g.rules.columns.get(&(col, row)) {
-            return Drawn::new(rule, Origin::Rule);
+        // A rule belongs to the column before it, and takes the place of the
+        // lines on both sides of a gap.
+        if let Some(rule) = g.rules.columns.get(&(col, row)) {
+            return match before {
+                Some(false) => None,
+                _ => Drawn::new(rule, Origin::Rule),
+            };
         }
+        let left = left.filter(|_| before != Some(false));
+        let right = right.filter(|_| before != Some(true));
+        let (left, right) = if g.rtl { (right, left) } else { (left, right) };
         if let Some(b) = right
             && let Some(s) = &g.cells[b].stroke.left
         {
@@ -1098,10 +1123,10 @@ impl<'a, 'g> Layouter<'a, 'g> {
                         let own = upper.filter(|_| i == 0 || !self.ruled(upper, x));
                         match (own, i) {
                             (None, 1..) => None,
-                            _ => self.hline(own, Some(p.row), x),
+                            _ => self.hline(own, Some(p.row), x, (!touches).then_some(true)),
                         }
                     } else {
-                        self.hline(Some(p.row), lower, x)
+                        self.hline(Some(p.row), lower, x, (!touches).then_some(false))
                     };
                     // Where the table goes on in another region, its edge
                     // closes the part that stands here.
@@ -1151,10 +1176,11 @@ impl<'a, 'g> Layouter<'a, 'g> {
             } else {
                 vec![self.xs[col]]
             };
+            let apart = positions.len() > 1;
             for (at, x) in positions.into_iter().enumerate() {
                 let mut run: Option<(Abs, Abs, Drawn)> = None;
                 for p in placed {
-                    let stroke = self.vline(col, p.row, at == 0);
+                    let stroke = self.vline(col, p.row, apart.then_some(at == 0));
                     let (y0, y1) = (p.y, p.y + p.height);
                     match (&mut run, stroke) {
                         (Some((_, end, s)), Some(st))

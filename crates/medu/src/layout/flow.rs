@@ -1435,6 +1435,54 @@ impl Flow<'_, '_, '_> {
         Ok(())
     }
 
+    /// Places the lines of a formula, together or one by one.
+    fn formula_lines(
+        &mut self,
+        lines: Vec<(Abs, Frame)>,
+        breakable: bool,
+        style: &Rc<Style>,
+        above: (Abs, u8),
+        below: (Abs, u8),
+        idx: usize,
+    ) -> Result<()> {
+        self.space(above.0, above.1);
+        // Spaces below zero would count for more than they are.
+        let total: Abs = lines.iter().map(|(gap, f)| gap + f.size.h).sum();
+        let full = self.regions.full;
+        if !breakable && full.is_finite() && total > full + 0.5 {
+            self.engine.warn(format!(
+                "a formula is {:.0} pt higher than its page, and the rest is cut off; set \"breakable\": true so that its lines go on on the next page",
+                total - full
+            ));
+        }
+        if !breakable {
+            if !self.make_room(total, total)? {
+                return Ok(());
+            }
+            let mut whole = Frame::new(Size::new(0.0, total));
+            let mut y = 0.0;
+            for (gap, line) in lines {
+                y += gap;
+                whole.size.w = whole.size.w.max(line.size.w);
+                let h = line.size.h;
+                whole.push_frame(Point::new(0.0, y), line);
+                y += h;
+            }
+            self.push_frame(whole, halign_factor(style), style.valign, false, idx)?;
+        } else {
+            for (gap, line) in lines {
+                self.space(gap, LEADING);
+                let h = line.size.h;
+                if !self.make_room(h, h)? {
+                    return Ok(());
+                }
+                self.push_frame(line, halign_factor(style), style.valign, false, idx)?;
+            }
+        }
+        self.space(below.0, below.1);
+        Ok(())
+    }
+
     /// Places the lines of a heading, all together and with what follows.
     fn heading_lines(
         &mut self,
@@ -1894,6 +1942,13 @@ impl Flow<'_, '_, '_> {
                     st = st.with(|s| s.align = HAlign::Center);
                 }
                 let width = self.child_regions().width;
+                let above = spacing_of(e.above, style);
+                let below = spacing_of(e.below, style);
+                if (e.number_lines || e.breakable)
+                    && let Some(lines) = equation_lines(self.engine, e, formula, &st, width)?
+                {
+                    return self.formula_lines(lines, e.breakable, &st, above, below, idx);
+                }
                 let frame = layout_equation(self.engine, e, formula, &st, width)?;
                 let full = self.regions.full;
                 if full.is_finite() && frame.size.h > full + 0.5 {
@@ -1902,8 +1957,6 @@ impl Flow<'_, '_, '_> {
                         frame.size.h - full
                     ));
                 }
-                let above = spacing_of(e.above, style);
-                let below = spacing_of(e.below, style);
                 self.single(frame, &st, above, below, false, idx)?;
             }
             Node::Barcode(b, symbol) => {
@@ -2676,70 +2729,161 @@ fn layout_equation(
     let words = e.alt.as_deref().unwrap_or(&formula.words);
     let tags = engine.tag(Role::Formula(words.into()));
     body.tag(tags);
-    let size = body.size;
-    if width.is_finite() && size.w > width + 0.5 {
-        engine.warn(format!(
-            "a formula is {:.0} pt wider than its column; break it into lines with \\\\",
-            size.w - width
-        ));
-    }
-    let mut frame = Frame::new(Size::new(size.w, size.h));
-    frame.baseline = body.baseline;
-    let number = known.as_ref().and_then(|k| k.number.clone());
-    if let Some(number) = number {
-        let line = [Node::Text(number)];
-        let st = style.with(|s| s.align = HAlign::Start);
-        let regions = Regions {
-            expand: false,
-            ..Regions::unbounded(width)
-        };
-        let mut number = layout_inline_block(engine, &line, &st, regions)?;
-        let tags = engine.tag(Role::Label);
-        number.tag(tags);
-        let gap = 0.5 * style.size;
-        let full = if width.is_finite() {
-            width
-        } else {
-            size.w + 2.0 * (number.size.w + gap)
-        };
-        // The formula stands in the middle of the column, or of what the
-        // number leaves if that is too narrow.
-        let free = full - number.size.w - gap;
-        let mut x = (full - size.w) * halign_factor(style);
-        let rtl = style.rtl();
-        x = if rtl {
-            x.max(number.size.w + gap)
-        } else {
-            x.min(free - size.w)
-        };
-        let (base, own) = (body.baseline(), number.baseline());
-        let lines = matches!(&formula.body, crate::math::Math::Table(t) if t.lines);
-        let nx = if rtl { 0.0 } else { full - number.size.w };
-        let (mut top, mut at) = if lines {
-            (0.0, (size.h - number.size.h) / 2.0)
-        } else {
-            (0.0, base - own)
-        };
-        if size.w > free {
-            // No room beside it: the number goes below.
-            x = ((full - size.w) * halign_factor(style)).max(0.0);
-            at = size.h + gap;
-        }
-        if at < 0.0 {
-            top = -at;
-            at = 0.0;
-        }
-        frame.size = Size::new(full, (top + size.h).max(at + number.size.h));
-        frame.baseline = Some(top + base);
-        frame.push_frame(Point::new(x, top), body);
-        frame.push_frame(Point::new(nx, at), number);
-    } else {
-        frame.push_frame(Point::ZERO, body);
-    }
+    too_wide(engine, body.size.w, width);
+    let number = equation_number(engine, known.as_ref(), style, width)?;
+    let room = number.as_ref().map_or(0.0, |n| n.size.w);
+    let lines = matches!(&formula.body, crate::math::Math::Table(t) if t.lines);
+    let mut frame = beside(body, number, room, lines, style, width);
     if let Some(known) = known {
         frame.prepend(Point::ZERO, Item::Anchor(known.anchor));
     }
     Ok(frame)
+}
+
+fn too_wide(engine: &mut Engine, formula: Abs, width: Abs) {
+    if width.is_finite() && formula > width + 0.5 {
+        engine.warn(format!(
+            "a formula is {:.0} pt wider than its column; break it into lines with \\\\",
+            formula - width
+        ));
+    }
+}
+
+/// The lines of a formula one by one, each with its number and the space
+/// before it. `None` if it has only one and that is nothing special.
+fn equation_lines(
+    engine: &mut Engine,
+    e: &model::Equation,
+    formula: &crate::math::Formula,
+    style: &Rc<Style>,
+    width: Abs,
+) -> Result<Option<Vec<(Abs, Frame)>>> {
+    let fonts = e.style.font.as_ref().map(|f| f.0.as_slice());
+    let lines = match super::math::lines(engine, formula, style, fonts)? {
+        Some(lines) if !lines.is_empty() => lines,
+        _ if e.number_lines => {
+            vec![(0.0, super::math::block(engine, formula, style, fonts)?)]
+        }
+        _ => return Ok(None),
+    };
+    let words = e.alt.as_deref().unwrap_or(&formula.words);
+    let tags = engine.tag(Role::Formula(words.into()));
+    let mut known: Vec<Option<super::pages::HeadingInfo>> = if e.number_lines {
+        let known = engine.info.equation_lines.get(&e.serial.0);
+        known.into_iter().flatten().cloned().map(Some).collect()
+    } else {
+        // The number of the whole stands at its last line.
+        let mut known = vec![None; lines.len() - 1];
+        known.push(engine.info.equations.get(&e.serial.0).cloned());
+        known
+    };
+    known.resize(lines.len(), None);
+    if let Some((_, line)) = lines.first() {
+        too_wide(engine, line.size.w, width);
+    }
+    let mut numbers = Vec::with_capacity(lines.len());
+    for known in &known {
+        numbers.push(equation_number(engine, known.as_ref(), style, width)?);
+    }
+    // All lines leave the same room, so that they stay aligned.
+    let room = numbers.iter().flatten().map(|n| n.size.w);
+    let room = room.fold(0.0, f64::max);
+    let mut out = Vec::with_capacity(lines.len());
+    for (((gap, mut line), known), number) in lines.into_iter().zip(known).zip(numbers) {
+        line.tag(tags.clone());
+        let mut frame = beside(line, number, room, false, style, width);
+        if let Some(known) = known {
+            frame.prepend(Point::ZERO, Item::Anchor(known.anchor));
+        }
+        out.push((gap, frame));
+    }
+    Ok(Some(out))
+}
+
+fn equation_number(
+    engine: &mut Engine,
+    known: Option<&super::pages::HeadingInfo>,
+    style: &Rc<Style>,
+    width: Abs,
+) -> Result<Option<Frame>> {
+    let Some(number) = known.and_then(|k| k.number.clone()) else {
+        return Ok(None);
+    };
+    let line = [Node::Text(number)];
+    let st = style.with(|s| s.align = HAlign::Start);
+    let regions = Regions {
+        expand: false,
+        ..Regions::unbounded(width)
+    };
+    let mut number = layout_inline_block(engine, &line, &st, regions)?;
+    let tags = engine.tag(Role::Label);
+    number.tag(tags);
+    Ok(Some(number))
+}
+
+/// A formula and its number at the end of the line. `room` is how wide
+/// numbers are, 0 without any; `lines` says that the number belongs to
+/// several lines.
+fn beside(
+    body: Frame,
+    number: Option<Frame>,
+    room: Abs,
+    lines: bool,
+    style: &Rc<Style>,
+    width: Abs,
+) -> Frame {
+    let size = body.size;
+    let mut frame = Frame::new(Size::new(size.w, size.h));
+    frame.baseline = body.baseline;
+    if room <= 0.0 {
+        frame.push_frame(Point::ZERO, body);
+        return frame;
+    }
+    let gap = 0.5 * style.size;
+    let full = if width.is_finite() {
+        width
+    } else {
+        size.w + 2.0 * (room + gap)
+    };
+    // The formula stands in the middle of the column, or of what the
+    // number leaves if that is too narrow.
+    let free = full - room - gap;
+    let mut x = (full - size.w) * halign_factor(style);
+    let rtl = style.rtl();
+    x = if rtl {
+        x.max(room + gap)
+    } else {
+        x.min(free - size.w)
+    };
+    let base = body.baseline();
+    let crowded = size.w > free;
+    if crowded {
+        x = ((full - size.w) * halign_factor(style)).max(0.0);
+    }
+    let (mut top, mut at, mut height) = (0.0, 0.0, 0.0);
+    if let Some(number) = &number {
+        at = if crowded {
+            // No room beside it: the number goes below.
+            size.h + gap
+        } else if lines {
+            (size.h - number.size.h) / 2.0
+        } else {
+            base - number.baseline()
+        };
+        if at < 0.0 {
+            top = -at;
+            at = 0.0;
+        }
+        height = at + number.size.h;
+    }
+    frame.size = Size::new(full, (top + size.h).max(height));
+    frame.baseline = Some(top + base);
+    frame.push_frame(Point::new(x, top), body);
+    if let Some(number) = number {
+        let nx = if rtl { 0.0 } else { full - number.size.w };
+        frame.push_frame(Point::new(nx, at), number);
+    }
+    frame
 }
 
 /// What the content of a figure is for those who cannot see it.
@@ -3948,6 +4092,9 @@ fn layout_list_inner(
                     u64::try_from(n).unwrap_or(0)
                 })
                 .collect();
+            if numbers.contains(&0) && l.reversed && !l.items.iter().any(|i| i.number == Some(0)) {
+                engine.warn("a list that counts down goes below 1; give it a higher \"start\" or \"number\"".into());
+            }
             let markers: Vec<Vec<Node>> = numbers
                 .iter()
                 .map(|&n| {
@@ -4102,17 +4249,24 @@ fn layout_fitted(
         }),
         height.map_or(regions.full, |h| h.resolve(st.size, regions.full).max(0.0)),
     );
-    let lay = |engine: &mut Engine, content: &[Node], width: Abs| -> Result<Frame> {
+    // The frame, and how large it would have to be to hold all of it.
+    let lay = |engine: &mut Engine, content: &[Node], width: Abs| -> Result<(Frame, Size)> {
         engine.tick()?;
+        let before = std::mem::replace(&mut engine.overflow, 0.0);
         let room = Regions {
             expand: false,
             full: regions.full,
             ..Regions::unbounded(width)
         };
-        Ok(layout_flow(engine, content, &st, room)?
-            .into_iter()
-            .next()
-            .unwrap_or_default())
+        let frames = layout_flow(engine, content, &st, room)?;
+        let frame = frames.into_iter().next().unwrap_or_default();
+        let over = std::mem::replace(&mut engine.overflow, before);
+        let size = if over > 1e-6 {
+            Size::new(frame.size.w.max(width + over), frame.size.h)
+        } else {
+            frame.size
+        };
+        Ok((frame, size))
     };
     let fits =
         |size: Size, scale: f64| size.w * scale <= room.w + 1e-6 && size.h * scale <= room.h + 1e-6;
@@ -4120,8 +4274,8 @@ fn layout_fitted(
         Node::Choose(c) => {
             let last = c.options.len().saturating_sub(1);
             for (i, option) in c.options.iter().enumerate() {
-                let frame = lay(engine, &option.0, room.w)?;
-                if i == last || fits(frame.size, 1.0) {
+                let (frame, size) = lay(engine, &option.0, room.w)?;
+                if i == last || fits(size, 1.0) {
                     return Ok((frame, st));
                 }
             }
@@ -4131,8 +4285,7 @@ fn layout_fitted(
         _ => return Ok((Frame::new(Size::ZERO), st)),
     };
     let content = &fit.content.0;
-    let natural = lay(engine, content, room.w)?;
-    let size = natural.size;
+    let (natural, size) = lay(engine, content, room.w)?;
     let empty = size.w < 1e-6 || size.h < 1e-6;
     if empty || fits(size, 1.0) && !(fit.grow && room.w.is_finite()) {
         return Ok((natural, st));
@@ -4154,8 +4307,8 @@ fn layout_fitted(
         } else {
             (low * high).sqrt()
         };
-        let frame = lay(engine, content, room.w / scale)?;
-        if fits(frame.size, scale) {
+        let (frame, size) = lay(engine, content, room.w / scale)?;
+        if fits(size, scale) {
             low = scale;
             best = Some((frame, scale));
         } else {
