@@ -111,7 +111,18 @@ the filled document, the steps of calculation (50 million) and the nesting
 ```text
 medu_template::expand(&document, Some(&data), &Limits::default())
     -> Result<serde_json::Value, Vec<Problem>>
+
+// Single texts, for documents that are not JSON:
+let mut filler = Filler::new(&words, Some(&data), &Limits::default())?;
+filler.text("{{ total }}", "/Sheet1/B2") -> Result<Value, Vec<Problem>>
+
+// What a text asks for, without any data:
+placeholders("For {{ customer.name }}") -> Vec<Placeholder>
 ```
+
+A value changes its kind only where a format is written: `{{ total }}` alone in
+a text stays a number and `{{ day }}` the text `"2026-12-18"`, while
+`{{ total | number:2 }}` is a text.
 
 A `Problem` has the `path` in the document as a JSON Pointer, the `message`
 and, where there is one, a `hint`. `medu_template::format` offers the numbers,

@@ -10,6 +10,7 @@
 //! document as it is.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use serde_json::{Map, Value};
 
@@ -496,6 +497,153 @@ fn parse(src: &str) -> Result<(Expr, Vec<Filter>), String> {
     }
 }
 
+const UNCLOSED: &str = "a placeholder is opened with {{ but not closed with }}";
+const WRITE_BRACES: &str =
+    r#"write \{{ for two braces that are meant as text, which is "\\{{" in JSON"#;
+
+/// A piece of a text with placeholders.
+enum Piece<'s> {
+    Text(&'s str),
+    /// A placeholder with its place in the text, and what is inside.
+    Placeholder(Range<usize>, &'s str),
+    /// Where a placeholder begins that does not end.
+    Unclosed(usize),
+}
+
+/// Cuts a text into its pieces.
+struct Pieces<'s> {
+    text: &'s str,
+    at: usize,
+    /// Whether two braces meant as text come next.
+    braces: bool,
+}
+
+impl<'s> Pieces<'s> {
+    fn of(text: &'s str) -> Self {
+        Self {
+            text,
+            at: 0,
+            braces: false,
+        }
+    }
+}
+
+impl<'s> Iterator for Pieces<'s> {
+    type Item = Piece<'s>;
+
+    fn next(&mut self) -> Option<Piece<'s>> {
+        let rest = &self.text[self.at..];
+        if rest.is_empty() {
+            return None;
+        }
+        if self.braces {
+            self.braces = false;
+            self.at += 2;
+            return Some(Piece::Text(&rest[..2]));
+        }
+        match rest.find("{{") {
+            None => {
+                self.at = self.text.len();
+                Some(Piece::Text(rest))
+            }
+            Some(0) => match rest.find("}}") {
+                None => {
+                    let from = self.at;
+                    self.at = self.text.len();
+                    Some(Piece::Unclosed(from))
+                }
+                Some(end) => {
+                    let from = self.at;
+                    self.at += end + 2;
+                    Some(Piece::Placeholder(from..self.at, &rest[2..end]))
+                }
+            },
+            Some(open) => {
+                // `\{{` is two braces, not a placeholder.
+                self.braces = rest[..open].ends_with('\\');
+                self.at += open;
+                let end = open - usize::from(self.braces);
+                Some(Piece::Text(&rest[..end]))
+            }
+        }
+    }
+}
+
+/// A placeholder found in a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placeholder {
+    /// Where it stands in the text, in bytes, with its braces.
+    pub range: Range<usize>,
+    /// What stands between the braces.
+    pub expression: String,
+    /// The paths of the values it uses, such as `items.*.price`, each once.
+    pub paths: Vec<String>,
+    /// The names of the formats it applies, in their order.
+    pub formats: Vec<String>,
+    /// Why it cannot be read, if so. It then has no paths and no formats.
+    pub problem: Option<String>,
+}
+
+/// Lists the placeholders of a text without looking for their values.
+pub fn placeholders(text: &str) -> Vec<Placeholder> {
+    let mut out = Vec::new();
+    for piece in Pieces::of(text) {
+        let (range, inner, read) = match piece {
+            Piece::Text(_) => continue,
+            Piece::Unclosed(from) => (from..text.len(), &text[from + 2..], Err(UNCLOSED.into())),
+            Piece::Placeholder(range, inner) => (range, inner, parse(inner)),
+        };
+        let mut found = Placeholder {
+            range,
+            expression: inner.trim().to_owned(),
+            paths: Vec::new(),
+            formats: Vec::new(),
+            problem: None,
+        };
+        match read {
+            Ok((expr, filters)) => {
+                paths(&expr, &mut |segs| {
+                    let path = written(segs);
+                    if !found.paths.contains(&path) {
+                        found.paths.push(path);
+                    }
+                });
+                found.formats = filters.into_iter().map(|f| f.name).collect();
+            }
+            Err(why) => found.problem = Some(why),
+        }
+        out.push(found);
+    }
+    out
+}
+
+/// Calls `f` with every path in an expression.
+fn paths(expr: &Expr, f: &mut impl FnMut(&[Seg])) {
+    match expr {
+        Expr::Path(segs) => f(segs),
+        Expr::Call(_, args) => args.iter().for_each(|a| paths(a, f)),
+        Expr::Not(inner) | Expr::Neg(inner) => paths(inner, f),
+        Expr::Binary(_, a, b) => {
+            paths(a, f);
+            paths(b, f);
+        }
+        _ => {}
+    }
+}
+
+/// A path as it is written in an expression.
+fn written(segs: &[Seg]) -> String {
+    let parts: Vec<String> = segs
+        .iter()
+        .map(|seg| match seg {
+            Seg::Key(key) => key.clone(),
+            Seg::Index(i) => i.to_string(),
+            Seg::All => "*".to_owned(),
+        })
+        .collect();
+    parts.join(".")
+}
+
 // -------------------------------------------------------------- expander
 
 /// Why a value could not be found: told apart from other errors because a
@@ -525,6 +673,8 @@ struct Expander<'a> {
     bytes: usize,
     work: usize,
     depth: usize,
+    /// Where the caller's text stands, in front of the path.
+    base: &'a str,
     path: Vec<String>,
     problems: Vec<Problem>,
     stopped: bool,
@@ -549,6 +699,7 @@ impl<'a> Expander<'a> {
             bytes: 0,
             work: 0,
             depth: 0,
+            base: "",
             path: Vec::new(),
             problems: Vec::new(),
             stopped: false,
@@ -566,7 +717,7 @@ impl<'a> Expander<'a> {
     }
 
     fn pointer(&self) -> String {
-        let mut out = String::new();
+        let mut out = self.base.to_owned();
         for part in &self.path {
             out.push('/');
             out.push_str(&escaped(part));
@@ -586,6 +737,13 @@ impl<'a> Expander<'a> {
             self.stopped = true;
             self.error(message, None);
         }
+    }
+
+    fn too_much_text(&mut self) {
+        self.stop(format!(
+            "the filled document holds more than {} bytes of text",
+            self.limits.max_bytes
+        ));
     }
 
     fn spend(&mut self, steps: usize) -> Result<(), Fail> {
@@ -622,10 +780,7 @@ impl<'a> Expander<'a> {
                 return;
             }
             if self.bytes > self.limits.max_bytes {
-                self.stop(format!(
-                    "the filled document holds more than {} bytes of text",
-                    self.limits.max_bytes
-                ));
+                self.too_much_text();
                 return;
             }
         }
@@ -1111,7 +1266,7 @@ impl<'a> Expander<'a> {
     }
 
     /// Evaluates `expr | filters` as written between `{{` and `}}`.
-    fn evaluate(&mut self, src: &str) -> Result<(Val<'a>, bool), Fail> {
+    fn evaluate(&mut self, src: &str) -> Result<Val<'a>, Fail> {
         let (expr, filters) = parse(src)?;
         let mut value = match self.eval(&expr) {
             Ok(v) => v,
@@ -1124,7 +1279,7 @@ impl<'a> Expander<'a> {
         for filter in &filters {
             value = self.filter(value, filter)?;
         }
-        Ok((value, !filters.is_empty()))
+        Ok(value)
     }
 
     fn report(&mut self, fail: Fail) {
@@ -1144,49 +1299,38 @@ impl<'a> Expander<'a> {
         if !s.contains("{{") {
             return Value::String(s.to_owned());
         }
-        // One placeholder and nothing else, not even a space, keeps the kind
-        // of its value: a number stays a number, a list a list.
-        if let Some(inner) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}"))
-            && !inner.contains("{{")
-            && !inner.contains("}}")
-        {
-            return match self.evaluate(inner) {
-                Ok((value, _)) => value.into_json(),
-                Err(fail) => {
-                    self.report(fail);
-                    Value::Null
+        let mut out = String::new();
+        for piece in Pieces::of(s) {
+            match piece {
+                Piece::Text(text) => out.push_str(text),
+                Piece::Unclosed(_) => {
+                    self.error(UNCLOSED, Some(WRITE_BRACES.into()));
+                    return Value::String(out);
                 }
-            };
-        }
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s;
-        while let Some(at) = rest.find("{{") {
-            // `\{{` is two braces, not a placeholder.
-            if rest[..at].ends_with('\\') {
-                out.push_str(&rest[..at - 1]);
-                out.push_str("{{");
-                rest = &rest[at + 2..];
-                continue;
+                // One placeholder and nothing else, not even a space, keeps
+                // the kind of its value: a number stays a number, a list a
+                // list.
+                Piece::Placeholder(range, inner) if range == (0..s.len()) => {
+                    return match self.evaluate(inner) {
+                        Ok(value) => value.into_json(),
+                        Err(fail) => {
+                            self.report(fail);
+                            Value::Null
+                        }
+                    };
+                }
+                Piece::Placeholder(_, inner) => {
+                    match self.evaluate(inner).and_then(|v| self.display(&v)) {
+                        Ok(text) => out.push_str(&text),
+                        Err(fail) => self.report(fail),
+                    }
+                }
             }
-            out.push_str(&rest[..at]);
-            let after = &rest[at + 2..];
-            let Some(end) = after.find("}}") else {
-                self.error(
-                    "a placeholder is opened with {{ but not closed with }}",
-                    Some("write \\\\{{ for two braces that are meant as text".into()),
-                );
-                return Value::String(out);
-            };
-            match self.evaluate(&after[..end]) {
-                Ok((value, _)) => match self.display(&value) {
-                    Ok(text) => out.push_str(&text),
-                    Err(fail) => self.report(fail),
-                },
-                Err(fail) => self.report(fail),
+            if out.len() > self.limits.max_bytes.saturating_sub(self.bytes) {
+                self.too_much_text();
+                return Value::Null;
             }
-            rest = &after[end + 2..];
         }
-        out.push_str(rest);
         Value::String(out)
     }
 
@@ -1374,7 +1518,7 @@ impl<'a> Expander<'a> {
             }
         };
         let list = match self.at("in", |e| e.evaluate(source)) {
-            Ok((value, _)) => value,
+            Ok(value) => value,
             Err(fail) => {
                 self.at("in", |e| e.report(fail));
                 return;
@@ -1414,7 +1558,7 @@ impl<'a> Expander<'a> {
             let mut failed = false;
             for (key, expr) in &lets {
                 match self.at("let", |e| e.at(key, |e| e.evaluate(expr))) {
-                    Ok((value, _)) => {
+                    Ok(value) => {
                         self.scope
                             .push(((*key).clone(), Cow::Owned(value.into_json())));
                     }
@@ -1546,24 +1690,6 @@ impl<'a> Expander<'a> {
 /// The most calculated values in one `let`.
 const MAX_LETS: usize = 100;
 
-/// The names an expression starts its paths with.
-fn roots(expr: &Expr, out: &mut Vec<String>) {
-    match expr {
-        Expr::Path(segs) => {
-            if let Some(Seg::Key(name)) = segs.first() {
-                out.push(name.clone());
-            }
-        }
-        Expr::Call(_, args) => args.iter().for_each(|a| roots(a, out)),
-        Expr::Not(inner) | Expr::Neg(inner) => roots(inner, out),
-        Expr::Binary(_, a, b) => {
-            roots(a, out);
-            roots(b, out);
-        }
-        _ => {}
-    }
-}
-
 /// Puts calculated values in an order in which each one comes after those
 /// it is calculated from. Gives the name of one that depends on itself.
 fn order_lets<'a>(
@@ -1576,7 +1702,11 @@ fn order_lets<'a>(
             // An expression that cannot be read is reported when it is
             // calculated.
             if let Ok((parsed, _)) = parse(expr) {
-                roots(&parsed, &mut names);
+                paths(&parsed, &mut |segs| {
+                    if let Some(Seg::Key(name)) = segs.first() {
+                        names.push(name.clone());
+                    }
+                });
             }
             lets.iter()
                 .enumerate()
@@ -1667,38 +1797,10 @@ pub fn is_template(doc: &Value) -> bool {
 /// document.
 pub fn expand(doc: &Value, data: Option<&Value>, limits: &Limits) -> Result<Value, Vec<Problem>> {
     let Value::Object(doc) = doc else {
-        return Err(vec![Problem {
-            path: String::new(),
-            message: "the document is not an object".into(),
-            hint: None,
-        }]);
+        return Err(vec![not_an_object()]);
     };
     let mut problems = Vec::new();
-    let mut merged = match doc.get("data") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(o)) => o.clone(),
-        Some(_) => {
-            problems.push(Problem {
-                path: "/data".into(),
-                message: "\"data\" is an object of named values".into(),
-                hint: None,
-            });
-            Map::new()
-        }
-    };
-    match data {
-        None | Some(Value::Null) => {}
-        Some(Value::Object(o)) => {
-            for (k, v) in o {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        Some(_) => problems.push(Problem {
-            path: String::new(),
-            message: "the data handed over is not an object of named values".into(),
-            hint: None,
-        }),
-    }
+    let merged = merge(doc, data, &mut problems);
     let components = match doc.get("components") {
         None | Some(Value::Null) => None,
         Some(Value::Object(o)) => {
@@ -1729,8 +1831,72 @@ pub fn expand(doc: &Value, data: Option<&Value>, limits: &Limits) -> Result<Valu
     if !problems.is_empty() {
         return Err(problems);
     }
+    let locale = locale(doc);
+    let (merged, work) = calculate(doc, merged, locale, limits)?;
+    let data = Value::Object(merged);
+    let mut expander = Expander::new(&data, components, locale, limits);
+    expander.work = work;
+    let mut out = Map::new();
+    for (key, value) in doc {
+        if key == "data" || key == "components" || key == "let" {
+            continue;
+        }
+        let filled = expander.at(key, |e| e.value(value));
+        out.insert(key.clone(), filled);
+    }
+    if expander.problems.is_empty() {
+        Ok(Value::Object(out))
+    } else {
+        Err(expander.problems)
+    }
+}
+
+/// The data of a document with what the caller hands over laid over it.
+fn merge(
+    doc: &Map<String, Value>,
+    data: Option<&Value>,
+    problems: &mut Vec<Problem>,
+) -> Map<String, Value> {
+    let mut merged = match doc.get("data") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(o)) => o.clone(),
+        Some(_) => {
+            problems.push(Problem {
+                path: "/data".into(),
+                message: "\"data\" is an object of named values".into(),
+                hint: None,
+            });
+            Map::new()
+        }
+    };
+    match data {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(o)) => {
+            for (k, v) in o {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        Some(_) => problems.push(Problem {
+            path: String::new(),
+            message: "the data handed over is not an object of named values".into(),
+            hint: None,
+        }),
+    }
+    merged
+}
+
+fn locale(doc: &Map<String, Value>) -> Locale {
     let lang = doc.get("lang").and_then(Value::as_str).unwrap_or("en");
-    let region = doc.get("region").and_then(Value::as_str);
+    Locale::of(lang, doc.get("region").and_then(Value::as_str))
+}
+
+/// Adds the values of `let` to the data. Gives the steps it took as well.
+fn calculate(
+    doc: &Map<String, Value>,
+    mut merged: Map<String, Value>,
+    locale: Locale,
+    limits: &Limits,
+) -> Result<(Map<String, Value>, usize), Vec<Problem>> {
     let mut work = 0;
     // Calculated values join the data, one after the other.
     match doc.get("let") {
@@ -1754,10 +1920,10 @@ pub fn expand(doc: &Value, data: Option<&Value>, limits: &Limits) -> Result<Valu
             })?;
             for (name, expr) in ordered {
                 let data = Value::Object(std::mem::take(&mut merged));
-                let mut expander = Expander::new(&data, None, Locale::of(lang, region), limits);
+                let mut expander = Expander::new(&data, None, locale, limits);
                 expander.work = work;
                 expander.path = vec!["let".to_owned(), name.clone()];
-                let result = expander.evaluate(expr).map(|(v, _)| v.into_json());
+                let result = expander.evaluate(expr).map(Val::into_json);
                 if let Err(fail) = result {
                     expander.report(fail);
                     return Err(expander.problems);
@@ -1780,21 +1946,88 @@ pub fn expand(doc: &Value, data: Option<&Value>, limits: &Limits) -> Result<Valu
             }]);
         }
     }
-    let data = Value::Object(merged);
-    let mut expander = Expander::new(&data, components, Locale::of(lang, region), limits);
-    expander.work = work;
-    let mut out = Map::new();
-    for (key, value) in doc {
-        if key == "data" || key == "components" || key == "let" {
-            continue;
+    Ok((merged, work))
+}
+
+/// Fills single texts, for documents that are not JSON, such as the cells of
+/// a finished spreadsheet.
+///
+/// ```
+/// use medu_template::{Filler, Limits};
+/// use serde_json::json;
+///
+/// let words = json!({ "lang": "de", "data": { "qty": 3, "price": 1.5 }, "let": { "sum": "qty * price" } });
+/// let mut filler = Filler::new(&words, None, &Limits::default()).expect("sound data");
+/// assert_eq!(filler.text("{{sum}}", "/Offer/B2"), Ok(json!(4.5)));
+/// assert_eq!(filler.text("{{sum | currency:EUR}}", "/Offer/B3"), Ok(json!("4,50\u{a0}€")));
+/// assert_eq!(filler.text("{{som}}", "/Offer/B4").unwrap_err()[0].path, "/Offer/B4");
+/// ```
+#[derive(Debug, Clone)]
+pub struct Filler {
+    data: Value,
+    locale: Locale,
+    limits: Limits,
+    nodes: usize,
+    bytes: usize,
+    work: usize,
+}
+
+impl Filler {
+    /// Reads `data`, `let`, `lang` and `region` of an object; anything else in
+    /// it is left alone. `data` given here is laid over the object's own.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the data or the calculated values.
+    pub fn new(words: &Value, data: Option<&Value>, limits: &Limits) -> Result<Self, Vec<Problem>> {
+        let Value::Object(words) = words else {
+            return Err(vec![not_an_object()]);
+        };
+        let mut problems = Vec::new();
+        let merged = merge(words, data, &mut problems);
+        if !problems.is_empty() {
+            return Err(problems);
         }
-        let filled = expander.at(key, |e| e.value(value));
-        out.insert(key.clone(), filled);
+        let locale = locale(words);
+        let (merged, work) = calculate(words, merged, locale, limits)?;
+        Ok(Self {
+            data: Value::Object(merged),
+            locale,
+            limits: limits.clone(),
+            nodes: 0,
+            bytes: 0,
+            work,
+        })
     }
-    if expander.problems.is_empty() {
-        Ok(Value::Object(out))
-    } else {
-        Err(expander.problems)
+
+    /// Fills a text. A text that is nothing but one placeholder gives the
+    /// value with its kind; a format makes it a text. `path` says in problems
+    /// where the text stands. All texts together are held to the limits.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the placeholders of this text.
+    pub fn text(&mut self, text: &str, path: &str) -> Result<Value, Vec<Problem>> {
+        let mut e = Expander::new(&self.data, None, self.locale, &self.limits);
+        e.base = path;
+        (e.nodes, e.bytes, e.work) = (self.nodes, self.bytes, self.work);
+        let out = e.string(text);
+        e.count(&out);
+        let (nodes, bytes, work, problems) = (e.nodes, e.bytes, e.work, e.problems);
+        (self.nodes, self.bytes, self.work) = (nodes, bytes, work);
+        if problems.is_empty() {
+            Ok(out)
+        } else {
+            Err(problems)
+        }
+    }
+}
+
+fn not_an_object() -> Problem {
+    Problem {
+        path: String::new(),
+        message: "the document is not an object".into(),
+        hint: None,
     }
 }
 
@@ -2139,5 +2372,71 @@ mod tests {
         assert!(!is_template(&json!(["data"])));
         let p = first_problem(json!({ "components": { "a/b": 1 } }));
         assert_eq!(p.path, "/components/a~1b");
+    }
+
+    #[test]
+    fn single_texts() {
+        let words = json!({ "lang": "de", "data": { "n": 2, "d": "2026-12-18", "l": [1, 2] },
+            "let": { "twice": "n * 2" }, "other": "{{nope}}" });
+        let mut f = Filler::new(&words, Some(&json!({ "n": 5 })), &Limits::default()).expect("ok");
+        for (text, value) in [
+            ("{{twice}}", json!(10)),
+            ("{{ n > 1 }}", json!(true)),
+            ("{{l}}", json!([1, 2])),
+            ("{{d}}", json!("2026-12-18")),
+            ("{{d | date}}", json!("18. Dezember 2026")),
+            ("{{n}} ", json!("5 ")),
+            (r"\{{n}} {{n}}", json!("{{n}} 5")),
+            (r"\{{", json!("{{")),
+            ("", json!("")),
+            ("ä{{n}}ö", json!("ä5ö")),
+        ] {
+            assert_eq!(f.text(text, ""), Ok(value), "{text}");
+        }
+        let p = f
+            .text("a {{x}} {{n | nope}}", "/Sheet/A1")
+            .expect_err("bad");
+        assert_eq!(p.len(), 2);
+        assert!(p.iter().all(|p| p.path == "/Sheet/A1"));
+        assert!(f.text("{{n", "").is_err());
+        // A mistake in one text does not harm the next one.
+        assert_eq!(f.text("{{n}}", ""), Ok(json!(5)));
+        let bad = json!({ "let": { "a": "b" } });
+        assert_eq!(
+            Filler::new(&bad, None, &Limits::default()).expect_err("bad")[0].path,
+            "/let/a"
+        );
+    }
+
+    #[test]
+    fn texts_share_the_limits() {
+        let words = json!({ "data": { "x": "y".repeat(1000) } });
+        let limits = Limits {
+            max_bytes: 10_000,
+            ..Limits::default()
+        };
+        let mut f = Filler::new(&words, None, &limits).expect("ok");
+        assert_eq!((0..20).filter(|_| f.text("{{x}}", "").is_ok()).count(), 10);
+        // One text of many placeholders stops early as well.
+        let doc = json!({ "data": { "x": "y".repeat(1_000_000) }, "content": "{{x}} ".repeat(1_000_000) });
+        let p = expand(&doc, None, &Limits::default()).expect_err("large");
+        assert!(p[0].message.contains("bytes of text"), "{p:?}");
+    }
+
+    #[test]
+    fn placeholders_are_listed() {
+        let text = r"ü {{ a.b | currency:EUR }} \{{no}} {{sum(l.*.p) + a.b * l.0.p}}{{ 1 + }} {{x";
+        let found = placeholders(text);
+        assert_eq!(found.len(), 4);
+        assert_eq!(&text[found[0].range.clone()], "{{ a.b | currency:EUR }}");
+        assert_eq!(found[0].expression, "a.b | currency:EUR");
+        assert_eq!(found[0].paths, ["a.b"]);
+        assert_eq!(found[0].formats, ["currency"]);
+        assert_eq!(found[1].paths, ["l.*.p", "a.b", "l.0.p"]);
+        assert!(found[1].problem.is_none());
+        assert!(found[2].problem.is_some());
+        assert_eq!(&text[found[3].range.clone()], "{{x");
+        assert!(found[3].problem.is_some());
+        assert!(placeholders("no } { braces").is_empty());
     }
 }

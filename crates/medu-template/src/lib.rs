@@ -25,4 +25,4 @@ mod problem;
 mod template;
 
 pub use problem::{Problem, closest, suggest};
-pub use template::{Limits, expand, is_template};
+pub use template::{Filler, Limits, Placeholder, expand, is_template, placeholders};
