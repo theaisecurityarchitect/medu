@@ -296,7 +296,7 @@ fn mistakes_are_explained() {
     let e = refused(b"%PDF-1.7 and nothing else".to_vec());
     assert!(e.contains("damaged"), "{e}");
     let mut locked = page("", "", &[]);
-    locked.extend(b"\ntrailer<</Encrypt 9 0 R>>");
+    locked.extend(b"\ntrailer<</Root 1 0 R/Encrypt 9 0 R>>");
     let e = refused(locked);
     assert!(e.contains("encrypted"), "{e}");
     let e = refused(b"GIF89a\x01\0\x01\0\0\0\0;".to_vec());
@@ -873,4 +873,318 @@ fn pictures_count_once() {
     let content = "q 10 0 0 10 95 45 cm /I Do Q ".repeat(100);
     let (seen, warnings) = pixels(page(&content, "/XObject<</I 5 0 R>>", &[picture]));
     assert_eq!((at(&seen, 100, 50), warnings.len()), ([0; 3], 0));
+}
+
+/// Every step that unpacks something is measured, and what a part leaves to
+/// the parts it uses counts there.
+#[test]
+fn the_ways_around_the_measures_are_closed() {
+    let start = Instant::now();
+    let bomb = packed(&packed(&vec![b' '; 200 << 20]));
+    let chain = |first: &str, data: &[u8]| {
+        let about = format!("/Filter[{first}/FlateDecode/FlateDecode]");
+        refused(file(&[
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 4 0 R>>".to_vec(),
+            part(&about, data),
+        ]))
+    };
+    let mut runs: Vec<u8> = bomb
+        .chunks(128)
+        .flat_map(|c| [&[c.len() as u8 - 1], c].concat())
+        .collect();
+    runs.push(128);
+    for (first, data) in [("/Crypt", &bomb), ("/RunLengthDecode", &runs)] {
+        let e = chain(first, data);
+        assert!(e.contains("too large"), "{first}: {e}");
+    }
+
+    let form = "/Subtype/Form/BBox[0 0 200 100]/Resources<<>>";
+    let letter = "/Font<</T<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]\
+        /FirstChar 97/LastChar 97/Widths[1]/Encoding<</Differences[97/a]>>/CharProcs<</a 6 0 R>>\
+        /Resources<<>>>>>>/XObject<</X 5 0 R>>";
+    let helvetica = format!("{HELVETICA}/XObject<</X 5 0 R>>");
+    let names = (0..21).map(|i| format!("/N{i}")).collect::<String>();
+    let tint = format!("/ColorSpace<</C[/DeviceN[{names}]/DeviceGray 5 0 R]>>");
+    let sampled = format!(
+        "/FunctionType 0/Domain[{}]/Range[0 1]/Size[{}]/BitsPerSample 1",
+        "0 1 ".repeat(21),
+        "2 ".repeat(21)
+    );
+    let bits = "/FunctionType 0/Domain[0 1]/Range[0 1 0 1 0 1]/Size[40000000]/BitsPerSample 1";
+    for (content, resources, objects, expected) in [
+        // A font, a way to write and dashes that are set outside of a form.
+        (
+            "BT /T 1 Tf /X Do ET".to_owned(),
+            letter,
+            vec![
+                part(form, format!("({}) Tj", "a".repeat(20_000)).as_bytes()),
+                part("", format!("10 0 d0 {}", "q Q ".repeat(20_000)).as_bytes()),
+            ],
+            "too large",
+        ),
+        (
+            "BT /F 5 Tf 7 Tr /X Do ET".into(),
+            &helvetica,
+            vec![part(form, format!("({}) Tj", "A".repeat(9000)).as_bytes())],
+            "shape of letters",
+        ),
+        (
+            format!("[{}] 0 d /X Do", "1 ".repeat(100_000)),
+            &helvetica,
+            vec![part(form, b"0 0 m 9 9 l S")],
+            "too many dashes",
+        ),
+        // A colour of many inks looks at each corner of its table.
+        (
+            format!(
+                "/C cs {}",
+                format!("{}scn 1 1 5 5 re f ", ".5 ".repeat(21)).repeat(200)
+            ),
+            &tint,
+            vec![part(&sampled, &vec![0; 1 << 18])],
+            "",
+        ),
+        // One bit in the file is a number in memory.
+        (
+            "/C cs .5 scn 0 0 9 9 re f".into(),
+            "/ColorSpace<</C[/Separation/X/DeviceRGB 5 0 R]>>",
+            vec![part(bits, &vec![0; 15_000_000])],
+            "too large",
+        ),
+        (
+            "/S sh".into(),
+            "/Shading<</S 5 0 R>>",
+            vec![part(
+                "/ShadingType 5/VerticesPerRow 1000/ColorSpace/DeviceGray/BitsPerCoordinate 1\
+                 /BitsPerComponent 1/Decode[0 200 0 200 0 1]",
+                &vec![0; 4_000_000],
+            )],
+            "too large",
+        ),
+        (
+            format!("0 0 m {}B", "0 0 1 1 v ".repeat(1_500_000)),
+            "",
+            vec![],
+            "outline with too many pieces",
+        ),
+    ] {
+        let e = refused(page(&content, resources, &objects));
+        assert!(
+            e.contains(expected) && e.contains("cannot be shown"),
+            "{expected}: {e}"
+        );
+    }
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+/// Words about PDF files are no reason to refuse one.
+#[test]
+fn words_about_files_are_only_words() {
+    let lines = "(The word stream, and up the stream with /Encrypt) Tj 0 1 Td ".repeat(300);
+    let content = format!("BT /F 1 Tf 9 9 Td {lines} ET");
+    let data = page(&content, HELVETICA, &[]);
+    assert!(draw(&doc(1), data.clone(), PageFormat::Svg).is_ok());
+    // The word for protection may be written with escapes.
+    let text = String::from_utf8(data).unwrap();
+    let locked = text.replace("/Root 1 0 R", "/Root 1 0 R/#45ncrypt<</Filter/Standard>>");
+    let e = refused(locked.into_bytes());
+    assert!(e.contains("encrypted"), "{e}");
+}
+
+/// A tile may be far larger than the page before it is made small.
+#[test]
+fn large_tiles_that_are_made_small_are_whole() {
+    let tile = part(
+        "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 1000 1000]/XStep 1000/YStep 1000\
+         /Matrix[.05 0 0 .05 0 0]/Resources<<>>",
+        b"1 0 0 rg 100 100 300 300 re f 0 0 1 rg 600 600 300 300 re f",
+    );
+    let content = "/Pattern cs /P scn 0 0 200 100 re f";
+    let (seen, warnings) = pixels(page(content, "/Pattern<</P 5 0 R>>", &[tile]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (x, y) in [(0, 0), (50, 0), (150, 50)] {
+        assert_eq!(at(&seen, x + 10, 99 - y - 10), RED, "{x} {y}");
+        assert_eq!(at(&seen, x + 35, 99 - y - 35), [0, 0, 255], "{x} {y}");
+        assert_eq!(at(&seen, x + 35, 99 - y - 10), WHITE, "{x} {y}");
+    }
+}
+
+#[test]
+fn words_in_the_colour_of_what_is_behind_them_are_reported() {
+    let text = "BT /F 12 Tf 20 50 Td (HIDDEN words) Tj ET";
+    let white = format!("1 g {text}");
+    let black = format!("0 g {text}");
+    let turned = |m: &str| format!("0 g BT /F 12 Tf {m} Tm (HIDDEN words) Tj ET");
+    let mode = |name: &str| format!("{HELVETICA}/ExtGState<</G<</BM/{name}>>>>");
+    let sweep = |from: &str, to: &str| {
+        format!(
+            "/ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 200 0]/Extend[true true]\
+             /Function<</FunctionType 2/Domain[0 1]/C0[{from}]/C1[{to}]/N 1>>"
+        )
+    };
+    let pattern = |from: &str, to: &str| {
+        format!(
+            "{HELVETICA}/Pattern<</P<</PatternType 2/Shading<<{}>>>>>>",
+            sweep(from, to)
+        )
+    };
+    let masked = format!("{HELVETICA}/ExtGState<</G<</SMask<</S/Luminosity/G 5 0 R>>>>>>");
+    let mask = |inner: &str, more: &str| {
+        let about = "/Subtype/Form/BBox[0 0 200 100]/Group<</S/Transparency/CS/DeviceGray>>";
+        vec![part(&format!("{about}{more}"), inner.as_bytes())]
+    };
+    let dark = format!(
+        "/Resources<</Shading<</S<<{}>>>>>>",
+        sweep("0 0 0", "0 0 0")
+    );
+    let light = format!(
+        "/Resources<</Shading<</S<<{}>>>>>>",
+        sweep("0 0 0", "1 1 1")
+    );
+    let tile =
+        "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 9 9]/XStep 9/YStep 9/Resources<<>>";
+    let tiled = format!("{HELVETICA}/Pattern<</P 5 0 R>>");
+    let plain = HELVETICA.to_owned();
+    let painted = format!("/Pattern cs /P scn {text}");
+    let halves = "1 g 0 0 200 100 re f 0 g 0 0 60 100 re f 60 0 140 100 re f";
+    for (name, content, resources, objects, expected) in [
+        (
+            "painted where nobody looks",
+            format!("q 0 0 1 1 re W n 1 0 0 rg 0 0 200 100 re f Q {white}"),
+            plain.clone(),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "covered again",
+            format!("1 0 0 rg 0 0 200 100 re f 1 g 0 0 200 100 re f {white}"),
+            plain.clone(),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "painted",
+            format!("1 0 0 rg 0 0 200 100 re f {white}"),
+            plain.clone(),
+            vec![],
+            "",
+        ),
+        (
+            "on a thick line",
+            format!("0 0 1 RG 30 w 0 54 m 200 54 l S {white}"),
+            plain.clone(),
+            vec![],
+            "",
+        ),
+        (
+            "beside a thick line",
+            format!("0 0 1 RG 9 w 0 0 m 200 0 l 200 100 l S {white}"),
+            plain.clone(),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "lighten",
+            format!("/G gs {black}"),
+            mode("Lighten"),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "screen",
+            format!("/G gs {black}"),
+            mode("Screen"),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "multiply",
+            format!("/G gs {black}"),
+            mode("Multiply"),
+            vec![],
+            "",
+        ),
+        (
+            "difference",
+            format!("/G gs {white}"),
+            mode("Difference"),
+            vec![],
+            "",
+        ),
+        (
+            "white gradient",
+            painted.clone(),
+            pattern("1 1 1", "1 1 1"),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "gradient",
+            painted.clone(),
+            pattern("1 1 1", "1 0 0"),
+            vec![],
+            "",
+        ),
+        (
+            "empty tile",
+            painted.clone(),
+            tiled.clone(),
+            vec![part(tile, b"")],
+            "colour of the paper",
+        ),
+        (
+            "tile",
+            painted,
+            tiled,
+            vec![part(tile, b"1 0 0 rg 0 0 5 5 re f")],
+            "",
+        ),
+        (
+            "black mask",
+            format!("/G gs {black}"),
+            masked.clone(),
+            mask("/S sh", &dark),
+            "cut off",
+        ),
+        (
+            "mask",
+            format!("/G gs {black}"),
+            masked.clone(),
+            mask("/S sh", &light),
+            "",
+        ),
+        (
+            "mask of two halves",
+            format!("/G gs {black}"),
+            masked,
+            mask(halves, ""),
+            "cut off",
+        ),
+        (
+            "narrow",
+            turned(".001 0 0 100 20 0"),
+            plain.clone(),
+            vec![],
+            "smaller than one point",
+        ),
+        (
+            "flat",
+            turned("100 0 0 .001 0 50"),
+            plain.clone(),
+            vec![],
+            "smaller than one point",
+        ),
+        ("turned", turned("0 1 -1 0 50 5"), plain, vec![], ""),
+    ] {
+        let data = page(&content, &resources, &objects);
+        let (_, warnings) = draw(&doc(1), data, PageFormat::Svg).unwrap();
+        let right = if expected.is_empty() {
+            warnings.is_empty()
+        } else {
+            warnings.iter().any(|w| w.contains(expected))
+        };
+        assert!(right, "{name}: {warnings:?}");
+    }
 }

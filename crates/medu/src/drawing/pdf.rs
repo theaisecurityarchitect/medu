@@ -45,19 +45,31 @@ use crate::paint::{Paint, PaintBase, Placed, PlacedKind, Spread, Tile};
 const MAX_UNPACKED: usize = 512 << 20;
 /// The most bytes a part may have that is no picture.
 pub const MAX_PART: usize = 32 << 20;
-/// Parts packed in ways whose result is not measured may be this large; they
-/// grow to a thousand times their size at most.
-const MAX_ODD: usize = 256 << 10;
 /// The most bytes of a program that computes colours. It runs once for each
 /// pixel of a gradient.
 pub const MAX_PROGRAM: usize = 16 << 10;
 /// The most pixels of a gradient that has to be drawn as a picture.
 const MAX_SHADE: f64 = 4.0e6;
+/// What computing the colours of one may cost, in tenths of a microsecond.
+const MAX_SHADING: f64 = 1.0e8;
+/// What all gradients of a page may cost, in pixels of simple ones. Those that
+/// come late on a page with very many are drawn coarser.
+const MAX_SHADED: f64 = 16.0 * MAX_SHADE;
+/// The most pieces of outlines on a page.
+const MAX_OUTLINES: usize = MAX_PIECES / 2;
 /// How often the pieces of a pattern may lie over each other.
 const MAX_OVERLAPS: f64 = 1024.0;
 /// The most corners of patches and triangles in such a gradient.
 const MAX_MESH: usize = 50_000;
 
+/// How thick a letter is at least that can be seen, in thousandths of its
+/// size.
+const THINNEST: f64 = 2.0;
+/// The most letters that one sign stands for. There are some in Arabic that
+/// stand for a whole sentence.
+const MANY: usize = 20;
+
+const WORDY: &str = "has a sign that stands for many letters, which may not be what it looks like";
 const UNSEEN: &str = "has words that cannot be seen, which are left out";
 const UNREADABLE: &str = "has a picture that cannot be read";
 const TOO_MANY: &str = "has a picture with too many pixels, which is left out";
@@ -74,6 +86,7 @@ enum Filter {
     Jpeg2000,
     Fax,
     Jbig2,
+    /// One that changes nothing, or that is not known and passed over.
     Other,
 }
 
@@ -197,12 +210,12 @@ fn lzw_length(data: &[u8], early: bool, limit: usize) -> Option<usize> {
 }
 
 /// All values a setting has for the filters of a part.
-fn settings(stream: &Stream<'_>, name: &str) -> Vec<u32> {
+fn settings(dict: &Dict<'_>, name: &str) -> Vec<u32> {
     let mut found = Vec::new();
     for key in ["DP", "DecodeParms"] {
-        if let Some(one) = stream.dict().get::<Dict<'_>>(key) {
+        if let Some(one) = dict.get::<Dict<'_>>(key) {
             found.extend(one.get::<u32>(name));
-        } else if let Some(all) = stream.dict().get::<Array<'_>>(key) {
+        } else if let Some(all) = dict.get::<Array<'_>>(key) {
             found.extend(
                 all.iter::<Object<'_>>()
                     .filter_map(|o| o.into_dict()?.get::<u32>(name)),
@@ -223,7 +236,7 @@ fn side(stream: &Stream<'_>, long: &str, short: &str) -> u64 {
 fn inner_pixels(stream: &Stream<'_>, data: &[u8], filter: Filter) -> (u64, u64) {
     match filter {
         Filter::Fax => {
-            let most = |name| settings(stream, name).into_iter().max();
+            let most = |name| settings(stream.dict(), name).into_iter().max();
             let columns = u64::from(most("Columns").unwrap_or(0).max(1728));
             let rows = match side(stream, "Height", "H") {
                 0 => most("Rows").map_or(0, u64::from),
@@ -289,36 +302,63 @@ pub struct Unpacked {
 
 /// How large a part is once it is unpacked, up to a limit.
 pub fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
-    grown(&stream.raw_data(), &filters(stream), Some(stream), limit)
+    let filters = filters(stream);
+    grown(
+        &stream.raw_data(),
+        &filters,
+        stream.dict(),
+        Some(stream),
+        limit,
+        None,
+    )
 }
 
 /// How large something gets by some filters, up to a limit. Pictures are
-/// measured if it is known what is said about them.
+/// measured if it is known what is said about them. What comes out is kept if
+/// that is wanted.
 fn grown(
     data: &[u8],
     filters: &[Filter],
+    dict: &Dict<'_>,
     stream: Option<&Stream<'_>>,
     limit: usize,
+    keep: Option<&mut Vec<u8>>,
 ) -> Option<Unpacked> {
+    let filters: Vec<Filter> = filters
+        .iter()
+        .copied()
+        .filter(|f| *f != Filter::Other)
+        .collect();
+    // Nobody packs something more often.
+    if filters.len() > 8 {
+        return None;
+    }
+    let guessed = settings(dict, "Predictor").into_iter().any(|p| p > 1);
     let bytes = |bytes| (bytes <= limit).then_some(Unpacked { bytes, pixels: 0 });
     let mut now = Cow::Borrowed(data);
     for (i, filter) in filters.iter().enumerate() {
         let last = i + 1 == filters.len();
+        if !last && guessed && matches!(filter, Filter::Flate | Filter::Lzw) {
+            // What the next one gets is not what comes out here.
+            return None;
+        }
+        let measure = last && keep.is_none();
         match filter {
-            Filter::Flate if last => return bytes(inflated(&now, limit, None)?),
+            Filter::Flate if measure => return bytes(inflated(&now, limit, None)?),
             Filter::Flate => {
-                let mut keep = Vec::new();
-                inflated(&now, limit, Some(&mut keep))?;
-                now = keep.into();
+                let mut out = Vec::new();
+                inflated(&now, limit, Some(&mut out))?;
+                now = out.into();
             }
-            Filter::Lzw if last => {
+            Filter::Lzw if measure => {
                 // There are two ways to read it, and either may be meant.
                 let most = lzw_length(&now, true, limit)?;
                 let most = most.max(lzw_length(&now, false, limit)?);
                 return bytes(most);
             }
-            // Two bytes become 128 at most.
-            Filter::RunLength if last => return bytes(now.len().saturating_mul(64)),
+            // Not seen anywhere but in files made to do harm.
+            Filter::Lzw => return None,
+            Filter::RunLength => now = repeated(&now, limit)?.into(),
             Filter::Hex => now = from_letters(&now, false).into(),
             Filter::Ascii85 => now = from_letters(&now, true).into(),
             Filter::Fax | Filter::Jbig2 | Filter::Jpeg | Filter::Jpeg2000 => {
@@ -330,11 +370,106 @@ fn grown(
                 let bytes = usize::try_from(pixels.saturating_mul(each)).ok()?;
                 return (bytes <= limit).then_some(Unpacked { bytes, pixels });
             }
-            _ if now.len() <= MAX_ODD => return bytes(now.len()),
-            _ => return None,
+            Filter::Other => {}
         }
     }
-    bytes(now.len())
+    let size = now.len();
+    if size > limit {
+        return None;
+    }
+    if let Some(keep) = keep {
+        *keep = if guessed {
+            from_guesses(&now, dict)?
+        } else {
+            now.into_owned()
+        };
+    }
+    bytes(size)
+}
+
+/// What comes out of bytes that say how often something is repeated.
+fn repeated(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(n) = data.get(at).map(|n| usize::from(*n)) {
+        match n {
+            0..=127 => {
+                let end = (at + n + 2).min(data.len());
+                out.extend_from_slice(&data[at + 1..end]);
+                at += n + 2;
+            }
+            128 => break,
+            _ => {
+                let b = data.get(at + 1)?;
+                out.resize(out.len() + 257 - n, *b);
+                at += 2;
+            }
+        }
+        if out.len() > limit {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Undoes that each byte of a table was written as the difference to those
+/// around it.
+fn from_guesses(data: &[u8], dict: &Dict<'_>) -> Option<Vec<u8>> {
+    let one = |name, usual: usize| match settings(dict, name).as_slice() {
+        [] => Some(usual),
+        [one] => usize::try_from(*one).ok(),
+        _ => None,
+    };
+    let (kind, colors) = (one("Predictor", 1)?, one("Colors", 1)?);
+    let (bits, columns) = (one("BitsPerComponent", 8)?, one("Columns", 1)?);
+    let pixel = colors.checked_mul(bits)?;
+    let row = columns.checked_mul(pixel)?.div_ceil(8);
+    let pixel = pixel.div_ceil(8);
+    if row == 0 || kind == 2 && bits != 8 || !matches!(kind, 2 | 10..=15) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    let step = if kind == 2 { row } else { row + 1 };
+    for line in data.chunks(step) {
+        let (way, line) = match line {
+            _ if kind == 2 => (1, line),
+            [way, line @ ..] => (*way, line),
+            [] => break,
+        };
+        let begin = out.len();
+        for (i, b) in line.iter().enumerate() {
+            let above = |back: usize| {
+                let at = (begin + i).checked_sub(row + back)?;
+                (i >= back).then(|| out.get(at).copied()).flatten()
+            };
+            let left = if i >= pixel {
+                out[begin + i - pixel]
+            } else {
+                0
+            };
+            let up = above(0).unwrap_or(0);
+            let guess = match way {
+                1 => left,
+                2 => up,
+                3 => u16::midpoint(left.into(), up.into()) as u8,
+                4 => {
+                    let corner = above(pixel).unwrap_or(0);
+                    let [a, b, c] = [left, up, corner].map(i16::from);
+                    let (pa, pb, pc) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs());
+                    if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        corner
+                    }
+                }
+                _ => 0,
+            };
+            out.push(b.wrapping_add(guess));
+        }
+    }
+    Some(out)
 }
 
 /// Whether what a picture shares with others is of a sound size.
@@ -353,19 +488,28 @@ fn shared_fits(picture: &Stream<'_>) -> bool {
 
 /// How many bytes come out of a deflated part, up to a limit.
 fn inflated(data: &[u8], limit: usize, mut keep: Option<&mut Vec<u8>>) -> Option<usize> {
-    let mut all = 0;
-    let mut buf = vec![0; 1 << 16];
+    const BACK: usize = 1 << 15;
     // Some files lack the two bytes at the front.
-    let mut from: Box<dyn Read + '_> = match data {
-        [a, b, ..]
+    let data = match data {
+        [a, b, rest @ ..]
             if a & 0x0f == 8
                 && (u16::from(*a) << 8 | u16::from(*b)).is_multiple_of(31)
                 && b & 0x20 == 0 =>
         {
-            Box::new(flate2::read::DeflateDecoder::new(&data[2..]))
+            rest
         }
-        _ => Box::new(flate2::read::DeflateDecoder::new(data)),
+        _ => data,
     };
+    // The reader takes what is said to stand in front of the beginning as
+    // zeros. So there are some here, as a block that is not packed.
+    let mut front = vec![0x00, 0x00, 0x80, 0xff, 0x7f];
+    front.resize(front.len() + BACK, 0);
+    let mut from = flate2::read::DeflateDecoder::new(front.chain(data));
+    let mut all = 0;
+    let mut buf = vec![0; BACK];
+    if from.read_exact(&mut buf).is_err() {
+        return Some(0);
+    }
     // What is damaged counts up to the mistake.
     while let Ok(n @ 1..) = from.read(&mut buf) {
         all += n;
@@ -395,6 +539,10 @@ fn named(dict: &Dict<'_>) -> Option<Vec<Filter>> {
         _ => Filter::Other,
     };
     let mut all = Vec::new();
+    // The reader takes one of them, and not always the same.
+    if dict.contains_key("F") && dict.contains_key("Filter") {
+        return None;
+    }
     for key in ["F", "Filter"] {
         match dict.get_raw::<Object<'_>>(key) {
             None => {}
@@ -483,13 +631,19 @@ fn looked_through(data: &[u8]) -> std::result::Result<usize, String> {
                     if let Some(dict) = Dict::from_bytes(&data[from..]) {
                         // With or without its brackets.
                         let long = dict.data().len();
-                        let end = dict.data().as_ptr() as usize - data.as_ptr() as usize + long;
-                        let mut then = after_blanks(data, end);
+                        let closed = dict.data().as_ptr() as usize - data.as_ptr() as usize + long;
+                        let mut then = after_blanks(data, closed);
                         if data[then..].starts_with(b">>") {
                             then = after_blanks(data, then + 2);
                         }
                         searched += then - from;
                         if data[then..].starts_with(b"stream") {
+                            // The reader looks for the end of each part anew.
+                            let from = then + 6;
+                            if end < from {
+                                end = find(data, b"endstream", from).unwrap_or(data.len());
+                            }
+                            searched = searched.saturating_add(end.saturating_sub(from));
                             found.push(Found {
                                 number: object_number(&data[..at - 1]),
                                 dict,
@@ -500,14 +654,6 @@ fn looked_through(data: &[u8]) -> std::result::Result<usize, String> {
                         searched += data.len() - from;
                     }
                 }
-            }
-            b's' if rest.starts_with(b"stream") && !data[..at - 1].ends_with(b"end") => {
-                at += 5;
-                if end < at {
-                    end = find(data, b"endstream", at).unwrap_or(data.len());
-                }
-                // The reader looks for the end of each part anew.
-                searched = searched.saturating_add(end.saturating_sub(at));
             }
             _ => {}
         }
@@ -533,15 +679,8 @@ fn looked_through(data: &[u8]) -> std::result::Result<usize, String> {
             None => end,
         };
         let packed = &packed[..end.min(packed.len())];
-        let size = match (filters.as_slice(), keep) {
-            ([], Some(keep)) => {
-                keep.extend_from_slice(&packed[..packed.len().min(MAX_PART)]);
-                Some(packed.len())
-            }
-            ([Filter::Flate], Some(keep)) => inflated(packed, MAX_PART, Some(keep)),
-            _ => grown(packed, &filters, None, MAX_PART).map(|n| n.bytes),
-        };
-        all += size.unwrap_or(MAX_UNPACKED + 1);
+        let size = grown(packed, &filters, &part.dict, None, MAX_PART, keep);
+        all += size.map_or(MAX_UNPACKED + 1, |n| n.bytes);
         (all <= MAX_UNPACKED).then_some(()).ok_or_else(large)
     };
     // The tables come first: only they say which parts hold others.
@@ -568,9 +707,49 @@ fn large() -> String {
     "its parts are too large once they are unpacked".to_owned()
 }
 
+/// Whether a file says how it is encrypted, in the same place where it says
+/// what its first part is.
+fn is_encrypted(data: &[u8]) -> std::result::Result<bool, String> {
+    // Letters of a name may be written as numbers.
+    let is_name = |at: usize| {
+        let mut rest = data.get(at + 1..).unwrap_or_default().iter();
+        b"Encrypt".iter().all(|wanted| match rest.next() {
+            Some(b'#') => {
+                let mut digit = || char::from(*rest.next()?).to_digit(16);
+                digit().zip(digit()).map(|(a, b)| a * 16 + b) == Some(u32::from(*wanted))
+            }
+            found => found == Some(wanted),
+        })
+    };
+    let mut names = (0..data.len()).filter(|i| data[*i] == b'/');
+    if !names.any(is_name) {
+        return Ok(false);
+    }
+    // The word may stand anywhere, also in a text.
+    let (mut at, mut searched) = (0, 0_usize);
+    while let Some(begin) = find(data, b"<<", at) {
+        at = begin + 1;
+        if data.get(after_blanks(data, begin + 2)) != Some(&b'/') {
+            continue;
+        }
+        let long = match Dict::from_bytes(&data[begin..]) {
+            Some(dict) if dict.contains_key("Encrypt") && dict.contains_key("Root") => {
+                return Ok(true);
+            }
+            Some(dict) => dict.data().len(),
+            None => data.len() - begin,
+        };
+        searched = searched.saturating_add(long);
+        if searched / 256 > data.len() {
+            return Err("it is damaged".into());
+        }
+    }
+    Ok(false)
+}
+
 /// Opens a file after looking whether it can be unpacked without harm.
 pub fn open(data: &FileBytes) -> std::result::Result<Source, String> {
-    if find(data, b"/Encrypt", 0).is_some() {
+    if is_encrypted(data)? {
         return Err("it is encrypted; save it without protection first".into());
     }
     let mut all = looked_through(data)?;
@@ -647,8 +826,9 @@ type Shown = Option<(Arc<Picture>, (f64, f64))>;
 /// What is known of a page from drawing it before.
 #[derive(Default)]
 struct Known {
-    /// Whether it cuts things to letters. `None` before it was weighed.
-    weighed: Option<bool>,
+    /// Whether it cuts things to letters, and what a colour of its gradients
+    /// costs. `None` before it was weighed.
+    weighed: Option<(bool, u64)>,
     ways: HashMap<u128, Way>,
     /// Its pictures, and stencils with their colours.
     pictures: HashMap<(u128, [u8; 4]), Shown>,
@@ -675,17 +855,20 @@ fn draw(
     if !(size.w >= 1.0 && size.h >= 1.0 && size.w <= 100_000.0 && size.h <= 100_000.0) {
         return Err(bad("its page has no usable size".into()));
     }
-    if known.weighed.is_none() {
+    let (cuts, shades) = if let Some(weighed) = known.weighed {
+        weighed
+    } else {
         // A mistake within the reader must not take the program with it.
         let weighed = catch_unwind(AssertUnwindSafe(|| {
-            Weigher::weigh(page, &Layers::of(page.xref())).map(|w| w.cuts)
+            Weigher::weigh(page, &Layers::of(page.xref())).map(|w| (w.cuts, w.shades))
         }));
-        let cuts = weighed
+        let weighed = weighed
             .unwrap_or(Err("it is damaged"))
             .map_err(|e| bad(e.into()))?;
-        known.weighed = Some(cuts);
+        known.weighed = Some(weighed);
         engine.ticks(64)?;
-    }
+        weighed
+    };
     let told: Arc<Mutex<BTreeSet<&'static str>>> = Arc::default();
     let sink = told.clone();
     let settings = InterpreterSettings {
@@ -714,6 +897,7 @@ fn draw(
     let mut painter = Painter {
         engine,
         size,
+        zoom: 1.0,
         layers: vec![Layer::new(size)],
         error: None,
         notes: BTreeSet::new(),
@@ -729,7 +913,9 @@ fn draw(
         layers_shown: Layers::of(page.xref()),
         hidden: Vec::new(),
         shaping: 0,
-        cuts: known.weighed == Some(true),
+        cuts,
+        shades,
+        shading: MAX_SHADED,
     };
     let done = catch_unwind(AssertUnwindSafe(|| {
         interpret_page(page, &mut context, &mut painter);
@@ -960,7 +1146,10 @@ fn is_usable(font: &Font, used: impl Iterator<Item = u16>) -> bool {
 
 struct Painter<'e, 'f, 'p> {
     engine: &'e mut Engine<'f>,
+    /// How much can be seen: the page, or a piece of a pattern.
     size: Size,
+    /// How much larger things get on the page than they are drawn here.
+    zoom: f64,
     layers: Vec<Layer>,
     error: Option<Error>,
     notes: BTreeSet<&'static str>,
@@ -981,6 +1170,10 @@ struct Painter<'e, 'f, 'p> {
     shaping: usize,
     /// Whether letters are used to cut other things.
     cuts: bool,
+    /// What a colour of a gradient costs at most.
+    shades: u64,
+    /// What gradients may still cost.
+    shading: f64,
 }
 
 fn point(p: kurbo::Point) -> Point {
@@ -1124,9 +1317,9 @@ impl<'a> Painter<'_, '_, '_> {
         if let Err(e) = self.engine.ticks(1 + pieces / 256) {
             self.stop(e);
         }
-        if self.drawn > MAX_DRAWN || self.pieces > MAX_PIECES {
+        if self.drawn > MAX_DRAWN || self.pieces > MAX_OUTLINES {
             self.stop(Error::Limit(format!(
-                "a page of a PDF draws more than {MAX_DRAWN} things or {MAX_PIECES} pieces of outlines"
+                "a page of a PDF draws more than {MAX_DRAWN} things or {MAX_OUTLINES} pieces of outlines"
             )));
         }
     }
@@ -1306,9 +1499,15 @@ impl<'a> Painter<'_, '_, '_> {
             Some(tile) => tile.clone(),
             None => {
                 self.shaping += 1;
+                // Within it, its own box is what can be seen, in its own units.
+                let around = Size::new(bbox.width().abs(), bbox.height().abs());
+                let outer = (self.size, self.zoom);
+                self.size = around;
+                self.zoom *= most_scale(pattern.matrix).clamp(1e-6, 1e6);
                 let inner = self.apart(step, |this| {
                     pattern.interpret(this, Affine::translate((-bbox.x0, -bbox.y0)));
                 });
+                (self.size, self.zoom) = outer;
                 self.shaping -= 1;
                 // A drawing larger than the step runs into its neighbours.
                 let times = |whole: f64, step: f64| ((whole / step) - 0.01).ceil().max(1.0);
@@ -1394,8 +1593,11 @@ impl<'a> Painter<'_, '_, '_> {
             return;
         }
         // Coarser if many pieces may lie over each other.
-        let room = (MAX_SHADE * 200.0 / (200.0 + parts as f64)).max(1.0e4);
-        let scale = (room / area.area()).sqrt().min(2.0);
+        let each = (self.shades as f64 * MAX_SHADE / MAX_SHADING).max(1.0);
+        let each = each * (1.0 + parts as f64 / 200.0);
+        let room = (MAX_SHADE.min(self.shading / 8.0) / each).max(1.0e4);
+        let scale = (room / area.area()).sqrt().min(2.0 * self.zoom);
+        self.shading -= area.area() * scale * scale * each;
         self.look_at_clock();
         let made = pattern.encode().render_texture(area, scale as f32);
         let Some(picture) = self.picture(made.data, 4, made.width, made.height) else {
@@ -1705,7 +1907,10 @@ impl<'a> Painter<'_, '_, '_> {
             };
             let around = *made.boxes.entry(number).or_insert_with(|| {
                 let path = glyph.outline();
-                (!path.elements().is_empty()).then(|| path.bounding_box())
+                let around = path.bounding_box();
+                // Nobody sees what is as thin as that.
+                let thin = around.width().min(around.height());
+                (!path.elements().is_empty() && thin >= THINNEST).then_some(around)
             });
             let wide = f64::from(wide);
             left[i] = false;
@@ -1732,6 +1937,9 @@ impl<'a> Painter<'_, '_, '_> {
                 || blank && !(-size..=self.size.h + size).contains(&y)
             {
                 continue;
+            }
+            if text.chars().count() > MANY {
+                self.notes.insert(WORDY);
             }
             self.count(1);
             let place = at * Affine::scale_non_uniform(1000.0 / size, -1000.0 / size);

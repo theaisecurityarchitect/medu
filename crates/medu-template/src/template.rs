@@ -933,9 +933,9 @@ struct Found<'a> {
 #[derive(Default)]
 struct Handing {
     at: Vec<Seg>,
-    /// How many directives are around, and lists with some. Places in them
-    /// shift.
-    within: usize,
+    /// Whether the entries of a list with directives are being put together.
+    /// Their places in it are not known before.
+    shifts: bool,
     traces: Traces,
 }
 
@@ -1257,9 +1257,7 @@ impl<'a> Expander<'a> {
                 ..*origin
             };
             let mut at = handing.at.clone();
-            if handing.within == 0 {
-                at.extend(below.iter().cloned());
-            }
+            at.extend(below.iter().cloned());
             let found = (at, origin);
             if handing.traces.iter().rev().any(|t| *t == found) {
                 continue;
@@ -1289,10 +1287,11 @@ impl<'a> Expander<'a> {
     /// Goes into a part of what is being handed over.
     fn traced<T>(&mut self, name: &str, seg: Seg, f: impl FnOnce(&mut Self) -> T) -> T {
         let named = self.handed.as_mut().is_some_and(|h| {
-            if h.within == 0 {
+            let known = !(h.shifts && matches!(seg, Seg::Index(_)));
+            if known {
                 h.at.push(seg);
             }
-            h.within == 0
+            known
         });
         let out = self.at(name, f);
         if named && let Some(h) = &mut self.handed {
@@ -1302,13 +1301,16 @@ impl<'a> Expander<'a> {
     }
 
     /// Goes into a directive, or a list with one, of what is being handed over.
+    /// What comes of it lies somewhere in one list.
     fn shifted<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         if let Some(h) = &mut self.handed {
-            h.within += 1;
+            h.at.push(Seg::All);
+            h.shifts = true;
         }
         let out = f(self);
         if let Some(h) = &mut self.handed {
-            h.within -= 1;
+            h.at.pop();
+            h.shifts = false;
         }
         out
     }
@@ -2252,6 +2254,7 @@ impl<'a> Expander<'a> {
             return Value::Null;
         }
         self.depth += 1;
+        let shifts = self.handed.as_mut().map(|h| std::mem::take(&mut h.shifts));
         let out = match v {
             Value::String(s) => {
                 let out = match self.rules.raw {
@@ -2305,6 +2308,9 @@ impl<'a> Expander<'a> {
                 other.clone()
             }
         };
+        if let (Some(h), Some(shifts)) = (&mut self.handed, shifts) {
+            h.shifts = shifts;
+        }
         self.depth -= 1;
         self.check_size();
         out

@@ -18,19 +18,26 @@ use hayro_interpret::hayro_syntax::xref::XRef;
 
 use super::pdf::{MAX_PART, MAX_PROGRAM, unpacked};
 
-/// The most a page may cost, about as many bytes as are read for it.
+/// The most a page may cost: as many bytes as are read for it, about as many as
+/// it takes in memory, or a tenth of a microsecond each.
 const MAX_COST: u64 = 256 << 20;
 /// The most letters written at once. All of them are held in memory.
 const MAX_LETTERS: usize = 1 << 20;
 /// The most letters written at once that other things are cut to, and on a
 /// whole page. Their outlines are held in memory.
 const MAX_CUTTING: (usize, usize) = (2_000, 50_000);
+/// The most pieces one outline may have. All of them are held in memory.
+const MAX_PATH: u64 = 1 << 20;
+/// The most a colour may cost, and how long the description of dashes may be.
+const MAX_COLOR: u64 = 16_000;
+const MAX_DASHES: u64 = 1024;
 /// How deep parts may be used within each other. The reader stops there too.
 const MAX_WITHIN: usize = 48;
 
 const LARGE: &str = "what it draws is too large";
 const ITSELF: &str = "a part of it draws itself";
 const DEEP: &str = "its parts are nested too deeply";
+const SLOW: &str = "its colours take too long to compute";
 
 type Outcome<T> = Result<T, &'static str>;
 
@@ -155,21 +162,50 @@ enum Letters {
     Drawn(Box<[u64; 256]>),
 }
 
+/// What a colour space, a function or a gradient costs.
+#[derive(Clone, Copy, Default)]
+struct Value {
+    /// Each time it is read.
+    read: u64,
+    /// For each colour that is computed with it, beyond what all colours cost.
+    each: u64,
+    /// Whether a colour is one number, so that a picture has few of them.
+    single: bool,
+}
+
 /// What matters of the state while a content is gone through.
 #[derive(Clone, Default)]
-struct State {
-    font: Option<Rc<Letters>>,
+struct State<'a> {
+    font: Option<Rc<Dict<'a>>>,
     /// Whether things are cut to the letters.
     cuts: bool,
-    /// How many numbers the pattern of dashes has.
+    /// How long the description of the dashes is.
     dashes: u64,
+    /// What a colour of areas and of lines costs.
+    areas: u64,
+    lines: u64,
+}
+
+/// What of a state changes the cost of a part that begins with it.
+type Begins = (Key, bool, u64, u64, u64);
+
+impl State<'_> {
+    fn begins(&self) -> Begins {
+        let font = self.font.as_ref().map_or((0, 0), |f| key(f));
+        (font, self.cuts, self.dashes, self.areas, self.lines)
+    }
+
+    /// What it costs to paint something.
+    fn paints(&self) -> u64 {
+        self.areas.saturating_add(self.lines)
+    }
 }
 
 /// What a page costs that is weighed.
 pub struct Weigher<'a, 'l> {
     layers: &'l Layers<'a>,
-    contents: HashMap<(Key, Key), u64>,
-    values: HashMap<Key, u64>,
+    contents: HashMap<(Key, Key, Begins), u64>,
+    values: HashMap<Key, Value>,
     fonts: HashMap<(Key, Key), Rc<Letters>>,
     /// The parts that are kept once they were read.
     kept: HashSet<Key>,
@@ -179,6 +215,8 @@ pub struct Weigher<'a, 'l> {
     cutting: usize,
     /// Whether letters are used to cut other things.
     pub cuts: bool,
+    /// The most that a colour of a gradient costs.
+    pub shades: u64,
 }
 
 impl<'a, 'l> Weigher<'a, 'l> {
@@ -194,6 +232,7 @@ impl<'a, 'l> Weigher<'a, 'l> {
             spent: 0,
             cutting: 0,
             cuts: false,
+            shades: 0,
         };
         let mut size = 0_u64;
         let mut add = |part: Stream<'_>| {
@@ -211,7 +250,7 @@ impl<'a, 'l> Weigher<'a, 'l> {
             of: page.resources().clone(),
             key: (1, 1),
         };
-        let cost = all.content(page.typed_operations(), &names)?;
+        let cost = all.content(page.typed_operations(), &names, &State::default())?;
         all.spend(cost)?;
         Ok(all)
     }
@@ -229,7 +268,12 @@ impl<'a, 'l> Weigher<'a, 'l> {
     }
 
     /// What a drawing costs each time it is used.
-    fn drawing(&mut self, stream: &Stream<'a>, outer: &Names<'a>) -> Outcome<u64> {
+    fn drawing(
+        &mut self,
+        stream: &Stream<'a>,
+        outer: &Names<'a>,
+        state: &State<'a>,
+    ) -> Outcome<u64> {
         let dict = stream.dict();
         if self.layers.hides(dict) {
             return Err("it has a hidden layer that cannot be kept apart");
@@ -237,7 +281,8 @@ impl<'a, 'l> Weigher<'a, 'l> {
         let own = Names::own(dict);
         let names = own.as_ref().unwrap_or(outer);
         let here = key(dict);
-        if let Some(cost) = self.contents.get(&(here, names.key)) {
+        let all = (here, names.key, state.begins());
+        if let Some(cost) = self.contents.get(&all) {
             return Ok(*cost);
         }
         if self.within.contains(&here) {
@@ -249,16 +294,15 @@ impl<'a, 'l> Weigher<'a, 'l> {
         let size = self.part(stream)?;
         let data = stream.decoded_data().unwrap_or_default();
         self.within.push(here);
-        let inner = self.content(TypedIter::new(&data), names)?;
+        let inner = self.content(TypedIter::new(&data), names, state)?;
         self.within.pop();
         let cost = inner.saturating_add(size).saturating_add(256);
-        self.contents.insert((here, names.key), cost);
+        self.contents.insert(all, cost);
         Ok(cost)
     }
 
-    /// What a function, a colour space or a gradient costs each time it is
-    /// read.
-    fn value(&mut self, object: &Object<'a>) -> Outcome<u64> {
+    /// What a function, a colour space or a gradient costs.
+    fn value(&mut self, object: &Object<'a>) -> Outcome<Value> {
         let (here, data) = match object {
             Object::Dict(dict) => (key(dict), dict.data()),
             Object::Stream(stream) => (key(stream.dict()), stream.dict().data()),
@@ -266,7 +310,12 @@ impl<'a, 'l> Weigher<'a, 'l> {
                 let data = list.data();
                 ((data.as_ptr() as usize, data.len()), data)
             }
-            _ => return Ok(16),
+            _ => {
+                return Ok(Value {
+                    read: 16,
+                    ..Value::default()
+                });
+            }
         };
         if let Some(cost) = self.values.get(&here) {
             return Ok(*cost);
@@ -278,35 +327,38 @@ impl<'a, 'l> Weigher<'a, 'l> {
             return Err(DEEP);
         }
         self.spend(data.len() as u64)?;
-        let mut cost = 64 + data.len() as u64;
+        let mut cost = Value {
+            read: 64 + data.len() as u64,
+            ..Value::default()
+        };
         self.within.push(here);
         let dict = match object {
             Object::Array(list) => {
                 // What a colour profile says is read once.
                 let mut items = list.iter::<Object<'a>>();
-                if let Some(Object::Name(kind)) = items.next()
-                    && *kind == *b"ICCBased"
-                {
+                let kind = items.next().and_then(Object::into_name);
+                let is = |name: &[u8]| kind.as_ref().is_some_and(|k| **k == *name);
+                if is(b"ICCBased") {
                     if let Some(profile) = items.next() {
                         self.once(&profile)?;
                     }
                 } else {
                     for item in list.iter::<Object<'a>>() {
-                        cost = cost.saturating_add(self.value(&item)?);
+                        let inner = self.value(&item)?;
+                        cost.read = cost.read.saturating_add(inner.read);
+                        cost.each = cost.each.saturating_add(inner.each);
                     }
+                    cost.single = is(b"Indexed") || is(b"I") || is(b"Separation");
+                    cost.each += u64::from(is(b"DeviceN"));
                 }
                 None
             }
             Object::Stream(stream) => {
-                let dict = stream.dict();
-                if dict.get::<u32>("FunctionType") == Some(4)
-                    && unpacked(stream, MAX_PROGRAM).is_none()
-                {
-                    return Err(LARGE);
-                }
-                // Values may take a few bits in the file and 32 here.
-                cost = cost.saturating_add(self.part(stream)?.saturating_mul(4));
-                Some(dict)
+                let size = self.part(stream)?;
+                let (read, each) = data_cost(stream, size)?;
+                cost.read = cost.read.saturating_add(read);
+                cost.each = cost.each.saturating_add(each);
+                Some(stream.dict())
             }
             Object::Dict(dict) => Some(dict),
             _ => None,
@@ -320,9 +372,17 @@ impl<'a, 'l> Weigher<'a, 'l> {
                 "Shading",
             ] {
                 if let Some(inner) = dict.get::<Object<'a>>(name) {
-                    cost = cost.saturating_add(self.value(&inner)?);
+                    let inner = self.value(&inner)?;
+                    cost.read = cost.read.saturating_add(inner.read);
+                    cost.each = cost.each.saturating_add(inner.each);
                 }
             }
+            if dict.contains_key("ShadingType") {
+                self.shades = self.shades.max(cost.each);
+            }
+        }
+        if cost.each > MAX_COLOR {
+            return Err(SLOW);
         }
         self.within.pop();
         self.values.insert(here, cost);
@@ -330,18 +390,18 @@ impl<'a, 'l> Weigher<'a, 'l> {
     }
 
     /// Looks at something that is kept once it was read.
-    fn once(&mut self, object: &Object<'a>) -> Outcome<()> {
+    fn once(&mut self, object: &Object<'a>) -> Outcome<Value> {
         let here = match object {
             Object::Dict(dict) => key(dict),
             Object::Stream(stream) => key(stream.dict()),
             Object::Array(list) => (list.data().as_ptr() as usize, list.data().len()),
-            _ => return Ok(()),
+            _ => return Ok(Value::default()),
         };
+        let cost = self.value(object)?;
         if self.kept.insert(here) {
-            let cost = self.value(object)?;
-            self.spend(cost)?;
+            self.spend(cost.read)?;
         }
-        Ok(())
+        Ok(cost)
     }
 
     /// The parts of a font, which are read once.
@@ -381,7 +441,12 @@ impl<'a, 'l> Weigher<'a, 'l> {
             let mut most = 0;
             for name in drawn.keys() {
                 if let Some(glyph) = drawn.get::<Stream<'a>>(&name) {
-                    let cost = self.drawing(&glyph, names)?;
+                    // It keeps the dashes of what is around it.
+                    let state = State {
+                        dashes: MAX_DASHES,
+                        ..State::default()
+                    };
+                    let cost = self.drawing(&glyph, names, &state)?;
                     most = most.max(cost);
                     costs.insert(name.to_vec(), cost);
                 }
@@ -413,17 +478,30 @@ impl<'a, 'l> Weigher<'a, 'l> {
     }
 
     /// What writing some letters at once costs.
-    fn text<'s>(&mut self, state: &State, parts: impl Iterator<Item = &'s [u8]>) -> Outcome<u64> {
-        let (mut cost, mut n) = (0_u64, 0);
+    fn text<'s>(
+        &mut self,
+        state: &State<'a>,
+        names: &Names<'a>,
+        parts: impl Iterator<Item = &'s [u8]>,
+    ) -> Outcome<u64> {
+        // Letters that are drawn may use the names of where they are written.
+        let font = match &state.font {
+            Some(font) => Some(self.font(font, names)?),
+            None => None,
+        };
+        let (mut cost, mut n) = (state.paints(), 0);
         for part in parts {
             n += part.len();
             if n > MAX_LETTERS {
                 return Err("it writes too many letters at once");
             }
             cost = cost.saturating_add(16 * part.len() as u64);
-            if let Some(Letters::Drawn(costs)) = state.font.as_deref() {
+            if let Some(Letters::Drawn(costs)) = font.as_deref() {
+                // Each thing they draw may have the colour of the text.
+                let more = 1 + state.paints() / 16;
                 for b in part {
-                    cost = cost.saturating_add(costs[usize::from(*b)]);
+                    let one = costs[usize::from(*b)].saturating_mul(more);
+                    cost = cost.saturating_add(one);
                 }
             }
         }
@@ -437,56 +515,87 @@ impl<'a, 'l> Weigher<'a, 'l> {
     }
 
     /// What a dictionary of settings costs.
-    fn settings(&mut self, dict: &Dict<'a>, names: &Names<'a>, state: &mut State) -> Outcome<u64> {
+    fn settings(
+        &mut self,
+        dict: &Dict<'a>,
+        names: &Names<'a>,
+        state: &mut State<'a>,
+    ) -> Outcome<u64> {
         let mut cost = dict.data().len() as u64;
         for name in ["TR", "TR2"] {
             if let Some(curve) = dict.get::<Object<'a>>(name) {
-                cost = cost.saturating_add(self.value(&curve)?);
+                cost = cost.saturating_add(self.curve(&curve)?);
             }
         }
         if let Some(mask) = dict.get::<Dict<'a>>("SMask") {
             if let Some(curve) = mask.get::<Object<'a>>("TR") {
-                cost = cost.saturating_add(self.value(&curve)?);
+                cost = cost.saturating_add(self.curve(&curve)?);
             }
             if let Some(group) = mask.get::<Stream<'a>>("G") {
                 let space = group.dict().get::<Dict<'a>>("Group");
                 if let Some(space) = space.and_then(|g| g.get::<Object<'a>>("CS")) {
-                    cost = cost.saturating_add(self.value(&space)?);
+                    cost = cost.saturating_add(self.value(&space)?.read);
                 }
-                cost = cost.saturating_add(self.drawing(&group, names)?);
+                cost = cost.saturating_add(self.drawing(&group, names, &State::default())?);
             }
         }
         if let Some(font) = dict.get::<Array<'a>>("Font")
             && let Some(font) = font.iter::<Dict<'a>>().next()
         {
-            state.font = Some(self.font(&font, names)?);
+            self.font(&font, names)?;
+            state.font = Some(Rc::new(font));
         }
         if let Some(dashes) = dict.get::<Array<'a>>("D") {
-            state.dashes = dashes.data().len() as u64;
+            state.dashes = dashes_cost(&dashes)?;
         }
         Ok(cost)
+    }
+
+    /// What a curve costs that changes colours. It is computed for all values
+    /// that a byte can have.
+    fn curve(&mut self, curve: &Object<'a>) -> Outcome<u64> {
+        let cost = self.value(curve)?;
+        Ok(cost.read.saturating_add(cost.each.saturating_mul(256)))
     }
 
     /// What a pattern costs.
     fn pattern(&mut self, pattern: Option<Object<'a>>) -> Outcome<u64> {
         match pattern {
             // A tile does not know the names of what is around it.
-            Some(Object::Stream(tile)) => self.drawing(&tile, &Names::none()),
+            Some(Object::Stream(tile)) => self.drawing(&tile, &Names::none(), &State::default()),
             Some(Object::Dict(dict)) => {
-                if let Some(shading) = dict.get::<Object<'a>>("Shading") {
-                    self.once(&shading)?;
-                }
-                Ok(dict.data().len() as u64)
+                let shading = dict.get::<Object<'a>>("Shading");
+                Ok(self.gradient(shading)? + dict.data().len() as u64)
             }
             _ => Ok(0),
         }
     }
 
-    fn object(&mut self, object: &Stream<'a>, names: &Names<'a>) -> Outcome<u64> {
+    /// What it costs to paint with a gradient, of which some colours are
+    /// computed each time.
+    fn gradient(&mut self, shading: Option<Object<'a>>) -> Outcome<u64> {
+        Ok(match shading {
+            Some(shading) => 64 + self.once(&shading)?.each * 256,
+            None => 0,
+        })
+    }
+
+    /// What the colours of a picture cost.
+    fn colors(dict: &Dict<'_>, space: Value) -> u64 {
+        let colors = if space.single { 256 } else { pixels(dict) };
+        space.each.saturating_mul(colors)
+    }
+
+    fn object(
+        &mut self,
+        object: &Stream<'a>,
+        names: &Names<'a>,
+        state: &State<'a>,
+    ) -> Outcome<u64> {
         let dict = object.dict();
         let kind = dict.get::<Name<'a>>("Subtype");
         if kind.is_some_and(|k| *k == *b"Form") {
-            return self.drawing(object, names);
+            return self.drawing(object, names, state);
         }
         // The picture itself is measured when it is drawn.
         if self.layers.hides(dict) {
@@ -495,22 +604,36 @@ impl<'a, 'l> Weigher<'a, 'l> {
         let space = dict.get::<Object<'a>>("ColorSpace");
         let space = space.or_else(|| dict.get::<Object<'a>>("CS"));
         let cost = dict.data().len() as u64;
-        Ok(match space {
-            Some(Object::Name(name)) => {
-                if let Some(space) = names.of.get_color_space(&name) {
-                    self.once(&space)?;
-                }
-                cost
-            }
-            Some(space) => cost.saturating_add(self.value(&space)?),
-            None => cost,
-        })
+        let space = match space {
+            Some(Object::Name(name)) => self.named_space(&name, names)?,
+            Some(space) => self.once(&space)?,
+            None => Value::default(),
+        };
+        // They are computed once.
+        if self.kept.insert(key(dict)) {
+            self.spend(Self::colors(dict, space))?;
+        }
+        Ok(cost)
+    }
+
+    /// What a colour of a space costs that has a name.
+    fn named_space(&mut self, name: &Name<'_>, names: &Names<'a>) -> Outcome<Value> {
+        match names.of.get_color_space(name) {
+            Some(space) => self.once(&space),
+            None => Ok(Value::default()),
+        }
     }
 
     /// What the instructions of a content cost.
-    fn content(&mut self, mut all_ops: TypedIter<'_>, names: &Names<'a>) -> Outcome<u64> {
+    fn content(
+        &mut self,
+        mut all_ops: TypedIter<'_>,
+        names: &Names<'a>,
+        begin: &State<'a>,
+    ) -> Outcome<u64> {
         let mut all = 0_u64;
-        let mut state = State::default();
+        let mut path = 0_u64;
+        let mut state = begin.clone();
         let (mut saved, mut deepest) = (Vec::new(), 0);
         while let Some(op) = all_ops.next() {
             let cost = match op {
@@ -532,58 +655,102 @@ impl<'a, 'l> Weigher<'a, 'l> {
                     0
                 }
                 Op::DashPattern(p) => {
-                    state.dashes = p.0.data().len() as u64;
+                    state.dashes = dashes_cost(p.0)?;
                     0
+                }
+                Op::MoveTo(_) | Op::LineTo(_) | Op::ClosePath(_) => {
+                    path += 1;
+                    0
+                }
+                Op::CubicTo(_) | Op::CubicStartTo(_) | Op::CubicEndTo(_) => {
+                    path += 1;
+                    0
+                }
+                Op::RectPath(_) => {
+                    path += 5;
+                    0
+                }
+                Op::EndPath(_) => {
+                    path = 0;
+                    0
+                }
+                Op::FillPathNonZero(_)
+                | Op::FillPathNonZeroCompatibility(_)
+                | Op::FillPathEvenOdd(_) => {
+                    path = 0;
+                    state.areas
                 }
                 Op::StrokePath(_)
                 | Op::CloseAndStrokePath(_)
                 | Op::FillAndStrokeNonZero(_)
                 | Op::FillAndStrokeEvenOdd(_)
                 | Op::CloseFillAndStrokeNonZero(_)
-                | Op::CloseFillAndStrokeEvenOdd(_) => state.dashes,
+                | Op::CloseFillAndStrokeEvenOdd(_) => {
+                    path = 0;
+                    state.dashes.saturating_add(state.paints())
+                }
                 Op::SetGraphicsState(gs) => match names.of.get_ext_g_state(gs.0) {
                     Some(dict) => self.settings(&dict, names, &mut state)?,
                     None => 0,
                 },
-                Op::ColorSpaceStroke(ops::ColorSpaceStroke(name))
-                | Op::ColorSpaceNonStroke(ops::ColorSpaceNonStroke(name)) => {
-                    if let Some(space) = names.of.get_color_space(name) {
-                        self.once(&space)?;
-                    }
+                Op::ColorSpaceStroke(ops::ColorSpaceStroke(name)) => {
+                    state.lines = self.named_space(name, names)?.each;
+                    state.lines
+                }
+                Op::ColorSpaceNonStroke(ops::ColorSpaceNonStroke(name)) => {
+                    state.areas = self.named_space(name, names)?.each;
+                    state.areas
+                }
+                Op::StrokeColorDeviceGray(_)
+                | Op::StrokeColorDeviceRgb(_)
+                | Op::StrokeColorCmyk(_) => {
+                    state.lines = 0;
                     0
                 }
+                Op::NonStrokeColorDeviceGray(_)
+                | Op::NonStrokeColorDeviceRgb(_)
+                | Op::NonStrokeColorCmyk(_) => {
+                    state.areas = 0;
+                    0
+                }
+                Op::StrokeColor(_) => state.lines,
+                Op::NonStrokeColor(_) => state.areas,
                 Op::StrokeColorNamed(c) => {
                     let pattern = c.1.and_then(|name| names.of.get_pattern(name));
-                    self.pattern(pattern)?
+                    state.lines.saturating_add(self.pattern(pattern)?)
                 }
                 Op::NonStrokeColorNamed(c) => {
                     let pattern = c.1.and_then(|name| names.of.get_pattern(name));
-                    self.pattern(pattern)?
+                    state.areas.saturating_add(self.pattern(pattern)?)
                 }
                 Op::Shading(s) => {
-                    if let Some(shading) = names.of.get_shading(s.0) {
-                        self.once(&shading)?;
-                    }
-                    64
+                    let shading = names.of.get_shading(s.0);
+                    self.gradient(shading)?
                 }
                 Op::XObject(x) => match names.of.get_x_object(x.0) {
-                    Some(object) => self.object(&object, names)?,
+                    Some(object) => {
+                        // A part begins without an outline.
+                        path = 0;
+                        self.object(&object, names, &state)?
+                            .saturating_add(state.areas)
+                    }
                     None => 0,
                 },
                 Op::InlineImage(image) => {
                     let dict = image.0.dict();
                     let space = dict.get::<Name<'_>>("CS");
                     let space = space.or_else(|| dict.get::<Name<'_>>("ColorSpace"));
-                    if let Some(space) = space.and_then(|s| names.of.get_color_space(&s)) {
-                        self.once(&space)?;
-                    }
-                    0
+                    let space = match space {
+                        Some(name) => self.named_space(&name, names)?,
+                        None => Value::default(),
+                    };
+                    Self::colors(dict, space).saturating_add(state.areas)
                 }
                 Op::TextFont(font) => {
-                    state.font = match names.of.get_font(font.0) {
-                        Some(dict) => Some(self.font(&dict, names)?),
-                        None => None,
-                    };
+                    state.font = names.of.get_font(font.0).map(Rc::new);
+                    if let Some(font) = &state.font {
+                        self.font(font, names)?;
+                    }
                     0
                 }
                 Op::TextRenderingMode(mode) => {
@@ -591,20 +758,25 @@ impl<'a, 'l> Weigher<'a, 'l> {
                     self.cuts |= state.cuts;
                     0
                 }
-                Op::ShowText(t) => self.text(&state, std::iter::once(t.0.as_bytes()))?,
-                Op::NextLineAndShowText(t) => self.text(&state, std::iter::once(t.0.as_bytes()))?,
+                Op::ShowText(t) => self.text(&state, names, std::iter::once(t.0.as_bytes()))?,
+                Op::NextLineAndShowText(t) => {
+                    self.text(&state, names, std::iter::once(t.0.as_bytes()))?
+                }
                 Op::ShowTextWithParameters(t) => {
-                    self.text(&state, std::iter::once(t.2.as_bytes()))?
+                    self.text(&state, names, std::iter::once(t.2.as_bytes()))?
                 }
                 Op::ShowTexts(t) => {
                     let texts: Vec<_> =
                         t.0.iter::<Object<'_>>()
                             .filter_map(Object::into_string)
                             .collect();
-                    self.text(&state, texts.iter().map(|t| t.as_bytes()))?
+                    self.text(&state, names, texts.iter().map(|t| t.as_bytes()))?
                 }
                 _ => 0,
             };
+            if path > MAX_PATH {
+                return Err("it has an outline with too many pieces");
+            }
             all = all.saturating_add(cost);
             if all > MAX_COST {
                 return Err(LARGE);
@@ -612,4 +784,77 @@ impl<'a, 'l> Weigher<'a, 'l> {
         }
         Ok(all)
     }
+}
+
+/// What the description of dashes costs each time a line is drawn with it.
+fn dashes_cost(dashes: &Array<'_>) -> Outcome<u64> {
+    let long = dashes.data().len() as u64;
+    (long <= MAX_DASHES)
+        .then_some(long)
+        .ok_or("it has a line with too many dashes")
+}
+
+/// How many pixels a picture says to have.
+fn pixels(dict: &Dict<'_>) -> u64 {
+    let side = |long: &str, short: &str| {
+        let get = |key| dict.get::<u32>(key).unwrap_or(0);
+        u64::from(get(long).max(get(short)))
+    };
+    side("Width", "W").saturating_mul(side("Height", "H"))
+}
+
+/// What the data of a function or a gradient costs, `size` bytes: to read it,
+/// and for each colour that is computed with it.
+fn data_cost(stream: &Stream<'_>, size: u64) -> Outcome<(u64, u64)> {
+    let dict = stream.dict();
+    let number = |name: &str| dict.get::<u32>(name).map_or(0, u64::from);
+    let count = |name: &str| {
+        dict.get::<Array<'_>>(name)
+            .map_or(0, |a| a.raw_iter().count() as u64)
+    };
+    let bits = size.saturating_mul(8);
+    match dict.get::<u32>("FunctionType") {
+        // Values that take some bits in the file take 32 here.
+        Some(0) => {
+            let samples = bits / number("BitsPerSample").max(1);
+            let (inputs, outputs) = (count("Size"), count("Range") / 2);
+            // All corners around a place are mixed.
+            if inputs > 24 {
+                return Err(SLOW);
+            }
+            let each = (1 << inputs) * (inputs + outputs) / 100;
+            return Ok((samples.saturating_mul(4), each));
+        }
+        // Programs run once for each colour.
+        Some(4) => {
+            return if size > MAX_PROGRAM as u64 {
+                Err(LARGE)
+            } else {
+                Ok((size.saturating_mul(32), size / 300))
+            };
+        }
+        _ => {}
+    }
+    let shading = dict.get::<u32>("ShadingType").unwrap_or(0);
+    if !(4..=7).contains(&shading) {
+        return Ok((size, 0));
+    }
+    // Corners and patches take a few bits in the file and much more here.
+    let colors = if dict.contains_key("Function") {
+        1
+    } else {
+        (count("Decode") / 2).saturating_sub(2)
+    };
+    let (place, color) = (2 * number("BitsPerCoordinate"), number("BitsPerComponent"));
+    let (bits_each, bytes_each) = match shading {
+        4 | 5 => {
+            let one = place + colors * color;
+            (one.div_ceil(8) * 8, 400 + 48 * colors)
+        }
+        // Each has at least the places and colours that it does not share.
+        6 => (8 * place + 2 * color * colors, 1000 + 48 * colors),
+        _ => (12 * place + 2 * color * colors, 1000 + 48 * colors),
+    };
+    let pieces = bits / bits_each.max(1);
+    Ok((size.saturating_add(pieces.saturating_mul(bytes_each)), 0))
 }

@@ -1454,16 +1454,45 @@ fn length(s: &str) -> Option<(f64, bool)> {
     (w.is_finite() && w.abs() <= 2000.0).then_some((w, points))
 }
 
-/// A number, or a part of a formula, as it stands after `before`: in `x^` and
-/// after a command only the first sign would count without braces.
+/// A number, or a part of a formula, as it stands after `before`. After a
+/// command only its first sign would count without braces, in `x^` as well; a
+/// letter would become a part of the command's name, and nothing at all would
+/// let the command take what follows.
 pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
     let before = before.trim_end();
-    let name = before.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let command = name.len() < before.len() && name.ends_with('\\');
-    if text.chars().nth(1).is_some() && (command || before.ends_with(['^', '_', '}', ']'])) {
+    let start = before
+        .trim_end_matches('*')
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let command = start
+        .strip_suffix('\\')
+        .map(|_| before[start.len()..].trim_end_matches('*'))
+        .unwrap_or_default();
+    if !command.is_empty() && is_bracket(command, text) {
+        return text.into();
+    }
+    // A sign between two parts keeps the room around it.
+    let sign = |c: char| !c.is_alphanumeric();
+    let lone = text.chars().nth(1).is_none() && text.chars().all(sign) && !text.is_empty();
+    if before.ends_with(['^', '_'])
+        || (!lone || takes_parts(command)) && !command.is_empty()
+        || !lone && before.ends_with(['}', ']'])
+    {
         return format!("{{{text}}}").into();
     }
     text.into()
+}
+
+/// Whether a command needs parts of a formula behind it.
+fn takes_parts(command: &str) -> bool {
+    command.ends_with("frac") || command.ends_with("binom") || command == "sqrt"
+}
+
+/// Whether a text is the bracket that a command such as `\left` asks for.
+fn is_bracket(command: &str, text: &str) -> bool {
+    let sized = command.trim_end_matches(['l', 'r', 'm']);
+    (matches!(command, "left" | "right" | "middle")
+        || matches!(sized, "big" | "Big" | "bigg" | "Bigg"))
+        && matches!(text, "(" | ")" | "[" | "]" | "|" | "/" | "." | "<" | ">")
 }
 
 /// A text from the data as it stands in a formula after `before`, so that it
@@ -1526,6 +1555,9 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
         rest = &rest[len..];
     }
     let in_text = open.last().copied().unwrap_or(false);
+    if !in_text && !raw && is_bracket(command, text) {
+        return text.into();
+    }
     // Numbers and names need nothing, and plain characters are read as they
     // are up to the closing brace.
     if (raw && !text.contains(['{', '}', '\\']))

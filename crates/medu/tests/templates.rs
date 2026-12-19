@@ -386,3 +386,98 @@ fn formulas_put_together_with_data_are_refused() {
     assert!(set(json!({ "g": "{{t}}", "h": "y {{a}}" }), "{{f.g}}").is_ok());
     assert!(set(json!({ "g": "x^2" }), "{{f.g}} + 1").is_ok());
 }
+
+/// What is put into a formula stays one part of it, also a single sign and
+/// nothing at all.
+#[cfg(feature = "bundled-fonts")]
+#[test]
+fn values_stay_one_part_of_a_formula() {
+    let set = |tex: &str, data: Value| {
+        let doc =
+            json!({ "medu": 1, "data": data, "content": [{ "type": "equation", "tex": tex }] });
+        let svg = |doc: &Value| {
+            let json = doc.to_string();
+            let (fonts, files, limits) = (
+                medu::FontBook::new(),
+                Default::default(),
+                Default::default(),
+            );
+            let input = medu::Input {
+                json: &json,
+                data: None,
+                fonts: &fonts,
+                files: &files,
+                limits: &limits,
+            };
+            let options = medu::PageOptions {
+                format: medu::PageFormat::Svg,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            medu::render_pages(&input, &options, &mut |_, _, page| {
+                out = page;
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        svg(&doc)
+    };
+    for (tex, a, b, same) in [
+        (r"\frac{{a}}{{b}}", json!(1), json!(34), r"\frac{1}{34}"),
+        (
+            r"\frac{{a}}{{b}} + 7",
+            json!(""),
+            json!(3),
+            r"\frac{}{3} + 7",
+        ),
+        (r"\frac{{a}}{{b}}", json!("+"), json!(34), r"\frac{+}{34}"),
+        (r"\sin{{a}}", json!("h"), json!(0), r"\sin h"),
+        (r"2\cdot{{a}}", json!("a"), json!(0), r"2\cdot a"),
+        (r"x^{{a}}{{b}}", json!(1), json!(23), r"x^{1}23"),
+        (r"x_{{a}} + y", json!(""), json!(0), r"x_{} + y"),
+        (
+            r"\left{{a}} y \right)",
+            json!("("),
+            json!(0),
+            r"\left( y \right)",
+        ),
+        (r"{{ 'a' }}{{ '+' }}{{a}}", json!(2), json!(0), r"a+2"),
+    ] {
+        let found = set(tex, json!({ "a": a, "b": b }));
+        assert!(found == set(same, json!({})), "{tex} is not {same}");
+    }
+}
+
+/// In a list that is made by repeating, each property is known for itself.
+#[test]
+fn properties_of_repeated_objects_are_told_apart() {
+    let set = |tex: &str, rows: Value| {
+        let doc = json!({ "medu": 1, "data": { "l": ["\\alpha", "\\beta"], "n": 1 },
+            "components": { "c": { "params": { "rows": null }, "content": [
+                { "type": "each", "in": "rows", "as": "r",
+                  "content": [{ "type": "equation", "tex": tex }] }] } },
+            "content": [{ "type": "use", "component": "c", "with": { "rows": rows } }] });
+        medu::parse(&doc.to_string(), &Limits::default()).map_err(|e| e.to_string())
+    };
+    let row = json!({ "f": "x^2", "c": "for {{item}}", "d": { "e": ["y", "z {{item}}"] } });
+    let each = json!({ "type": "each", "in": "l", "content": [row] });
+    let test = json!({ "type": "if", "test": "n == 1", "content": [each] });
+    for rows in [
+        each.clone(),
+        json!([each]),
+        json!([{ "f": "a" , "c": "b", "d": { "e": ["c", "d"] } }, test]),
+    ] {
+        for tex in ["{{r.f}}", "{{r.d.e.0}}"] {
+            let made = set(tex, rows.clone());
+            assert!(made.is_ok(), "{tex} {rows}: {made:?}");
+        }
+        for tex in ["{{r.c}}", "{{r.d.e.1}}"] {
+            let e = set(tex, rows.clone()).unwrap_err();
+            assert!(
+                e.contains("cannot be read as a formula"),
+                "{tex} {rows}: {e}"
+            );
+        }
+    }
+}

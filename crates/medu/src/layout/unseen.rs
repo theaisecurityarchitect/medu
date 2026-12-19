@@ -5,9 +5,10 @@
 //! somebody puts words into a document that people do not notice and programs
 //! that read the file do.
 
-use crate::frame::{Frame, Item, Page, PathItem, TextRun};
+use crate::export::raster::{composite, mode_of};
+use crate::frame::{Frame, Item, Mix, Page, PathItem, Shape, TextRun};
 use crate::geom::{Color, Point, Size, Transform};
-use crate::paint::Paint;
+use crate::paint::{Paint, PlacedKind, Tile};
 
 /// Text below this size, in points, is not read by anybody.
 const SMALLEST: f64 = 1.0;
@@ -19,6 +20,8 @@ const COMPARISONS: usize = 3_000_000;
 const DRAWN: usize = 2_000_000;
 /// The most lines an outline is looked at with that cuts something off.
 const LINES: usize = 20_000;
+/// The most places that are told apart where a mask lets something through.
+const PLACES: usize = 1024;
 /// How deep groups are followed.
 const DEPTH: usize = 256;
 
@@ -53,6 +56,28 @@ impl Area {
 
     fn is_empty(self) -> bool {
         self.to.x <= self.from.x || self.to.y <= self.from.y
+    }
+
+    /// What is left of it without another one.
+    fn without(self, other: Self) -> impl Iterator<Item = Self> {
+        let Self { from, to } = self;
+        let cut = self.cut(other);
+        let (a, b) = (cut.from, cut.to);
+        let part = |x0, y0, x1, y1| Self {
+            from: Point::new(x0, y0),
+            to: Point::new(x1, y1),
+        };
+        let parts = if cut.is_empty() {
+            [Some(self), None, None, None]
+        } else {
+            [
+                Some(part(from.x, from.y, to.x, a.y)),
+                Some(part(from.x, b.y, to.x, to.y)),
+                Some(part(from.x, a.y, a.x, b.y)),
+                Some(part(b.x, a.y, to.x, b.y)),
+            ]
+        };
+        parts.into_iter().flatten().filter(|p| !p.is_empty())
     }
 
     fn touches(self, other: Self) -> bool {
@@ -122,6 +147,14 @@ impl Window {
     }
 }
 
+/// Something that was painted on the page.
+enum Ground {
+    /// A box, and whether it has the colour of the paper.
+    Box(Area, bool),
+    /// A straight line and half its thickness.
+    Line(Point, Point, f64),
+}
+
 /// What can be seen of something.
 #[derive(Clone, Copy)]
 struct View<'v> {
@@ -129,6 +162,8 @@ struct View<'v> {
     /// The box in which it can be seen.
     seen: Area,
     opacity: f64,
+    /// How its colours are mixed with those of the page.
+    mix: Mix,
     window: Option<&'v (Window, View<'v>)>,
 }
 
@@ -214,7 +249,7 @@ struct Search {
     /// The colour of the paper, if it is one colour.
     paper: Option<Color>,
     /// Where something was painted on this page so far.
-    painted: Vec<Area>,
+    painted: Vec<Ground>,
     left: usize,
     /// How many more things in drawings are looked at.
     drawn: usize,
@@ -255,6 +290,7 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
             page: all,
             seen: all,
             opacity: 1.0,
+            mix: Mix::Normal,
             window: None,
         };
         search.frame(&page.frame, Transform::IDENTITY, view, 0);
@@ -354,6 +390,10 @@ impl Search {
                         view.window = cut.as_ref();
                     }
                     view.opacity *= effect.map_or(1.0, |e| e.opacity);
+                    // What is within others is mixed only with what they hold.
+                    if view.mix == Mix::Normal {
+                        view.mix = effect.map_or(Mix::Normal, |e| e.mix);
+                    }
                     let mask = effect.and_then(|e| e.mask.as_ref()).map(|mask| {
                         let mut places = Vec::new();
                         self.lit(&mask.frame, ts, view.seen, mask.alpha, &mut places, depth);
@@ -365,12 +405,7 @@ impl Search {
                     self.frame(&group.frame, ts, view, depth + 1);
                 }
                 Item::Text(run) => self.text(run, ts, view),
-                Item::Shape(shape) => {
-                    let filled = shape.fill.as_ref().is_some_and(|fill| !self.is_paper(fill));
-                    if filled && let Some((from, to)) = crate::curve::bounds(&shape.path) {
-                        self.painted.push(Area::of(from, to, ts));
-                    }
-                }
+                Item::Shape(shape) => self.shape(shape, ts, view),
                 Item::Image(image) => {
                     let Size { w, h } = image.size;
                     let area = Area::of(Point::ZERO, Point::new(w, h), ts);
@@ -389,10 +424,64 @@ impl Search {
                                 self.frame(&drawing.frame, ts, view, depth + 1);
                             }
                         }
-                        None => self.painted.push(area),
+                        None => self.paints(area, false, view),
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Remembers something that covers a part of the page.
+    fn paints(&mut self, area: Area, paper: bool, view: View<'_>) {
+        let area = area.cut(view.seen);
+        if view.opacity > 0.01 && !area.is_empty() && self.is_shown(area, view) {
+            self.painted.push(Ground::Box(area, paper));
+        }
+    }
+
+    fn shape(&mut self, shape: &Shape, ts: Transform, view: View<'_>) {
+        if let Some(fill) = &shape.fill
+            && let Some((from, to)) = crate::curve::bounds(&shape.path)
+        {
+            let area = Area::of(from, to, ts);
+            if !self.is_paper(fill, view.mix) {
+                self.paints(area, false, view);
+            } else if matches!(fill, Paint::Solid(c) if c.alpha() >= 1.0)
+                && view.opacity >= 1.0
+                && view.window.is_none()
+                && lines(&shape.path, ts).is_none()
+            {
+                self.paints(area, true, view);
+            }
+        }
+        // Text may stand on a thick line, such as the head of a table.
+        if let Some(stroke) = &shape.stroke
+            && !self.is_paper(&stroke.paint, view.mix)
+            && view.opacity > 0.01
+        {
+            let half = stroke.thickness / 2.0 * least_scale(ts);
+            if half * 2.0 < SMALLEST {
+                return;
+            }
+            let mut last = Point::ZERO;
+            for item in shape.path.iter().take(1000) {
+                let next = match item {
+                    PathItem::Move(p) => {
+                        last = ts.apply(*p);
+                        continue;
+                    }
+                    PathItem::Line(p) | PathItem::Cubic(_, _, p) => ts.apply(*p),
+                    PathItem::Close => continue,
+                };
+                let around = Area {
+                    from: Point::new(last.x.min(next.x) - half, last.y.min(next.y) - half),
+                    to: Point::new(last.x.max(next.x) + half, last.y.max(next.y) + half),
+                };
+                if around.touches(view.seen) && self.is_shown(around, view) {
+                    self.painted.push(Ground::Line(last, next, half));
+                }
+                last = next;
             }
         }
     }
@@ -414,12 +503,11 @@ impl Search {
         }
         self.drawn -= mask.items.len();
         // Whether something is let through where a paint is.
-        let bright = |paint: &Paint| match paint {
-            Paint::Solid(color) => {
+        let bright = |paint: &Paint| {
+            any_color(paint, 0, &|color| {
                 let [r, g, b, a] = color.to_rgba();
                 a > 0.01 && (alpha || 0.3 * r + 0.59 * g + 0.11 * b > 0.02)
-            }
-            _ => true,
+            })
         };
         for (at, item) in &mask.items {
             let ts = ts.pre_concat(Transform::translate(at.x, at.y));
@@ -462,7 +550,11 @@ impl Search {
                     {
                         // What was let through before is covered again.
                         let area = area.cut(seen);
-                        out.retain(|a| !area.holds(*a));
+                        if out.len() <= PLACES {
+                            *out = out.iter().flat_map(|a| a.without(area)).collect();
+                        } else {
+                            out.retain(|a| !area.holds(*a));
+                        }
                     }
                 }
                 Item::Image(image) => {
@@ -492,16 +584,23 @@ impl Search {
         true
     }
 
-    /// Whether a paint is the colour of the paper, or none at all.
-    fn is_paper(&self, paint: &Paint) -> bool {
-        let Paint::Solid(color) = paint else {
-            return false;
+    /// Whether a paint looks like the paper, or like nothing at all, once it is
+    /// mixed with it.
+    fn is_paper(&self, paint: &Paint, mix: Mix) -> bool {
+        let seen = |color: Color| {
+            let [r, g, b, a] = color.to_rgba();
+            if a <= 0.01 {
+                return false;
+            }
+            let Some(paper) = self.paper else {
+                return true;
+            };
+            let paper = paper.to_rgba();
+            let there = [r * a, g * a, b * a, a];
+            let now = composite(mode_of(mix), there, paper);
+            now.iter().zip(paper).any(|(a, b)| (a - b).abs() > 0.02)
         };
-        let near = |a: Color, b: Color| {
-            let (a, b) = (a.to_rgba(), b.to_rgba());
-            (0..3).all(|i| (a[i] - b[i]).abs() < 0.02)
-        };
-        color.alpha() <= 0.01 || self.paper.is_some_and(|paper| near(*color, paper))
+        !any_color(paint, 0, &seen)
     }
 
     fn text(&mut self, run: &TextRun, ts: Transform, view: View<'_>) {
@@ -509,11 +608,11 @@ impl Search {
             return;
         }
         let area = text_area(run, ts);
-        let scale = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
+        let scale = least_scale(ts);
         let outlined = run
             .stroke
             .as_ref()
-            .is_some_and(|s| !self.is_paper(&s.paint));
+            .is_some_and(|s| s.thickness * scale > 0.02 && !self.is_paper(&s.paint, view.mix));
         let clear = matches!(&run.fill, Paint::Solid(color) if color.alpha() <= 0.01);
         let faded = view.opacity <= 0.01;
         let why = if !area.touches(view.page) {
@@ -528,7 +627,7 @@ impl Search {
             return;
         } else if clear {
             Why::SeeThrough
-        } else if self.is_paper(&run.fill) && !self.lies_on_something(area) {
+        } else if self.is_paper(&run.fill, view.mix) && !self.lies_on_something(area) {
             Why::Paper
         } else {
             return;
@@ -551,6 +650,73 @@ impl Search {
             return true;
         }
         self.left -= self.painted.len();
-        self.painted.iter().any(|p| p.touches(area))
+        // What was painted last lies on top.
+        for ground in self.painted.iter().rev() {
+            match ground {
+                Ground::Box(p, false) if p.touches(area) => return true,
+                Ground::Box(p, true) if p.holds(area) => return false,
+                Ground::Line(a, b, half) => {
+                    let wide = Area {
+                        from: Point::new(area.from.x - half, area.from.y - half),
+                        to: Point::new(area.to.x + half, area.to.y + half),
+                    };
+                    if wide.is_crossed(*a, *b) {
+                        return true;
+                    }
+                }
+                Ground::Box(..) => {}
+            }
+        }
+        false
     }
+}
+
+/// How much longer things become in the direction in which that is least.
+fn least_scale(ts: Transform) -> f64 {
+    let all = ts.sx * ts.sx + ts.kx * ts.kx + ts.ky * ts.ky + ts.sy * ts.sy;
+    let det = ts.sx * ts.sy - ts.kx * ts.ky;
+    let rest = (all * all - 4.0 * det * det).max(0.0).sqrt();
+    let most = ((all + rest) / 2.0).sqrt();
+    if most > 0.0 { det.abs() / most } else { 0.0 }
+}
+
+/// Whether some colour of a paint is as asked.
+fn any_color(paint: &Paint, depth: usize, is: &impl Fn(Color) -> bool) -> bool {
+    let tile = |tile: &Tile| match &tile.frame {
+        Some(frame) => frame_has(frame, depth + 1, is),
+        None => true,
+    };
+    match paint {
+        Paint::Solid(color) => is(*color),
+        Paint::Gradient(g, _) => g.stops.iter().any(|s| is(s.1)),
+        Paint::Pattern(p, _) => is(p.color) || p.background.is_some_and(is),
+        Paint::Tile(t, _) => tile(t),
+        Paint::Placed(p) => match &p.kind {
+            PlacedKind::Linear { stops, .. } | PlacedKind::Radial { stops, .. } => {
+                stops.iter().any(|s| is(s.1))
+            }
+            PlacedKind::Tile(t) => tile(t),
+        },
+    }
+}
+
+/// The same for content that is repeated. What is not looked at counts as if
+/// it were so.
+fn frame_has(frame: &Frame, depth: usize, is: &impl Fn(Color) -> bool) -> bool {
+    if depth > 8 || frame.items.len() > 1000 {
+        return true;
+    }
+    frame.items.iter().any(|(_, item)| match item {
+        Item::Group(g) => {
+            g.effect.as_ref().is_none_or(|e| e.opacity > 0.01) && frame_has(&g.frame, depth + 1, is)
+        }
+        Item::Shape(shape) => {
+            let stroke = shape.stroke.as_ref().map(|s| &s.paint);
+            let mut paints = shape.fill.iter().chain(stroke);
+            paints.any(|p| any_color(p, depth, is))
+        }
+        Item::Text(run) => any_color(&run.fill, depth, is) || run.stroke.is_some(),
+        Item::Image(_) => true,
+        _ => false,
+    })
 }

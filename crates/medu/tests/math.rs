@@ -854,6 +854,6 @@ fn numbers_of_the_data_stay_together() {
     let filled = medu::expand(&doc.to_string(), None, &Limits::default()).expect("fills");
     assert_eq!(
         filled["content"][0]["tex"],
-        r"x^{12} + \sqrt{12} + y_3 + 12 = \frac{12}{12}"
+        r"x^{12} + \sqrt{12} + y_{3} + 12 = \frac{12}{12}"
     );
 }

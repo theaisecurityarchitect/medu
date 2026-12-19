@@ -41,7 +41,9 @@ written in the document; it may also hand them to a component by `with`.
 
 In a place with a language of its own, such as a formula, a text from the data
 stays a text: each program sees to that for its own places. In Medu's formulas
-signs like `\` and `_` in the data are shown as they are. Only where the
+signs like `\` and `_` in the data are shown as they are, and a value is one
+part of the formula: `\frac{{a}}{{b}}` is a fraction of the two, however long
+they are. Only where the
 placeholder is the whole formula (`"tex": "{{formula}}"`) is the data read as one.
 A text that was put together with a text of the data is an error where it is to
 be the whole formula, for nobody can tell any more which words are whose: one
