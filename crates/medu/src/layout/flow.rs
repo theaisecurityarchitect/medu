@@ -1766,6 +1766,14 @@ impl Flow<'_, '_, '_> {
                 let sp = (st.abs(Length::em(1.2)), PAR);
                 self.single(frame, &st, sp, sp, false, idx)?;
             }
+            Node::Fit(_) | Node::Choose(_) => {
+                let regions = self.child_regions();
+                let (frame, st) = self
+                    .engine
+                    .nested(|e| layout_fitted(e, node, style, regions))?;
+                let sp = (st.abs(Length::em(1.2)), PAR);
+                self.single(frame, &st, sp, sp, false, idx)?;
+            }
             Node::Table(t) => {
                 let st = style.apply(&t.style);
                 let above = spacing_of(t.above, style);
@@ -2384,6 +2392,8 @@ impl Flow<'_, '_, '_> {
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
+                headers: Vec::new(),
+                rules: super::grid::Rules::default(),
                 repeat: false,
                 lines: GridLines::default(),
                 width: None,
@@ -3447,23 +3457,45 @@ pub fn layout_block(
     Ok(out)
 }
 
-/// The cells of a table row placed in the grid, skipping slots taken by
-/// cells that span rows.
-fn place_cells<'a>(
-    engine: &mut Engine,
-    rows: &'a [Vec<model::CellSpec>],
+/// Puts the cells of one part of a table (header, body, footer, or the rows
+/// of one heading) into their places. Nothing reaches beyond that part.
+struct Placer<'t> {
     ncols: usize,
-    y0: usize,
-    taken: &mut [Vec<bool>],
-    mut make: impl FnMut(&'a model::Cell, usize, usize) -> GCell<'a>,
-    out: &mut Vec<GCell<'a>>,
-) {
-    for (ry, row) in rows.iter().enumerate() {
-        let y = y0 + ry;
+    taken: &'t mut [Vec<bool>],
+}
+
+impl Placer<'_> {
+    /// Places a row; `end` is the row after the last one of its part.
+    fn row<'a>(
+        &mut self,
+        engine: &mut Engine,
+        row: &'a [model::CellSpec],
+        y: usize,
+        end: usize,
+        mut make: impl FnMut(&'a model::Cell, usize) -> GCell<'a>,
+        out: &mut Vec<GCell<'a>>,
+    ) {
+        let ncols = self.ncols;
         let mut x = 0;
         for spec in row {
-            while x < ncols && taken[y][x] {
-                x += 1;
+            let cell = &spec.0;
+            match cell.column {
+                Some(column) => {
+                    let free = |x: usize| self.taken[y].get(x) == Some(&false);
+                    if !column.checked_sub(1).is_some_and(free) {
+                        engine.warn(format!(
+                            "row {} of a table has a cell for column {column}, which is taken or does not exist; the cell is dropped",
+                            y + 1
+                        ));
+                        continue;
+                    }
+                    x = column - 1;
+                }
+                None => {
+                    while x < ncols && self.taken[y][x] {
+                        x += 1;
+                    }
+                }
             }
             if x >= ncols {
                 engine.warn(format!(
@@ -3472,21 +3504,93 @@ fn place_cells<'a>(
                 ));
                 break;
             }
-            let cell = &spec.0;
-            let colspan = cell.colspan.min(ncols - x);
-            let rowspan = cell.rowspan.min(taken.len() - y);
-            for row in taken.iter_mut().skip(y).take(rowspan) {
+            // Cells never cover one another: what is in the way ends them.
+            let free = self.taken[y][x..].iter().take_while(|t| !**t).count();
+            let colspan = cell.colspan.min(free);
+            let rowspan = cell.rowspan.min(end - y);
+            if colspan < cell.colspan || rowspan < cell.rowspan {
+                engine.warn(format!(
+                    "a cell in row {} of a table covers more columns or rows than there is room for; it is made smaller",
+                    y + 1
+                ));
+            }
+            for row in self.taken.iter_mut().skip(y).take(rowspan) {
                 for slot in row.iter_mut().skip(x).take(colspan) {
                     *slot = true;
                 }
             }
-            let mut g = make(cell, x, y);
+            let mut g = make(cell, x);
             g.colspan = colspan;
             g.rowspan = rowspan;
             out.push(g);
             x += colspan;
         }
     }
+}
+
+/// How many columns a table has that does not say it.
+fn count_columns(t: &model::Table) -> usize {
+    let rows = t.header.iter().chain(t.rows.iter().map(|r| &r.0.cells));
+    let width = |cells: &Vec<model::CellSpec>| {
+        let mut x = 0usize;
+        let mut most = 0;
+        for c in cells {
+            if let Some(column) = c.0.column {
+                x = column.saturating_sub(1);
+            }
+            x = x.saturating_add(c.0.colspan);
+            most = most.max(x);
+        }
+        most
+    };
+    rows.chain(&t.footer)
+        .map(width)
+        .max()
+        .unwrap_or(1)
+        .clamp(1, model::MAX_TRACKS)
+}
+
+/// The lines at single places, by boundary and column (or row).
+fn table_rules(
+    engine: &mut Engine,
+    t: &model::Table,
+    ncols: usize,
+    nrows: usize,
+    font_size: Abs,
+) -> Result<super::grid::Rules> {
+    let mut out = super::grid::Rules::default();
+    let default = Some(Stroke::new(crate::geom::Color::BLACK, 1.0));
+    let mut work = 0;
+    for rule in &t.rules {
+        let (at, across, along, map) = match (rule.under, rule.after) {
+            (Some(at), None) => (at, nrows, ncols, &mut out.rows),
+            (None, Some(at)) => (at, ncols, nrows, &mut out.columns),
+            _ => continue,
+        };
+        let edges = i64::try_from(across).unwrap_or(i64::MAX);
+        let at = if at < 0 {
+            at.saturating_add(edges + 1)
+        } else {
+            at
+        };
+        let (from, to) = (rule.from.unwrap_or(1).max(1), rule.to.unwrap_or(along));
+        if !(0..=edges).contains(&at) || from > along || to < from {
+            engine.warn(
+                "a rule of a table stands where the table has no cells; it is left out".into(),
+            );
+            continue;
+        }
+        let stroke = rule.stroke.resolve(font_size, default.clone());
+        let to = to.min(along);
+        work += to + 1 - from;
+        if work > super::grid::MAX_CELLS {
+            return Err(Error::Limit("a table has too many rules".into()));
+        }
+        for i in from - 1..to {
+            map.insert((at as usize, i), stroke.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Lays out a table or grid.
@@ -3498,15 +3602,7 @@ pub fn layout_table(
 ) -> Result<Vec<Frame>> {
     let mut cols = t.columns.0.clone();
     if cols.is_empty() {
-        let n = t
-            .header
-            .iter()
-            .chain(&t.rows)
-            .chain(&t.footer)
-            .map(|r| r.iter().fold(0usize, |n, c| n.saturating_add(c.0.colspan)))
-            .max()
-            .unwrap_or(1)
-            .clamp(1, model::MAX_TRACKS);
+        let n = count_columns(t);
         cols = vec![Sizing::Auto; n];
     }
     let ncols = cols.len();
@@ -3575,15 +3671,68 @@ pub fn layout_table(
 
     let header_rows = t.header.len();
     let body_rows = t.rows.len();
+    let body_end = header_rows + body_rows;
+    // Headings within the body: neighbours of the same level are one.
+    let mut headers: Vec<super::grid::Header> = Vec::new();
+    for (i, row) in t.rows.iter().enumerate() {
+        let Some(level) = row.0.header else { continue };
+        let y = header_rows + i;
+        match headers.last_mut() {
+            Some(h) if h.end == y && h.level == level => h.end = y + 1,
+            _ => headers.push(super::grid::Header {
+                start: y,
+                end: y + 1,
+                level,
+            }),
+        }
+    }
+    let rules = table_rules(engine, t, ncols, nrows, fs)?;
+
     let mut taken = vec![vec![false; ncols]; nrows];
     let mut cells: Vec<GCell> = Vec::new();
-    let make = |section: u8| {
-        let style = style.clone();
-        let fill = t.fill.clone();
-        let column_align = t.column_align.clone();
-        constrain(move |cell: &model::Cell, x: usize, y: usize| -> GCell {
+    let mut place = Placer {
+        ncols,
+        taken: &mut taken,
+    };
+    let sections = t.header.iter().map(|cells| (0, cells, None));
+    let sections = sections.chain(t.rows.iter().map(|r| (1, &r.0.cells, Some(&r.0))));
+    let sections = sections.chain(t.footer.iter().map(|cells| (2, cells, None)));
+    let mut headings = headers.iter().peekable();
+    // The stripes count the rows between the headings.
+    let mut body_row = 0usize;
+    for (y, (section, row, settings)) in sections.enumerate() {
+        engine.tick()?;
+        while headings.next_if(|h| h.end <= y).is_some() {}
+        let next = headings.peek().copied();
+        let heading = next.filter(|h| h.start <= y);
+        let end = match (section, heading) {
+            (0, _) => header_rows,
+            (1, Some(h)) => h.end,
+            (1, None) => next.map_or(body_end, |h| h.start),
+            _ => nrows,
+        };
+        let all = || t.fill.all.resolve(None);
+        let mut fill = match section {
+            0 => t.fill.header.resolve(all()),
+            2 => t.fill.footer.resolve(all()),
+            _ if heading.is_some() => all(),
+            _ => {
+                body_row += 1;
+                let stripe = if body_row.is_multiple_of(2) {
+                    &t.fill.even
+                } else {
+                    &t.fill.odd
+                };
+                stripe.resolve(all())
+            }
+        };
+        if let Some(r) = settings {
+            fill = r.fill.resolve(fill);
+        }
+        let heads_column = section == 0 || heading.is_some();
+        let make = constrain(|cell: &model::Cell, x: usize| -> GCell {
             let mut st = style.clone();
-            if let Some(a) = column_align.get(x).or(column_align.last()) {
+            if let Some(a) = t.column_align.get(x).or(t.column_align.last()) {
                 st = st.with(|s| {
                     if let Some(h) = a.h {
                         s.align = h;
@@ -3593,23 +3742,14 @@ pub fn layout_table(
                     }
                 });
             }
-            if section == 0 && !t.grid {
+            let heads_row = section == 1 && x < t.header_columns;
+            if (heads_column || heads_row) && !t.grid {
                 st = st.with(|s| s.weight = s.weight.max(700));
             }
+            if let Some(r) = settings {
+                st = st.apply(&r.style);
+            }
             let st = st.apply(&cell.style);
-            let default_fill = match section {
-                0 => fill.header.resolve(fill.all.resolve(None)),
-                2 => fill.footer.resolve(fill.all.resolve(None)),
-                _ => {
-                    let body_row = y - header_rows;
-                    let stripe = if body_row.is_multiple_of(2) {
-                        &fill.odd
-                    } else {
-                        &fill.even
-                    };
-                    stripe.resolve(fill.all.resolve(None))
-                }
-            };
             let stroke = Sides {
                 left: cell_stroke(&cell.stroke.left, st.size),
                 top: cell_stroke(&cell.stroke.top, st.size),
@@ -3619,36 +3759,33 @@ pub fn layout_table(
             GCell {
                 x,
                 y,
-                colspan: cell.colspan,
-                rowspan: cell.rowspan,
+                colspan: 1,
+                rowspan: 1,
                 body: Body::Flow(&cell.content.0),
                 inset: cell.inset.map_or(table_inset, |i| i.resolve(st.size, base)),
-                fill: cell.fill.resolve(default_fill),
+                fill: cell.fill.resolve(fill.clone()),
                 stroke,
                 breakable: cell.breakable.unwrap_or(true),
+                heads: cell.heads.unwrap_or(if heads_column {
+                    model::Heads::Column
+                } else if heads_row {
+                    model::Heads::Row
+                } else {
+                    model::Heads::None
+                }),
                 style: st,
             }
-        })
-    };
-    place_cells(engine, &t.header, ncols, 0, &mut taken, make(0), &mut cells);
-    place_cells(
-        engine,
-        &t.rows,
-        ncols,
-        header_rows,
-        &mut taken,
-        make(1),
-        &mut cells,
-    );
-    place_cells(
-        engine,
-        &t.footer,
-        ncols,
-        header_rows + body_rows,
-        &mut taken,
-        make(2),
-        &mut cells,
-    );
+        });
+        place.row(engine, row, y, end, make, &mut cells);
+    }
+    let mut row_sizes = t.row_heights.0.clone();
+    for (i, row) in t.rows.iter().enumerate() {
+        if row.0.height != Sizing::Auto {
+            let y = header_rows + i;
+            row_sizes.resize(row_sizes.len().max(y + 1), Sizing::Auto);
+            row_sizes[y] = row.0.height;
+        }
+    }
 
     let width = match t.width {
         Sizing::Rel(rel) => Some(rel.resolve(fs, regions.width).max(0.0)),
@@ -3656,13 +3793,15 @@ pub fn layout_table(
     };
     let input = GridInput {
         cols,
-        row_sizes: t.row_heights.0.clone(),
+        row_sizes,
         rows: nrows,
         col_gutter: t.column_gutter.resolve(fs, regions.width).max(0.0),
         row_gutter: t.row_gutter.resolve(fs, regions.full).max(0.0),
         cells,
         header_rows,
         footer_rows: t.footer.len(),
+        headers,
+        rules,
         repeat: t.repeat,
         lines,
         width,
@@ -3678,7 +3817,7 @@ pub fn layout_table(
 }
 
 /// Ties the lifetime of a cell to the grid cell made from it.
-fn constrain<'a, F: FnMut(&'a model::Cell, usize, usize) -> GCell<'a>>(f: F) -> F {
+fn constrain<'a, F: FnMut(&'a model::Cell, usize) -> GCell<'a>>(f: F) -> F {
     f
 }
 
@@ -3694,6 +3833,7 @@ fn list_cell<'a>(x: usize, y: usize, body: Body<'a>, st: &Rc<Style>) -> GCell<'a
         fill: None,
         stroke: Sides::splat(None),
         breakable: true,
+        heads: model::Heads::None,
     }
 }
 
@@ -3766,6 +3906,8 @@ fn layout_list_inner(
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
+                headers: Vec::new(),
+                rules: super::grid::Rules::default(),
                 repeat: false,
                 lines: GridLines::default(),
                 width: None,
@@ -3778,13 +3920,17 @@ fn layout_list_inner(
         Node::Enum(l) => {
             let numbering = Numbering::parse(&l.numbering).or_else(|| Numbering::parse("1."));
             let count = l.items.len() as i64;
-            let numbers: Vec<u64> = (0..count)
-                .map(|i| {
-                    let n = if l.reversed {
-                        l.start.saturating_add(count - 1 - i)
-                    } else {
-                        l.start.saturating_add(i)
-                    };
+            let mut next = if l.reversed {
+                l.start.saturating_add(count - 1)
+            } else {
+                l.start
+            };
+            let numbers: Vec<u64> = l
+                .items
+                .iter()
+                .map(|item| {
+                    let n = item.number.unwrap_or(next);
+                    next = n.saturating_add(if l.reversed { -1 } else { 1 });
                     u64::try_from(n).unwrap_or(0)
                 })
                 .collect();
@@ -3813,7 +3959,12 @@ fn layout_list_inner(
             let mut cells = Vec::with_capacity(l.items.len() * 2);
             for (y, item) in l.items.iter().enumerate() {
                 cells.push(cell(1, y, Body::Inline(&markers[y]), &marker_style));
-                cells.push(cell(3, y, Body::Item(&item.0, Some(numbers[y])), style));
+                cells.push(cell(
+                    3,
+                    y,
+                    Body::Item(&item.content.0, Some(numbers[y])),
+                    style,
+                ));
             }
             let input = GridInput {
                 cols: vec![
@@ -3829,6 +3980,8 @@ fn layout_list_inner(
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
+                headers: Vec::new(),
+                rules: super::grid::Rules::default(),
                 repeat: false,
                 lines: GridLines::default(),
                 width: None,
@@ -3885,6 +4038,8 @@ fn layout_list_inner(
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
+                headers: Vec::new(),
+                rules: super::grid::Rules::default(),
                 repeat: false,
                 lines: GridLines::default(),
                 width: None,
@@ -3896,6 +4051,95 @@ fn layout_list_inner(
         }
         _ => Ok(vec![Frame::new(Size::ZERO)]),
     }
+}
+
+/// Lays out content made to fit, or the first of several versions that does.
+fn layout_fitted(
+    engine: &mut Engine,
+    node: &Node,
+    style: &Rc<Style>,
+    regions: Regions,
+) -> Result<(Frame, Rc<Style>)> {
+    let (props, width, height) = match node {
+        Node::Fit(f) => (&f.style, f.width, f.height),
+        Node::Choose(c) => (&c.style, c.width, c.height),
+        _ => return Ok((Frame::new(Size::ZERO), style.clone())),
+    };
+    let st = style.apply(props);
+    let room = Size::new(
+        width.map_or(regions.width, |w| {
+            w.resolve(st.size, regions.width).max(0.0)
+        }),
+        height.map_or(regions.full, |h| h.resolve(st.size, regions.full).max(0.0)),
+    );
+    let lay = |engine: &mut Engine, content: &[Node], width: Abs| -> Result<Frame> {
+        engine.tick()?;
+        let room = Regions {
+            expand: false,
+            full: regions.full,
+            ..Regions::unbounded(width)
+        };
+        Ok(layout_flow(engine, content, &st, room)?
+            .into_iter()
+            .next()
+            .unwrap_or_default())
+    };
+    let fits =
+        |size: Size, scale: f64| size.w * scale <= room.w + 1e-6 && size.h * scale <= room.h + 1e-6;
+    let fit = match node {
+        Node::Choose(c) => {
+            let last = c.options.len().saturating_sub(1);
+            for (i, option) in c.options.iter().enumerate() {
+                let frame = lay(engine, &option.0, room.w)?;
+                if i == last || fits(frame.size, 1.0) {
+                    return Ok((frame, st));
+                }
+            }
+            return Ok((Frame::new(Size::ZERO), st));
+        }
+        Node::Fit(f) => f,
+        _ => return Ok((Frame::new(Size::ZERO), st)),
+    };
+    let content = &fit.content.0;
+    let natural = lay(engine, content, room.w)?;
+    let size = natural.size;
+    let empty = size.w < 1e-6 || size.h < 1e-6;
+    if empty || fits(size, 1.0) && !(fit.grow && room.w.is_finite()) {
+        return Ok((natural, st));
+    }
+    // What is made smaller gets wider lines to fill, so that the scale of
+    // the content as it stands is the least that is needed. From there the
+    // largest one is searched.
+    const MOST: f64 = 64.0;
+    let ratio = (room.w / size.w).min(room.h / size.h).clamp(1e-3, MOST);
+    let (mut low, mut high) = if fits(size, 1.0) {
+        (1.0, MOST)
+    } else {
+        (ratio, 1.0)
+    };
+    let mut best = None;
+    for step in 0..14 {
+        let scale = if step == 0 {
+            ratio
+        } else {
+            (low * high).sqrt()
+        };
+        let frame = lay(engine, content, room.w / scale)?;
+        if fits(frame.size, scale) {
+            low = scale;
+            best = Some((frame, scale));
+        } else {
+            high = scale;
+        }
+        if high / low < 1.002 {
+            break;
+        }
+    }
+    let (mut frame, scale) = best.unwrap_or((natural, low));
+    frame.transform(Transform::scale(scale, scale));
+    frame.size = Size::new(frame.size.w * scale, frame.size.h * scale);
+    frame.baseline = frame.baseline.map(|b| b * scale);
+    Ok((frame, st))
 }
 
 /// Lays out a stack into one frame.

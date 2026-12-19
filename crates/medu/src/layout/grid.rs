@@ -1,12 +1,13 @@
 //! Grids: the layout behind tables, layout grids and lists.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::flow::{layout_flow, layout_inline_block};
 use super::{Engine, Error, Regions, Result};
 use crate::frame::{ArtifactKind, Frame, Item, Role, Shape, Tag};
 use crate::geom::{Abs, Point, Sides, Size, Sizing, Stroke};
-use crate::model::Node;
+use crate::model::{Heads, Node};
 use crate::paint::Paint;
 use crate::style::Style;
 
@@ -48,6 +49,8 @@ pub struct GCell<'a> {
     pub stroke: Sides<Option<Option<Stroke>>>,
     /// Whether the content may continue in the next region.
     pub breakable: bool,
+    /// What the cell is a heading of, in a table.
+    pub heads: Heads,
 }
 
 /// The lines of a grid by place.
@@ -69,6 +72,26 @@ pub struct GridLines {
     pub header: Option<Stroke>,
     /// Above the footer.
     pub footer: Option<Stroke>,
+}
+
+/// Rows within the body that are a heading of the rows after them.
+pub struct Header {
+    /// The first row.
+    pub start: usize,
+    /// The row after the last one.
+    pub end: usize,
+    /// The level; a heading holds until one of the same or a lower level.
+    pub level: usize,
+}
+
+/// Lines at single places: by the boundary between two rows (or columns) and
+/// the column (or row) they run along. `None` takes away the line there.
+#[derive(Default)]
+pub struct Rules {
+    /// Horizontal lines.
+    pub rows: HashMap<(usize, usize), Option<Stroke>>,
+    /// Vertical lines.
+    pub columns: HashMap<(usize, usize), Option<Stroke>>,
 }
 
 /// What the cells of a grid are for those who do not see it.
@@ -104,8 +127,12 @@ pub struct GridInput<'a> {
     pub footer_rows: usize,
     /// Whether header and footer repeat.
     pub repeat: bool,
+    /// Headings within the body, in order.
+    pub headers: Vec<Header>,
     /// The lines.
     pub lines: GridLines,
+    /// Lines at single places, drawn instead of those.
+    pub rules: Rules,
     /// A width the grid is stretched to.
     pub width: Option<Abs>,
     /// The font size, for relative sizes.
@@ -132,10 +159,9 @@ struct Layouter<'a, 'g> {
     total_width: Abs,
     /// The first of the numbers for sections, rows and cells.
     first_element: u64,
-    /// Whether the header and the footer were placed before: what is
+    /// Which rows of headers and footers were placed before: what is
     /// repeated is not read out again.
-    head_done: bool,
-    foot_done: bool,
+    done: Vec<bool>,
 }
 
 /// A row, or a part of a split row, placed in a region.
@@ -418,6 +444,38 @@ impl<'a, 'g> Layouter<'a, 'g> {
     }
 }
 
+/// The headings that rows stand under, asked for from top to bottom.
+struct Headings<'g> {
+    all: &'g [Header],
+    next: usize,
+    open: Vec<&'g Header>,
+}
+
+impl<'g> Headings<'g> {
+    fn new(all: &'g [Header]) -> Self {
+        Self {
+            all,
+            next: 0,
+            open: Vec::new(),
+        }
+    }
+
+    /// The headings that hold at `row`, without those that begin there.
+    fn above(&mut self, row: usize) -> Vec<&'g Header> {
+        while let Some(h) = self.all.get(self.next)
+            && h.start <= row
+        {
+            self.open.retain(|o| o.level < h.level);
+            if h.end > row {
+                break;
+            }
+            self.open.push(h);
+            self.next += 1;
+        }
+        self.open.clone()
+    }
+}
+
 static EMPTY: Frame = Frame {
     size: Size::ZERO,
     baseline: None,
@@ -451,8 +509,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         frames: (0..g.cells.len()).map(|_| None).collect(),
         total_width: 0.0,
         first_element: engine.elements_from(3 + g.rows + g.cells.len()),
-        head_done: false,
-        foot_done: false,
+        done: vec![false; g.rows],
     };
     l.measure_columns(engine, &regions)?;
     let heights = l.measure_rows(engine, &regions)?;
@@ -467,15 +524,25 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             }
         }
     }
+    let header = g.header_rows.min(g.rows);
+    let footer = g.footer_rows.min(g.rows - header);
+    let body_end = g.rows - footer;
+    // A heading stays with the first row after it.
+    for h in &g.headers {
+        let end = (h.end + 1).min(body_end);
+        for e in &mut group_end[h.start..end] {
+            *e = (*e).max(end);
+        }
+    }
     for y in 1..g.rows {
         if group_end[y - 1] > y {
             group_end[y] = group_end[y].max(group_end[y - 1]);
         }
     }
-
-    let header = g.header_rows.min(g.rows);
-    let footer = g.footer_rows.min(g.rows - header);
-    let body_end = g.rows - footer;
+    for y in (0..g.rows).rev() {
+        group_end[y] = group_end[group_end[y] - 1];
+    }
+    let mut headings = Headings::new(&g.headers);
     let span_height = |from: usize, to: usize| -> Abs {
         if to <= from {
             0.0
@@ -555,6 +622,25 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         place_rows!(0, header);
     }
 
+    // Repeats the header, and the headings that `row` stands under. Those
+    // that would fill half a page are not worth it.
+    macro_rules! place_headers {
+        ($row:expr) => {
+            if header > 0 && (g.repeat || header_pending) {
+                place_rows!(0, header);
+            }
+            if g.repeat {
+                let active = headings.above($row);
+                let h: Abs = active.iter().map(|h| span_height(h.start, h.end)).sum();
+                if h < capacity / 2.0 {
+                    for h in active {
+                        place_rows!(h.start, h.end);
+                    }
+                }
+            }
+        };
+    }
+
     let mut row = header;
     while row < body_end {
         engine.tick()?;
@@ -595,10 +681,19 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             } else {
                 finish_region!(true);
             }
-            if header > 0 && (g.repeat || header_pending) {
-                place_rows!(0, header);
-            }
+            place_headers!(row);
             header_pending = false;
+            continue;
+        }
+        // Together they do not fit anywhere. The heading stands here, and the
+        // row after it may be divided.
+        let heading = g.headers.partition_point(|h| h.end <= row);
+        if let Some(h) = g.headers.get(heading)
+            && h.start <= row
+            && h.end < end
+        {
+            place_rows!(row, h.end);
+            row = h.end;
             continue;
         }
         // The group does not fit an untouched region.
@@ -616,7 +711,13 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         }
         // Split the row: every cell flows through the regions.
         let first_h = (capacity - y - reserve_footer(g.repeat)).max(0.0);
-        let taken = if g.repeat { header_block } else { 0.0 } + reserve_footer(g.repeat);
+        let above: Abs = headings
+            .above(row)
+            .iter()
+            .map(|h| span_height(h.start, h.end) + g.row_gutter)
+            .sum();
+        let repeated = if g.repeat { header_block + above } else { 0.0 };
+        let taken = repeated + reserve_footer(g.repeat);
         let rest_h = (cur.rest - taken).max(1.0);
         let mut cell_parts: Vec<(usize, Vec<Frame>)> = Vec::new();
         let mut seen = Vec::new();
@@ -675,9 +776,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             body_rows_in_region += 1;
             if !is_last {
                 finish_region!(true);
-                if header > 0 && g.repeat {
-                    place_rows!(0, header);
-                }
+                place_headers!(row);
             }
         }
         row = end;
@@ -714,7 +813,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let mut content: Vec<(Point, Frame, Vec<Tag>)> = Vec::new();
 
         // Where each row sits in this region.
-        let by_row: std::collections::HashMap<usize, usize> = placed
+        let by_row: HashMap<usize, usize> = placed
             .iter()
             .enumerate()
             .rev()
@@ -790,10 +889,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
             }
             frame.push_frame(pos, f);
         }
-        let header = g.header_rows.min(g.rows);
-        let body_end = g.rows - g.footer_rows.min(g.rows - header);
-        self.head_done |= placed.iter().any(|p| p.row < header);
-        self.foot_done |= placed.iter().any(|p| p.row >= body_end);
+        for p in placed {
+            self.done[p.row] = true;
+        }
         self.draw_lines(&mut frame, placed);
         Ok(frame)
     }
@@ -817,14 +915,16 @@ impl<'a, 'g> Layouter<'a, 'g> {
             GridRole::Table => {
                 let header = g.header_rows.min(g.rows);
                 let body_end = g.rows - g.footer_rows.min(g.rows - header);
-                let (section, role, again) = if cell.y < header {
-                    (0, Role::Head, self.head_done)
+                let (section, role) = if cell.y < header {
+                    (0, Role::Head)
                 } else if cell.y < body_end {
-                    (1, Role::Rows, false)
+                    (1, Role::Rows)
                 } else {
-                    (2, Role::Foot, self.foot_done)
+                    (2, Role::Foot)
                 };
-                if again {
+                let heading = g.headers.partition_point(|h| h.end <= cell.y);
+                let heading = g.headers.get(heading).is_some_and(|h| h.start <= cell.y);
+                if self.done[cell.y] && (section != 1 || heading) {
                     return vec![tag(0, Role::Artifact(ArtifactKind::Page))];
                 }
                 let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -834,7 +934,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                     tag(
                         own,
                         Role::Cell {
-                            header: cell.y < header,
+                            heads: cell.heads,
                             columns: count(cell.colspan.min(g.cols.len() - cell.x)),
                             rows: count(cell.rowspan.min(g.rows - cell.y)),
                         },
@@ -844,49 +944,65 @@ impl<'a, 'g> Layouter<'a, 'g> {
         }
     }
 
-    /// The stroke of the horizontal line above row `row` (or below the last
-    /// row if `row == rows`) at column `x`. `None` if a cell covers the line.
-    fn hline(&self, row: usize, x: usize) -> Option<Stroke> {
+    /// The stroke of the horizontal line between two rows at column `x`; on
+    /// one side there may be nothing. `None` if a cell covers the line.
+    fn hline(&self, upper: Option<usize>, lower: Option<usize>, x: usize) -> Option<Drawn> {
         let g = self.g;
-        let above = if row > 0 { self.slot(x, row - 1) } else { None };
-        let below = if row < g.rows {
-            self.slot(x, row)
-        } else {
-            None
-        };
+        let above = upper.and_then(|y| self.slot(x, y));
+        let below = lower.and_then(|y| self.slot(x, y));
         if let (Some(a), Some(b)) = (above, below)
             && a == b
         {
             return None;
         }
+        let rule = match (upper, lower) {
+            (Some(y), _) => g.rules.rows.get(&(y + 1, x)),
+            (None, Some(0)) => g.rules.rows.get(&(0, x)),
+            _ => None,
+        };
+        if let Some(rule) = rule {
+            return Drawn::new(rule, Origin::Rule);
+        }
         // A cell's own line wins; the lower cell's top before the upper's bottom.
         if let Some(b) = below
             && let Some(s) = &g.cells[b].stroke.top
         {
-            return s.clone();
+            return Drawn::new(s, Origin::Cell);
         }
         if let Some(a) = above
             && let Some(s) = &g.cells[a].stroke.bottom
         {
-            return s.clone();
+            return Drawn::new(s, Origin::Cell);
         }
         let header = g.header_rows.min(g.rows);
         let body_end = g.rows - g.footer_rows.min(g.rows - header);
-        if row == 0 {
-            g.lines.top.clone()
-        } else if row == g.rows {
-            g.lines.bottom.clone()
-        } else if row == header && header > 0 {
-            g.lines.header.clone().or_else(|| g.lines.rows.clone())
-        } else if row == body_end && body_end < g.rows {
-            g.lines.footer.clone().or_else(|| g.lines.rows.clone())
-        } else {
-            g.lines.rows.clone()
-        }
+        let lines = &g.lines;
+        let stroke = match (upper, lower) {
+            (None, _) => &lines.top,
+            (_, None) => &lines.bottom,
+            (Some(u), Some(l)) if u < header && l >= header => {
+                if lines.header.is_some() {
+                    &lines.header
+                } else {
+                    &lines.rows
+                }
+            }
+            (Some(u), Some(l)) if u < body_end && l >= body_end => {
+                if lines.footer.is_some() {
+                    &lines.footer
+                } else {
+                    &lines.rows
+                }
+            }
+            _ => &lines.rows,
+        };
+        Drawn::new(stroke, Origin::Table)
     }
 
     /// The stroke of the vertical line left of column `col` in row `row`.
-    fn vline(&self, col: usize, row: usize) -> Option<Stroke> {
+    /// `before` says whether it is the edge of the column before, where there
+    /// is a gap between the two.
+    fn vline(&self, col: usize, row: usize, before: bool) -> Option<Drawn> {
         let g = self.g;
         let ncols = g.cols.len();
         let left = if col > 0 {
@@ -904,23 +1020,32 @@ impl<'a, 'g> Layouter<'a, 'g> {
         {
             return None;
         }
+        if before && let Some(rule) = g.rules.columns.get(&(col, row)) {
+            return Drawn::new(rule, Origin::Rule);
+        }
         if let Some(b) = right
             && let Some(s) = &g.cells[b].stroke.left
         {
-            return s.clone();
+            return Drawn::new(s, Origin::Cell);
         }
         if let Some(a) = left
             && let Some(s) = &g.cells[a].stroke.right
         {
-            return s.clone();
+            return Drawn::new(s, Origin::Cell);
         }
-        if col == 0 {
-            g.lines.left.clone()
+        let stroke = if col == 0 {
+            &g.lines.left
         } else if col == ncols {
-            g.lines.right.clone()
+            &g.lines.right
         } else {
-            g.lines.columns.clone()
-        }
+            &g.lines.columns
+        };
+        Drawn::new(stroke, Origin::Table)
+    }
+
+    /// Whether a rule stands under the row at column `x`.
+    fn ruled(&self, row: Option<usize>, x: usize) -> bool {
+        row.is_some_and(|y| self.g.rules.rows.contains_key(&(y + 1, x)))
     }
 
     fn draw_lines(&self, frame: &mut Frame, placed: &[Placed]) {
@@ -928,39 +1053,61 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let ncols = g.cols.len();
         let col_edges = |x: usize| -> (Abs, Abs) { (self.xs[x], self.xs[x] + self.widths[x]) };
         // Horizontal lines: above each placed row, and below it where the
-        // next row is not placed directly after it.
-        let mut hsegs: Vec<(Abs, Abs, Abs, Stroke)> = Vec::new(); // y, x0, x1, stroke
+        // next row does not touch it.
+        let mut hsegs: Vec<(Abs, Abs, Abs, Drawn)> = Vec::new(); // y, x0, x1, line
         for (i, p) in placed.iter().enumerate() {
-            let prev_adjacent = i > 0 && placed[i - 1].row + 1 == p.row && !p.cont_before;
-            let mut edges: Vec<(Abs, usize)> = Vec::new();
-            if !(prev_adjacent && g.row_gutter == 0.0) {
-                edges.push((p.y, p.row));
+            let touches = g.row_gutter == 0.0;
+            // The rows next to this one: those that stand there, or at the
+            // edge of the region those that would.
+            let upper = match i.checked_sub(1) {
+                Some(j) => Some(placed[j].row),
+                None => p.row.checked_sub(1),
+            };
+            let lower = match placed.get(i + 1) {
+                Some(next) => Some(next.row),
+                None => Some(p.row + 1).filter(|y| *y < g.rows),
+            };
+            let mut edges: Vec<(Abs, bool)> = Vec::new();
+            if i == 0 || !touches {
+                edges.push((p.y, true));
             }
-            edges.push((p.y + p.height, p.row + 1));
-            for (y, boundary) in edges {
-                let mut run: Option<(Abs, Abs, Stroke)> = None;
+            edges.push((p.y + p.height, false));
+            for (y, top) in edges {
+                let mut run: Option<(Abs, Abs, Drawn)> = None;
                 for x in 0..ncols {
                     let (x0, x1) = col_edges(x);
                     // A line between two parts of a split row is the row line.
-                    let stroke = if (boundary == p.row && p.cont_before)
-                        || (boundary == p.row + 1 && p.cont_after)
-                    {
-                        g.lines.rows.clone()
+                    let stroke = if (top && p.cont_before) || (!top && p.cont_after) {
+                        Drawn::new(&g.lines.rows, Origin::Table)
+                    } else if top {
+                        // A rule belongs to the row above it.
+                        let own = upper.filter(|_| i == 0 || !self.ruled(upper, x));
+                        match (own, i) {
+                            (None, 1..) => None,
+                            _ => self.hline(own, Some(p.row), x),
+                        }
                     } else {
-                        self.hline(boundary, x)
+                        self.hline(Some(p.row), lower, x)
                     };
                     // Where the table goes on in another region, its edge
                     // closes the part that stands here.
-                    let inside = boundary > 0 && boundary < g.rows;
-                    let stroke = if inside && i == 0 && boundary == p.row {
-                        stroke.or_else(|| g.lines.top.clone())
-                    } else if inside && i + 1 == placed.len() && boundary == p.row + 1 {
-                        stroke.or_else(|| g.lines.bottom.clone())
+                    let stroke = if top && i == 0 && p.row > 0 {
+                        stroke.or_else(|| Drawn::new(&g.lines.top, Origin::Table))
+                    } else if !top && i + 1 == placed.len() && p.row + 1 < g.rows {
+                        stroke.or_else(|| Drawn::new(&g.lines.bottom, Origin::Table))
                     } else {
                         stroke
                     };
+                    // Gaps between columns are crossed by rules and along the
+                    // edges of cells that cover them.
+                    let one = |y: usize| {
+                        let ci = self.slot(x, y);
+                        x > 0 && ci.is_some() && ci == self.slot(x - 1, y)
+                    };
+                    let on =
+                        |st: &Drawn| g.col_gutter == 0.0 || st.origin == Origin::Rule || one(p.row);
                     match (&mut run, stroke) {
-                        (Some((_, end, s)), Some(st)) if *s == st => {
+                        (Some((_, end, s)), Some(st)) if *s == st && on(&st) => {
                             *end = x1;
                         }
                         (r, st) => {
@@ -979,7 +1126,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
             }
         }
         // Vertical lines per column boundary, merged down the rows.
-        let mut vsegs: Vec<(Abs, Abs, Abs, Stroke)> = Vec::new(); // x, y0, y1, stroke
+        let mut vsegs: Vec<(Abs, Abs, Abs, Drawn)> = Vec::new(); // x, y0, y1, line
         for col in 0..=ncols {
             let positions: Vec<Abs> = if col == 0 {
                 vec![0.0]
@@ -990,13 +1137,16 @@ impl<'a, 'g> Layouter<'a, 'g> {
             } else {
                 vec![self.xs[col]]
             };
-            for x in positions {
-                let mut run: Option<(Abs, Abs, Stroke)> = None;
+            for (at, x) in positions.into_iter().enumerate() {
+                let mut run: Option<(Abs, Abs, Drawn)> = None;
                 for p in placed {
-                    let stroke = self.vline(col, p.row);
+                    let stroke = self.vline(col, p.row, at == 0);
                     let (y0, y1) = (p.y, p.y + p.height);
                     match (&mut run, stroke) {
-                        (Some((_, end, s)), Some(st)) if *s == st && (*end - y0).abs() < 1e-6 => {
+                        (Some((_, end, s)), Some(st))
+                            if *s == st
+                                && ((*end - y0).abs() < 1e-6 || st.origin == Origin::Rule) =>
+                        {
                             *end = y1;
                         }
                         (r, st) => {
@@ -1014,17 +1164,50 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 }
             }
         }
-        for (y, x0, x1, s) in hsegs {
-            frame.push(
-                Point::new(x0, y),
-                Item::Shape(Shape::line(Point::new(x1 - x0, 0.0), s)),
-            );
+        // Thick lines lie over thin ones, rules over the lines of cells and
+        // those over the lines of the table. All reach beyond their ends by
+        // half their thickness, which closes the corners.
+        let vertical = vsegs.into_iter().map(|seg| (false, seg));
+        let mut all: Vec<_> = vertical
+            .chain(hsegs.into_iter().map(|seg| (true, seg)))
+            .collect();
+        all.sort_by(|(_, a), (_, b)| {
+            let key = |d: &Drawn| (d.stroke.thickness, d.origin);
+            let ((ta, oa), (tb, ob)) = (key(&a.3), key(&b.3));
+            ta.total_cmp(&tb).then(oa.cmp(&ob))
+        });
+        for (lying, (at, from, to, line)) in all {
+            let reach = line.stroke.thickness / 2.0;
+            let length = to - from + 2.0 * reach;
+            let (start, delta) = if lying {
+                (Point::new(from - reach, at), Point::new(length, 0.0))
+            } else {
+                (Point::new(at, from - reach), Point::new(0.0, length))
+            };
+            frame.push(start, Item::Shape(Shape::line(delta, line.stroke)));
         }
-        for (x, y0, y1, s) in vsegs {
-            frame.push(
-                Point::new(x, y0),
-                Item::Shape(Shape::line(Point::new(0.0, y1 - y0), s)),
-            );
-        }
+    }
+}
+
+/// Who asked for a line in a table. Of lines that are as thick as each other
+/// the later ones lie on top.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    Table,
+    Cell,
+    Rule,
+}
+
+/// A line in a table at one place.
+#[derive(Clone, PartialEq)]
+struct Drawn {
+    stroke: Stroke,
+    origin: Origin,
+}
+
+impl Drawn {
+    fn new(stroke: &Option<Stroke>, origin: Origin) -> Option<Self> {
+        let stroke = stroke.clone()?;
+        Some(Self { stroke, origin })
     }
 }

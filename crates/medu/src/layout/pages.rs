@@ -402,6 +402,12 @@ macro_rules! inside {
             Node::Move(m) => $f(&$($m)? m.content.0),
             Node::Rotate(r) => $f(&$($m)? r.content.0),
             Node::Scale(s) => $f(&$($m)? s.content.0),
+            Node::Fit(s) => $f(&$($m)? s.content.0),
+            Node::Choose(c) => {
+                for option in c.options.$iter() {
+                    $f(&$($m)? option.0);
+                }
+            }
             Node::Skew(s) => $f(&$($m)? s.content.0),
             Node::Hide(h) => $f(&$($m)? h.content.0),
             Node::Rect(r) => $f(&$($m)? r.content.0),
@@ -442,7 +448,11 @@ macro_rules! inside {
                 }
             }
             Node::Table(t) => {
-                let rows = t.header.$iter().chain(t.rows.$iter()).chain(t.footer.$iter());
+                let rows = t
+                    .header
+                    .$iter()
+                    .chain(t.rows.$iter().map(|r| &$($m)? r.0.cells))
+                    .chain(t.footer.$iter());
                 for cell in rows.flatten() {
                     $f(&$($m)? cell.0.content.0);
                 }
@@ -454,7 +464,7 @@ macro_rules! inside {
             }
             Node::Enum(l) => {
                 for item in l.items.$iter() {
-                    $f(&$($m)? item.0);
+                    $f(&$($m)? item.content.0);
                 }
             }
             Node::Terms(l) => {
@@ -501,6 +511,18 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
             inside!(node, |nodes: &'a Vec<Node>| walk(nodes, f), iter);
         }
     }
+}
+
+/// Whether `f` holds for any element in the content, hidden or not.
+pub fn any(nodes: &[Node], f: &mut impl FnMut(&Node) -> bool) -> bool {
+    let mut found = false;
+    for node in nodes {
+        found |= f(node);
+        if !found {
+            inside!(node, |nodes: &Vec<Node>| found |= any(nodes, f), iter);
+        }
+    }
+    found
 }
 
 /// Changes every list of elements in the content, the outer ones first.

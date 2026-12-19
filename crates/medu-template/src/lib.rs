@@ -20,6 +20,7 @@
 //! Documents and data may be hostile: nothing loops or recurses on its own,
 //! and all work is held to [`Limits`].
 
+pub mod csv;
 pub mod format;
 mod problem;
 mod template;

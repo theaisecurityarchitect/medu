@@ -19,7 +19,7 @@ pub struct CsvOptions {
     /// the other one may separate thousands.
     pub decimal: Option<char>,
     /// Columns that stay as they are written, such as article numbers: the
-    /// names as they are used in paths.
+    /// names as they are used in paths, or as they stand in the table.
     pub texts: Vec<String>,
 }
 
@@ -32,14 +32,43 @@ const MAX_CELLS: usize = 1_000_000;
 /// Digits that a number of JSON keeps exactly.
 const MAX_DIGITS: usize = 15;
 
+/// A table as [`table`] reads it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Table {
+    /// The names of the columns as the first line has them, without space
+    /// around them.
+    pub columns: Vec<String>,
+    /// The names made fit for paths, as [`read`] uses them.
+    pub names: Vec<String>,
+    /// The rows, each with one value for every column: a number, a text, or
+    /// `null` for a cell that is empty.
+    pub rows: Vec<Vec<Value>>,
+}
+
 /// Reads a table as a list with one object for each line. The names of the
 /// columns are made fit for paths: "Unit price" becomes `Unit_price`.
 ///
 /// ```
-/// let rows = medu::csv::read(b"item;price\nPen;1,50\n", Default::default()).unwrap();
+/// let rows = medu_template::csv::read(b"item;price\nPen;1,50\n", Default::default()).unwrap();
 /// assert_eq!(rows, serde_json::json!([{ "item": "Pen", "price": 1.5 }]));
 /// ```
 pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
+    let Table { names, rows, .. } = table(bytes, options)?;
+    let rows = rows.into_iter().map(|row| {
+        let object: Map<String, Value> = names.iter().cloned().zip(row).collect();
+        Value::Object(object)
+    });
+    Ok(Value::Array(rows.collect()))
+}
+
+/// Reads a table and keeps the names of its columns as they are written.
+///
+/// ```
+/// let table = medu_template::csv::table(b"Unit price\n1.5\n", Default::default()).unwrap();
+/// assert_eq!((&*table.columns[0], &*table.names[0]), ("Unit price", "Unit_price"));
+/// assert_eq!(table.rows, [[serde_json::json!(1.5)]]);
+/// ```
+pub fn table(bytes: &[u8], options: CsvOptions) -> Result<Table, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!("the table is larger than {} MB", MAX_BYTES >> 20));
     }
@@ -77,6 +106,7 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
         return Err("the table is empty; its first line names the columns".into());
     };
     let mut names: Vec<String> = Vec::with_capacity(head.len());
+    let mut columns: Vec<String> = Vec::with_capacity(head.len());
     for (i, cell) in head.iter().enumerate() {
         let name = path_name(cell);
         if name.is_empty() {
@@ -86,6 +116,7 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
             return Err(format!("two columns of the table are named \"{name}\""));
         }
         names.push(name);
+        columns.push(cell.trim().to_owned());
     }
     let mut rows: Vec<Vec<String>> = Vec::new();
     while let Some((line, row)) = lines.next_row(names.len())? {
@@ -102,7 +133,8 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
         }
     }
 
-    if let Some(name) = options.texts.iter().find(|t| !names.contains(t)) {
+    let known = |t: &&String| names.contains(t) || columns.contains(t);
+    if let Some(name) = options.texts.iter().find(|t| !known(t)) {
         return Err(format!(
             "the table has no column \"{name}\"; its columns are {}",
             names.join(", ").chars().take(500).collect::<String>()
@@ -110,7 +142,8 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
     }
     let mut kinds: Vec<Option<char>> = Vec::with_capacity(names.len());
     for (i, name) in names.iter().enumerate() {
-        kinds.push(if options.texts.contains(name) {
+        let text = |t: &String| t == name || *t == columns[i];
+        kinds.push(if options.texts.iter().any(text) {
             None
         } else {
             number_column(rows.iter().map(|r| r[i].as_str()), options.decimal)
@@ -118,22 +151,21 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
         });
     }
     let rows = rows.into_iter().map(|row| {
-        let cells = names.iter().zip(&kinds).zip(row);
-        let object: Map<String, Value> = cells
-            .map(|((name, decimal), cell)| {
-                let value = match decimal {
-                    _ if cell.trim().is_empty() => Value::Null,
-                    Some(decimal) => number(&cell, *decimal)
-                        .map(Decimal::to_json)
-                        .unwrap_or(Value::String(cell)),
-                    None => Value::String(cell),
-                };
-                (name.clone(), value)
-            })
-            .collect();
-        Value::Object(object)
+        let cells = kinds.iter().zip(row).map(|(decimal, cell)| match decimal {
+            _ if cell.trim().is_empty() => Value::Null,
+            Some(decimal) => number(&cell, *decimal)
+                .map(Decimal::to_json)
+                .unwrap_or(Value::String(cell)),
+            None => Value::String(cell),
+        });
+        cells.collect()
     });
-    Ok(Value::Array(rows.collect()))
+    let rows = rows.collect();
+    Ok(Table {
+        columns,
+        names,
+        rows,
+    })
 }
 
 /// The separator that is in the first line most often, outside quotes.
@@ -455,6 +487,25 @@ mod tests {
         assert_eq!(
             auto("Unit price (€), Größe ,2nd,_x_\na,b,c,d"),
             json!([{ "Unit_price": "a", "Größe": "b", "_2nd": "c", "_x_": "d" }])
+        );
+    }
+
+    #[test]
+    fn a_table_keeps_the_names_as_written() {
+        let text = " Unit price ;Art. no.\n1,50;007\n;8\n";
+        let options = CsvOptions {
+            texts: vec!["Art. no.".into()],
+            ..CsvOptions::default()
+        };
+        let got = table(text.as_bytes(), options).expect("table");
+        assert_eq!(got.columns, ["Unit price", "Art. no."]);
+        assert_eq!(got.names, ["Unit_price", "Art_no"]);
+        assert_eq!(
+            got.rows,
+            [
+                vec![json!(1.5), json!("007")],
+                vec![Value::Null, json!("8")]
+            ]
         );
     }
 

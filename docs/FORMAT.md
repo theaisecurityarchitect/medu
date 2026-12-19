@@ -344,6 +344,30 @@ Turned, scaled and slanted content keeps the room it had before; with
 }
 ```
 
+Content can also follow the room there is:
+
+- `fit` makes its content smaller until it fits `width` and `height`; by default
+  all the width there is and the height of the page. Text gets more words in a
+  line as it shrinks. With `"grow": true` smaller content is made larger.
+- `choose` takes the first of its `options` that fits, or the last one if none
+  does. What is counted or referred to cannot stand in it (headings, figures,
+  footnotes, citations, numbered equations), because one version is shown.
+
+Both stay on one page, and neither can stand within the other.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "fit", "height": "2cm", "content": [
+        "A long text that has to find room in a small field, such as the back of a card, whatever its length." ] },
+    { "type": "choose", "options": [
+        [{ "type": "table", "columns": ["12cm", "12cm"], "rows": [["Wide", "table"]] }],
+        [{ "type": "table", "columns": 1, "rows": [["Narrow"], ["table"]] }] ] }
+  ]
+}
+```
+
 ## Shapes, gradients, patterns
 
 `line`, `rect`, `ellipse` and `circle` draw what their names say; `rect`,
@@ -896,8 +920,10 @@ properties, or set them for all with a style named `"code"`.
 ```
 
 `list` takes `marker` (one per nesting level), `indent`, `body-indent`,
-`spacing` and `tight`; `enum` also `numbering`, `start` and `reversed`. An item
-is a string, an element, or an array of blocks.
+`spacing` and `tight`; `enum` also `numbering`, `start`, `reversed` and `full`
+(1.1, 1.2 in a list inside another). An item is a string, an element, or an
+array of blocks. In an `enum` an item may bring its number,
+`{ "number": 7, "content": "Seventh" }`; those after it go on from there.
 
 ## Tables
 
@@ -932,7 +958,55 @@ and its header is bold. `stroke` with an object changes lines by place: `top`,
 named keep their default, and `"none"` removes a line. One stroke instead of
 an object draws every line with it.
 `fill` is one colour or an object with `header`, `footer`, `odd`, `even`,
-`all`. A `grid` is a table without lines and padding, for arranging things.
+`all`; the stripes `odd` and `even` count the rows between headings. A `grid`
+is a table without lines and padding, for arranging things.
+
+Rows, places and headings can be set one by one:
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "table",
+      "columns": ["1fr", "auto", "auto"],
+      "header": [["", { "type": "cell", "colspan": 2, "content": "Revenue" }],
+                 ["City", "2025", "2026"]],
+      "header-columns": 1,
+      "rows": [
+        { "type": "row", "header": 1, "fill": "#e8eef4",
+          "cells": [{ "type": "cell", "colspan": 3, "content": "North" }] },
+        ["Kiel", "120", "131"],
+        ["Bremen", { "type": "cell", "column": 3, "content": "88" }],
+        { "type": "row", "header": 1, "fill": "#e8eef4",
+          "cells": [{ "type": "cell", "colspan": 3, "content": "South" }] },
+        { "type": "row", "height": "1cm", "cells": ["Ulm", "45", "52"] }
+      ],
+      "rules": [{ "under": 1, "from": 2, "stroke": "0.5pt" },
+                { "after": 1, "from": 3, "stroke": "0.5pt + #999" }] }
+  ]
+}
+```
+
+- A **row** is an array of cells, or a `row` object with `cells`, `height`,
+  `fill` and text properties for all its cells.
+- `header` in a row makes it a heading of the rows after it, at a level from
+  1 to 6. It stays with the next row, and on further pages it is repeated
+  under the header of the table, until a heading of the same or a lower level
+  takes its place. Neighbouring rows of one level are one heading. Headings
+  that would fill half a page are not repeated.
+- `column` in a cell is the column it starts in, counted from 1. Cells after it
+  go on from there.
+- A cell covers no other cell and ends with its part of the table: the header,
+  the body, the footer, a heading. What reaches further is cut, with a
+  warning.
+- `rules` are lines at single places: `under` a row or `after` a column,
+  counted from 1 over the whole table; 0 is the top or the start, and negative
+  numbers count from the end, so that -1 is the last one. `from` and `to` limit
+  them. They replace the lines of `stroke` and of the cells there, also with
+  `"none"`, but do not cut through cells that cover several rows or columns.
+- `header-columns` is the number of columns that name their rows. They are bold,
+  and a screen reader reads them out as names. Where that does not fit, `heads`
+  in a cell says what it names: `"column"`, `"row"`, `"both"` or `"none"`.
 
 ## Data and templates
 

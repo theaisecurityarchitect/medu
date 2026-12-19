@@ -11,6 +11,7 @@ use krilla::tagging::{
 };
 
 use crate::frame::{ArtifactKind, Role, Tag};
+use crate::model::Heads;
 
 /// Where in the structure something is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,13 +346,19 @@ fn kind(role: Role) -> TagKind {
         Role::Foot => KTag::TFoot.into(),
         Role::Row => KTag::TR.into(),
         Role::Cell {
-            header,
+            heads,
             columns,
             rows,
         } => {
             let span = |n: u32| NonZeroU32::new(n).filter(|n| n.get() > 1);
-            if header {
-                KTag::TH(TableHeaderScope::Column)
+            let scope = match heads {
+                Heads::None => None,
+                Heads::Column => Some(TableHeaderScope::Column),
+                Heads::Row => Some(TableHeaderScope::Row),
+                Heads::Both => Some(TableHeaderScope::Both),
+            };
+            if let Some(scope) = scope {
+                KTag::TH(scope)
                     .with_col_span(span(columns))
                     .with_row_span(span(rows))
                     .into()

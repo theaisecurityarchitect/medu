@@ -1250,8 +1250,22 @@ object! {
         pub inset: Option<Sides<Rel>>,
         /// Whether the cell may continue on the next page.
         pub breakable: Option<bool>,
+        /// The column the cell starts in, counted from 1. By default the next one that is free.
+        pub column: Option<usize>,
+        /// What the cell is a heading of, for those who have the table read out. By default header rows name columns, and header-columns name rows.
+        pub heads: Option<Heads>,
     }
     flatten(style: StyleProps)
+}
+
+keyword! {
+    /// What a cell of a table is a heading of.
+    pub enum Heads {
+        None = "none",
+        Column = "column",
+        Row = "row",
+        Both = "both",
+    }
 }
 
 /// A cell: content alone, or `{"type": "cell", ...}` with settings.
@@ -1284,6 +1298,84 @@ impl Decode for CellSpec {
         let content = Content::schema(defs);
         let cell = Cell::schema(defs);
         json!({ "anyOf": [content, cell] })
+    }
+}
+
+object! {
+    /// A row of a table with its own settings. A row without settings is
+    /// written as the array of its cells.
+    pub struct Row {
+        /// The cells.
+        pub cells: Vec<CellSpec>,
+        /// Makes the row a heading of the rows after it, at this level from 1. It is repeated on further pages until a heading of the same or a lower level takes its place.
+        pub header: Option<usize>,
+        /// The height of the row. By default that of its content.
+        pub height: Sizing,
+        /// The background of its cells.
+        pub fill: Fill,
+    }
+    flatten(style: StyleProps)
+}
+
+/// A row: an array of cells, or `{"type": "row", ...}` with settings.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RowSpec(pub Row);
+
+impl Decode for RowSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let Value::Object(m) = v else {
+            return Vec::decode(v, cx).map(|cells| {
+                Self(Row {
+                    cells,
+                    ..Default::default()
+                })
+            });
+        };
+        if m.get("type").and_then(Value::as_str) != Some("row") {
+            cx.error(
+                "expected a row: an array of cells, or an object with the type \"row\"",
+                Some(
+                    "write [\"a\", \"b\"] or {\"type\": \"row\", \"cells\": [\"a\", \"b\"]}".into(),
+                ),
+            );
+            return None;
+        }
+        let merged = merge_styles("row", m, cx);
+        let row = decode_map::<Row>(merged.as_ref().unwrap_or(m), cx);
+        if row.header.is_some_and(|l| !(1..=6).contains(&l)) {
+            cx.key("header", |cx| {
+                cx.error("the level of a heading row is from 1 to 6", None);
+            });
+        }
+        if matches!(row.height, Sizing::Fr(_)) {
+            cx.key("height", |cx| {
+                cx.error("a row has a height or \"auto\", not a share", None);
+            });
+        }
+        Some(Self(row))
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let cells = Vec::<CellSpec>::schema(defs);
+        let row = Row::schema(defs);
+        json!({ "anyOf": [cells, row] })
+    }
+}
+
+object! {
+    /// A line in a table at one place. It is drawn over the lines of `stroke`
+    /// and of the cells, but not through cells that cover several rows or columns.
+    pub struct Rule {
+        /// Draws the line under this row, counted from 1 with header and footer; 0 is the top, -1 the last row.
+        pub under: Option<i64>,
+        /// Draws the line after this column, counted from 1; 0 is the start, -1 the last column.
+        pub after: Option<i64>,
+        /// The first column (or row) the line runs along.
+        pub from: Option<usize>,
+        /// The last column (or row) the line runs along.
+        pub to: Option<usize>,
+        /// How the line looks. "none" takes away the line there.
+        pub stroke: StrokeSpec,
     }
 }
 
@@ -1408,15 +1500,19 @@ object! {
         /// The height of rows, in order; further rows are as high as their content.
         pub row_heights: Tracks,
         /// The rows of the body. Each row is an array of cells.
-        pub rows: Vec<Vec<CellSpec>>,
+        pub rows: Vec<RowSpec>,
         /// Rows repeated at the top of every page the table covers.
         pub header: Vec<Vec<CellSpec>>,
         /// Rows repeated at the bottom of every page the table covers.
         pub footer: Vec<Vec<CellSpec>>,
         /// Whether header and footer are repeated on every page.
         pub repeat: bool = true,
+        /// How many columns at the start name their rows. They are bold like the header.
+        pub header_columns: usize,
         /// The lines.
         pub stroke: Option<TableStroke>,
+        /// Lines at single places.
+        pub rules: Vec<Rule>,
         /// The background of cells.
         pub fill: CellFill,
         /// The space between a cell's edge and its content.
@@ -1462,11 +1558,56 @@ object! {
     flatten(style: StyleProps)
 }
 
+/// An item of a numbered list: content alone, or an object with a number and
+/// content.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EnumItem {
+    /// The number, if it does not follow from the item before.
+    pub number: Option<i64>,
+    /// What the item says.
+    pub content: Content,
+}
+
+object! {
+    /// An item of a numbered list that brings its number.
+    pub struct NumberedItem {
+        /// The number of the item. Those after it go on from there.
+        pub number: Option<i64>,
+        /// What the item says.
+        pub content: Content,
+    }
+}
+
+impl Decode for EnumItem {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        if let Value::Object(m) = v
+            && !m.contains_key("type")
+            && m.contains_key("number")
+        {
+            let item: NumberedItem = decode_map(m, cx);
+            return Some(Self {
+                number: item.number,
+                content: item.content,
+            });
+        }
+        Content::decode(v, cx).map(|content| Self {
+            number: None,
+            content,
+        })
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let content = Content::schema(defs);
+        let item = NumberedItem::schema(defs);
+        json!({ "anyOf": [content, item] })
+    }
+}
+
 object! {
     /// A numbered list.
     pub struct Enum {
         /// The items.
-        pub items: Vec<Content>,
+        pub items: Vec<EnumItem>,
         /// The numbering pattern, for example "1.", "a)" or "(i)".
         pub numbering: String = "1.".to_owned(),
         /// The number of the first item.
@@ -2648,6 +2789,34 @@ object! {
 }
 
 object! {
+    /// Content made smaller until it fits.
+    pub struct Fit {
+        /// What has to fit.
+        pub content: Content,
+        /// The width it may take. By default all there is.
+        pub width: Option<Rel>,
+        /// The height it may take. By default that of the page or the box around.
+        pub height: Option<Rel>,
+        /// Whether smaller content is made larger to fill the room.
+        pub grow: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
+    /// The first of several versions that fits the room there is.
+    pub struct Choose {
+        /// The versions, the one wanted most first. The last is taken if none fits.
+        pub options: Vec<Content>,
+        /// The width there has to be room for. By default all there is.
+        pub width: Option<Rel>,
+        /// The height there has to be room for. By default that of the page or the box around.
+        pub height: Option<Rel>,
+    }
+    flatten(style: StyleProps)
+}
+
+object! {
     /// Content slanted along one or both axes.
     pub struct Skew {
         /// What is slanted.
@@ -2793,6 +2962,8 @@ pub enum Node {
     Rotate(Rotate),
     Scale(Scale),
     Skew(Skew),
+    Fit(Fit),
+    Choose(Choose),
     Hide(Hide),
 }
 
@@ -2881,6 +3052,8 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("rotate", "Content turned by an angle."),
     ("scale", "Content made larger or smaller."),
     ("skew", "Slanted content."),
+    ("fit", "Content made smaller until it fits."),
+    ("choose", "The first of several versions that fits."),
     ("hide", "Content that keeps its room but is not shown."),
 ];
 
@@ -3158,10 +3331,26 @@ impl Node {
                 let mut t: Table = decode_map(m, cx);
                 t.grid = tag == "grid";
                 t.serial = Serial(cx.serial());
+                let odd = |r: &Rule| r.under.is_some() == r.after.is_some();
+                if cx.is_ok() && t.rules.iter().any(odd) {
+                    cx.key("rules", |cx| {
+                        cx.error(
+                            "a rule stands either \"under\" a row or \"after\" a column",
+                            None,
+                        );
+                    });
+                }
                 Self::Table(t)
             }
             "list" => Self::List(decode_map(m, cx)),
-            "enum" => Self::Enum(decode_map(m, cx)),
+            "enum" => {
+                let l: Enum = decode_map(m, cx);
+                let below = |n: i64| n < 0;
+                if below(l.start) || l.items.iter().filter_map(|i| i.number).any(below) {
+                    cx.error("the items of a list are numbered from 0 upwards", None);
+                }
+                Self::Enum(l)
+            }
             "terms" => Self::Terms(decode_map(m, cx)),
             "line" => Self::Line(decode_map(m, cx)),
             "divider" => Self::Line(decode_map(m, cx)),
@@ -3387,6 +3576,23 @@ impl Node {
                 Self::Scale(s)
             }
             "skew" => Self::Skew(decode_map(m, cx)),
+            "fit" => {
+                let f: Fit = decode_map(m, cx);
+                tried_once(&f.content, cx);
+                Self::Fit(f)
+            }
+            "choose" => {
+                let c: Choose = decode_map(m, cx);
+                if c.options.is_empty() || c.options.len() > 16 {
+                    cx.error("there are 1 to 16 \"options\" to choose from", None);
+                    return None;
+                }
+                for option in &c.options {
+                    tried_once(option, cx);
+                    only_here(option, cx);
+                }
+                Self::Choose(c)
+            }
             "hide" => Self::Hide(decode_map(m, cx)),
             _ => {
                 let mut names: Vec<&str> = ELEMENTS.iter().map(|(n, _)| *n).collect();
@@ -3401,6 +3607,46 @@ impl Node {
                 return None;
             }
         })
+    }
+}
+
+/// Content that is set several times to find out its size holds no other of
+/// that kind: the work would double with every level.
+fn tried_once(content: &Content, cx: &mut Cx) {
+    let tried = &mut |n: &Node| matches!(n, Node::Fit(_) | Node::Choose(_));
+    if crate::layout::pages::any(&content.0, tried) {
+        cx.error("\"fit\" and \"choose\" cannot hold each other", None);
+    }
+}
+
+/// Of several versions one is shown. What is counted or referred to would
+/// be there for all of them.
+fn only_here(content: &Content, cx: &mut Cx) {
+    let mut counted = None;
+    crate::layout::pages::walk(&content.0, &mut |n| {
+        let name = match n {
+            Node::Heading(_) => "heading",
+            Node::Title(_) => "title",
+            Node::Figure(_) => "figure",
+            Node::Footnote(_) => "footnote",
+            Node::Cite(_) => "cite",
+            Node::Bibliography(_) => "bibliography",
+            Node::Outline(_) => "outline",
+            Node::Counter(_) => "counter",
+            Node::Mark(_) => "mark",
+            Node::Equation(e, _) if e.numbering.is_some() || e.label.is_some() => {
+                "equation with a number"
+            }
+            Node::Table(t) if t.label.is_some() => "table with a label",
+            _ => return,
+        };
+        counted.get_or_insert(name);
+    });
+    if let Some(name) = counted {
+        cx.error(
+            format!("a {name} cannot stand in one of several versions"),
+            Some("put it before or after \"choose\"".into()),
+        );
     }
 }
 
@@ -3510,6 +3756,8 @@ impl Decode for Node {
             el!("rotate", Rotate);
             el!("scale", Scale);
             el!("skew", Skew);
+            el!("fit", Fit);
+            el!("choose", Choose);
             el!("hide", Hide);
             json!({
                 "description": "An element. Every element may also carry \"style\": the name of a style, or an array of names.",

@@ -344,8 +344,8 @@ pub enum Role {
     Row,
     /// A cell of a table.
     Cell {
-        /// Whether it names the column below it.
-        header: bool,
+        /// What it is a heading of.
+        heads: crate::model::Heads,
         /// The columns it covers.
         columns: u32,
         /// The rows it covers.

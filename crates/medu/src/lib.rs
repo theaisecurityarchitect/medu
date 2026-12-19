@@ -14,7 +14,6 @@
 
 pub mod barcode;
 pub mod bib;
-pub mod csv;
 pub mod curve;
 pub mod decode;
 pub mod export;
@@ -38,7 +37,7 @@ use std::time::Duration;
 pub use export::pages::{PageFormat, PageOptions};
 pub use font::FontBook;
 pub use image::Files;
-pub use medu_template::{Problem, format};
+pub use medu_template::{Problem, csv, format};
 pub use model::Document;
 
 /// Bounds on what a document may cost. Reaching one is an error, never a
