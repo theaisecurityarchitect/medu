@@ -2660,6 +2660,10 @@ pub fn layout_par(
         )));
     }
 
+    if let Some(note) = super::unseen::signs(&col.text) {
+        engine.warn(note);
+    }
+
     // Directions.
     let rtl = style.rtl();
     let any_rtl = rtl
@@ -2932,8 +2936,10 @@ pub fn layout_par(
 
     let mut lines = Vec::with_capacity(breaks.len());
     let mut start = 0;
+    let mut ends = Vec::with_capacity(breaks.len());
     for (end, bp) in breaks {
         engine.tick()?;
+        ends.push((start, end));
         lines.push(p.line(engine, start, end, bp)?);
         start = end;
     }
@@ -2943,6 +2949,26 @@ pub fn layout_par(
         let least = |m: &Metrics| m.width - m.shrink;
         let widest = lines.iter().map(|l| least(&l.metrics)).fold(0.0, f64::max);
         engine.overflow = engine.overflow.max(widest + hang - width);
+        if widest + hang > width + 1.0 && !engine.trying {
+            let line = lines
+                .iter()
+                .zip(&ends)
+                .max_by(|(a, _), (b, _)| least(&a.metrics).total_cmp(&least(&b.metrics)));
+            let from = line.map_or(0, |(_, (from, _))| *from);
+            let to = line.map_or(0, |(_, (_, to))| *to);
+            let words = p.text.get(from..to).unwrap_or_default().trim();
+            let mut shown: String = words.chars().take(40).collect();
+            if shown.len() < words.len() {
+                shown.push('…');
+            }
+            // Nothing but a picture or a box says itself that it is too wide.
+            if shown.chars().any(char::is_alphanumeric) {
+                engine.warn(format!(
+                    "\"{shown}\" is {:.0} pt wider than the room it has, and no line can end within it",
+                    widest + hang - width
+                ));
+            }
+        }
     }
     // Without a width to fill, the paragraph is as wide as its widest line.
     let final_width = if !width.is_finite() || !expand {

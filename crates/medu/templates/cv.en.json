@@ -1,6 +1,6 @@
 {
   "medu": 1,
-  "lang": "en",
+  "lang": "en-GB",
   "font": "{{font | default:'Libertinus Serif'}}",
   "size": "10pt",
   "info": { "title": "{{words.cv}} {{person.name}}", "author": "{{person.name}}" },
@@ -25,7 +25,7 @@
       "role": "Software Project Manager",
       "photo": "",
       "contact": ["4 Linden Avenue", "Leeds LS1 4DY", "0113 496 0000", "mara@example.com"],
-      "about": "Project manager with nine years of experience in bringing software to small and medium-sized companies. I get departments and developers to one table and projects to the finish on time.",
+      "about": "Project manager with nine years of experience in bringing software to small and medium-sized companies. I bring departments and developers together and projects to the finish on time.",
       "skills": [
         "Project management (IPMA Level C)",
         "Scrum and Kanban",
@@ -86,7 +86,11 @@
                 ]
               ]
             },
-            { "type": "paragraph", "color": "#5b6470", "above": "5pt", "text": "{{where}}" },
+            {
+              "type": "if",
+              "test": "where",
+              "content": [{"type": "paragraph", "color": "#5b6470", "above": "5pt", "text": "{{where}}"}]
+            },
             {
               "type": "if",
               "test": "points",
@@ -271,7 +275,7 @@
               "with": {
                 "when": "{{e.when}}",
                 "title": "{{e.title}}",
-                "where": "{{e.where}}",
+                "where": "{{e.where | default:''}}",
                 "points": "{{e.points | default:''}}"
               }
             }
@@ -311,7 +315,7 @@
               "with": {
                 "when": "{{e.when}}",
                 "title": "{{e.title}}",
-                "where": "{{e.where}}",
+                "where": "{{e.where | default:''}}",
                 "points": "{{e.points | default:''}}"
               }
             }

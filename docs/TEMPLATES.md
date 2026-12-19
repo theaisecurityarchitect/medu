@@ -49,8 +49,13 @@ placeholder is the whole formula (`"tex": "{{formula}}"`) is the data read as on
 commercial. `items.*.price` is the list of all prices; lists can be
 calculated with entry by entry (`items.*.qty * items.*.price`). Functions:
 `sum`, `avg`, `min`, `max`, `count`, `round(value, places)`, `abs`,
-`join(list, ', ')`. `round` works on a list entry by entry, `count` gives 0 for
-a value that does not exist, and dividing by zero is an error.
+`join(list, ', ')`. `round` works on a list entry by entry, and dividing by zero is an
+error. `count` gives 0 for a value that does not exist, and `count(people.*.mail)`
+is the number of those that have one.
+
+An entry that lacks the field asked for is an error, so that no price is
+forgotten in a sum. Where a value may be missing, which is in a test, in `count` and
+before a `default`, it is left out instead: `sum(items.*.discount) > 0` is true if any entry has one.
 
 **Formats**, by the language of the document (`lang`, `region`):
 
@@ -64,10 +69,22 @@ a value that does not exist, and dividing by zero is an error.
 
 A pattern for dates is made of `D` `DD`, `M` `MM` `MMM` `MMMM`, `YY` `YYYY` and
 `ddd` `dddd` for the day of the week; words in it stand between apostrophes.
+A letter of a date too many, as in `DDD`, is an error.
 `currency:EUR:0` and `percent:1` say how many decimal places there are. Without
-a number `number` writes as many as there are, at most six. Languages known for
-this are `de`, `en`, `fr`, `es`, `it`, `nl`, `pt`, `pl`, `sv`, `da` and `nb`, with
-the regions that differ (`de-CH`, `en-GB`, `en-CA`); others are written as in English.
+a number `number` writes as many as there are, at most six; `percent` writes up to four
+(`0.081` is 8.1%), and a share with more, such as a third, as a whole percent.
+`currency:EUR:auto` writes more than the two usual places where an amount has them, at most six: a price of
+€0.085. After `currency:` may also stand the name of a value that holds the code, as in
+`currency:cur`; after `default:` a word always stands for itself.
+A format leaves a missing value as it is if a `default` stands before or after it: `{{ day | date:short | default:'open' }}`.
+
+Languages known for
+this are `de`, `en`, `fr`, `es`, `it`, `nl`, `pt`, `pl`, `sv`, `da` and `nb`; others are written
+as in English. `en` alone is the English of the United States: a British document says
+`en-GB`. Regions with ways of their own are `de-AT`, `de-CH`, `de-LI`, `fr-CA`, `fr-CH`, `it-CH`, `nl-BE`, `pt-BR`,
+`es-MX` with its neighbours (`US`, `PR`, `GT`, `HN`, `NI`, `SV`, `PA`, `PE`, `DO`) and
+`en-CA`; every other region of English is written as in Britain, and every other region of another
+language as the language itself. Numbers in India are not grouped in lakhs.
 
 The language itself may come from the data, as one text: `"lang": "{{lang}}"`. It
 is known before anything is calculated, so nothing else may stand there.
@@ -77,7 +94,9 @@ where it is calculated with or written into a text, and one too large to
 calculate with is an error there. Alone in a placeholder each stays as it is.
 
 **`let`** names values that are calculated once, at the top of the document
-or for every round of an `each`. They may build on each other in any order.
+or for every round of an `each`. They may build on each other in any order. A name
+in `let` wins over the same name in the data, also in data handed over: what is
+calculated is never replaced.
 
 **`each`** repeats its `content` for every entry of the list `in`. The entry
 is called `item`, or what `as` says; `index` names a counter that starts at
@@ -110,7 +129,8 @@ that does not exist, an empty text, an empty list and zero count as false.
 }
 ```
 
-A component sees its parameters and the data, not the loop variables of the
+The values in `params` stand in for those that are not handed over, and may have
+placeholders of the data themselves (`"color": "{{company.color}}"`). A component sees its parameters and the data, not the loop variables of the
 place it is used in; hand those over with `with`.
 
 Components may use other components, up to 8 inside one another, but not
@@ -124,7 +144,7 @@ the filled document, the steps of work (50 million) and the nesting
 (160); the caller may change them and set a deadline. Repetitions, conditions and
 components cost steps also where they give nothing, and calculated values hold
 no more together than the document may. An expression has at most 1000 bytes and
-makes at most 1 MB of text, a `let` has at most 100 names, and after 100 problems
+makes at most 1 MB of text, a `let` has at most 100 names, a component 200 parameters, and after 100 problems
 the work ends.
 
 ## For programs

@@ -1,4 +1,4 @@
-# Dependency policy, checked in CI with `cargo deny check`.
+# Dependency policy, checked with `cargo deny check` before each push.
 
 [graph]
 all-features = true
@@ -21,6 +21,8 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+# Allowed by the owner for this package only; it comes with krilla.
+exceptions = [{ crate = "arrayref", allow = ["BSD-2-Clause"] }]
 
 [bans]
 multiple-versions = "warn"

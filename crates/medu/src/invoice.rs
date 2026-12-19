@@ -733,7 +733,7 @@ impl Invoice {
                         x.text("ram:IBANID", &without_spaces(iban));
                         x.maybe("ram:AccountName", p.account_name.as_deref());
                     });
-                    if let Some(bic) = &p.bic {
+                    if let Some(bic) = p.bic.as_ref().filter(|bic| !blank(bic)) {
                         x.within("ram:PayeeSpecifiedCreditorFinancialInstitution", |x| {
                             x.text("ram:BICID", &without_spaces(bic));
                         });
@@ -913,7 +913,7 @@ impl InvoicePayment {
                 });
             }
         }
-        if let Some(bic) = &self.bic {
+        if let Some(bic) = self.bic.as_ref().filter(|bic| !blank(bic)) {
             let bic = without_spaces(bic);
             if !matches!(bic.len(), 8 | 11)
                 || !bic

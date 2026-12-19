@@ -1,6 +1,6 @@
 {
   "medu": 1,
-  "lang": "en",
+  "lang": "en-GB",
   "font": "{{company.font | default:'Libertinus Serif'}}",
   "size": "10.5pt",
   "justify": true,
@@ -176,7 +176,7 @@
     },
     { "type": "heading", "text": "Revenue" },
     [
-      "Revenue came to {{revenue | currency:EUR:0}} after {{before | currency:EUR:0}} the year before. ",
+      "Revenue came to {{revenue | currency:GBP:0}} after {{before | currency:GBP:0}} the year before. ",
       { "type": "ref", "to": "chart" },
       " shows how it developed, ",
       { "type": "ref", "to": "table" },
@@ -204,7 +204,7 @@
               "values": [{"type": "each", "in": "quarters", "as": "q", "content": ["{{q.revenue}}"]}]
             }
           ],
-          "format": "currency:EUR:0"
+          "format": "currency:GBP:0"
         }
       ]
     },
@@ -227,9 +227,16 @@
               "content": [
                 [
                   "{{q.name}}",
-                  "{{q.before | currency:EUR:0}}",
-                  "{{q.revenue | currency:EUR:0}}",
-                  "{{q.revenue / q.before - 1 | percent:1}}"
+                  "{{q.before | currency:GBP:0}}",
+                  "{{q.revenue | currency:GBP:0}}",
+                  [
+                    {
+                      "type": "if",
+                      "test": "q.before",
+                      "content": ["{{q.revenue / q.before - 1 | percent:1}}"],
+                      "else": ["–"]
+                    }
+                  ]
                 ]
               ]
             }
@@ -237,9 +244,16 @@
           "footer": [
             [
               "{{words.sum}}",
-              "{{before | currency:EUR:0}}",
-              "{{revenue | currency:EUR:0}}",
-              "{{revenue / before - 1 | percent:1}}"
+              "{{before | currency:GBP:0}}",
+              "{{revenue | currency:GBP:0}}",
+              [
+                {
+                  "type": "if",
+                  "test": "before",
+                  "content": ["{{revenue / before - 1 | percent:1}}"],
+                  "else": ["–"]
+                }
+              ]
             ]
           ]
         }

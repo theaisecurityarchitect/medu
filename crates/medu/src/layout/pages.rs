@@ -1348,6 +1348,9 @@ pub fn layout_document(
             }
             finish_tiles(&mut engine, doc, &mut pages)?;
             engine.report_wishes();
+            for note in super::unseen::notes(&pages) {
+                engine.warn(note);
+            }
             let mut warnings = std::mem::take(&mut engine.warnings);
             for note in info.notes.iter().take(20) {
                 if !warnings.contains(note) {

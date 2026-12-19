@@ -246,6 +246,11 @@ impl Decimal {
         .limited()
     }
 
+    /// How many decimal places it has, without zeros at the end.
+    pub fn places(self) -> u32 {
+        self.limited().map_or(0, |d| d.scale)
+    }
+
     /// Rounded to a number of decimal places, half away from zero.
     pub fn round(self, places: u32) -> Self {
         if places >= self.scale {
@@ -351,14 +356,23 @@ pub struct Locale {
     group_from_five: bool,
     /// The currency sign stands in front of the number.
     currency_first: bool,
+    /// Signs in front stand apart from the number, also those that are no
+    /// letters.
+    currency_gap: bool,
+    /// The currency of the region and the sign it has there.
+    own_currency: Option<(&'static str, &'static str)>,
     /// What separates the percent sign from the number.
     percent_gap: &'static str,
     /// The order of a short date: `b'd'`, `b'm'`, `b'y'`.
     short_date: (&'static str, [u8; 3]),
     /// The pattern of a long date.
     long_date: &'static str,
+    /// What stands between the day of the week and the date.
+    after_weekday: &'static str,
     months: &'static [&'static str; 12],
+    months_short: &'static [&'static str; 12],
     weekdays: &'static [&'static str; 7],
+    weekdays_short: &'static [&'static str; 7],
 }
 
 const NBSP: &str = "\u{a0}";
@@ -591,6 +605,64 @@ const DA_DAYS: [&str; 7] = [
     "mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag",
 ];
 
+const EN_MONTHS_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const EN_DAYS_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const DE_MONTHS_SHORT: [&str; 12] = [
+    "Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez.",
+];
+const DE_DAYS_SHORT: [&str; 7] = ["Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So."];
+const FR_MONTHS_SHORT: [&str; 12] = [
+    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
+    "déc.",
+];
+const FR_DAYS_SHORT: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
+const ES_MONTHS_SHORT: [&str; 12] = [
+    "ene.", "feb.", "mar.", "abr.", "may.", "jun.", "jul.", "ago.", "sept.", "oct.", "nov.", "dic.",
+];
+const ES_DAYS_SHORT: [&str; 7] = ["lun.", "mar.", "mié.", "jue.", "vie.", "sáb.", "dom."];
+const IT_MONTHS_SHORT: [&str; 12] = [
+    "gen.", "feb.", "mar.", "apr.", "mag.", "giu.", "lug.", "ago.", "set.", "ott.", "nov.", "dic.",
+];
+const IT_DAYS_SHORT: [&str; 7] = ["lun.", "mar.", "mer.", "gio.", "ven.", "sab.", "dom."];
+const NL_MONTHS_SHORT: [&str; 12] = [
+    "jan.", "feb.", "mrt.", "apr.", "mei", "jun.", "jul.", "aug.", "sep.", "okt.", "nov.", "dec.",
+];
+const NL_DAYS_SHORT: [&str; 7] = ["ma", "di", "wo", "do", "vr", "za", "zo"];
+const PT_MONTHS_SHORT: [&str; 12] = [
+    "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez.",
+];
+const PT_DAYS_SHORT: [&str; 7] = ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."];
+const PL_MONTHS_SHORT: [&str; 12] = [
+    "sty.", "lut.", "mar.", "kwi.", "maj", "cze.", "lip.", "sie.", "wrz.", "paź.", "lis.", "gru.",
+];
+const PL_DAYS_SHORT: [&str; 7] = ["pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."];
+const SV_MONTHS_SHORT: [&str; 12] = [
+    "jan.", "feb.", "mars", "apr.", "maj", "juni", "juli", "aug.", "sep.", "okt.", "nov.", "dec.",
+];
+const SV_DAYS_SHORT: [&str; 7] = ["mån", "tis", "ons", "tors", "fre", "lör", "sön"];
+const DA_MONTHS_SHORT: [&str; 12] = [
+    "jan.", "feb.", "mar.", "apr.", "maj", "jun.", "jul.", "aug.", "sep.", "okt.", "nov.", "dec.",
+];
+const DA_DAYS_SHORT: [&str; 7] = ["man.", "tirs.", "ons.", "tors.", "fre.", "lør.", "søn."];
+const NB_MONTHS_SHORT: [&str; 12] = [
+    "jan.", "feb.", "mars", "apr.", "mai", "juni", "juli", "aug.", "sep.", "okt.", "nov.", "des.",
+];
+const NB_DAYS_SHORT: [&str; 7] = ["man.", "tir.", "ons.", "tor.", "fre.", "lør.", "søn."];
+
+/// The months in Austria, where January has a name of its own.
+const AT_MONTHS: [&str; 12] = {
+    let mut months = DE_MONTHS;
+    months[0] = "Jänner";
+    months
+};
+const AT_MONTHS_SHORT: [&str; 12] = {
+    let mut months = DE_MONTHS_SHORT;
+    months[0] = "Jän.";
+    months
+};
+
 impl Locale {
     /// The conventions of a language and region; English for languages
     /// is not known here.
@@ -603,11 +675,16 @@ impl Locale {
             group: ",",
             group_from_five: false,
             currency_first: true,
+            currency_gap: false,
+            own_currency: None,
             percent_gap: "",
             short_date: ("/", *b"mdy"),
+            after_weekday: ", ",
             long_date: "MMMM D, YYYY",
             months: &EN_MONTHS,
+            months_short: &EN_MONTHS_SHORT,
             weekdays: &EN_DAYS,
+            weekdays_short: &EN_DAYS_SHORT,
         };
         let continental = Self {
             decimal: ",",
@@ -628,6 +705,7 @@ impl Locale {
                 _ => Self {
                     short_date: ("/", *b"dmy"),
                     long_date: "D MMMM YYYY",
+                    after_weekday: " ",
                     ..en
                 },
             },
@@ -638,55 +716,120 @@ impl Locale {
                     currency_first: true,
                     percent_gap: "",
                     months: &DE_MONTHS,
+                    months_short: &DE_MONTHS_SHORT,
                     weekdays: &DE_DAYS,
+                    weekdays_short: &DE_DAYS_SHORT,
+                    ..continental
+                },
+                Some("AT") => Self {
+                    currency_first: true,
+                    currency_gap: true,
+                    months: &AT_MONTHS,
+                    months_short: &AT_MONTHS_SHORT,
+                    weekdays: &DE_DAYS,
+                    weekdays_short: &DE_DAYS_SHORT,
                     ..continental
                 },
                 _ => Self {
                     months: &DE_MONTHS,
+                    months_short: &DE_MONTHS_SHORT,
                     weekdays: &DE_DAYS,
+                    weekdays_short: &DE_DAYS_SHORT,
                     ..continental
                 },
             },
             "fr" => Self {
                 group: NNBSP,
                 percent_gap: NNBSP,
-                short_date: ("/", *b"dmy"),
+                short_date: match region {
+                    Some("CH") => (".", *b"dmy"),
+                    Some("CA") => ("-", *b"ymd"),
+                    _ => ("/", *b"dmy"),
+                },
                 long_date: "D MMMM YYYY",
+                after_weekday: " ",
                 months: &FR_MONTHS,
+                months_short: &FR_MONTHS_SHORT,
                 weekdays: &FR_DAYS,
+                weekdays_short: &FR_DAYS_SHORT,
                 ..continental
             },
-            "es" => Self {
-                group_from_five: true,
-                short_date: ("/", *b"dmy"),
-                long_date: "D 'de' MMMM 'de' YYYY",
-                months: &ES_MONTHS,
-                weekdays: &ES_DAYS,
-                ..continental
-            },
-            "it" => Self {
-                percent_gap: "",
-                short_date: ("/", *b"dmy"),
-                long_date: "D MMMM YYYY",
-                months: &IT_MONTHS,
-                weekdays: &IT_DAYS,
-                ..continental
-            },
+            "es" => {
+                let es = Self {
+                    group_from_five: true,
+                    short_date: ("/", *b"dmy"),
+                    long_date: "D 'de' MMMM 'de' YYYY",
+                    months: &ES_MONTHS,
+                    months_short: &ES_MONTHS_SHORT,
+                    weekdays: &ES_DAYS,
+                    weekdays_short: &ES_DAYS_SHORT,
+                    ..continental
+                };
+                match region {
+                    // Here numbers are written as in the United States.
+                    Some("MX" | "US" | "PR" | "GT" | "HN" | "NI" | "SV" | "PA" | "PE" | "DO") => {
+                        Self {
+                            decimal: ".",
+                            group: ",",
+                            group_from_five: false,
+                            currency_first: true,
+                            own_currency: (region == Some("MX")).then_some(("MXN", "$")),
+                            ..es
+                        }
+                    }
+                    _ => es,
+                }
+            }
+            "it" => {
+                let it = Self {
+                    percent_gap: "",
+                    short_date: ("/", *b"dmy"),
+                    long_date: "D MMMM YYYY",
+                    after_weekday: " ",
+                    months: &IT_MONTHS,
+                    months_short: &IT_MONTHS_SHORT,
+                    weekdays: &IT_DAYS,
+                    weekdays_short: &IT_DAYS_SHORT,
+                    ..continental
+                };
+                match region {
+                    Some("CH") => Self {
+                        decimal: ".",
+                        group: "\u{2019}",
+                        currency_first: true,
+                        short_date: (".", *b"dmy"),
+                        ..it
+                    },
+                    _ => it,
+                }
+            }
             "nl" => Self {
                 currency_first: true,
+                currency_gap: true,
                 percent_gap: "",
-                short_date: ("-", *b"dmy"),
+                short_date: match region {
+                    Some("BE") => ("/", *b"dmy"),
+                    _ => ("-", *b"dmy"),
+                },
                 long_date: "D MMMM YYYY",
+                after_weekday: " ",
                 months: &NL_MONTHS,
+                months_short: &NL_MONTHS_SHORT,
                 weekdays: &NL_DAYS,
+                weekdays_short: &NL_DAYS_SHORT,
                 ..continental
             },
             "pt" => Self {
+                currency_first: region == Some("BR"),
+                currency_gap: true,
+                own_currency: (region == Some("BR")).then_some(("BRL", "R$")),
                 percent_gap: "",
                 short_date: ("/", *b"dmy"),
                 long_date: "D 'de' MMMM 'de' YYYY",
                 months: &PT_MONTHS,
+                months_short: &PT_MONTHS_SHORT,
                 weekdays: &PT_DAYS,
+                weekdays_short: &PT_DAYS_SHORT,
                 ..continental
             },
             "pl" => Self {
@@ -695,26 +838,37 @@ impl Locale {
                 percent_gap: "",
                 long_date: "D MMMM YYYY",
                 months: &PL_MONTHS,
+                months_short: &PL_MONTHS_SHORT,
                 weekdays: &PL_DAYS,
+                weekdays_short: &PL_DAYS_SHORT,
                 ..continental
             },
             "sv" => Self {
                 group: NBSP,
                 short_date: ("-", *b"ymd"),
                 long_date: "D MMMM YYYY",
+                after_weekday: " ",
                 months: &SV_MONTHS,
+                months_short: &SV_MONTHS_SHORT,
                 weekdays: &SV_DAYS,
+                weekdays_short: &SV_DAYS_SHORT,
                 ..continental
             },
             "da" => Self {
+                after_weekday: " den ",
                 months: &DA_MONTHS,
+                months_short: &DA_MONTHS_SHORT,
                 weekdays: &DA_DAYS,
+                weekdays_short: &DA_DAYS_SHORT,
                 ..continental
             },
             "nb" | "no" => Self {
+                after_weekday: " ",
                 group: NBSP,
                 months: &NB_MONTHS,
+                months_short: &NB_MONTHS_SHORT,
                 weekdays: &DA_DAYS,
+                weekdays_short: &NB_DAYS_SHORT,
                 ..continental
             },
             _ => en,
@@ -770,8 +924,9 @@ impl Locale {
     /// The decimal places amounts of a currency have.
     pub fn currency_places(currency: &str) -> u32 {
         match currency.to_ascii_uppercase().as_str() {
-            "JPY" | "KRW" | "HUF" | "ISK" | "CLP" | "VND" => 0,
-            "BHD" | "KWD" | "OMR" | "TND" | "JOD" => 3,
+            "JPY" | "KRW" | "HUF" | "ISK" | "CLP" | "VND" | "XOF" | "XAF" | "XPF" | "PYG"
+            | "UGX" | "RWF" | "BIF" | "DJF" | "GNF" | "KMF" | "VUV" => 0,
+            "BHD" | "KWD" | "OMR" | "TND" | "JOD" | "LYD" | "IQD" => 3,
             _ => 2,
         }
     }
@@ -781,6 +936,13 @@ impl Locale {
     pub fn currency(&self, value: Decimal, currency: &str, places: Option<u32>) -> String {
         let code = currency.to_ascii_uppercase();
         let sign = match code.as_str() {
+            own if let Some((code, sign)) = self.own_currency
+                && own == code =>
+            {
+                sign
+            }
+            // "$" means the currency of the region there.
+            "USD" if self.own_currency.is_some_and(|(_, sign)| sign == "$") => "USD",
             "EUR" => "\u{20ac}",
             "USD" => "$",
             "GBP" => "\u{a3}",
@@ -802,7 +964,11 @@ impl Locale {
                 Some(rest) => ("\u{2212}", rest),
                 None => ("", number.as_str()),
             };
-            let gap = if letters { NBSP } else { "" };
+            let gap = if letters || self.currency_gap {
+                NBSP
+            } else {
+                ""
+            };
             format!("{minus}{sign}{gap}{digits}")
         } else {
             format!("{number}{NBSP}{sign}")
@@ -817,6 +983,13 @@ impl Locale {
             self.number(scaled, places),
             self.percent_gap
         ))
+    }
+
+    /// A share as a percentage with the places it has: `0.081` is 8.1 %. One
+    /// that has more than four, such as a third, is rounded to a whole one.
+    pub fn percent_auto(&self, value: Decimal) -> Result<String, MathError> {
+        let places = value.times(Decimal::from_int(100))?.places();
+        self.percent(value, if places > 4 { 0 } else { places })
     }
 
     /// A date in a named style (`short`, `medium`, `long`, `full`, `iso`)
@@ -842,8 +1015,9 @@ impl Locale {
             "medium" => self.pattern(date, &self.long_date.replace("MMMM", "MMM")),
             "long" | "" => self.pattern(date, self.long_date),
             "full" => format!(
-                "{}, {}",
+                "{}{}{}",
                 self.weekdays[date.weekday()],
+                self.after_weekday,
                 self.pattern(date, self.long_date)
             ),
             pattern => self.pattern(date, pattern),
@@ -858,13 +1032,22 @@ impl Locale {
         }
         let mut quoted = false;
         let mut found = false;
-        for c in style.chars() {
+        let mut rest = style;
+        while let Some(c) = rest.chars().next() {
+            let run = rest.chars().take_while(|d| *d == c).count();
+            rest = &rest[run * c.len_utf8()..];
             if c == '\'' {
-                quoted = !quoted;
+                quoted ^= run % 2 == 1;
+            } else if !quoted {
+                match (c, run) {
+                    ('D', 1 | 2) | ('M', 1..=4) | ('Y', 2 | 4) | ('d', 3 | 4) => found = true,
+                    // Too many or too few letters are no part of a date.
+                    ('D' | 'M' | 'Y', _) | ('d', 5..) => return false,
+                    _ => {}
+                }
             }
-            found |= !quoted && matches!(c, 'D' | 'M' | 'Y');
         }
-        (found || style.contains("ddd")) && style.chars().count() <= 200
+        found && style.chars().count() <= 200
     }
 
     fn pattern(&self, date: Date, pattern: &str) -> String {
@@ -888,24 +1071,16 @@ impl Locale {
             }
             let month = self.months[usize::from(date.month - 1)];
             let weekday = self.weekdays[date.weekday()];
-            let abbreviated = |name: &str| -> String {
-                let short: String = name.chars().take(3).collect();
-                if short.chars().count() < name.chars().count() && self.decimal == "," {
-                    format!("{short}.")
-                } else {
-                    short
-                }
-            };
             match (c, run) {
                 ('D', 1) => out.push_str(&date.day.to_string()),
                 ('D', 2) => out.push_str(&format!("{:02}", date.day)),
                 ('M', 1) => out.push_str(&date.month.to_string()),
                 ('M', 2) => out.push_str(&format!("{:02}", date.month)),
-                ('M', 3) => out.push_str(&abbreviated(month)),
+                ('M', 3) => out.push_str(self.months_short[usize::from(date.month - 1)]),
                 ('M', 4) => out.push_str(month),
                 ('Y', 2) => out.push_str(&format!("{:02}", date.year.rem_euclid(100))),
                 ('Y', 4) => out.push_str(&format!("{:04}", date.year)),
-                ('d', 3) => out.push_str(&abbreviated(weekday)),
+                ('d', 3) => out.push_str(self.weekdays_short[date.weekday()]),
                 ('d', 4) => out.push_str(weekday),
                 _ => {
                     for _ in 0..run {
@@ -1176,6 +1351,100 @@ mod tests {
         assert_eq!(Locale::of("en", None).date(date, "medium"), "Dec 18, 2026");
         assert_eq!(Date::parse("1970-01-01").expect("date").weekday(), 3);
         assert_eq!(Date::parse("2024-02-29T10:00:00Z").expect("date").day, 29);
+    }
+
+    #[test]
+    fn percent_has_the_places_it_needs() {
+        let de = Locale::of("de", None);
+        for (value, text) in [
+            ("0.19", "19"),
+            ("0.081", "8,1"),
+            ("0.08875", "8,875"),
+            ("0.333333333333", "33"),
+        ] {
+            let written = de.percent_auto(d(value)).expect("percent");
+            assert_eq!(written, format!("{text}\u{a0}%"));
+        }
+    }
+
+    #[test]
+    fn languages_and_regions_have_their_ways() {
+        let day = |y, m, d| Date::new(y, m, d).expect("a date");
+        for (lang, region, date, style, text) in [
+            (
+                "fr",
+                None,
+                day(2026, 7, 1),
+                "full",
+                "mercredi 1 juillet 2026",
+            ),
+            ("fr", None, day(2026, 6, 1), "medium", "1 juin 2026"),
+            ("fr", None, day(2026, 7, 1), "medium", "1 juil. 2026"),
+            ("de", None, day(2026, 3, 6), "ddd D. MMM", "Fr. 6. März"),
+            ("de", Some("AT"), day(2026, 1, 6), "long", "6. Jänner 2026"),
+            ("nl", None, day(2026, 3, 6), "ddd D MMM", "vr 6 mrt."),
+            (
+                "it",
+                None,
+                day(2026, 7, 1),
+                "full",
+                "mercoledì 1 luglio 2026",
+            ),
+            ("sv", None, day(2026, 7, 1), "full", "onsdag 1 juli 2026"),
+            ("nb", None, day(2026, 7, 1), "full", "onsdag 1. juli 2026"),
+            (
+                "da",
+                None,
+                day(2026, 7, 1),
+                "full",
+                "onsdag den 1. juli 2026",
+            ),
+            (
+                "en",
+                Some("GB"),
+                day(2026, 7, 1),
+                "full",
+                "Wednesday 1 July 2026",
+            ),
+            (
+                "en",
+                None,
+                day(2026, 7, 1),
+                "full",
+                "Wednesday, July 1, 2026",
+            ),
+        ] {
+            assert_eq!(Locale::of(lang, region).date(date, style), text, "{lang}");
+        }
+        for (lang, region, currency, text) in [
+            ("nl", None, "EUR", "€\u{a0}1.234,50"),
+            ("de", Some("AT"), "EUR", "€\u{a0}1.234,50"),
+            ("pt", Some("BR"), "BRL", "R$\u{a0}1.234,50"),
+            ("es", Some("MX"), "MXN", "$1,234.50"),
+            ("es", Some("MX"), "USD", "USD\u{a0}1,234.50"),
+            ("it", Some("CH"), "CHF", "CHF\u{a0}1’234.50"),
+            ("en", None, "XOF", "XOF\u{a0}1,235"),
+            ("en", None, "LYD", "LYD\u{a0}1,234.500"),
+        ] {
+            let written = Locale::of(lang, region).currency(d("1234.5"), currency, None);
+            assert_eq!(written, text, "{lang}");
+        }
+    }
+
+    #[test]
+    fn patterns_of_dates_have_known_parts() {
+        for good in [
+            "DD.MM.YYYY",
+            "ddd D MMM",
+            "D. MMMM 'am DDD'",
+            "dddd",
+            "D 'de' MMMM",
+        ] {
+            assert!(Locale::is_date_style(good), "{good}");
+        }
+        for bad in ["DDD", "MMMMM YYYYY", "D.M.Y", "'DD'", "day", "ddddd"] {
+            assert!(!Locale::is_date_style(bad), "{bad}");
+        }
     }
 
     #[test]

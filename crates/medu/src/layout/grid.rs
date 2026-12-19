@@ -823,6 +823,10 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             && body_rows_in_region > 0
         {
             finish_region!(false);
+            // What the columns hold is said here too.
+            if g.repeat_header && header > 0 && header_block + footer_h <= capacity + 1e-6 {
+                place_rows!(0, header);
+            }
             // Nothing after the footer looks at these any more.
             let _ = (capacity, cur, region_fresh, body_rows_in_region);
         }

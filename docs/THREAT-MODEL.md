@@ -1,0 +1,73 @@
+# Threat model
+
+A document is JSON written by somebody else, often an AI agent that may have
+been taken over or misled. The same goes for the data filled into it and for
+the pictures, fonts, drawings, tables and sources it names. The goal is that
+such input can do nothing but make a document: it reaches no file and no
+network, ends within its limits, and the one who asked for the document can
+tell what is in it.
+
+## Who is trusted
+
+| Party | Trust |
+|---|---|
+| Document (JSON), theme | **None.** Says what the pages hold, and nothing about where files are read or written. |
+| Data for a template, CSV | **None**, and less than the document: data gives texts and numbers, never elements, formulas or placeholders. |
+| Pictures, SVG, fonts, citation styles, BibTeX, attachments | **None.** They may come from anywhere. |
+| Caller (a program that uses the crate, or whoever types the command) | Full trust. Chooses the files handed over, the limits, the fonts and the output. |
+| Dependencies | Trusted as code. Their licences, sources and known holes are checked, their behaviour is tested from the outside. |
+| Reader of the PDF or SVG | Has to be protected from what the document holds, not the other way round. |
+
+## Threats
+
+✅ controlled and tested, ◐ partly, ☐ open.
+
+| ID | Threat | Control | Test | Status |
+|---|---|---|---|---|
+| M1 | A document names a file of the machine (`/etc/passwd`, `../key`) as picture, source or attachment | The library never opens files. Names are looked up in the set the caller handed over; the command adds only what `--file` names | `a_picture_that_was_not_handed_over_is_an_error`, `files_are_handed_over_by_name` | ✅ |
+| M2 | A document loads something from the network, also from within an SVG or by an XML entity | There is no network code. References in drawings lead only into the same drawing; entities of an SVG stand for plain text and never for a file, and other XML with a document type is refused | `hostile_drawings_are_refused_or_stay_small`, `what_cannot_be_drawn_is_said` | ✅ |
+| M3 | Data becomes part of the document: an element, a placeholder, a formula | Data is filled in once and never read again; objects with a `type` are refused; in formulas its signs are taken as text | `data_brings_no_elements`, `data_stays_text_in_formulas`, `objects_can_be_refused_altogether`, `the_guard_sees_every_value_where_it_is_asked` | ✅ |
+| M4 | A template never ends or fills the memory | No loops without a list, no recursion; every step, value, parameter and text counts against a limit; a deadline | `limits.rs` in `medu-template`, `template_limits_apply`, `parameters_are_bounded`, `text_cannot_be_hoarded` | ✅ |
+| M5 | Deep nesting overflows the stack | A limit of depth, checked while reading; the work runs on a thread with 64 MB of stack | `limit_depth`, `long_chains_need_no_deep_stack`, `clips_may_be_nested_to_the_limit` | ✅ except in WebAssembly, see M20 |
+| M6 | Layout never ends: page numbers that chase each other, scaling inside scaling, huge tables | Limits for rounds, pages, paragraphs, formulas and time | `limit_rounds`, `limit_pages`, `limit_time`, `nested_scaling_is_not_exponential`, `slow_inputs_stay_fast`, `huge_texts_and_lists_stop_in_time` | ✅ |
+| M7 | Broken or changed JSON crashes the reader | Everything is decoded into checked types; numbers out of range are refused; a panic becomes an error | `broken_bytes_never_crash`, `changed_examples_never_crash`, `hostile_values_are_errors_not_crashes` | ✅ for the changes tried; see M21 |
+| M8 | Pictures that unpack to gigabytes, or are damaged | Size is read before pixels; limits for one picture and for all; decoders in Rust | `limit_picture_pixels`, `damaged_pictures_never_crash` | ✅ |
+| M9 | Drawings that blow up: entities, references to references, masks, filters, packed files, style sheets | A budget for parts and pixels, one for style sheets, limits while unpacking, no scripts | `hostile_drawings_are_refused_or_stay_small`, `heavy_style_sheets_and_markers_end_in_time`, `files_of_all_kinds_are_read`, `changed_drawings_never_break_the_reader`, `many_shadows_are_drawn_coarser_and_never_fail` | ✅ |
+| M10 | Damaged or hostile fonts | Read and shaped in Rust without `unsafe` in Medu; unusable ones are refused. Tried with 140 000 changed files without a crash | `damaged_fonts_never_crash`, `a_font_without_measures_is_not_used` | ✅ for the changes tried; see M21 |
+| M11 | Citation styles, BibTeX and formulas that expand without end | Limits for works, macros, signs and steps | `macros_that_grow_without_end_stop`, `broken_styles_are_refused`, `odd_styles_do_no_harm`, `odd_formulas_do_no_harm` | ✅ |
+| M12 | A link runs a program or opens a local file (`javascript:`, `file:`) when the reader clicks | Only `http`, `https`, `mailto` and `tel` become links, in PDF and SVG. The address may still be a trap: it is shown by the reader program, not checked by Medu | `only_harmless_links_leave_the_document` | ✅ |
+| M13 | Text breaks out of the SVG or XML that Medu writes | All text is escaped, letters in SVG are outlines, pictures are written anew as data | `svg_is_sound`, `the_xml_is_well_formed_and_goes_into_the_file` | ✅ |
+| M14 | Attachments that pretend to be something else or overwrite files when saved | Names are plain file names without folders, control or direction signs; the content is not judged | `names_of_attachments_do_not_mislead`, `bad_attachments_are_refused_with_their_place` | ◐ a virus in an attachment stays one; attach only what you know |
+| M15 | **Words that people do not see but programs read**, such as orders for the next AI | Hidden elements are not written at all. Text outside the page, cut off, see-through, below one point or in the colour of the paper is reported, and so are signs that turn the order of letters and letters that are never shown | `hidden_content_leaks_nowhere`, `text_that_cannot_be_seen_is_reported`, `signs_that_mislead_are_reported` | ◐ a warning, not an error; text under a picture or a shape, or only almost in the colour of the ground, is not found |
+| M16 | The visible sum of an invoice and the one in its XML differ | `total` is compared with the XML; the ready-made invoice fills both from the same data | `wrong_invoices_say_what_is_wrong`, `the_example_says_the_same_twice` | ◐ `total` is what the author says the pages show; Medu does not read the pages. An XML made elsewhere is attached without a check of its sums |
+| M17 | Photos tell where and when they were taken; the PDF tells who made it | Exif, XMP, comments, previews and what follows the picture are left out. The PDF names only Medu and what `info` says; no account, path, host or clock | `photos_do_not_tell_where_they_were_taken`, `same_input_same_bytes` | ✅ for pictures; attachments go in as they are |
+| M18 | Messages with words of the document control the terminal | Control and direction signs are written as codes | `documents_cannot_write_to_the_terminal` | ✅ |
+| M19 | The document chooses where the output goes | It cannot. The command writes only to `-o`, and nothing if the document is not valid; a file that is there is replaced, as with other tools | `invalid_documents_write_nothing` | ✅ |
+| M20 | Medu in WebAssembly or with several documents at once | Limits hold for one document. One hostile document may take up to about 1 GB and 30 seconds for each stage | | ◐ whoever serves many people has to limit how many run at once, and should do the work in a process of its own. In WebAssembly there is no thread with a deep stack, and a panic ends the module: set `max_depth` low |
+| M21 | A mistake that the fixed random changes do not find | The tests change examples, pictures, drawings and fonts in fixed ways; `MEDU_MUTATIONS=3000` tries more | | ☐ no fuzzing guided by coverage yet |
+| M22 | A malicious or abandoned dependency | Few of them, a lock file, `cargo deny` before each push (licences, sources, known holes); `unsafe` is forbidden in Medu's own crates | `unsafe_code = "forbid"` | ◐ dependencies may hold `unsafe` code and are not read line by line |
+| M23 | CSV whose numbers are read wrongly, by a thousand or a date | What can be read in two ways is refused until the caller says which | `what_can_be_read_in_two_ways_is_asked_for`, `a_remark_makes_no_small_amounts` | ✅ |
+
+## What a hijacked agent can still do
+
+It writes the document, so it can write what is wrong: another account number,
+another sum, a false statement in good typesetting. No program can tell. What
+helps is to keep the document and the data apart: a template that was checked
+once, data from your own systems, and an agent that chooses but does not write
+the numbers. Compare what matters (`medu invoice` gives the XML, `medu expand`
+the filled document) and read the warnings before a document goes out.
+
+## For those who build on Medu
+
+- Treat a warning as a reason to look, above all those on text that cannot be
+  seen.
+- Hand over only the files this document may show. Whatever is handed over
+  can appear in it.
+- Keep the limits, or lower them. Set how many documents run at once.
+- A PDF made from hostile input is as trustworthy as its author, not as Medu.
+
+## Assumptions
+
+- The machine, the compiler and the crates in the lock file are sound.
+- Whoever calls Medu may read the files that are handed over, and write where
+  the output goes.

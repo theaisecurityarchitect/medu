@@ -89,7 +89,11 @@
                 ]
               ]
             },
-            { "type": "paragraph", "color": "#5b6470", "above": "5pt", "text": "{{where}}" },
+            {
+              "type": "if",
+              "test": "where",
+              "content": [{"type": "paragraph", "color": "#5b6470", "above": "5pt", "text": "{{where}}"}]
+            },
             {
               "type": "if",
               "test": "points",
@@ -274,7 +278,7 @@
               "with": {
                 "when": "{{e.when}}",
                 "title": "{{e.title}}",
-                "where": "{{e.where}}",
+                "where": "{{e.where | default:''}}",
                 "points": "{{e.points | default:''}}"
               }
             }
@@ -314,7 +318,7 @@
               "with": {
                 "when": "{{e.when}}",
                 "title": "{{e.title}}",
-                "where": "{{e.where}}",
+                "where": "{{e.where | default:''}}",
                 "points": "{{e.points | default:''}}"
               }
             }

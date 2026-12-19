@@ -1,5 +1,7 @@
 //! Themes: what the documents of one house have in common, kept in one place.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value};
 
 use crate::{Error, Limits, Problem};
@@ -51,9 +53,41 @@ pub fn apply(json: &str, theme: &Value, limits: &Limits) -> Result<String, Error
             "page" | "components" | "data" | "let" | "info" | "pdf" => 1,
             _ => 0,
         };
-        put_under(&mut doc, key, below, levels, true);
+        let mut below = Cow::Borrowed(below);
+        // Some entries are about the same thing under two names.
+        match (key.as_str(), doc.get(key)) {
+            ("page", Some(Value::Object(page))) => {
+                let has = |name: &str| page.contains_key(name);
+                if has("paper") {
+                    leave_out(&mut below, |name| {
+                        matches!(name, "width" | "height" | "landscape")
+                    });
+                } else if has("width") || has("height") {
+                    leave_out(&mut below, |name| matches!(name, "paper" | "landscape"));
+                }
+            }
+            // A calculated value hides one of the data.
+            ("let", _) => {
+                if let Some(Value::Object(data)) = doc.get("data") {
+                    leave_out(&mut below, |name| data.contains_key(name));
+                }
+            }
+            _ => {}
+        }
+        put_under(&mut doc, key, &below, levels, true);
     }
     serde_json::to_string(&Value::Object(doc)).map_err(|e| Error::Output(e.to_string()))
+}
+
+/// Takes entries out of an object.
+fn leave_out(value: &mut Cow<Value>, which: impl Fn(&str) -> bool) {
+    if value
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| which(k)))
+        && let Value::Object(map) = value.to_mut()
+    {
+        map.retain(|key, _| !which(key));
+    }
 }
 
 /// Puts a value under a name, unless there is one; objects are filled up

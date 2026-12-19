@@ -169,7 +169,11 @@
       "as": "t",
       "content": [
         { "type": "heading", "text": "{{t.title}}" },
-        { "type": "each", "in": "t.notes", "as": "n", "content": ["{{n}}"] },
+        {
+          "type": "if",
+          "test": "t.notes",
+          "content": [{"type": "each", "in": "t.notes", "as": "n", "content": ["{{n}}"]}]
+        },
         {
           "type": "if",
           "test": "t.decision",
@@ -185,23 +189,29 @@
         }
       ]
     },
-    { "type": "heading", "text": "{{words.tasks}}" },
     {
-      "type": "table",
-      "columns": ["1fr", "auto", "auto"],
-      "stroke": {
-        "top": "none",
-        "rows": "0.5pt + #c8ced6",
-        "header": "0.8pt + {{company.color}}",
-        "bottom": "none"
-      },
-      "header": [["{{words.what}}", "{{words.who}}", "{{words.until}}"]],
-      "rows": [
+      "type": "if",
+      "test": "meeting.tasks",
+      "content": [
+        { "type": "heading", "text": "{{words.tasks}}" },
         {
-          "type": "each",
-          "in": "meeting.tasks",
-          "as": "t",
-          "content": [["{{t.what}}", "{{t.who}}", "{{t.until | date:short}}"]]
+          "type": "table",
+          "columns": ["1fr", "auto", "auto"],
+          "stroke": {
+            "top": "none",
+            "rows": "0.5pt + #c8ced6",
+            "header": "0.8pt + {{company.color}}",
+            "bottom": "none"
+          },
+          "header": [["{{words.what}}", "{{words.who}}", "{{words.until}}"]],
+          "rows": [
+            {
+              "type": "each",
+              "in": "meeting.tasks",
+              "as": "t",
+              "content": [["{{t.what}}", "{{t.who}}", "{{t.until | default:'' | date:short}}"]]
+            }
+          ]
         }
       ]
     },

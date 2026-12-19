@@ -1,10 +1,10 @@
 {
   "medu": 1,
-  "lang": "en",
+  "lang": "en-GB",
   "font": "{{company.font | default:'Libertinus Serif'}}",
   "size": "10.5pt",
   "justify": true,
-  "info": { "title": "{{contract.title}}", "author": "{{company.legal}}" },
+  "info": { "title": "{{contract.title}}", "author": "{{contract.first.name}}" },
   "page": {
     "paper": "a4",
     "margin": { "x": "2.8cm", "top": "3cm", "bottom": "2.8cm" },
@@ -14,7 +14,7 @@
         "columns": ["1fr", "auto"],
         "size": "8.5pt",
         "color": "#5b6470",
-        "rows": [["{{contract.title}}", "{{company.legal}}"]]
+        "rows": [["{{contract.title}}", "{{contract.first.name}}"]]
       },
       { "type": "line", "stroke": "0.5pt + #c8ced6", "above": "4pt" }
     ],
@@ -31,7 +31,7 @@
   "styles": {
     "label": { "size": "8pt", "color": "#5b6470" },
     "fine": { "size": "8.5pt", "color": "#5b6470" },
-    "heading": { "numbering": "§ 1", "below": "9pt", "size": "12pt", "color": "{{company.color}}" }
+    "heading": { "numbering": "1.", "below": "9pt", "size": "12pt", "color": "{{company.color}}" }
   },
   "data": {
     "company": {
@@ -71,14 +71,14 @@
           "title": "Subject",
           "clauses": [
             "The Contractor maintains and looks after the till system described in Annex 1 for the Client, including its software.",
-            "Services beyond this are ordered separately and paid by the hour."
+            "Services beyond this are ordered separately and paid by the time spent."
           ]
         },
         {
           "title": "Fees",
           "clauses": [
-            "The Client pays a flat monthly fee of 189.00 euros plus value added tax.",
-            "Further services are charged at 96.00 euros an hour, in steps of a quarter of an hour.",
+            "The Client pays a flat monthly fee of £189.00 plus value added tax.",
+            "Further services are charged at £96.00 an hour, in steps of a quarter of an hour.",
             "Invoices are payable in full within 21 days of receipt."
           ]
         },
@@ -99,13 +99,13 @@
           "title": "Term and termination",
           "clauses": [
             "This agreement begins on 1 January 2027 and runs for an indefinite time.",
-            "Either party may end it in writing with three months' notice to the end of a quarter."
+            "Either party may end it in text form, such as an email, with three months' notice to the end of a quarter."
           ]
         },
         {
           "title": "Final provisions",
           "clauses": [
-            "Changes to this agreement have to be made in writing.",
+            "Changes to this agreement have to be made in text form.",
             "If a provision is void, the others remain in force."
           ]
         }
@@ -115,6 +115,25 @@
     "words": { "page": "Page", "of": "of", "between": "between", "and": "and" }
   },
   "components": {
+    "section": {
+      "params": { "s": null },
+      "content": [
+        { "type": "heading", "text": "{{s.title}}" },
+        {
+          "type": "if",
+          "test": "count(s.clauses) > 1",
+          "content": [
+            {
+              "type": "enum",
+              "numbering": "(1)",
+              "spacing": "7pt",
+              "items": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+            }
+          ],
+          "else": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+        }
+      ]
+    },
     "signatures": {
       "params": { "who": [], "room": "1.5cm" },
       "content": [
@@ -187,20 +206,20 @@
       "type": "each",
       "in": "contract.sections",
       "as": "s",
+      "index": "n",
       "content": [
-        { "type": "heading", "text": "{{s.title}}" },
         {
           "type": "if",
-          "test": "count(s.clauses) > 1",
-          "content": [
+          "test": "n < count(contract.sections)",
+          "content": [{"type": "use", "component": "section", "with": {"s": "{{s}}"}}],
+          "else": [
             {
-              "type": "enum",
-              "numbering": "(1)",
-              "spacing": "7pt",
-              "items": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+              "type": "block",
+              "above": "18pt",
+              "sticky": true,
+              "content": [{"type": "use", "component": "section", "with": {"s": "{{s}}"}}]
             }
-          ],
-          "else": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+          ]
         }
       ]
     },

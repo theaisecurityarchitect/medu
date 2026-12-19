@@ -229,7 +229,14 @@
                   "{{q.name}}",
                   "{{q.before | currency:EUR:0}}",
                   "{{q.revenue | currency:EUR:0}}",
-                  "{{q.revenue / q.before - 1 | percent:1}}"
+                  [
+                    {
+                      "type": "if",
+                      "test": "q.before",
+                      "content": ["{{q.revenue / q.before - 1 | percent:1}}"],
+                      "else": ["–"]
+                    }
+                  ]
                 ]
               ]
             }
@@ -239,7 +246,14 @@
               "{{words.sum}}",
               "{{before | currency:EUR:0}}",
               "{{revenue | currency:EUR:0}}",
-              "{{revenue / before - 1 | percent:1}}"
+              [
+                {
+                  "type": "if",
+                  "test": "before",
+                  "content": ["{{revenue / before - 1 | percent:1}}"],
+                  "else": ["–"]
+                }
+              ]
             ]
           ]
         }

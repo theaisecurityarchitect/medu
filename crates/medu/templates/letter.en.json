@@ -1,12 +1,12 @@
 {
   "medu": 1,
-  "lang": "en",
+  "lang": "en-GB",
   "font": "{{company.font | default:'Libertinus Serif'}}",
   "size": "10.5pt",
   "info": { "title": "{{letter.subject}}", "author": "{{company.legal}}" },
   "page": {
     "paper": "a4",
-    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.2cm" },
+    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.5cm" },
     "footer": [
       { "type": "line", "stroke": "0.5pt + #c8ced6", "below": "6pt" },
       {
@@ -17,9 +17,31 @@
         "color": "#5b6470",
         "rows": [
           [
-            "{{company.legal}}\n{{company.street}}\n{{company.postcode}} {{company.city}}",
-            "{{company.phone}}\n{{company.email}}\n{{company.web}}",
-            "{{company.bank}}\nIBAN {{company.iban}}\nBIC {{company.bic}}",
+            [
+              [
+                "{{company.legal}}\n{{company.street}}\n{{company.city}} {{company.postcode}}",
+                { "type": "if", "test": "company.register", "content": ["\n{{company.register}}"] },
+                {
+                  "type": "if",
+                  "test": "company.management",
+                  "content": ["\n{{words.management}}: {{company.management}}"]
+                }
+              ]
+            ],
+            [
+              [
+                { "type": "if", "test": "company.phone", "content": ["{{company.phone}}\n"] },
+                { "type": "if", "test": "company.email", "content": ["{{company.email}}\n"] },
+                { "type": "if", "test": "company.web", "content": ["{{company.web}}"] }
+              ]
+            ],
+            [
+              [
+                { "type": "if", "test": "company.bank", "content": ["{{company.bank}}\n"] },
+                { "type": "if", "test": "company.iban", "content": ["IBAN {{company.iban}}\n"] },
+                { "type": "if", "test": "company.bic", "content": ["BIC {{company.bic}}"] }
+              ]
+            ],
             {
               "type": "cell",
               "align": "right",
@@ -84,6 +106,7 @@
     },
     "words": {
       "page": "Page",
+      "management": "Director",
       "of": "of",
       "date": "Date",
       "reference": "Our reference",
@@ -129,7 +152,13 @@
                   "color": "{{company.color}}",
                   "text": "{{company.name}}"
                 },
-                { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+                {
+                  "type": "if",
+                  "test": "company.tagline",
+                  "content": [
+                    { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+                  ]
+                }
               ]
             }
           ]
@@ -149,14 +178,19 @@
                     "style": "label",
                     "size": "7pt",
                     "below": "8pt",
-                    "text": "{{company.legal}} · {{company.street}} · {{company.postcode}} {{company.city}}"
+                    "text": "{{company.legal}} · {{company.street}} · {{company.city}} {{company.postcode}}"
                   },
                   {
                     "type": "paragraph",
                     "text": [
                       "{{customer.name}}",
                       { "type": "if", "test": "customer.contact", "content": ["\n{{customer.contact}}"] },
-                      "\n{{customer.street}}\n{{customer.postcode}} {{customer.city}}"
+                      "\n{{customer.street}}\n{{customer.city}} {{customer.postcode}}",
+                      {
+                        "type": "if",
+                        "test": "customer.country_name",
+                        "content": ["\n{{customer.country_name | upper}}"]
+                      }
                     ]
                   }
                 ]
@@ -172,12 +206,21 @@
                     { "type": "paragraph", "style": "label", "text": "{{words.date}}" },
                     "{{letter.date | date}}"
                   ],
-                  [
-                    { "type": "paragraph", "style": "label", "text": "{{words.reference}}" },
-                    "{{letter.reference}}"
-                  ],
-                  [{"type": "paragraph", "style": "label", "text": "{{words.phone}}"}, "{{company.phone}}"],
-                  [{"type": "paragraph", "style": "label", "text": "{{words.email}}"}, "{{company.email}}"]
+                  {
+                    "type": "if",
+                    "test": "letter.reference",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.reference}}"}, "{{letter.reference}}"]]
+                  },
+                  {
+                    "type": "if",
+                    "test": "company.phone",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.phone}}"}, "{{company.phone}}"]]
+                  },
+                  {
+                    "type": "if",
+                    "test": "company.email",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.email}}"}, "{{company.email}}"]]
+                  }
                 ]
               }
             ]

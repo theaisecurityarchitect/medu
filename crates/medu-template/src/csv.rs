@@ -162,8 +162,13 @@ pub fn table(bytes: &[u8], options: CsvOptions) -> Result<Table, String> {
         kinds.push(if options.texts.iter().any(text) {
             None
         } else {
-            number_column(rows.iter().map(|r| r[i].as_str()), options.decimal)
-                .map_err(|cell| unclear(name, &columns[i], i, cell))?
+            let cells = || rows.iter().map(|r| r[i].as_str());
+            let kind = number_column(cells(), options.decimal)
+                .map_err(|cell| unclear(name, &columns[i], i, cell))?;
+            if kind.is_none() && options.decimal != Some('.') {
+                check_mixed(name, cells())?;
+            }
+            kind
         });
     }
     let rows = rows.into_iter().map(|row| {
@@ -398,6 +403,29 @@ fn unclear(name: &str, written: &str, at: usize, cell: &str) -> String {
     )
 }
 
+/// Refuses a column of text in which a cell such as `1.234` can mean a
+/// thousand and more: calculated with, it would count as a little more than
+/// one.
+fn check_mixed<'a>(name: &str, cells: impl Iterator<Item = &'a str> + Clone) -> Result<(), String> {
+    let thousands = |c: &&str| {
+        c.contains('.') && number(c, ',').is_some() && Decimal::parse(c.trim()).is_some()
+    };
+    let Some(amount) = cells.clone().find(thousands) else {
+        return Ok(());
+    };
+    let digits = |c: &&str| c.bytes().any(|b| b.is_ascii_digit());
+    let odd = cells
+        .filter(digits)
+        .find(|c| number(c, ',').is_none())
+        .unwrap_or_default();
+    let shown = |c: &str| c.chars().take(40).collect::<String>();
+    Err(format!(
+        "the column \"{name}\" has numbers such as \"{}\" and text such as \"{}\", so it is not clear what the numbers mean; correct the cell, or say that the column is text (--csv-text <table>.{name})",
+        shown(amount),
+        shown(odd)
+    ))
+}
+
 /// Whether all cells of a column that have digits are numbers, and what
 /// stands before their decimal places. The error is a cell that can be read
 /// in two ways.
@@ -578,6 +606,28 @@ mod tests {
         for odd in ["12.34", "1.2345", "1234.567,5", "0.123", "1..234"] {
             assert_eq!(read(&format!("n\n{odd}"), ','), json!([{ "n": odd }]));
         }
+    }
+
+    #[test]
+    fn a_remark_makes_no_small_amounts() {
+        let read = |decimal, texts: &[&str]| {
+            let options = CsvOptions {
+                decimal,
+                delimiter: Some(';'),
+                texts: texts.iter().map(|t| (*t).to_owned()).collect(),
+            };
+            read(b"n\n1.234\n2 Std. frei", options)
+        };
+        for decimal in [Some(','), None] {
+            let err = read(decimal, &[]).expect_err("unclear");
+            assert!(
+                err.contains("1.234") && err.contains("2 Std. frei") && err.contains("--csv-text"),
+                "{err}"
+            );
+        }
+        let text = json!([{ "n": "1.234" }, { "n": "2 Std. frei" }]);
+        assert_eq!(read(Some(','), &["n"]), Ok(text.clone()));
+        assert_eq!(read(Some('.'), &[]), Ok(text));
     }
 
     #[test]

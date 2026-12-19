@@ -649,7 +649,8 @@ fn borders_keep_their_thickness_in_corners() {
             json!({ "x": "90pt + red", "top": "0pt" }),
             json!({ "left": "1pt", "right": "2pt", "top": "3pt", "bottom": "4pt" }),
         ] {
-            block(json!({ "stroke": stroke, "radius": radius, "clip": true, "content": ["x"] }));
+            block(json!({ "stroke": stroke, "radius": radius, "clip": true,
+                "content": [{ "type": "circle", "radius": "3pt" }] }));
         }
     }
 }

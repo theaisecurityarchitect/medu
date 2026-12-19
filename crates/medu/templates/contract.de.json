@@ -4,7 +4,7 @@
   "font": "{{company.font | default:'Libertinus Serif'}}",
   "size": "10.5pt",
   "justify": true,
-  "info": { "title": "{{contract.title}}", "author": "{{company.legal}}" },
+  "info": { "title": "{{contract.title}}", "author": "{{contract.first.name}}" },
   "page": {
     "paper": "a4",
     "margin": { "x": "2.8cm", "top": "3cm", "bottom": "2.8cm" },
@@ -14,7 +14,7 @@
         "columns": ["1fr", "auto"],
         "size": "8.5pt",
         "color": "#5b6470",
-        "rows": [["{{contract.title}}", "{{company.legal}}"]]
+        "rows": [["{{contract.title}}", "{{contract.first.name}}"]]
       },
       { "type": "line", "stroke": "0.5pt + #c8ced6", "above": "4pt" }
     ],
@@ -115,6 +115,25 @@
     "words": { "page": "Seite", "of": "von", "between": "zwischen", "and": "und" }
   },
   "components": {
+    "section": {
+      "params": { "s": null },
+      "content": [
+        { "type": "heading", "text": "{{s.title}}" },
+        {
+          "type": "if",
+          "test": "count(s.clauses) > 1",
+          "content": [
+            {
+              "type": "enum",
+              "numbering": "(1)",
+              "spacing": "7pt",
+              "items": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+            }
+          ],
+          "else": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+        }
+      ]
+    },
     "signatures": {
       "params": { "who": [], "room": "1.5cm" },
       "content": [
@@ -187,20 +206,20 @@
       "type": "each",
       "in": "contract.sections",
       "as": "s",
+      "index": "n",
       "content": [
-        { "type": "heading", "text": "{{s.title}}" },
         {
           "type": "if",
-          "test": "count(s.clauses) > 1",
-          "content": [
+          "test": "n < count(contract.sections)",
+          "content": [{"type": "use", "component": "section", "with": {"s": "{{s}}"}}],
+          "else": [
             {
-              "type": "enum",
-              "numbering": "(1)",
-              "spacing": "7pt",
-              "items": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+              "type": "block",
+              "above": "18pt",
+              "sticky": true,
+              "content": [{"type": "use", "component": "section", "with": {"s": "{{s}}"}}]
             }
-          ],
-          "else": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+          ]
         }
       ]
     },

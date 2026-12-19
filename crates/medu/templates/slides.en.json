@@ -1,6 +1,6 @@
 {
   "medu": 1,
-  "lang": "en",
+  "lang": "en-GB",
   "font": "{{company.font | default:'Libertinus Serif'}}",
   "size": "20pt",
   "info": { "title": "{{talk.title}}", "author": "{{talk.speaker}}" },
@@ -18,7 +18,7 @@
   "data": {
     "company": { "name": "Northlight Software", "color": "#0b4f6c", "logo": "" },
     "talk": {
-      "title": "Tills that think along",
+      "title": "Tills that do the thinking",
       "subtitle": "What changed in two shops",
       "speaker": "Jonah Peters",
       "date": "2026-12-18"

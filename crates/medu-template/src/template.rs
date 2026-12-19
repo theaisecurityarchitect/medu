@@ -354,7 +354,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Seg {
     Key(String),
     Index(usize),
@@ -753,6 +753,11 @@ fn paths(expr: &Expr, f: &mut impl FnMut(&[Seg])) {
     }
 }
 
+/// Whether an expression asks every entry of a list for a part of it.
+fn of_every(expr: &Expr) -> bool {
+    matches!(expr, Expr::Path(segs) if segs.contains(&Seg::All) && segs.last() != Some(&Seg::All))
+}
+
 /// A path as it is written in an expression.
 fn written(segs: &[Seg]) -> String {
     let parts: Vec<String> = segs
@@ -1084,6 +1089,11 @@ impl<'a> Expander<'a> {
 
     // ---- looking up
 
+    /// What looking a name up among the others costs.
+    fn looking(&self) -> usize {
+        1 + (self.scope.len() - self.scope_floor) / 16
+    }
+
     fn var(&self, name: &str) -> Option<&Var<'a>> {
         self.scope[self.scope_floor..]
             .iter()
@@ -1226,6 +1236,7 @@ impl<'a> Expander<'a> {
         let Some(Seg::Key(first)) = segs.first() else {
             return Err(Fail::Other("a path starts with a name".into()));
         };
+        self.spend(self.looking())?;
         let Some(start) = self.root(first) else {
             let hint = if self.quiet == 0 {
                 self.spend(self.data.as_object().map_or(0, Map::len) + self.scope.len())?;
@@ -1290,12 +1301,27 @@ impl<'a> Expander<'a> {
                     self.spend(a.len())?;
                     let rest = &segs[i + 1..];
                     let mut out = Vec::with_capacity(a.len().min(1024));
+                    let (mut found, mut missing) = (false, None);
                     for item in a {
-                        let part = self.walk(item, rest, name)?;
-                        self.spend(part.weight())?;
-                        out.push(part.into_json());
+                        match self.walk(item, rest, name) {
+                            Ok(part) => {
+                                self.spend(part.weight())?;
+                                found = true;
+                                out.push(part.into_json());
+                            }
+                            // Where a value may be missing, as in a test, an
+                            // entry without it says nothing about the others.
+                            Err(fail @ Fail::Missing(..)) if self.quiet > 0 => {
+                                missing.get_or_insert(fail);
+                                out.push(Value::Null);
+                            }
+                            Err(fail) => return Err(fail),
+                        }
                     }
-                    return Ok(Val::list(out));
+                    return match missing {
+                        Some(fail) if !found => Err(fail),
+                        _ => Ok(Val::list(out)),
+                    };
                 }
                 (Seg::All, _) => {
                     return Err(Fail::Other(format!(
@@ -1536,6 +1562,10 @@ impl<'a> Expander<'a> {
                 self.quiet -= 1;
                 let n = match found {
                     Ok(Val::Json(v)) => match &*v {
+                        // The number of those that have one.
+                        Value::Array(a) if of_every(arg) => {
+                            a.iter().filter(|v| !v.is_null()).count()
+                        }
                         Value::Array(a) => a.len(),
                         Value::Object(o) => o.len(),
                         _ => 0,
@@ -1649,7 +1679,20 @@ impl<'a> Expander<'a> {
         })
     }
 
-    fn filter(&mut self, value: Val<'a>, filter: &Filter) -> Result<Val<'a>, Fail> {
+    /// The currency a word after `currency:` stands for, if it is not a code
+    /// itself but the name of a value that holds one.
+    fn named_currency(&self, word: &str) -> Option<String> {
+        if word.len() == 3 && word.bytes().all(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        let value = self.root(word)?;
+        let code = value.as_str()?;
+        Locale::is_currency(code).then(|| code.to_owned())
+    }
+
+    /// Applies a format. `absent` says that a value may be missing: what does
+    /// not exist then stays that, so that a default can stand in for it.
+    fn filter(&mut self, value: Val<'a>, filter: &Filter, absent: bool) -> Result<Val<'a>, Fail> {
         let arg_number = |i: usize| -> Result<Option<u32>, Fail> {
             match filter.args.get(i) {
                 None => Ok(None),
@@ -1694,6 +1737,16 @@ impl<'a> Expander<'a> {
                 ][takes]
             )));
         }
+        let empty = matches!(&value, Val::Null) || matches!(&value, Val::Str(s) if s.is_empty());
+        if absent
+            && empty
+            && matches!(
+                filter.name.as_str(),
+                "number" | "currency" | "percent" | "date"
+            )
+        {
+            return Ok(value);
+        }
         Ok(match filter.name.as_str() {
             "default" => {
                 if matches!(value, Val::Null) || matches!(&value, Val::Str(s) if s.is_empty()) {
@@ -1715,7 +1768,11 @@ impl<'a> Expander<'a> {
             }
             "currency" => {
                 let n = value.number()?;
-                let Some(code) = arg_text(0) else {
+                let named = match filter.args.first() {
+                    Some(Tok::Ident(word)) => self.named_currency(word),
+                    _ => None,
+                };
+                let Some(code) = named.or_else(|| arg_text(0)) else {
                     return Err(Fail::Other(
                         "currency needs a code, as in \"| currency:EUR\"".into(),
                     ));
@@ -1726,15 +1783,21 @@ impl<'a> Expander<'a> {
                         clip(&code)
                     )));
                 }
-                text(self.locale.currency(n, &code, arg_number(1)?))
+                let places = match filter.args.get(1) {
+                    Some(Tok::Ident(word)) if word == "auto" => {
+                        Some(n.round(6).places().max(Locale::currency_places(&code)))
+                    }
+                    _ => arg_number(1)?,
+                };
+                text(self.locale.currency(n, &code, places))
             }
             "percent" => {
                 let n = value.number()?;
-                text(
-                    self.locale
-                        .percent(n, arg_number(0)?.unwrap_or(0))
-                        .map_err(|e| e.to_string())?,
-                )
+                let written = match arg_number(0)? {
+                    Some(places) => self.locale.percent(n, places),
+                    None => self.locale.percent_auto(n),
+                };
+                text(written.map_err(|e| e.to_string())?)
             }
             "date" => {
                 let Val::Str(raw) = &value else {
@@ -1780,8 +1843,16 @@ impl<'a> Expander<'a> {
     fn evaluate(&mut self, src: &str) -> Result<(Val<'a>, Origin), Fail> {
         self.spend(READING_COST + src.len() / 4)?;
         let (expr, filters) = parse(src)?;
-        let origin = self.origin(&expr);
-        let has_default = filters.first().is_some_and(|f| f.name == "default");
+        let mut origin = self.origin(&expr);
+        for filter in &filters {
+            // The sign of a currency may come from the data as well.
+            if let ("currency", Some(Tok::Ident(word))) = (&*filter.name, filter.args.first())
+                && self.named_currency(word).is_some()
+            {
+                origin = origin.max(self.var(word).map_or(Origin::Data, |v| v.origin));
+            }
+        }
+        let has_default = filters.iter().any(|f| f.name == "default");
         self.quiet += usize::from(has_default);
         let found = self.eval(&expr);
         self.quiet -= usize::from(has_default);
@@ -1792,7 +1863,7 @@ impl<'a> Expander<'a> {
             Err(e) => return Err(e),
         };
         for filter in &filters {
-            value = self.filter(value, filter)?;
+            value = self.filter(value, filter, has_default)?;
         }
         Ok((value, origin))
     }
@@ -2224,6 +2295,15 @@ impl<'a> Expander<'a> {
         }
     }
 
+    /// Runs `f` with the path of a component, where its problems are reported.
+    fn path_of_component<T>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        let own = vec!["components".to_owned(), name.to_owned()];
+        let path = std::mem::replace(&mut self.path, own);
+        let out = f(self);
+        self.path = path;
+        out
+    }
+
     fn component(&mut self, map: &'a Map<String, Value>, out: &mut Vec<Value>) {
         self.known_keys(map, &["component", "with"]);
         let Some(Value::String(name)) = map.get("component") else {
@@ -2259,6 +2339,15 @@ impl<'a> Expander<'a> {
             Some(Value::Object(params)) => Some(params),
             _ => None,
         };
+        if params.is_some_and(|p| p.len() > MAX_PARAMS) {
+            self.path_of_component(name, |e| {
+                e.error(
+                    format!("a component has at most {MAX_PARAMS} parameters"),
+                    Some("hand over a list or an object with all of it".into()),
+                );
+            });
+            return;
+        }
         let has_param = |key: &str| params.is_some_and(|p| p.contains_key(key));
         // What the caller hands over is filled in where the caller stands.
         let mut given: Vec<(&'a String, Held<'a>, Origin)> = Vec::new();
@@ -2296,9 +2385,21 @@ impl<'a> Expander<'a> {
         let before = self.scope.len();
         self.scope_floor = before;
         for (key, default) in params.into_iter().flatten() {
-            if !given.iter().any(|(name, ..)| *name == key) {
-                given.push((key, Held::Ref(default), Origin::Own));
+            if given.iter().any(|(name, ..)| *name == key) {
+                continue;
             }
+            if self.spend(weight(default)).is_err() {
+                break;
+            }
+            // A default may use the data, as the content of the component may.
+            let (value, origin) = if holds_braces(default) {
+                self.path_of_component(name, |e| {
+                    e.at("params", |e| e.at(key, |e| e.handed(default)))
+                })
+            } else {
+                (Held::Ref(default), Origin::Own)
+            };
+            given.push((key, value, origin));
         }
         for (key, value, origin) in given {
             if self.keep(key, value, origin).is_err() {
@@ -2319,6 +2420,9 @@ impl<'a> Expander<'a> {
         self.scope_floor = floor;
     }
 }
+
+/// The most parameters of a component.
+const MAX_PARAMS: usize = 200;
 
 /// The most calculated values in one `let`.
 const MAX_LETS: usize = 100;
@@ -2382,6 +2486,20 @@ fn element_in(value: &Value) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether a text in a value may have a placeholder.
+fn holds_braces(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) if s.contains("{{") => return true,
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => stack.extend(map.values()),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether a value is or holds an object.

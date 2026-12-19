@@ -6,7 +6,7 @@
   "info": { "title": "{{words.offer}} {{offer.number}}", "author": "{{company.legal}}" },
   "page": {
     "paper": "a4",
-    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.2cm" },
+    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.5cm" },
     "footer": [
       { "type": "line", "stroke": "0.5pt + #c8ced6", "below": "6pt" },
       {
@@ -17,9 +17,31 @@
         "color": "#5b6470",
         "rows": [
           [
-            "{{company.legal}}\n{{company.street}}\n{{company.postcode}} {{company.city}}",
-            "{{company.phone}}\n{{company.email}}\n{{company.web}}",
-            "{{company.bank}}\nIBAN {{company.iban}}\nBIC {{company.bic}}",
+            [
+              [
+                "{{company.legal}}\n{{company.street}}\n{{company.postcode}} {{company.city}}",
+                { "type": "if", "test": "company.register", "content": ["\n{{company.register}}"] },
+                {
+                  "type": "if",
+                  "test": "company.management",
+                  "content": ["\n{{words.management}}: {{company.management}}"]
+                }
+              ]
+            ],
+            [
+              [
+                { "type": "if", "test": "company.phone", "content": ["{{company.phone}}\n"] },
+                { "type": "if", "test": "company.email", "content": ["{{company.email}}\n"] },
+                { "type": "if", "test": "company.web", "content": ["{{company.web}}"] }
+              ]
+            ],
+            [
+              [
+                { "type": "if", "test": "company.bank", "content": ["{{company.bank}}\n"] },
+                { "type": "if", "test": "company.iban", "content": ["IBAN {{company.iban}}\n"] },
+                { "type": "if", "test": "company.bic", "content": ["BIC {{company.bic}}"] }
+              ]
+            ],
             {
               "type": "cell",
               "align": "right",
@@ -75,12 +97,14 @@
       "salutation": "Sehr geehrte Frau Überbacher,",
       "intro": "vielen Dank für Ihr Interesse. Gern bieten wir Ihnen die folgenden Leistungen an:",
       "outro": "Wir freuen uns auf die Zusammenarbeit mit Ihnen.",
+      "tax_note": "",
       "conditions": [
         "Zahlbar innerhalb von 21 Tagen nach Erhalt der Rechnung.",
         "Beginn der Arbeiten spätestens zwei Wochen nach der Bestellung.",
-        "Reisekosten werden nach Aufwand berechnet."
+        "Die Anfahrt wird nach gefahrenen Kilometern berechnet."
       ]
     },
+    "currency": "EUR",
     "tax_rate": 0.19,
     "items": [
       {
@@ -96,6 +120,7 @@
     ],
     "words": {
       "page": "Seite",
+      "management": "Geschäftsführung",
       "of": "von",
       "pos": "Pos.",
       "item": "Leistung",
@@ -160,7 +185,13 @@
                   "color": "{{company.color}}",
                   "text": "{{company.name}}"
                 },
-                { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+                {
+                  "type": "if",
+                  "test": "company.tagline",
+                  "content": [
+                    { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+                  ]
+                }
               ]
             }
           ]
@@ -187,7 +218,12 @@
                     "text": [
                       "{{customer.name}}",
                       { "type": "if", "test": "customer.contact", "content": ["\n{{customer.contact}}"] },
-                      "\n{{customer.street}}\n{{customer.postcode}} {{customer.city}}"
+                      "\n{{customer.street}}\n{{customer.postcode}} {{customer.city}}",
+                      {
+                        "type": "if",
+                        "test": "customer.country_name",
+                        "content": ["\n{{customer.country_name | upper}}"]
+                      }
                     ]
                   }
                 ]
@@ -204,14 +240,16 @@
                     { "type": "paragraph", "style": "label", "text": "{{words.date}}" },
                     "{{offer.date | date}}"
                   ],
-                  [
-                    { "type": "paragraph", "style": "label", "text": "{{words.valid}}" },
-                    "{{offer.valid | date}}"
-                  ],
-                  [
-                    { "type": "paragraph", "style": "label", "text": "{{words.contact}}" },
-                    "{{company.management}}"
-                  ]
+                  {
+                    "type": "if",
+                    "test": "offer.valid",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.valid}}"}, "{{offer.valid | date}}"]]
+                  },
+                  {
+                    "type": "if",
+                    "test": "company.management",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.contact}}"}, "{{company.management}}"]]
+                  }
                 ]
               }
             ]
@@ -251,7 +289,7 @@
     { "type": "use", "component": "head" },
     { "type": "heading", "text": "{{words.offer}}: {{offer.subject}}", "size": "15pt", "below": "14pt" },
     "{{offer.salutation}}",
-    "{{offer.intro}}",
+    { "type": "if", "test": "offer.intro", "content": ["{{offer.intro}}"] },
     {
       "type": "table",
       "columns": ["auto", "1fr", "auto", "auto", "auto"],
@@ -298,27 +336,33 @@
                 }
               ],
               [["{{it.qty | number}}", {"type": "if", "test": "it.unit", "content": [" {{it.unit}}"]}]],
-              "{{it.price | currency:EUR}}",
-              "{{amount | currency:EUR}}"
+              "{{it.price | currency:currency:auto}}",
+              "{{amount | currency:currency}}"
             ]
           ]
         }
       ],
       "footer": [
-        [
-          { "type": "cell", "colspan": 4, "align": "right", "content": "{{words.net}}" },
-          { "type": "cell", "content": "{{net | currency:EUR}}" }
-        ],
-        [
-          {
-            "type": "cell",
-            "colspan": 4,
-            "align": "right",
-            "stroke": { "top": "none" },
-            "content": "{{words.tax}} {{tax_rate | percent}}"
-          },
-          { "type": "cell", "stroke": {"top": "none"}, "content": "{{tax | currency:EUR}}" }
-        ],
+        {
+          "type": "if",
+          "test": "tax_rate > 0 or not offer.tax_note",
+          "content": [
+            [
+              { "type": "cell", "colspan": 4, "align": "right", "content": "{{words.net}}" },
+              { "type": "cell", "content": "{{net | currency:currency}}" }
+            ],
+            [
+              {
+                "type": "cell",
+                "colspan": 4,
+                "align": "right",
+                "stroke": { "top": "none" },
+                "content": "{{words.tax}} {{tax_rate | percent}}"
+              },
+              { "type": "cell", "stroke": {"top": "none"}, "content": "{{tax | currency:currency}}" }
+            ]
+          ]
+        },
         [
           {
             "type": "cell",
@@ -334,10 +378,15 @@
             "weight": "bold",
             "size": "11.5pt",
             "stroke": { "top": "none" },
-            "content": "{{total | currency:EUR}}"
+            "content": "{{total | currency:currency}}"
           }
         ]
       ]
+    },
+    {
+      "type": "if",
+      "test": "offer.tax_note",
+      "content": [{"type": "paragraph", "style": "fine", "text": "{{offer.tax_note}}"}]
     },
     {
       "type": "if",
@@ -350,11 +399,12 @@
         }
       ]
     },
-    "{{offer.outro}}",
     {
       "type": "block",
       "breakable": false,
+      "sticky": true,
       "content": [
+        { "type": "if", "test": "offer.outro", "content": ["{{offer.outro}}"] },
         "{{words.closing}}",
         { "type": "space", "amount": "0.5cm" },
         { "type": "paragraph", "text": "{{company.management}}\n{{company.legal}}" }

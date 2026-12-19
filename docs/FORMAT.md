@@ -251,7 +251,7 @@ over pages it shows the number of the first one.
 | `heading` | `text`, `level` 1 to 6, `numbering` such as `"1.1"`, `label`, `outlined`, `bookmarked` |
 | `block` | A box around `content`: `width`, `height`, `inset`, `outset`, `fill`, `stroke`, `radius`, `clip`, `breakable`, `sticky`, `spacing` |
 | `pad` | `content` with `padding` around it |
-| `stack` | `items` one below the other with `spacing` |
+| `stack` | `items` one below the other with `spacing`; `above` and `below` in them do nothing |
 | `table`, `grid` | See below |
 | `list`, `enum`, `terms` | See below |
 | `space` | Vertical space: `amount`, `weak` |
@@ -1219,7 +1219,8 @@ gives every line as many cells as the first; if two do, `--separator ";"` (or
 with digits are written like numbers; `007` is always a text. Where `1.234`
 could be a little more than one or a thousand and more, and no other cell of
 the column settles it, reading stops until `--decimal ,` (or `.`) says how the
-numbers are written. A code such as `1.10` or a date such as `31.10` looks like
+numbers are written. A column with such a number and a remark with digits ("2 hrs free") stops it as well.
+Signs of currencies and other signs in a cell make the column text. A code such as `1.10` or a date such as `31.10` looks like
 a number too: `--csv-text items.code` keeps that column as it is written. An
 empty cell is a value that does not exist. The library offers the same as
 `medu::csv::read`.
@@ -1242,11 +1243,14 @@ medu render invoice.json --data company.json --data order-417.json --file logo.p
 ```
 
 Data replaces that of the document by its top name: `company.json` holds a
-whole `company` with all it needs, `order-417.json` the `customer`, `invoice`
+whole `company`, `order-417.json` the `customer`, `invoice`
 and `items`. Of several files the later ones win. In `company`, `color` is the
 colour of headings and lines, `font` the typeface, and `logo` the name of a
-picture handed over with `--file`; without it the name is set instead. All
-fixed words stand in `words`. From Rust: `medu::templates::get("invoice")`.
+picture handed over with `--file`; without it the name is set instead. What a
+company or a customer does not have, such as `web`, `bic` or `register`, may be left out. The
+fixed words stand in `words`. Report and slides are different: their text and
+headings are the content, written in the document, so only the figures of the report
+come from data and the rest is changed in the JSON. From Rust: `medu::templates::get("invoice")`.
 
 ### Themes
 
@@ -1265,7 +1269,14 @@ a document without `content`:
 `medu render letter.json --theme house.json -o letter.pdf` lays the document
 over it (from Rust: `medu::theme::apply`). What the document says itself always
 wins: in `styles` one property at a time; in `page`, `components`, `data`,
-`let`, `info` and `pdf` one entry at a time.
+`let`, `info` and `pdf` one entry at a time. A document with `paper` takes no width
+or height from the theme, and a value in its `data` is not replaced by a `let` of the
+theme.
+
+A theme with `data`, `let` or `components` makes every document laid over it a
+template, so `{{` is then read as a placeholder in it. The ready-made
+documents bring their own typeface, margins and headings, which a theme
+does not change: hand over a `company` with `font` and `color` instead.
 
 ## The PDF file
 
@@ -1427,6 +1438,13 @@ tell, the fix:
 ```
 
 `medu check --json` and `Error::to_json` give the same as data.
+
+A document that worked may still bring warnings, for things that are probably
+not as meant: a label that does not exist, a word wider than its column, or
+text that is in the file but cannot be seen on the page, because it stands
+outside of it, is cut off, see-through, smaller than one point or in the colour
+of the paper. Look at them before the document goes out; `medu render --json`
+gives them as data.
 
 ## Limits
 

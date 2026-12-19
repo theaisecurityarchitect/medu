@@ -43,7 +43,7 @@ fn all_render_without_warnings() {
             assert!(out.warnings.is_empty(), "{}: {:?}", t.name, out.warnings);
             assert_eq!(out.pages, pages, "{} {lang}", t.name);
             let value: Value = serde_json::from_str(json).expect("json");
-            assert_eq!(value["lang"], lang);
+            assert_eq!(value["lang"], if lang == "en" { "en-GB" } else { lang });
         }
     }
     let invoice = templates::get("invoice").expect("there");
@@ -171,4 +171,190 @@ fn rows_of_header_and_footer_have_settings() {
     };
     let paths: Vec<&str> = problems.iter().map(|p: &Problem| p.path.as_str()).collect();
     assert_eq!(paths, ["/content/0/header/0/header"]);
+}
+
+/// What a company or a customer does not have may be left out.
+#[test]
+fn optional_data_may_be_left_out() {
+    let company = json!({ "name": "Klein", "legal": "Klein Design", "color": "#7a1f3d",
+        "street": "Weg 1", "postcode": "10115", "city": "Berlin", "country": "DE",
+        "email": "a@klein.example", "phone": "030 1", "vat_id": "DE123456789",
+        "iban": "DE89 3704 0044 0532 0130 00", "management": "Anna Klein" });
+    let customer = json!({ "name": "Café", "street": "Ring 1", "postcode": "1010", "city": "Wien",
+        "country": "AT", "country_name": "Österreich", "email": "x@y.example" });
+    let data = json!({
+        "company": company, "customer": customer, "tax_rate": 0,
+        "invoice": { "number": "1", "date": "2026-12-18", "due": "2027-01-08", "salutation": "Guten Tag,",
+            "tax_note": "Kein Ausweis nach § 19 UStG.", "tax_category": "exempt", "start": "2026-11-01",
+            "end": "2026-11-30", "profile": "en16931", "buyer_reference": "K" },
+        "offer": { "number": "1", "date": "2026-12-18", "subject": "Logo", "salutation": "Guten Tag," },
+        "letter": { "subject": "Hallo", "date": "2026-12-18", "salutation": "Guten Tag,",
+            "text": ["Text."], "closing": "Gruß", "signer": "Anna" },
+        "meeting": { "title": "T", "date": "2026-12-17", "time": "10:00", "place": "O", "chair": "C",
+            "keeper": "K", "present": ["A"], "topics": [{ "title": "X" }] },
+        "items": [{ "text": "Strom", "qty": 1000, "price": 0.085, "code": "piece" }]
+    });
+    for name in ["letter", "invoice", "e-invoice", "offer", "minutes"] {
+        for lang in ["de", "en"] {
+            let json = templates::get(name).unwrap().json(lang).unwrap();
+            let out =
+                medu::render_pdf_with_data(json, Some(&data), &FontBook::new(), &Limits::default())
+                    .unwrap_or_else(|e| panic!("{name} {lang}: {e}"));
+            assert_eq!((out.warnings, out.pages), (vec![], 1), "{name} {lang}");
+        }
+    }
+    let json = templates::get("invoice").unwrap().json("de").unwrap();
+    let doc = medu::parse_with_data(json, Some(&data), &Limits::default()).expect("valid");
+    let out = medu::layout(&doc, &FontBook::new(), &Limits::default()).expect("layout");
+    let all: Vec<String> = texts(&out).into_iter().map(|(.., t)| t).collect();
+    let has = |text: &str| all.iter().any(|t| t.contains(text));
+    assert!(has("0,085\u{a0}€") && has("ÖSTERREICH") && has("Geschäftsführung: Anna Klein"));
+    assert!(!has("Umsatzsteuer") && !has("BIC"), "{all:?}");
+}
+
+#[test]
+fn rates_are_not_rounded() {
+    let data = json!({ "tax_rate": 0.081 });
+    let json = templates::get("invoice").unwrap().json("de").unwrap();
+    let doc = medu::parse_with_data(json, Some(&data), &Limits::default()).expect("valid");
+    let out = medu::layout(&doc, &FontBook::new(), &Limits::default()).expect("layout");
+    let all = texts(&out);
+    assert!(
+        all.iter().any(|(.., t)| t.contains("8,1\u{a0}%")),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn a_theme_does_not_change_what_the_document_says_in_other_words() {
+    let apply = |theme: Value, doc: Value| -> Value {
+        let out = theme::apply(&doc.to_string(), &theme, &Limits::default()).expect("applies");
+        serde_json::from_str(&out).expect("json")
+    };
+    let size =
+        json!({ "page": { "width": "10cm", "height": "10cm", "landscape": true, "margin": 9 } });
+    let paper = json!({ "medu": 1, "page": { "paper": "a4" } });
+    assert_eq!(
+        apply(size, paper)["page"],
+        json!({ "paper": "a4", "margin": 9 })
+    );
+    let paper = json!({ "page": { "paper": "a4", "landscape": true } });
+    let size = json!({ "medu": 1, "page": { "width": "10cm" } });
+    assert_eq!(apply(paper, size)["page"], json!({ "width": "10cm" }));
+    let theme = json!({ "let": { "color": "'red'", "size": "2" } });
+    let doc = json!({ "medu": 1, "data": { "color": "green" } });
+    assert_eq!(apply(theme, doc)["let"], json!({ "size": "2" }));
+}
+
+/// Text that nobody can see is in the file all the same; the author is told.
+#[test]
+fn text_that_cannot_be_seen_is_reported() {
+    let warned = |content: Value| layout(&json!({ "medu": 1, "content": content })).warnings;
+    let word = |more: Value| {
+        let mut p = json!({ "type": "paragraph", "text": "Geheim" });
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let place = |dx: &str| json!([{ "type": "place", "align": "top left", "dx": dx, "content": ["Geheim"] }]);
+    for (content, why) in [
+        (place("-30cm"), "outside of the page"),
+        (
+            json!([word(json!({ "color": "white" }))]),
+            "colour of the paper",
+        ),
+        (
+            json!([word(json!({ "color": "#00000000" }))]),
+            "see-through",
+        ),
+        (
+            json!([word(json!({ "size": "0.5pt" }))]),
+            "smaller than one point",
+        ),
+        (
+            json!([{ "type": "block", "height": "1cm", "clip": true,
+                "content": [{ "type": "space", "amount": "3cm" }, "Geheim"] }]),
+            "cut off",
+        ),
+    ] {
+        let warnings = warned(content);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Geheim") && w.contains(why)),
+            "{why}: {warnings:?}"
+        );
+    }
+    let dark = json!([{ "type": "block", "fill": "navy", "content": [word(json!({ "color": "white" }))] }]);
+    for seen in [place("1cm"), dark] {
+        assert_eq!(warned(seen), Vec::<String>::new());
+    }
+    let many = vec![word(json!({ "color": "white" })); 50];
+    let warnings = warned(json!(many));
+    assert!(
+        warnings.len() == 2 && warnings[1].contains("46 more"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn signs_that_mislead_are_reported() {
+    let warned = |text: &str| layout(&json!({ "medu": 1, "content": [text] })).warnings;
+    assert!(
+        warned("IBAN \u{202e}98765 432")
+            .iter()
+            .any(|w| w.contains("U+202E"))
+    );
+    assert!(
+        warned("Hello\u{e0049}\u{e0067}")
+            .iter()
+            .any(|w| w.contains("never shown"))
+    );
+    for harmless in ["“Quotes” – dashes", "\u{2067}שלום\u{2069} a\u{200d}b"] {
+        let found = warned(harmless);
+        assert!(
+            !found
+                .iter()
+                .any(|w| w.contains("U+") && w.contains("programs")),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_word_that_is_too_wide_is_reported() {
+    let doc = |word: &str| {
+        layout(
+            &json!({ "medu": 1, "content": [{ "type": "table", "columns": ["2cm", "1fr"],
+            "rows": [[word, "b"]] }] }),
+        )
+        .warnings
+    };
+    assert!(doc("Wort").is_empty());
+    let warnings = doc("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    assert!(
+        warnings.len() == 1 && warnings[0].contains("wider than the room"),
+        "{warnings:?}"
+    );
+}
+
+/// The sum that moves on to a page of its own stands under the header too.
+#[test]
+fn a_sum_on_a_page_of_its_own_has_the_header() {
+    let filler = "word ".repeat(700);
+    let doc = json!({ "medu": 1, "page": { "width": "10cm", "height": "10cm", "margin": "1cm" },
+        "content": [{ "type": "table", "columns": ["1fr", "auto"], "repeat": "header",
+            "header": [["Head", "H"]], "rows": [[filler, "1"]],
+            "footer": [{ "type": "row", "height": "5cm", "cells": ["Sum", "9"] }] }] });
+    let out = layout(&doc);
+    let last = medu::layout::pages::Layout {
+        pages: vec![out.pages.last().expect("a page").clone()],
+        ..out.clone()
+    };
+    let words: Vec<String> = texts(&last).into_iter().map(|(.., t)| t).collect();
+    assert!(
+        words.contains(&"Sum".to_owned()) && words.contains(&"Head".to_owned()),
+        "{words:?}"
+    );
 }

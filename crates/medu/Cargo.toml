@@ -15,7 +15,7 @@ default = ["bundled-fonts"]
 bundled-fonts = []
 
 [dependencies]
-medu-template = { path = "../medu-template" }
+medu-template = { path = "../medu-template", version = "0.0.1" }
 serde_json = "1"
 krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
 harfrust = "0.16.2"

@@ -260,3 +260,80 @@ fn the_guard_sees_every_value_where_it_is_asked() {
     let own: Vec<bool> = seen.borrow().iter().map(|s| s.1).collect();
     assert_eq!(own, [true, false, false, true, true]);
 }
+
+fn filled(doc: serde_json::Value) -> Result<serde_json::Value, String> {
+    let filled = medu_template::expand(&doc, None, &Limits::default());
+    filled
+        .map(|v| v["content"].clone())
+        .map_err(|p| format!("{} {}", p[0].path, p[0].message))
+}
+
+/// An entry without a field does not hide the others where a value may be
+/// missing; where it may not, it is still an error.
+#[test]
+fn one_entry_without_a_field_says_nothing_about_the_others() {
+    let data = json!({ "p": [{ "mail": "a", "n": 5 }, { "mail": "b" }, {}] });
+    let fill = |text: &str| filled(json!({ "data": data, "content": [text] }));
+    assert_eq!(
+        fill("{{count(p.*.mail)}} of {{count(p)}}"),
+        Ok(json!(["2 of 3"]))
+    );
+    assert_eq!(fill("{{sum(p.*.n) | default:0}}"), Ok(json!([5])));
+    assert_eq!(fill("{{count(p.*.male)}}"), Ok(json!([0])));
+    assert!(fill("{{sum(p.*.n)}}").is_err());
+    let test = json!({ "data": data, "content": [
+        { "type": "if", "test": "sum(p.*.n) > 0", "content": ["yes"], "else": ["no"] }] });
+    assert_eq!(filled(test), Ok(json!(["yes"])));
+}
+
+#[test]
+fn formats_take_what_the_data_has() {
+    let fill = |text: &str| {
+        filled(json!({ "lang": "de", "content": [text], "data": {
+            "price": 0.085, "whole": 12, "cur": "USD", "EUR": 1.1, "day": "2026-01-08", "none": null } }))
+        .map(|v| v[0].as_str().map(|s| s.replace('\u{a0}', " ")).unwrap_or_default())
+    };
+    for (text, expected) in [
+        ("{{price | currency:EUR:auto}}", "0,085 €"),
+        ("{{whole | currency:EUR:auto}}", "12,00 €"),
+        ("{{whole | currency:JPY:auto}}", "12 ¥"),
+        ("{{whole | currency:cur}}", "12,00 $"),
+        ("{{whole | currency:EUR}}", "12,00 €"),
+        ("{{day | date:short | default:'open'}}", "08.01.2026"),
+        ("{{gone.day | date:short | default:'open'}}", "open"),
+        ("{{none | default:'' | date:short}}", ""),
+    ] {
+        assert_eq!(fill(text).as_deref(), Ok(expected), "{text}");
+    }
+    assert!(fill("{{none | date:short}}").is_err());
+    assert!(fill("{{day | date:DDD}}").is_err());
+}
+
+#[test]
+fn defaults_of_parameters_may_use_the_data() {
+    let doc = |default: &str| {
+        json!({
+            "components": { "c": { "params": { "x": default }, "content": ["{{x}}"] } },
+            "data": { "color": "red" },
+            "content": [{ "type": "use", "component": "c" },
+                        { "type": "use", "component": "c", "with": { "x": "blue" } }]
+        })
+    };
+    assert_eq!(filled(doc("{{color}}")), Ok(json!(["red", "blue"])));
+    let err = filled(doc("{{colour}}")).expect_err("unknown");
+    assert!(err.starts_with("/components/c/params/x "), "{err}");
+}
+
+#[test]
+fn parameters_are_bounded() {
+    let params: serde_json::Map<String, serde_json::Value> =
+        (0..100_000).map(|i| (format!("p{i}"), json!(1))).collect();
+    let started = std::time::Instant::now();
+    let err = filled(json!({
+        "components": { "c": { "params": params, "content": [] } },
+        "content": [{ "type": "use", "component": "c" }]
+    }))
+    .expect_err("too many");
+    assert!(err.contains("at most 200 parameters"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
