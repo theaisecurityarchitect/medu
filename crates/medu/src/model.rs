@@ -1682,9 +1682,9 @@ object! {
         pub level: BarcodeLevel,
         /// The width, with the free space around. By default large enough to be scanned from close by.
         pub width: Option<Rel>,
-        /// The length of the bars, 2 cm by default. A square code is as high as it is wide.
+        /// The length of the bars, 2 cm by default and 32 mm for "itf14". A square code is as high as it is wide.
         pub height: Option<Rel>,
-        /// Whether what it says stands below the bars for people to read. By default only for "ean13", "ean8" and "upca".
+        /// Whether what it says stands below the bars for people to read. By default only for "ean13", "ean8", "upca" and "itf14".
         pub show_value: Option<bool>,
         /// The colour of the dark parts, black by default. Scanners need it dark on light.
         pub color: Option<Paint>,
@@ -2900,9 +2900,7 @@ impl Node {
                     return None;
                 }
                 // That there are too many was said already.
-                if cx.barcode_room == 0 {
-                    return None;
-                }
+                let room = cx.barcode_room?;
                 let symbol = match b.symbol() {
                     Ok(symbol) => symbol,
                     Err(message) => {
@@ -2910,14 +2908,12 @@ impl Node {
                         return None;
                     }
                 };
-                if symbol.cost() > cx.barcode_room {
-                    if cx.barcode_room > 0 {
-                        cx.barcode_room = 0;
-                        cx.error("the document has too many codes to scan", None);
-                    }
+                let Some(left) = room.checked_sub(symbol.cost()) else {
+                    cx.barcode_room = None;
+                    cx.error("the document has too many codes to scan", None);
                     return None;
-                }
-                cx.barcode_room -= symbol.cost();
+                };
+                cx.barcode_room = Some(left);
                 Self::Barcode(b, std::sync::Arc::new(symbol))
             }
             "title" => {

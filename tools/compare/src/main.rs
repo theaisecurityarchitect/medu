@@ -2,7 +2,9 @@
 //!
 //!   medu-compare render <file.pdf> <out-dir> [scale]
 //!   medu-compare diff <medu.pdf> <typst.pdf> <out-dir> [scale]
+//!   medu-compare shots <file.pdf> <out-dir> <scale> <page.png>...
 //!
+//! `shots` compares the pages of a PDF with pictures made in another way.
 //! `diff` writes one picture per page with both renderings side by side and
 //! the differing pixels marked, and prints numbers for each page.
 
@@ -56,6 +58,21 @@ fn write_png(path: &Path, img: &Image) -> Result<(), String> {
     writer.write_image_data(&img.px).map_err(|e| e.to_string())
 }
 
+fn read_png(path: &str) -> Result<Image, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("too large")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let n = info.color_type.samples();
+    let px = buf[..info.buffer_size()]
+        .chunks_exact(n)
+        .flat_map(|c| if n >= 3 { [c[0], c[1], c[2], 255] } else { [c[0], c[0], c[0], 255] })
+        .collect();
+    Ok(Image { w: info.width as usize, h: info.height as usize, px })
+}
+
 fn ink(img: &Image, x: usize, y: usize) -> u8 {
     if x >= img.w || y >= img.h {
         return 0;
@@ -92,6 +109,51 @@ fn main() -> Result<(), String> {
                 let path = Path::new(&args[2]).join(format!("page-{:03}.png", i + 1));
                 write_png(&path, img)?;
                 println!("{}", path.display());
+            }
+            Ok(())
+        }
+        Some("shots") if args.len() >= 5 => {
+            let pages = if args[1].ends_with(".png") {
+                vec![read_png(&args[1])?]
+            } else {
+                render_pdf(&args[1], scale(3))?
+            };
+            std::fs::create_dir_all(&args[2]).map_err(|e| e.to_string())?;
+            println!("pages: {} pictures: {}", pages.len(), args.len() - 4);
+            for (i, (page, name)) in pages.iter().zip(&args[4..]).enumerate() {
+                let shot = read_png(name)?;
+                let (w, h) = (page.w.max(shot.w), page.h.max(shot.h));
+                let mut out = Image { w: w * 3 + 16, h, px: vec![255; (w * 3 + 16) * h * 4] };
+                let (mut far, mut sum, mut inked) = (0usize, 0u64, 0usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let get = |img: &Image| {
+                            if x < img.w && y < img.h {
+                                let at = (y * img.w + x) * 4;
+                                [img.px[at], img.px[at + 1], img.px[at + 2]]
+                            } else {
+                                [255; 3]
+                            }
+                        };
+                        let (a, b) = (get(page), get(&shot));
+                        let d = (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+                        inked += usize::from(a != [255; 3] || b != [255; 3]);
+                        sum += u64::from(d);
+                        far += usize::from(d > 60);
+                        for (ox, c) in [(0, a), (w + 8, b), (2 * w + 16, [255 - d; 3])] {
+                            let at = (y * out.w + ox + x) * 4;
+                            out.px[at..at + 3].copy_from_slice(&c);
+                        }
+                    }
+                }
+                let path = Path::new(&args[2]).join(format!("shot-{:03}.png", i + 1));
+                write_png(&path, &out)?;
+                println!(
+                    "page {}: {}x{} and {}x{}; far apart {:.2}%, mean {:.2} of 255 over {inked} inked pixels",
+                    i + 1, page.w, page.h, shot.w, shot.h,
+                    far as f64 * 100.0 / inked.max(1) as f64,
+                    sum as f64 / inked.max(1) as f64
+                );
             }
             Ok(())
         }

@@ -264,6 +264,15 @@ pub struct PageCx {
     pub numbering: Option<String>,
 }
 
+/// What a running text shows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Running {
+    /// The headings of a level.
+    Heading(u8),
+    /// The marks with a name.
+    Mark(String),
+}
+
 /// The state shared by all layout steps.
 pub struct Engine<'a> {
     /// The fonts.
@@ -292,7 +301,7 @@ pub struct Engine<'a> {
     pub positions: Option<&'a pages::Positions>,
     /// On which pages headings of a level and marks of a name stand: the
     /// first and the last one of each page.
-    running: HashMap<String, BTreeMap<usize, (usize, usize)>>,
+    running: HashMap<Running, BTreeMap<usize, (usize, usize)>>,
     /// Whether the page of an anchor was asked for, so that it has to settle.
     pub used_positions: bool,
     started: Instant,
@@ -664,7 +673,7 @@ impl<'a> Engine<'a> {
     /// document; they are looked at once for each `name`.
     fn picked<'p>(
         &mut self,
-        name: String,
+        name: Running,
         places: impl Iterator<Item = (usize, &'p Arc<str>)>,
         pick: RunningPick,
     ) -> Option<usize> {
@@ -702,7 +711,7 @@ impl<'a> Engine<'a> {
             .enumerate()
             .filter(|(_, e)| !e.figure && e.level == h.level)
             .map(|(i, e)| (i, &e.anchor));
-        let found = self.picked(format!("\u{1}heading-{}", h.level), of_level, h.pick);
+        let found = self.picked(Running::Heading(h.level), of_level, h.pick);
         match found.map(|i| &outline[i]) {
             Some(e) if h.numbered => e.title.clone(),
             Some(e) => e.text.clone(),
@@ -713,23 +722,21 @@ impl<'a> Engine<'a> {
     /// The text of the mark that counts on the page being set.
     pub fn running(&mut self, r: &crate::model::Running) -> Option<&'a [crate::model::Node]> {
         let marks = &self.info.marks;
-        if !self.running.contains_key(&r.name) && !marks.iter().any(|m| m.name == r.name) {
-            let mut names: Vec<&str> = marks.iter().map(|m| m.name.as_str()).take(2000).collect();
-            names.sort_unstable();
-            names.dedup();
-            let hint =
-                crate::decode::suggest(&r.name, &names).map_or(String::new(), |h| format!("; {h}"));
-            let shown: String = r.name.chars().take(80).collect();
-            self.warn(format!("there is no mark with the name \"{shown}\"{hint}"));
-            self.running.insert(r.name.clone(), BTreeMap::new());
+        let key = Running::Mark(r.name.clone());
+        let Some(places) = self.info.mark_names.get(&r.name) else {
+            if self.warnings.len() < MAX_WARNINGS
+                && self.running.insert(key, BTreeMap::new()).is_none()
+            {
+                let names = self.info.mark_names.keys().take(2000);
+                let hint = crate::decode::closest(&r.name, names.map(String::as_str))
+                    .map_or(String::new(), |n| format!("; did you mean \"{n}\"?"));
+                let shown: String = r.name.chars().take(80).collect();
+                self.warn(format!("there is no mark with the name \"{shown}\"{hint}"));
+            }
             return None;
-        }
-        let named = marks
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.name == r.name)
-            .map(|(i, m)| (i, &m.anchor));
-        let i = self.picked(r.name.clone(), named, r.pick)?;
+        };
+        let named = places.iter().map(|&i| (i, &marks[i].anchor));
+        let i = self.picked(key, named, r.pick)?;
         Some(marks[i].body.as_slice())
     }
 

@@ -41,7 +41,7 @@ const ECI: u8 = 241;
 const BACK: u8 = 254;
 
 /// Digits in pairs, other characters one by one.
-fn ascii(bytes: &[u8], out: &mut Vec<u8>) {
+fn ascii(bytes: &[u8], gs1: bool, out: &mut Vec<u8>) {
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
         i += 1;
@@ -51,7 +51,7 @@ fn ascii(bytes: &[u8], out: &mut Vec<u8>) {
                 i += 1;
             }
             // The separator of GS1.
-            _ if b == 0x1d => out.push(FNC1),
+            _ if gs1 && b == 0x1d => out.push(FNC1),
             _ if b >= 128 => out.extend([UPPER, b - 127]),
             _ => out.push(b + 1),
         }
@@ -61,7 +61,7 @@ fn ascii(bytes: &[u8], out: &mut Vec<u8>) {
 /// Three characters in two words: capitals and digits, or small letters and
 /// digits. What is left over goes back to single characters. `false` if a
 /// byte does not fit.
-fn three_in_two(bytes: &[u8], small: bool, out: &mut Vec<u8>) -> bool {
+fn three_in_two(bytes: &[u8], small: bool, gs1: bool, out: &mut Vec<u8>) -> bool {
     let mut values: Vec<u16> = Vec::new();
     // Where characters end whole, as values and as bytes.
     let mut whole = (0, 0);
@@ -92,7 +92,7 @@ fn three_in_two(bytes: &[u8], small: bool, out: &mut Vec<u8>) -> bool {
         out.extend(n.to_be_bytes());
     }
     out.push(BACK);
-    ascii(&bytes[whole.1..], out);
+    ascii(&bytes[whole.1..], gs1, out);
     true
 }
 
@@ -135,10 +135,10 @@ fn words(value: &str, gs1: bool) -> Vec<u8> {
     for way in 0..4 {
         let mut out = start.clone();
         match way {
-            0 => ascii(&data, &mut out),
+            0 => ascii(&data, gs1, &mut out),
             // These would lose the separators.
             _ if gs1 => continue,
-            1 | 2 if !three_in_two(&data, way == 2, &mut out) => continue,
+            1 | 2 if !three_in_two(&data, way == 2, gs1, &mut out) => continue,
             1 | 2 => {}
             _ => bytes(&data, &mut out),
         }

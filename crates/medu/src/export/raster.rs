@@ -1,0 +1,1364 @@
+//! Draws pages as pixels.
+//!
+//! Outlines are measured in rows a sixteenth of a pixel high, exactly along
+//! each row, and mixed with what is there in sRGB, as programs that show PDF
+//! files do.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use super::draw::{
+    self, Art, Brush, Clock, CompositeMode, Glyphs, Line, Rgba, Spread, Step, Surface,
+};
+use super::pixels::{Pixel, Pixels};
+use crate::frame::Page;
+use crate::frame::{PathItem, TextRun, rect_path};
+use crate::geom::{LineCap, LineJoin, Point, Size, Stroke, Transform};
+use crate::image::Picture;
+use crate::paint::{Pattern, PatternKind};
+
+/// How many rows a pixel is measured in.
+const SUB: i32 = 16;
+/// The largest distance of a curve from the lines drawn for it, in pixels.
+const FLAT: f64 = 0.05;
+/// The most dashes of one line. A finer pattern cannot be told from a solid
+/// line.
+const MAX_DASHES: f64 = 200_000.0;
+/// The most pixels of decoded pictures kept for later.
+const KEPT_PIXELS: usize = 64_000_000;
+/// The most pixels of all masks and layers in use at once, as a multiple of
+/// the page.
+const SPARE: usize = 16;
+
+/// An area in whole pixels; the right and lower edges are outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Area {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Area {
+    fn width(self) -> usize {
+        (self.x1 - self.x0).max(0) as usize
+    }
+
+    fn len(self) -> usize {
+        self.width() * (self.y1 - self.y0).max(0) as usize
+    }
+
+    fn and(self, o: Self) -> Self {
+        let (x0, y0) = (self.x0.max(o.x0), self.y0.max(o.y0));
+        Self {
+            x0,
+            y0,
+            x1: self.x1.min(o.x1).max(x0),
+            y1: self.y1.min(o.y1).max(y0),
+        }
+    }
+
+    /// Where a pixel of the area is in a list of its rows.
+    fn at(self, x: i32, y: i32) -> usize {
+        (y - self.y0) as usize * self.width() + (x - self.x0) as usize
+    }
+}
+
+/// A side of an outline, followed from row to row.
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    /// The first row it crosses, and the first it no longer does.
+    top: i32,
+    end: i32,
+    /// Where it crosses the first row, and how that moves from row to row.
+    x: f64,
+    step: f64,
+    /// Whether it leads down or up.
+    turn: i32,
+}
+
+/// Outlines as their sides within an area.
+struct Edges {
+    area: Area,
+    list: Vec<Edge>,
+}
+
+impl Edges {
+    fn new(area: Area) -> Self {
+        Self {
+            area,
+            list: Vec::new(),
+        }
+    }
+
+    fn line(&mut self, a: Point, b: Point) {
+        let sound = a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite();
+        if !sound || a.y == b.y || a.x.min(b.x) >= f64::from(self.area.x1) {
+            return;
+        }
+        let (up, low, turn) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+        let sub = f64::from(SUB);
+        // The rows are measured in their middle.
+        let first = (up.y * sub - 0.5).ceil().max(f64::from(self.area.y0) * sub);
+        let last = (low.y * sub - 0.5)
+            .ceil()
+            .min(f64::from(self.area.y1) * sub);
+        if first >= last {
+            return;
+        }
+        let slope = (low.x - up.x) / (low.y - up.y);
+        let x = up.x + ((first + 0.5) / sub - up.y) * slope;
+        if x.is_finite() && slope.is_finite() {
+            self.list.push(Edge {
+                top: first as i32,
+                end: last as i32,
+                x,
+                step: slope / sub,
+                turn,
+            });
+        }
+    }
+
+    fn ring(&mut self, points: &[Point]) {
+        for pair in points.windows(2) {
+            self.line(pair[0], pair[1]);
+        }
+        if let (Some(first), Some(last)) = (points.first(), points.last()) {
+            self.line(*last, *first);
+        }
+    }
+
+    fn path(&mut self, path: &[PathItem], ts: Transform) {
+        for (points, _) in flatten(path, ts, FLAT) {
+            self.ring(&points);
+        }
+    }
+
+    /// Goes through the rows of pixels and hands over how much of each pixel
+    /// is covered, from 0 to 1, beginning at a place on the x axis.
+    fn scan(
+        mut self,
+        even_odd: bool,
+        clock: Clock,
+        mut row: impl FnMut(i32, i32, &[f32]),
+    ) -> Result<(), String> {
+        let area = self.area;
+        let width = area.width();
+        if width == 0 || self.list.is_empty() {
+            return Ok(());
+        }
+        self.list.sort_unstable_by_key(|e| e.top);
+        let mut waiting = self.list.iter().copied().peekable();
+        let mut active: Vec<Edge> = Vec::new();
+        // What is added at a pixel, and what is added from a pixel on.
+        let mut here = vec![0.0_f32; width + 1];
+        let mut onward = vec![0.0_f32; width + 1];
+        let mut cover = vec![0.0_f32; width];
+        let left = f64::from(area.x0);
+        let right = width as f64;
+        let mut y = self.list.first().map_or(0, |e| e.top).div_euclid(SUB);
+        let mut rows = 0_u32;
+        while y < area.y1 {
+            if active.is_empty() {
+                match waiting.peek() {
+                    Some(next) => y = y.max(next.top.div_euclid(SUB)),
+                    None => break,
+                }
+            }
+            rows += 1;
+            if rows.is_multiple_of(32) || active.len() > 4096 {
+                clock.check()?;
+            }
+            let (mut from, mut to) = (width, 0);
+            for line in y * SUB..(y + 1) * SUB {
+                active.retain(|e| e.end > line);
+                while let Some(e) = waiting.next_if(|e| e.top <= line) {
+                    active.push(e);
+                }
+                active.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let inside = |t: i32| if even_odd { t & 1 != 0 } else { t != 0 };
+                let mut span = |start: f64, end: f64| {
+                    let a = (start - left).clamp(0.0, right);
+                    let b = (end - left).clamp(0.0, right);
+                    if b > a {
+                        let (ia, ib) = (a as usize, b as usize);
+                        if ia == ib {
+                            here[ia] += (b - a) as f32;
+                        } else {
+                            here[ia] += ((ia + 1) as f64 - a) as f32;
+                            onward[ia + 1] += 1.0;
+                            onward[ib] -= 1.0;
+                            here[ib] += (b - ib as f64) as f32;
+                        }
+                        from = from.min(ia);
+                        to = to.max((ib + 1).min(width));
+                    }
+                };
+                let mut turns = 0;
+                let mut start = 0.0;
+                for e in &active {
+                    let was = inside(turns);
+                    turns += e.turn;
+                    match (was, inside(turns)) {
+                        (false, true) => start = e.x,
+                        (true, false) => span(start, e.x),
+                        _ => {}
+                    }
+                }
+                // Sides beyond the right edge are left out of the list.
+                if inside(turns) {
+                    span(start, left + right);
+                }
+                for e in &mut active {
+                    e.x += e.step;
+                }
+            }
+            if from < to {
+                let mut sum = 0.0;
+                for i in from..to {
+                    sum += onward[i];
+                    cover[i] = ((sum + here[i]) / SUB as f32).clamp(0.0, 1.0);
+                    onward[i] = 0.0;
+                    here[i] = 0.0;
+                }
+                // The place behind the last one was touched too.
+                onward[to] = 0.0;
+                here[to] = 0.0;
+                row(y, area.x0 + from as i32, &cover[from..to]);
+            }
+            y += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Turns curves into lines. Gives the points of each part of the outline and
+/// whether it is closed.
+fn flatten(path: &[PathItem], ts: Transform, tolerance: f64) -> Vec<(Vec<Point>, bool)> {
+    let mut out: Vec<(Vec<Point>, bool)> = Vec::new();
+    let mut now: Vec<Point> = Vec::new();
+    let mut start = Point::ZERO;
+    for item in path {
+        match item {
+            PathItem::Move(p) => {
+                if !now.is_empty() {
+                    out.push((std::mem::take(&mut now), false));
+                }
+                start = ts.apply(*p);
+                now.push(start);
+            }
+            PathItem::Line(p) => {
+                if now.is_empty() {
+                    now.push(start);
+                }
+                now.push(ts.apply(*p));
+            }
+            PathItem::Cubic(a, b, c) => {
+                if now.is_empty() {
+                    now.push(start);
+                }
+                let p0 = now.last().copied().unwrap_or(start);
+                let [p1, p2, p3] = [a, b, c].map(|p| ts.apply(*p));
+                let bend = |a: Point, b: Point, c: Point| {
+                    (a.x - 2.0 * b.x + c.x).hypot(a.y - 2.0 * b.y + c.y)
+                };
+                // How far a curve is from lines shrinks with the square of
+                // their number.
+                let most = bend(p0, p1, p2).max(bend(p1, p2, p3));
+                let n = (0.75 * most / tolerance).sqrt().ceil().clamp(1.0, 512.0) as u32;
+                for i in 1..n {
+                    let t = f64::from(i) / f64::from(n);
+                    let u = 1.0 - t;
+                    let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    now.push(Point::new(
+                        w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x,
+                        w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y,
+                    ));
+                }
+                now.push(p3);
+            }
+            PathItem::Close => {
+                if !now.is_empty() {
+                    out.push((std::mem::take(&mut now), true));
+                }
+            }
+        }
+    }
+    if !now.is_empty() {
+        out.push((now, false));
+    }
+    out
+}
+
+/// Writes the pieces a stroked line is made of. Each runs the same way
+/// round, so that together they cover what any of them covers.
+struct Stroker<'a> {
+    /// Takes a closed piece.
+    out: &'a mut dyn FnMut(&[Point]),
+    ts: Transform,
+    half: f64,
+    stroke: &'a Stroke,
+    /// The largest angle between two points of a round part.
+    arc: f64,
+}
+
+impl Stroker<'_> {
+    fn piece(&mut self, points: &mut [Point]) {
+        let mut area = 0.0;
+        for i in 0..points.len() {
+            let (a, b) = (points[i], points[(i + 1) % points.len()]);
+            area += a.x * b.y - b.x * a.y;
+        }
+        if area < 0.0 {
+            points.reverse();
+        }
+        for p in points.iter_mut() {
+            *p = self.ts.apply(*p);
+        }
+        (self.out)(points);
+    }
+
+    /// A part of a disc around `c`, beginning at an angle.
+    fn fan(&mut self, c: Point, from: f64, sweep: f64) {
+        let n = (sweep.abs() / self.arc).ceil().clamp(1.0, 256.0) as u32;
+        let mut points = vec![c];
+        points.extend((0..=n).map(|i| {
+            let (sin, cos) = (from + sweep * f64::from(i) / f64::from(n)).sin_cos();
+            Point::new(c.x + cos * self.half, c.y + sin * self.half)
+        }));
+        self.piece(&mut points);
+    }
+
+    /// The end of a line that arrives at `p` in the direction `d`.
+    fn cap(&mut self, p: Point, d: Point) {
+        let h = self.half;
+        match self.stroke.cap {
+            LineCap::Butt => {}
+            LineCap::Round => {
+                let from = d.y.atan2(d.x) - std::f64::consts::FRAC_PI_2;
+                self.fan(p, from, std::f64::consts::PI);
+            }
+            LineCap::Square => {
+                let (n, e) = (Point::new(-d.y * h, d.x * h), Point::new(d.x * h, d.y * h));
+                self.piece(&mut [p + n, p + n + e, p - n + e, p - n]);
+            }
+        }
+    }
+
+    /// The corner between two directions.
+    fn join(&mut self, p: Point, a: Point, b: Point) {
+        let cross = a.x * b.y - a.y * b.x;
+        let dot = a.x * b.x + a.y * b.y;
+        if cross.abs() < 1.0e-9 && dot > 0.0 {
+            return;
+        }
+        let h = self.half;
+        // The outer side of the corner.
+        let side = if cross > 0.0 { -1.0 } else { 1.0 };
+        let na = Point::new(-a.y * h * side, a.x * h * side);
+        let nb = Point::new(-b.y * h * side, b.x * h * side);
+        let turn = cross.atan2(dot);
+        match self.stroke.join {
+            LineJoin::Round => self.fan(p, na.y.atan2(na.x), turn),
+            LineJoin::Miter => {
+                // The length of the corner as a multiple of the width.
+                let half_cos = ((1.0 + dot) / 2.0).max(0.0).sqrt();
+                if half_cos * self.stroke.miter_limit >= 1.0 && half_cos > 1.0e-6 {
+                    let sum = na + nb;
+                    let len = sum.x.hypot(sum.y);
+                    if len > 0.0 {
+                        let k = h / half_cos / len;
+                        let tip = p + Point::new(sum.x * k, sum.y * k);
+                        self.piece(&mut [p, p + na, tip, p + nb]);
+                        return;
+                    }
+                }
+                self.piece(&mut [p, p + na, p + nb]);
+            }
+            LineJoin::Bevel => self.piece(&mut [p, p + na, p + nb]),
+        }
+    }
+
+    /// Draws along points.
+    fn run(&mut self, points: &[Point], closed: bool) {
+        let mut way: Vec<Point> = Vec::with_capacity(points.len());
+        for p in points {
+            if way
+                .last()
+                .is_none_or(|l| (l.x - p.x).hypot(l.y - p.y) > 1.0e-9)
+            {
+                way.push(*p);
+            }
+        }
+        if closed
+            && way.len() > 1
+            && let (Some(a), Some(b)) = (way.first(), way.last())
+            && (a.x - b.x).hypot(a.y - b.y) <= 1.0e-9
+        {
+            way.pop();
+        }
+        let Some(first) = way.first().copied() else {
+            return;
+        };
+        if way.len() == 1 {
+            // A point: seen only with ends that reach beyond it.
+            let d = Point::new(1.0, 0.0);
+            self.cap(first, d);
+            self.cap(first, Point::new(-1.0, 0.0));
+            return;
+        }
+        if closed {
+            way.push(first);
+        }
+        let dirs: Vec<Point> = way
+            .windows(2)
+            .map(|w| {
+                let d = w[1] - w[0];
+                let len = d.x.hypot(d.y);
+                Point::new(d.x / len, d.y / len)
+            })
+            .collect();
+        for (w, d) in way.windows(2).zip(&dirs) {
+            let n = Point::new(-d.y * self.half, d.x * self.half);
+            self.piece(&mut [w[0] + n, w[1] + n, w[1] - n, w[0] - n]);
+        }
+        for (p, d) in way.iter().skip(1).zip(dirs.windows(2)) {
+            self.join(*p, d[0], d[1]);
+        }
+        if let (Some(a), Some(b)) = (dirs.first(), dirs.last()) {
+            if closed {
+                self.join(first, *b, *a);
+            } else {
+                self.cap(first, Point::new(-a.x, -a.y));
+                if let Some(last) = way.last() {
+                    self.cap(*last, *b);
+                }
+            }
+        }
+    }
+}
+
+/// Cuts a line into dashes. Gives the pieces that are drawn.
+fn dashes(points: &[Point], closed: bool, array: &[f64], offset: f64) -> Vec<Vec<Point>> {
+    let mut way = points.to_vec();
+    if closed && let Some(first) = points.first() {
+        way.push(*first);
+    }
+    let period: f64 = array.iter().sum::<f64>() * if array.len() % 2 == 1 { 2.0 } else { 1.0 };
+    let mut rest = offset.rem_euclid(period);
+    let mut i = 0_usize;
+    while rest >= array[i % array.len()] {
+        rest -= array[i % array.len()];
+        i += 1;
+        if i > 2 * array.len() {
+            break;
+        }
+    }
+    let starts_on = i.is_multiple_of(2);
+    let mut left = (array[i % array.len()] - rest).max(0.0);
+    let mut out: Vec<Vec<Point>> = Vec::new();
+    let mut now: Vec<Point> = Vec::new();
+    if starts_on && let Some(p) = way.first() {
+        now.push(*p);
+    }
+    for w in way.windows(2) {
+        let d = w[1] - w[0];
+        let len = d.x.hypot(d.y);
+        if len <= 0.0 {
+            continue;
+        }
+        let mut at = 0.0;
+        while len - at > left {
+            at += left;
+            let p = Point::new(w[0].x + d.x * at / len, w[0].y + d.y * at / len);
+            if i.is_multiple_of(2) {
+                now.push(p);
+                out.push(std::mem::take(&mut now));
+            } else {
+                now = vec![p];
+            }
+            i += 1;
+            left = array[i % array.len()];
+            // Two lengths of zero in a row cannot stop the walk: their sum
+            // over a period is above zero.
+        }
+        left -= len - at;
+        if i.is_multiple_of(2) {
+            now.push(w[1]);
+        }
+    }
+    let ends_on = i.is_multiple_of(2) && !now.is_empty();
+    if ends_on {
+        if closed && starts_on && !out.is_empty() {
+            // The last dash runs on into the first.
+            let first = std::mem::take(&mut out[0]);
+            now.extend(first.into_iter().skip(1));
+            out[0] = now;
+        } else {
+            out.push(now);
+        }
+    }
+    out
+}
+
+/// The outline of a stroked path in pieces.
+fn stroke_pieces(
+    path: &[PathItem],
+    at: Transform,
+    s: &Stroke,
+    ts: Transform,
+    out: &mut dyn FnMut(&[Point]),
+) {
+    if !(s.thickness.is_finite() && s.thickness > 0.0) {
+        return;
+    }
+    let scale = stretch(ts).max(1.0e-9);
+    let half = s.thickness / 2.0;
+    let radius = half * scale;
+    // So many points that a round part stays within the tolerance.
+    let arc = if radius > FLAT {
+        2.0 * (1.0 - FLAT / radius).acos()
+    } else {
+        std::f64::consts::FRAC_PI_2
+    };
+    let mut stroker = Stroker {
+        out,
+        ts,
+        half,
+        stroke: s,
+        arc: arc.clamp(0.02, std::f64::consts::FRAC_PI_2),
+    };
+    for (points, closed) in flatten(path, at, FLAT / scale) {
+        let dash = s.dash.as_ref().filter(|(array, offset)| {
+            let sum: f64 = array.iter().sum();
+            let length: f64 = points
+                .windows(2)
+                .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+                .sum();
+            array.iter().all(|v| v.is_finite() && *v >= 0.0)
+                && offset.is_finite()
+                && sum > 0.0
+                && length / sum * array.len() as f64 <= MAX_DASHES
+        });
+        match dash {
+            Some((array, offset)) => {
+                for piece in dashes(&points, closed, array, *offset) {
+                    stroker.run(&piece, false);
+                }
+            }
+            None => stroker.run(&points, closed),
+        }
+    }
+}
+
+/// The outline of a stroked path, to be filled where it winds at all.
+pub fn stroke_outline(path: &[PathItem], at: Transform, stroke: &Stroke) -> Vec<PathItem> {
+    let mut out = Vec::new();
+    stroke_pieces(path, at, stroke, Transform::IDENTITY, &mut |ring| {
+        out.extend(crate::curve::closed(ring.iter().copied()));
+    });
+    out
+}
+
+/// How much a transformation enlarges at most.
+fn stretch(ts: Transform) -> f64 {
+    ts.sx.hypot(ts.ky).max(ts.kx.hypot(ts.sy))
+}
+
+/// Where in a list of colours a share of the way is.
+fn spread_of(t: f64, spread: Spread, stops: &[(f64, Rgba)]) -> f64 {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return 0.0;
+    };
+    let (a, b) = (first.0, last.0);
+    let len = b - a;
+    if len <= 0.0 {
+        return t;
+    }
+    match spread {
+        Spread::Pad => t,
+        Spread::Repeat => a + (t - a).rem_euclid(len),
+        Spread::Reflect => {
+            let m = (t - a).rem_euclid(2.0 * len);
+            a + if m > len { 2.0 * len - m } else { m }
+        }
+    }
+}
+
+fn color_at(stops: &[(f64, Rgba)], t: f64) -> Rgba {
+    let after = stops.partition_point(|s| s.0 <= t);
+    let Some(next) = stops.get(after) else {
+        return stops.last().map_or([0.0; 4], |s| s.1);
+    };
+    let Some(before) = after.checked_sub(1).and_then(|i| stops.get(i)) else {
+        return next.1;
+    };
+    let k = ((t - before.0) / (next.0 - before.0)) as f32;
+    std::array::from_fn(|i| before.1[i] + (next.1[i] - before.1[i]) * k)
+}
+
+fn multiplied(c: Rgba) -> Rgba {
+    [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
+}
+
+/// The share of the way between two circles at which a point lies.
+fn between(p: Point, from: (Point, f64), to: (Point, f64)) -> Option<f64> {
+    let (d, e) = (to.0 - from.0, p - from.0);
+    let dr = to.1 - from.1;
+    let a = d.x * d.x + d.y * d.y - dr * dr;
+    let b = e.x * d.x + e.y * d.y + from.1 * dr;
+    let c = e.x * e.x + e.y * e.y - from.1 * from.1;
+    let good = |t: f64| t.is_finite() && from.1 + t * dr >= 0.0;
+    if a.abs() < 1.0e-12 {
+        return (b != 0.0).then(|| c / (2.0 * b)).filter(|t| good(*t));
+    }
+    let root = b * b - a * c;
+    if root < 0.0 {
+        return None;
+    }
+    let root = root.sqrt();
+    let (t1, t2) = ((b + root) / a, (b - root) / a);
+    let (high, low) = (t1.max(t2), t1.min(t2));
+    [high, low].into_iter().find(|t| good(*t))
+}
+
+/// Sixteen places in a pixel, no two in the same row or column.
+const PLACES: [(f64, f64); 16] = {
+    let order = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+    let mut out = [(0.0, 0.0); 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = ((i as f64 + 0.5) / 16.0, (order[i] as f64 + 0.5) / 16.0);
+        i += 1;
+    }
+    out
+};
+
+/// Whether a place within the repeated piece is drawn.
+fn on_pattern(p: &Pattern, side: f64, at: Point) -> bool {
+    let (x, y) = (at.x.rem_euclid(side), at.y.rem_euclid(side));
+    let near = |v: f64| (v - side / 2.0).abs() <= p.thickness / 2.0;
+    match p.kind {
+        PatternKind::Stripes => near(y),
+        PatternKind::Grid => near(x) || near(y),
+        PatternKind::Dots => (x - side / 2.0).hypot(y - side / 2.0) <= p.thickness / 2.0,
+        PatternKind::Checks => (x < p.gap) == (y < p.gap),
+    }
+}
+
+/// Gives the colour at a pixel, multiplied by its opacity.
+type Shade<'a> = Box<dyn Fn(i32, i32) -> Rgba + 'a>;
+
+fn shade(brush: &Brush, ts: Transform) -> Option<Shade<'_>> {
+    let back = |inner: &Transform| ts.pre_concat(*inner).invert();
+    let middle = |x: i32, y: i32| Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+    Some(match brush {
+        Brush::Solid(c) => {
+            let c = multiplied(*c);
+            Box::new(move |_, _| c)
+        }
+        Brush::Linear {
+            ts,
+            from,
+            to,
+            stops,
+            spread,
+        } => {
+            let back = back(ts)?;
+            let d = *to - *from;
+            let len = d.x * d.x + d.y * d.y;
+            Box::new(move |x, y| {
+                let p = back.apply(middle(x, y)) - *from;
+                let t = if len > 0.0 {
+                    (p.x * d.x + p.y * d.y) / len
+                } else {
+                    1.0
+                };
+                multiplied(color_at(stops, spread_of(t, *spread, stops)))
+            })
+        }
+        Brush::Radial {
+            ts,
+            from,
+            to,
+            stops,
+            spread,
+        } => {
+            let back = back(ts)?;
+            Box::new(move |x, y| {
+                between(back.apply(middle(x, y)), *from, *to).map_or([0.0; 4], |t| {
+                    multiplied(color_at(stops, spread_of(t, *spread, stops)))
+                })
+            })
+        }
+        Brush::Conic {
+            ts,
+            start,
+            end,
+            stops,
+            spread,
+        } => {
+            let back = back(ts)?;
+            Box::new(move |x, y| {
+                let p = back.apply(middle(x, y));
+                let turn = (p.y.atan2(p.x) / std::f64::consts::TAU).rem_euclid(1.0);
+                let len = end - start;
+                let t = if len.abs() > 1.0e-9 {
+                    (turn - start) / len
+                } else if turn < *start {
+                    0.0
+                } else {
+                    1.0
+                };
+                multiplied(color_at(stops, spread_of(t, *spread, stops)))
+            })
+        }
+        Brush::Tile { ts, pattern } => {
+            let back = back(ts)?;
+            let color = |c: crate::geom::Color| multiplied(c.to_rgba());
+            let front = color(pattern.color);
+            let ground = pattern.background.map_or([0.0; 4], color);
+            let both: Rgba = std::array::from_fn(|i| front[i] + ground[i] * (1.0 - front[3]));
+            let side = if pattern.kind == PatternKind::Checks {
+                2.0 * pattern.gap
+            } else {
+                pattern.gap
+            };
+            Box::new(move |x, y| {
+                let hits = PLACES
+                    .iter()
+                    .filter(|(dx, dy)| {
+                        let p = Point::new(f64::from(x) + dx, f64::from(y) + dy);
+                        on_pattern(pattern, side, back.apply(p))
+                    })
+                    .count();
+                let k = hits as f32 / PLACES.len() as f32;
+                std::array::from_fn(|i| both[i] * k + ground[i] * (1.0 - k))
+            })
+        }
+    })
+}
+
+/// Something that is drawn on: the page, or a layer above it.
+struct Sheet {
+    area: Area,
+    data: Vec<Pixel>,
+}
+
+fn unit(v: Pixel) -> Rgba {
+    v.map(|c| f32::from(c) / 255.0)
+}
+
+fn bytes(v: Rgba) -> Pixel {
+    v.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// What a drawing may reach: an area, and within it how much of each pixel.
+#[derive(Clone)]
+struct Clip {
+    area: Area,
+    mask: Option<Rc<Vec<u8>>>,
+}
+
+impl Clip {
+    fn cover(&self, x: i32, y: i32) -> f32 {
+        self.mask.as_ref().map_or(1.0, |m| {
+            m.get(self.area.at(x, y))
+                .map_or(0.0, |v| f32::from(*v) / 255.0)
+        })
+    }
+}
+
+/// A page as pixels while it is drawn.
+pub struct Raster<'a> {
+    sheets: Vec<(Sheet, CompositeMode)>,
+    clips: Vec<Clip>,
+    transforms: Vec<Transform>,
+    store: &'a mut Store,
+    clock: Clock,
+    /// The pixels masks and layers may still take.
+    spare: usize,
+}
+
+/// What is remembered from page to page.
+#[derive(Default)]
+pub struct Store {
+    pub glyphs: Glyphs,
+    /// Pictures by the address of their data, each with smaller versions of
+    /// itself. The picture itself is kept so that the address stays its own.
+    pictures: HashMap<usize, (Arc<Picture>, Vec<Pixels>)>,
+    kept: usize,
+}
+
+impl Store {
+    /// The pixels of a picture, at a size at which no more than two of its
+    /// pixels fall on one that is drawn, and how often it was halved.
+    fn pixels(&mut self, picture: &Arc<Picture>, per_pixel: f64) -> Result<(&Pixels, u32), String> {
+        let key = Arc::as_ptr(&picture.data) as usize;
+        if !self.pictures.contains_key(&key) {
+            let pixels = Pixels::read(picture)?;
+            if self.kept + pixels.data.len() > KEPT_PIXELS {
+                self.pictures.clear();
+                self.kept = 0;
+            }
+            self.kept += pixels.data.len();
+            self.pictures.insert(key, (picture.clone(), vec![pixels]));
+        }
+        let gone = || "a picture was lost".to_owned();
+        let levels = &mut self.pictures.get_mut(&key).ok_or_else(gone)?.1;
+        let wanted = if per_pixel > 1.0 {
+            per_pixel.log2().floor().min(16.0) as usize
+        } else {
+            0
+        };
+        while levels.len() <= wanted {
+            let last = levels.last().ok_or_else(gone)?;
+            if last.width.max(last.height) <= 1 {
+                break;
+            }
+            let half = last.halved();
+            self.kept += half.data.len();
+            levels.push(half);
+        }
+        let level = wanted.min(levels.len().saturating_sub(1));
+        Ok((levels.get(level).ok_or_else(gone)?, level as u32))
+    }
+}
+
+/// Paints what the edges enclose.
+fn paint(
+    sheet: Option<&mut (Sheet, CompositeMode)>,
+    clip: &Clip,
+    clock: Clock,
+    edges: Edges,
+    even_odd: bool,
+    shade: &Shade,
+) -> Result<(), String> {
+    clock.check()?;
+    let Some((sheet, _)) = sheet else {
+        return Ok(());
+    };
+    edges.scan(even_odd, clock, |y, x0, cover| {
+        let at = sheet.area.at(x0, y);
+        let Some(row) = sheet.data.get_mut(at..at + cover.len()) else {
+            return;
+        };
+        for (x, (to, cover)) in (x0..).zip(row.iter_mut().zip(cover)) {
+            let k = cover * clip.cover(x, y);
+            if k <= 0.0 {
+                continue;
+            }
+            let c = shade(x, y);
+            let keep = 1.0 - c[3] * k;
+            let old = unit(*to);
+            *to = bytes(std::array::from_fn(|i| c[i] * k + old[i] * keep));
+        }
+    })
+}
+
+impl<'a> Raster<'a> {
+    fn new(width: u32, height: u32, ts: Transform, store: &'a mut Store, clock: Clock) -> Self {
+        let area = Area {
+            x0: 0,
+            y0: 0,
+            x1: width as i32,
+            y1: height as i32,
+        };
+        Self {
+            sheets: vec![(
+                Sheet {
+                    area,
+                    data: vec![[0; 4]; area.len()],
+                },
+                CompositeMode::SrcOver,
+            )],
+            clips: vec![Clip { area, mask: None }],
+            transforms: vec![ts],
+            store,
+            clock,
+            spare: area.len().max(1_000_000).saturating_mul(SPARE),
+        }
+    }
+
+    fn ts(&self) -> Transform {
+        self.transforms
+            .last()
+            .copied()
+            .unwrap_or(Transform::IDENTITY)
+    }
+
+    fn clip(&self) -> Clip {
+        self.clips.last().cloned().unwrap_or(Clip {
+            area: Area {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
+            mask: None,
+        })
+    }
+
+    fn take(&mut self, pixels: usize) -> Result<(), String> {
+        self.spare = self
+            .spare
+            .checked_sub(pixels)
+            .ok_or("too many clipped areas are inside one another")?;
+        Ok(())
+    }
+
+    fn fill(
+        &mut self,
+        path: &[PathItem],
+        at: Transform,
+        even_odd: bool,
+        brush: &Brush,
+    ) -> Result<(), String> {
+        let ts = self.ts();
+        let Some(shade) = shade(brush, ts) else {
+            return Ok(());
+        };
+        let clip = self.clip();
+        let mut edges = Edges::new(clip.area);
+        edges.path(path, ts.pre_concat(at));
+        let sheet = self.sheets.last_mut();
+        paint(sheet, &clip, self.clock, edges, even_odd, &shade)
+    }
+
+    fn stroke(&mut self, path: &[PathItem], at: Transform, line: &Line) -> Result<(), String> {
+        let ts = self.ts();
+        let Some(shade) = shade(&line.1, ts) else {
+            return Ok(());
+        };
+        let clip = self.clip();
+        let mut edges = Edges::new(clip.area);
+        stroke_pieces(path, at, line.0, ts, &mut |ring| edges.ring(ring));
+        let sheet = self.sheets.last_mut();
+        paint(sheet, &clip, self.clock, edges, false, &shade)
+    }
+
+    /// Starts a layer that is later mixed with what is below as one.
+    fn begin_layer(&mut self, mode: CompositeMode) -> Result<(), String> {
+        let area = self.clip().area;
+        self.take(area.len())?;
+        self.sheets.push((
+            Sheet {
+                area,
+                data: vec![[0; 4]; area.len()],
+            },
+            mode,
+        ));
+        Ok(())
+    }
+
+    fn end_layer(&mut self) {
+        if self.sheets.len() < 2 {
+            return;
+        }
+        let Some((top, mode)) = self.sheets.pop() else {
+            return;
+        };
+        self.spare += top.area.len();
+        let clip = self.clip();
+        let Some((below, _)) = self.sheets.last_mut() else {
+            return;
+        };
+        for y in top.area.y0..top.area.y1 {
+            for x in top.area.x0..top.area.x1 {
+                let k = clip.cover(x, y);
+                let Some(s) = top.data.get(top.area.at(x, y)) else {
+                    continue;
+                };
+                let at = below.area.at(x, y);
+                let Some(to) = below.data.get_mut(at) else {
+                    continue;
+                };
+                let old = unit(*to);
+                let new = composite(mode, unit(*s), old);
+                *to = bytes(std::array::from_fn(|i| new[i] * k + old[i] * (1.0 - k)));
+            }
+        }
+    }
+
+    fn steps(&mut self, steps: &[Step], at: Transform) -> Result<(), String> {
+        self.begin(at, None)?;
+        for step in steps {
+            match step {
+                Step::Fill { clips, path, brush } => {
+                    for clip in clips {
+                        self.begin(Transform::IDENTITY, Some(clip))?;
+                    }
+                    self.fill(path, Transform::IDENTITY, false, brush)?;
+                    for _ in clips {
+                        self.end();
+                    }
+                }
+                Step::Begin(mode) => self.begin_layer(*mode)?,
+                Step::End => self.end_layer(),
+            }
+        }
+        self.end();
+        Ok(())
+    }
+}
+
+/// Mixes a pixel with the one below it. Colours are multiplied by opacity.
+fn composite(mode: CompositeMode, s: Rgba, b: Rgba) -> Rgba {
+    use CompositeMode as M;
+    let (sa, ba) = (s[3], b[3]);
+    let sum = |fs: f32, fb: f32| std::array::from_fn(|i| s[i] * fs + b[i] * fb);
+    let blend = |f: &dyn Fn(f32, f32) -> f32| -> Rgba {
+        let plain = |v: f32, a: f32| if a > 0.0 { (v / a).min(1.0) } else { 0.0 };
+        let mut out = [0.0; 4];
+        for i in 0..3 {
+            let mixed = f(plain(b[i], ba), plain(s[i], sa)).clamp(0.0, 1.0);
+            out[i] = s[i] * (1.0 - ba) + b[i] * (1.0 - sa) + sa * ba * mixed;
+        }
+        out[3] = sa + ba - sa * ba;
+        out
+    };
+    let hard = |b: f32, s: f32| {
+        if s <= 0.5 {
+            b * 2.0 * s
+        } else {
+            let s = 2.0 * s - 1.0;
+            b + s - b * s
+        }
+    };
+    match mode {
+        M::Clear => [0.0; 4],
+        M::Src => s,
+        M::Dest => b,
+        M::DestOver => sum(1.0 - ba, 1.0),
+        M::SrcIn => sum(ba, 0.0),
+        M::DestIn => sum(0.0, sa),
+        M::SrcOut => sum(1.0 - ba, 0.0),
+        M::DestOut => sum(0.0, 1.0 - sa),
+        M::SrcAtop => sum(ba, 1.0 - sa),
+        M::DestAtop => sum(1.0 - ba, sa),
+        M::Xor => sum(1.0 - ba, 1.0 - sa),
+        M::Plus => sum(1.0, 1.0).map(|v: f32| v.min(1.0)),
+        M::Screen => blend(&|b, s| b + s - b * s),
+        M::Overlay => blend(&|b, s| hard(s, b)),
+        M::Darken => blend(&|b, s| b.min(s)),
+        M::Lighten => blend(&|b, s| b.max(s)),
+        M::ColorDodge => blend(&|b, s| {
+            if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }),
+        M::ColorBurn => blend(&|b, s| {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }),
+        M::HardLight => blend(&hard),
+        M::SoftLight => blend(&|b, s| {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }),
+        M::Difference => blend(&|b, s| (b - s).abs()),
+        M::Exclusion => blend(&|b, s| b + s - 2.0 * b * s),
+        M::Multiply => blend(&|b, s| b * s),
+        // The modes that take hue and lightness apart are very rare; what is
+        // above then simply covers what is below.
+        _ => sum(1.0, 1.0 - sa),
+    }
+}
+
+/// The area of an outline if it is a rectangle along whole pixels.
+fn whole_rect(path: &[PathItem], ts: Transform) -> Option<Area> {
+    let [
+        PathItem::Move(a),
+        PathItem::Line(b),
+        PathItem::Line(c),
+        PathItem::Line(d),
+        PathItem::Close,
+    ] = path
+    else {
+        return None;
+    };
+    let [a, b, c, d] = [a, b, c, d].map(|p| ts.apply(*p));
+    let same = |x: f64, y: f64| (x - y).abs() < 0.01;
+    let upright = (same(a.y, b.y) && same(b.x, c.x) && same(c.y, d.y) && same(d.x, a.x))
+        || (same(a.x, b.x) && same(b.y, c.y) && same(c.x, d.x) && same(d.y, a.y));
+    let sides = [a.x.min(c.x), a.y.min(c.y), a.x.max(c.x), a.y.max(c.y)];
+    let whole = sides.iter().all(|v| v.abs() < 1.0e8 && same(*v, v.round()));
+    (upright && whole).then(|| {
+        let [x0, y0, x1, y1] = sides.map(|v| v.round() as i32);
+        Area { x0, y0, x1, y1 }
+    })
+}
+
+impl Surface for Raster<'_> {
+    fn begin(&mut self, ts: Transform, clip: Option<&[PathItem]>) -> Result<(), String> {
+        let ts = self.ts().pre_concat(ts);
+        self.transforms.push(ts);
+        let now = self.clip();
+        let next = match clip {
+            None => now,
+            Some(path) => {
+                if let (Some(area), None) = (whole_rect(path, ts), &now.mask) {
+                    Clip {
+                        area: now.area.and(area),
+                        mask: None,
+                    }
+                } else {
+                    self.clock.check()?;
+                    let mut edges = Edges::new(now.area);
+                    edges.path(path, ts);
+                    // Only the rows and columns the outline reaches.
+                    let mut area = now.area;
+                    if let Some((a, b)) = reach(path, ts) {
+                        area = area.and(Area {
+                            x0: a.x.floor().clamp(-1.0e9, 1.0e9) as i32,
+                            y0: a.y.floor().clamp(-1.0e9, 1.0e9) as i32,
+                            x1: b.x.ceil().clamp(-1.0e9, 1.0e9) as i32,
+                            y1: b.y.ceil().clamp(-1.0e9, 1.0e9) as i32,
+                        });
+                    } else {
+                        area.x1 = area.x0;
+                        area.y1 = area.y0;
+                    }
+                    self.take(area.len())?;
+                    let mut mask = vec![0_u8; area.len()];
+                    edges.scan(false, self.clock, |y, x0, cover| {
+                        if y < area.y0 || y >= area.y1 {
+                            return;
+                        }
+                        for (x, v) in (x0..).zip(cover) {
+                            if x >= area.x0
+                                && x < area.x1
+                                && let Some(to) = mask.get_mut(area.at(x, y))
+                            {
+                                *to = (v * now.cover(x, y) * 255.0).round() as u8;
+                            }
+                        }
+                    })?;
+                    Clip {
+                        area,
+                        mask: Some(Rc::new(mask)),
+                    }
+                }
+            }
+        };
+        self.clips.push(next);
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        self.transforms.pop();
+        if let Some(Clip {
+            mask: Some(mask), ..
+        }) = self.clips.pop()
+            && let Ok(mask) = Rc::try_unwrap(mask)
+        {
+            self.spare += mask.len();
+        }
+    }
+
+    fn path(
+        &mut self,
+        path: &[PathItem],
+        at: Transform,
+        even_odd: bool,
+        fill: Option<&Brush>,
+        stroke: Option<&Line>,
+    ) -> Result<(), String> {
+        if let Some(brush) = fill {
+            self.fill(path, at, even_odd, brush)?;
+        }
+        if let Some(line) = stroke {
+            self.stroke(path, at, line)?;
+        }
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        at: Point,
+        run: &TextRun,
+        fill: &Brush,
+        stroke: Option<&Line>,
+    ) -> Result<(), String> {
+        let color = match fill {
+            Brush::Solid(c) => *c,
+            _ => run.fill.color().to_rgba(),
+        };
+        for (id, pen) in draw::pens(run) {
+            let p = at + pen;
+            let place =
+                Transform::translate(p.x, p.y).pre_concat(Transform::scale(run.size, run.size));
+            if !self.ts().pre_concat(place).is_drawable() {
+                continue;
+            }
+            let art = self.store.glyphs.art(&run.font, id, color);
+            match &*art {
+                Art::Outline(path) if path.is_empty() => {}
+                Art::Outline(path) => self.path(path, place, false, Some(fill), stroke)?,
+                Art::Steps(steps) => self.steps(steps, place)?,
+                Art::Picture(picture, inner) => {
+                    let size = Size::new(f64::from(picture.width), f64::from(picture.height));
+                    self.picture(picture, place.pre_concat(*inner), size, true, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn picture(
+        &mut self,
+        picture: &Arc<Picture>,
+        at: Transform,
+        size: Size,
+        smooth: bool,
+        _alt: Option<&str>,
+    ) -> Result<(), String> {
+        let ts = self.ts().pre_concat(at);
+        let clip = self.clip();
+        if !(size.w > 0.0 && size.h > 0.0) || !ts.is_drawable() || clip.area.len() == 0 {
+            return Ok(());
+        }
+        self.clock.check()?;
+        // Pixels of the picture for each that is drawn, along its two sides.
+        let wide = f64::from(picture.width) / (size.w * ts.sx.hypot(ts.ky));
+        let high = f64::from(picture.height) / (size.h * ts.kx.hypot(ts.sy));
+        let (pixels, level) = self.store.pixels(picture, wide.min(high))?;
+        let (pw, ph) = (pixels.width as f64, pixels.height as f64);
+        let shrunk = f64::from(1_u32 << level);
+        // How many places are looked at along each side of a drawn pixel.
+        let looks = |v: f64| (v / shrunk * 1.5).ceil().clamp(1.0, 8.0);
+        let (nx, ny) = (looks(wide), looks(high));
+        let Some(back) = ts
+            .pre_concat(Transform::scale(size.w / pw, size.h / ph))
+            .invert()
+        else {
+            return Ok(());
+        };
+        let soft = smooth || wide.min(high) > 1.0;
+        let (w, h) = (pixels.width as i64, pixels.height as i64);
+        let get = |x: i64, y: i64| {
+            let at = y.clamp(0, h - 1) * w + x.clamp(0, w - 1);
+            unit(pixels.data.get(at as usize).copied().unwrap_or_default())
+        };
+        let look = |p: Point| -> Rgba {
+            if !soft {
+                return get(p.x.floor() as i64, p.y.floor() as i64);
+            }
+            let (x, y) = (p.x - 0.5, p.y - 0.5);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            let (a, b) = (get(x0, y0), get(x0 + 1, y0));
+            let (c, d) = (get(x0, y0 + 1), get(x0 + 1, y0 + 1));
+            std::array::from_fn(|i| {
+                let top = a[i] + (b[i] - a[i]) * fx;
+                let low = c[i] + (d[i] - c[i]) * fx;
+                top + (low - top) * fy
+            })
+        };
+        // The places are spread along the sides of the picture's pixels.
+        let shade: Shade = Box::new(move |x, y| {
+            let p = back.apply(Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5));
+            let (n, m) = (nx as u32, ny as u32);
+            if n == 1 && m == 1 {
+                return look(p);
+            }
+            let mut sum = [0.0_f32; 4];
+            for i in 0..n {
+                for j in 0..m {
+                    let dx = ((f64::from(i) + 0.5) / nx - 0.5) * wide / shrunk;
+                    let dy = ((f64::from(j) + 0.5) / ny - 0.5) * high / shrunk;
+                    let c = look(Point::new(p.x + dx, p.y + dy));
+                    for (s, c) in sum.iter_mut().zip(c) {
+                        *s += c;
+                    }
+                }
+            }
+            sum.map(|v| v / (n * m) as f32)
+        });
+        let mut edges = Edges::new(clip.area);
+        edges.path(&rect_path(size), ts);
+        let sheet = self.sheets.last_mut();
+        paint(sheet, &clip, self.clock, edges, false, &shade)
+    }
+}
+
+/// The corners of an outline on the page.
+fn reach(path: &[PathItem], ts: Transform) -> Option<(Point, Point)> {
+    let mut path = path.to_vec();
+    draw::map(&mut path, ts);
+    crate::curve::bounds(&path)
+        .filter(|(a, b)| a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite())
+}
+
+/// Draws a page with so many pixels for each inch.
+pub fn draw_page(
+    page: &Page,
+    ppi: f64,
+    white: bool,
+    max_pixels: u64,
+    store: &mut Store,
+    clock: Clock,
+) -> Result<Pixels, String> {
+    let scale = ppi / 72.0;
+    let size = page.frame.size;
+    let side = |v: f64| (v * scale - 0.01).ceil().max(1.0);
+    let (w, h) = (side(size.w), side(size.h));
+    if !(w * h <= max_pixels as f64 && w < 1.0e6 && h < 1.0e6) {
+        return Err(format!(
+            "a page would have {w} by {h} pixels; the limit is {max_pixels} together. Use fewer pixels per inch"
+        ));
+    }
+    let mut raster = Raster::new(
+        w as u32,
+        h as u32,
+        Transform::scale(scale, scale),
+        store,
+        clock,
+    );
+    if white && let Some((sheet, _)) = raster.sheets.first_mut() {
+        sheet.data.fill([255; 4]);
+    }
+    draw::page(&mut raster, page, clock)?;
+    finish(raster, w as usize, h as usize)
+}
+
+fn finish(mut raster: Raster, width: usize, height: usize) -> Result<Pixels, String> {
+    let (sheet, _) = raster.sheets.pop().ok_or("nothing was drawn")?;
+    Ok(Pixels {
+        width,
+        height,
+        data: sheet.data,
+    })
+}
+
+/// Draws a coloured glyph for places that cannot mix its layers: a picture
+/// with a side of four times the font size, beginning 1.5 to the left of and
+/// 2.5 above the start of the baseline.
+pub fn draw_glyph(steps: &[Step], clock: Clock) -> Result<Pixels, String> {
+    const SIDE: u32 = 1024;
+    let mut store = Store::default();
+    let em = f64::from(SIDE) / 4.0;
+    let ts = Transform::scale(em, em).pre_concat(Transform::translate(1.5, 2.5));
+    let mut raster = Raster::new(SIDE, SIDE, ts, &mut store, clock);
+    raster.steps(steps, Transform::IDENTITY)?;
+    finish(raster, SIDE as usize, SIDE as usize)
+}

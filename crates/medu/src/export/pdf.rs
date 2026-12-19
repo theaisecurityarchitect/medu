@@ -19,14 +19,16 @@ use krilla::paint::{
 use krilla::surface::Surface;
 use krilla::text::{GlyphId, KrillaGlyph};
 
+use super::draw::{Canvas, linear_ends, tile_of};
 use super::einvoice;
+use super::pixels::Pixels;
 use super::tags::{Place, Structure};
 use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun};
 use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::invoice::EInvoice;
 use crate::layout::pages::{Layout, anchor_positions};
 use crate::model::Info;
-use crate::paint::{Area, Gradient, GradientShape, Paint, PaintBase, Pattern, PatternKind};
+use crate::paint::{Gradient, GradientShape, Paint, Pattern};
 
 /// Why a PDF could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,49 +59,6 @@ fn solid_of(color: Color) -> (krilla::color::Color, NormalizedF32) {
 fn color_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
     let (color, opacity) = solid_of(color);
     (color.into(), opacity)
-}
-
-/// Where something is painted: what is needed to fit a gradient or pattern.
-struct Canvas {
-    /// The way from the coordinates the surface is in to the page.
-    to_page: Transform,
-    /// The size of the page.
-    page: Size,
-    /// The item's origin in the coordinates the surface is in.
-    origin: Point,
-    /// The area of the item itself.
-    own: Area,
-}
-
-impl Canvas {
-    /// The painted area and the way from its top-left corner to the surface.
-    fn fit(&self, base: PaintBase, area: Option<Area>) -> Option<(Transform, Size)> {
-        let (ts, size) = match base {
-            PaintBase::Page => (self.to_page.invert()?, self.page),
-            PaintBase::Own => {
-                let (at, size) = area.unwrap_or(self.own);
-                let p = self.origin + at;
-                (Transform::translate(p.x, p.y), size)
-            }
-        };
-        // Something flat has no room for a change of colour.
-        (ts.is_drawable()
-            && size.w.is_finite()
-            && size.h.is_finite()
-            && size.w > 0.01
-            && size.h > 0.01)
-            .then_some((ts, size))
-    }
-
-    /// The area of an outline; `around` is added on all sides.
-    fn of_path(path: &[PathItem], around: f64) -> Area {
-        crate::curve::bounds(path).map_or((Point::ZERO, Size::ZERO), |(a, b)| {
-            (
-                a - Point::new(around, around),
-                Size::new(b.x - a.x + 2.0 * around, b.y - a.y + 2.0 * around),
-            )
-        })
-    }
 }
 
 fn paint_of(
@@ -136,16 +95,12 @@ fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint 
     let (w, h) = (size.w, size.h);
     match &g.shape {
         GradientShape::Linear(angle) => {
-            // Long enough that the first and the last colour each touch a
-            // corner, whatever the direction.
-            let (sin, cos) = angle.rad().sin_cos();
-            let half = ((w * cos).abs() + (h * sin).abs()) / 2.0;
-            let (cx, cy) = (w / 2.0, h / 2.0);
+            let (from, to) = linear_ends(*angle, size);
             LinearGradient {
-                x1: (cx - cos * half) as f32,
-                y1: (cy - sin * half) as f32,
-                x2: (cx + cos * half) as f32,
-                y2: (cy + sin * half) as f32,
+                x1: from.x as f32,
+                y1: from.y as f32,
+                x2: to.x as f32,
+                y2: to.y as f32,
                 transform: ktransform(ts),
                 spread_method,
                 stops,
@@ -193,16 +148,12 @@ fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint 
 }
 
 fn pattern_of(surface: &mut Surface, p: &Pattern, ts: Transform) -> krilla::paint::Paint {
-    let side = if p.kind == PatternKind::Checks {
-        2.0 * p.gap
-    } else {
-        p.gap
-    };
+    let (side, parts) = tile_of(p);
     let mut builder = surface.stream_builder();
     let mut tile = builder.surface();
-    let mut draw = |path: &[PathItem], color: Color| {
+    for (path, color) in &parts {
         if let Some(path) = path_of(path) {
-            let (paint, opacity) = color_of(color);
+            let (paint, opacity) = color_of(*color);
             tile.set_fill(Some(Fill {
                 paint,
                 opacity,
@@ -210,41 +161,6 @@ fn pattern_of(surface: &mut Surface, p: &Pattern, ts: Transform) -> krilla::pain
             }));
             tile.set_stroke(None);
             tile.draw_path(&path);
-        }
-    };
-    let rect = |x: f64, y: f64, w: f64, h: f64| {
-        crate::curve::closed(
-            [
-                Point::new(x, y),
-                Point::new(x + w, y),
-                Point::new(x + w, y + h),
-                Point::new(x, y + h),
-            ]
-            .into_iter(),
-        )
-    };
-    if let Some(color) = p.background {
-        draw(&rect(0.0, 0.0, side, side), color);
-    }
-    let edge = (side - p.thickness) / 2.0;
-    match p.kind {
-        PatternKind::Stripes => draw(&rect(0.0, edge, side, p.thickness), p.color),
-        PatternKind::Grid => {
-            // One outline, so that a see-through colour is not doubled where
-            // the lines cross.
-            let mut cross = rect(0.0, edge, side, p.thickness);
-            cross.extend(rect(edge, 0.0, p.thickness, side));
-            draw(&cross, p.color);
-        }
-        PatternKind::Dots => {
-            let mut dot = crate::frame::ellipse_path(Size::new(p.thickness, p.thickness));
-            crate::curve::shift(&mut dot, Point::new(edge, edge));
-            draw(&dot, p.color);
-        }
-        PatternKind::Checks => {
-            let mut squares = rect(0.0, 0.0, p.gap, p.gap);
-            squares.extend(rect(p.gap, p.gap, p.gap, p.gap));
-            draw(&squares, p.color);
         }
     }
     tile.finish();
@@ -505,7 +421,11 @@ impl Exporter {
                 let made = match item.picture.format {
                     ImageFormat::Png => krilla::image::Image::from_png(data, smooth),
                     ImageFormat::Jpeg => krilla::image::Image::from_jpeg(data, smooth),
-                    ImageFormat::Gif => krilla::image::Image::from_gif(data, smooth),
+                    // The first frame may be smaller than the picture, which
+                    // krilla does not expect.
+                    ImageFormat::Gif => Pixels::read(&item.picture)
+                        .and_then(|p| p.to_png(None))
+                        .and_then(|png| krilla::image::Image::from_png(png.into(), smooth)),
                     ImageFormat::WebP => krilla::image::Image::from_webp(data, smooth),
                 }
                 .map_err(|e| PdfError(format!("a picture cannot be read: {e}")))?;

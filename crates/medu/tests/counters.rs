@@ -278,3 +278,164 @@ fn marks_do_no_harm() {
         started.elapsed()
     );
 }
+
+fn heading(level: u8, text: &str, numbering: &str) -> Value {
+    json!({ "type": "heading", "level": level, "text": text, "numbering": numbering })
+}
+
+fn figure(caption: &str) -> Value {
+    json!({ "type": "figure", "content": "x", "caption": caption, "within": 1 })
+}
+
+#[test]
+fn hidden_counters_fit_in_with_chapters() {
+    let set = |n: u32| json!({ "type": "counter", "name": "figure", "set": n, "hidden": true });
+    let t = text(json!([
+        heading(1, "C", "1"),
+        figure("a"),
+        set(4),
+        figure("b")
+    ]));
+    assert!(t.contains("Figure 1.5"), "{t}");
+    // A chapter with the same number is another chapter.
+    let back = json!({ "type": "counter", "name": "heading", "set": 0, "hidden": true });
+    let t = text(json!([
+        heading(1, "C", "1"),
+        figure("a"),
+        back,
+        heading(1, "D", "1"),
+        figure("b")
+    ]));
+    assert_eq!(t.matches("Figure 1.1").count(), 2, "{t}");
+}
+
+#[test]
+fn the_chapter_keeps_its_signs() {
+    let t = text(json!([
+        heading(1, "C", "A"),
+        figure("a"),
+        heading(2, "S", "1.1"),
+        figure("b")
+    ]));
+    assert!(t.contains("Figure A.1") && t.contains("Figure A.2"), "{t}");
+}
+
+#[test]
+fn citations_count_with_the_notes() {
+    let note = |t: &str| json!({ "type": "footnote", "content": t, "within": 1 });
+    let mut doc = document(json!([
+        heading(1, "a", "1"),
+        ["x", note("n1"), " y", note("n2"), " z", { "type": "cite", "to": "k" }, " w", note("n4")],
+        { "type": "bibliography", "title": "", "citation_style": "notes", "sources": [
+            { "id": "k", "type": "book", "title": "T", "author": "Roe, Jane", "date": "2020" }] }
+    ]));
+    doc["page"]["height"] = json!("400pt");
+    let (pages, _) = pages(&doc);
+    for part in ["x1", "y2", "z3", "w4"] {
+        assert!(pages[0].contains(part), "{part} in {pages:?}");
+    }
+}
+
+#[test]
+fn marks_bring_their_counters() {
+    let mut doc = document(json!([[
+        { "type": "mark", "name": "m", "text": ["No ", counter(json!({}))] },
+        "t ",
+        counter(json!({}))
+    ]]));
+    doc["page"]["header"] = json!([["H:", { "type": "running", "name": "m" }]]);
+    let (pages, warnings) = pages(&doc);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(
+        pages[0].contains("H:No 1") && pages[0].contains("t 2"),
+        "{pages:?}"
+    );
+}
+
+#[test]
+fn marks_stay_before_a_column_break() {
+    let mut doc = document(json!([
+        "a", { "type": "colbreak" }, "b",
+        { "type": "mark", "name": "m", "text": "X" }, { "type": "colbreak" }, "c"
+    ]));
+    doc["page"]["columns"] = json!(2);
+    doc["page"]["header"] = json!([["H", { "type": "running", "name": "m", "pick": "last" }]]);
+    let (pages, _) = pages(&doc);
+    assert!(pages[0].contains("HX"), "{pages:?}");
+}
+
+#[test]
+fn marks_between_breaks_make_no_page() {
+    let mut doc = document(json!([
+        "a", { "type": "pagebreak" }, { "type": "mark", "name": "m", "text": "X" },
+        { "type": "pagebreak", "weak": true }, "b"
+    ]));
+    doc["page"]["header"] = json!([["H", { "type": "running", "name": "m" }]]);
+    let (pages, _) = pages(&doc);
+    assert_eq!(pages.len(), 2);
+    assert!(
+        pages[1].contains("HX") && pages[1].contains('b'),
+        "{pages:?}"
+    );
+}
+
+#[test]
+fn headings_show_their_counters_everywhere() {
+    let mut doc = document(json!([
+        { "type": "heading", "text": ["Exhibit ", counter(json!({ "numbering": "A" }))] }, "t"
+    ]));
+    doc["page"]["header"] = json!([["H:", { "type": "running_heading" }]]);
+    let (pages, _) = pages(&doc);
+    assert!(pages[0].contains("H:Exhibit A"), "{pages:?}");
+}
+
+#[test]
+fn names_of_marks_are_their_own() {
+    for name in ["\u{1}heading-1", "heading-1"] {
+        let mut doc = document(json!([{ "type": "heading", "text": "A" },
+            [{ "type": "mark", "name": name, "text": "M" }, "t"]]));
+        let (mark, head) = (
+            json!({ "type": "running", "name": name }),
+            json!({ "type": "running_heading" }),
+        );
+        for header in [json!([[mark, "+", head]]), json!([[head, "+", mark]])] {
+            doc["page"]["header"] = header;
+            let (pages, _) = pages(&doc);
+            assert!(
+                pages[0].contains("M+A") || pages[0].contains("A+M"),
+                "{pages:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn long_headers_reach_a_limit() {
+    let mut content =
+        vec![json!([{ "type": "mark", "name": "n", "text": "ab ".repeat(80_000) }, "t"])];
+    for _ in 0..1900 {
+        content.push(json!({ "type": "pagebreak" }));
+        content.push(json!("t"));
+    }
+    let mut doc = document(json!(content));
+    doc["page"]["header"] = json!([{ "type": "running", "name": "n" }]);
+    let doc = parse(&doc).unwrap();
+    let e = medu::layout(&doc, &FontBook::new(), &Limits::default()).unwrap_err();
+    assert!(
+        matches!(e, Error::Layout(medu::layout::Error::Limit(_))),
+        "{e}"
+    );
+}
+
+#[test]
+fn codes_say_what_the_bars_say() {
+    let code = |kind: &str, value: &str| json!({ "type": "barcode", "kind": kind, "value": value, "show_value": true });
+    let t = text(
+        json!([{ "type": "block", "dir": "rtl", "lang": "ar", "case": "upper",
+        "content": [code("gs1-128", "(01)04012345678901(10)AB1"), code("code128", "abc")] }]),
+    );
+    assert!(
+        t.contains("(01)04012345678901(10)AB1") && t.contains("abc"),
+        "{t}"
+    );
+}

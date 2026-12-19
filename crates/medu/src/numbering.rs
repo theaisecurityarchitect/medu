@@ -104,7 +104,8 @@ impl Kind {
                 }
             }
             Self::Roman { upper } => {
-                if n == 0 || n > 3_999_999 {
+                // Beyond that it would be a long row of M.
+                if n == 0 || n >= 50_000 {
                     out.push_str(&n.to_string());
                     return;
                 }
@@ -126,7 +127,7 @@ impl Kind {
                 let mut n = n;
                 let mut s = String::new();
                 for (value, name) in TABLE {
-                    while n >= *value && s.len() < 64 {
+                    while n >= *value {
                         s.push_str(name);
                         n -= value;
                     }
@@ -203,7 +204,12 @@ impl Kind {
                     return;
                 }
                 let sym = SYMBOLS[((n - 1) % SYMBOLS.len() as u64) as usize];
-                let count = ((n - 1) / SYMBOLS.len() as u64 + 1).min(8);
+                let count = (n - 1) / SYMBOLS.len() as u64 + 1;
+                // Nobody counts a longer row of signs.
+                if count > 50 {
+                    out.push_str(&n.to_string());
+                    return;
+                }
                 for _ in 0..count {
                     out.push(sym);
                 }
@@ -265,11 +271,17 @@ pub struct Numbering {
 }
 
 impl Numbering {
-    /// Parses a pattern. `None` if it has no counting sign.
+    /// The longest pattern, in characters.
+    pub const MAX: usize = 256;
+
+    /// Parses a pattern. `None` if it has no counting sign or is too long.
     pub fn parse(pattern: &str) -> Option<Self> {
         let mut pieces = Vec::new();
         let mut prefix = String::new();
-        let chars: Vec<char> = pattern.chars().take(64).collect();
+        let chars: Vec<char> = pattern.chars().take(Self::MAX + 1).collect();
+        if chars.len() > Self::MAX {
+            return None;
+        }
         let mut i = 0;
         while let Some(&c) = chars.get(i) {
             i += 1;
@@ -997,5 +1009,17 @@ mod tests {
                 assert!(fmt(pattern, &[n]).len() < 100, "{pattern} {n}");
             }
         }
+    }
+
+    #[test]
+    fn long_rows_become_digits() {
+        let write = |p: &str, n: u64| Numbering::parse(p).expect("pattern").apply(&[n]);
+        assert_eq!(write("I", 49_001), format!("{}I", "M".repeat(49)));
+        assert_eq!(write("I", 70_000), "70000");
+        assert_eq!(write("*", 49), "*".repeat(9));
+        assert_eq!(write("*", 1000), "1000");
+        let long = format!("'{}' 1 end", "x".repeat(70));
+        assert!(write(&long, 2).ends_with(" 2 end"));
+        assert!(Numbering::parse(&"1".repeat(257)).is_none());
     }
 }

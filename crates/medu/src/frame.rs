@@ -361,6 +361,22 @@ impl Frame {
         self.baseline.unwrap_or(self.size.h)
     }
 
+    /// About how many bytes it takes.
+    pub fn weight(&self) -> usize {
+        let inner = |item: &Item| match item {
+            Item::Text(run) => std::mem::size_of_val(run.glyphs.as_slice()) + run.text.len(),
+            Item::Shape(shape) => std::mem::size_of_val(shape.path.as_slice()),
+            Item::Group(group) => group.frame.weight(),
+            _ => 0,
+        };
+        std::mem::size_of_val(self.items.as_slice())
+            + self
+                .items
+                .iter()
+                .map(|(_, item)| inner(item))
+                .sum::<usize>()
+    }
+
     /// Whether the frame has no items.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()

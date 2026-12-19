@@ -77,12 +77,17 @@ pub struct Symbol {
     pub below: Vec<(f64, String)>,
     /// Between which places bars are shorter to leave room for the digits.
     short: Vec<(usize, usize)>,
+    /// Whether a bar runs along the ends of the bars, above and below, so
+    /// that a slanted look across them does not read a part of the number.
+    pub bearers: bool,
 }
 
 impl Symbol {
     /// Makes the code for a text.
     pub fn new(kind: Kind, level: Level, value: &str) -> Result<Self, String> {
         let matrix = |m: Matrix, quiet: usize| Self::of_matrix(&m, quiet);
+        // The number with the check digit that was left out.
+        let mut whole = None;
         let (name, mut symbol) = match kind {
             Kind::Qr => ("QR code", matrix(qr(value, level)?, 4)),
             Kind::DataMatrix => (
@@ -101,6 +106,13 @@ impl Symbol {
             ),
             Kind::Gs1128 => {
                 let (data, shown) = gs1(value)?;
+                // So many characters are allowed, and no more than 165 mm.
+                if data.len() > 48 {
+                    return Err(format!(
+                        "GS1-128 holds at most 48 characters, but there are {}; \"gs1-datamatrix\" holds more",
+                        data.len()
+                    ));
+                }
                 (
                     "GS1-128",
                     Self::of_bars(&code128(&data, true)?, (10, 10)).with_text(&shown),
@@ -117,14 +129,15 @@ impl Symbol {
             Kind::Itf14 => {
                 let digits = digits_with_check::<14>("ITF-14", value)?;
                 let d = written(&digits);
+                whole = Some(d.clone());
                 let shown = [&d[..1], &d[1..3], &d[3..8], &d[8..13], &d[13..]].join(" ");
-                (
-                    "ITF-14",
-                    Self::of_bars(&itf(&digits), (10, 10)).with_text(&shown),
-                )
+                let mut s = Self::of_bars(&itf(&digits), (10, 10)).with_text(&shown);
+                s.bearers = true;
+                ("ITF-14", s)
             }
             Kind::Ean13 => {
                 let d = digits_with_check::<13>("EAN-13", value)?;
+                whole = Some(written(&d));
                 let mut s = Self::of_bars(&ean(&d), (11, 7));
                 s.digits(-7.0, &d[..1]);
                 s.digits(3.0, &d[1..7]);
@@ -134,6 +147,7 @@ impl Symbol {
             }
             Kind::UpcA => {
                 let d = digits_with_check::<12>("UPC-A", value)?;
+                whole = Some(written(&d));
                 let mut s = Self::of_bars(&ean(&upc(&d)), (9, 9));
                 s.digits(-8.0, &d[..1]);
                 s.digits(10.0, &d[1..6]);
@@ -144,6 +158,7 @@ impl Symbol {
             }
             Kind::Ean8 => {
                 let d = digits_with_check::<8>("EAN-8", value)?;
+                whole = Some(written(&d));
                 let mut s = Self::of_bars(&ean(&d), (7, 7));
                 s.digits(3.0, &d[..4]);
                 s.digits(36.0, &d[4..]);
@@ -151,6 +166,7 @@ impl Symbol {
                 ("EAN-8", s)
             }
         };
+        let value = whole.as_deref().unwrap_or(value);
         let mut shown: String = value.chars().take(200).collect();
         if shown.len() < value.len() {
             shown.push('…');
@@ -174,6 +190,7 @@ impl Symbol {
             bars: Vec::new(),
             below: Vec::new(),
             short: Vec::new(),
+            bearers: false,
         }
     }
 
@@ -189,6 +206,18 @@ impl Symbol {
     fn with_text(mut self, text: &str) -> Self {
         self.below = vec![(self.width as f64 / 2.0, text.trim().to_owned())];
         self
+    }
+
+    /// The room digits need that stand beside the bars, in modules: left,
+    /// right, and above and below.
+    pub fn overhang(&self) -> (usize, usize, usize) {
+        if !self.has_digits() {
+            return (0, 0, 0);
+        }
+        let middles = || self.below.iter().map(|(m, _)| *m);
+        let left = middles().fold(0.0, |a: f64, m| a.max(4.0 - m));
+        let right = middles().fold(0.0, |a: f64, m| a.max(m + 4.0 - self.width as f64));
+        (left.ceil() as usize, right.ceil() as usize, 0)
     }
 
     /// Whether the text below is made of digits that each have their place.
@@ -216,6 +245,7 @@ impl Symbol {
             bars,
             below: Vec::new(),
             short: Vec::new(),
+            bearers: false,
         }
     }
 
@@ -240,6 +270,15 @@ impl Symbol {
             .path;
             crate::curve::shift(&mut bar, at + Point::new(a, 0.0));
             out.extend(bar);
+        }
+        if self.bearers {
+            let thick = (2.0 * module).min(height / 4.0);
+            let size = Size::new(self.width as f64 * module, thick);
+            for y in [0.0, height - thick] {
+                let mut bar = crate::frame::rect_path(size);
+                crate::curve::shift(&mut bar, at + Point::new(0.0, y));
+                out.extend(bar);
+            }
         }
         out
     }
@@ -450,6 +489,10 @@ fn qr(value: &str, least: Level) -> Result<Matrix, String> {
     }
     let letter = |b: u8| LETTERS.bytes().position(|l| l == b);
     // How the text is packed: digits, capitals, or any bytes.
+    // Bytes are Latin-1 unless the code says that they are UTF-8. The banks'
+    // code for transfers says so itself, in a way of its own.
+    let announce = !value.is_ascii() && !value.starts_with("BCD\n") && !value.starts_with("BCD\r");
+    let notice = if announce { 12 } else { 0 };
     let (mode, lengths, count, payload) = if value.bytes().all(|b| b.is_ascii_digit()) {
         let n = value.len();
         (1, [10, 12, 14], n, n / 3 * 10 + [0, 4, 7][n % 3])
@@ -463,10 +506,10 @@ fn qr(value: &str, least: Level) -> Result<Matrix, String> {
         |version: usize| lengths[usize::from(version > 9) + usize::from(version > 26)];
     let fits = |version: usize, level: Level| {
         count < 1 << length_bits(version)
-            && 4 + length_bits(version) + payload <= data_bytes(version, level) * 8
+            && notice + 4 + length_bits(version) + payload <= data_bytes(version, level) * 8
     };
     let Some(version) = (1..=40).find(|v| fits(*v, least)) else {
-        let bits = data_bytes(40, least) * 8 - 4 - length_bits(40);
+        let bits = data_bytes(40, least) * 8 - notice - 4 - length_bits(40);
         let (most, what) = match mode {
             1 => (
                 bits / 10 * 3
@@ -488,6 +531,11 @@ fn qr(value: &str, least: Level) -> Result<Matrix, String> {
         .unwrap_or(least);
 
     let mut bits = Bits(Vec::new());
+    if announce {
+        // A notice of the set of characters; 26 is UTF-8.
+        bits.push(7, 4);
+        bits.push(26, 8);
+    }
     bits.push(mode, 4);
     bits.push(count, length_bits(version));
     match mode {
@@ -880,12 +928,41 @@ fn upc(digits: &[u8; 12]) -> [u8; 13] {
 /// Ends a part whose length is not fixed.
 const PART: char = '\u{1d}';
 
+/// How many digits an identifier of GS1 has, by its first two. `None` if
+/// GS1 has given none that begin so.
+fn identifier_digits(two: &str) -> Option<usize> {
+    Some(match two {
+        "23" | "24" | "25" | "40" | "41" | "42" | "71" => 3,
+        "31" | "32" | "33" | "34" | "35" | "36" | "39" | "43" | "70" | "72" | "80" | "81"
+        | "82" => 4,
+        "00" | "01" | "02" | "03" | "10" | "11" | "12" | "13" | "15" | "16" | "17" | "20"
+        | "21" | "22" | "30" | "37" => 2,
+        _ if two.starts_with('9') => 2,
+        _ => return None,
+    })
+}
+
+/// Whether a sign is one of the 82 that the texts of GS1 are made of.
+fn in_gs1(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!\"%&'()*+,-./:;<=>?_".contains(&b)
+}
+
+/// Whether six digits are a year, a month and a day. The day may be 00.
+fn is_date(text: &str) -> bool {
+    let number = |r: std::ops::Range<usize>| text.get(r).and_then(|t| t.parse::<u8>().ok());
+    matches!((number(2..4), number(4..6)), (Some(1..=12), Some(0..=31)))
+}
+
 /// The text of a code for parts such as `(01)04012345678901(10)AB1`, and how
 /// people read it. What the numbers in brackets mean is set by GS1; here only
 /// the form is looked at.
 fn gs1(value: &str) -> Result<(String, String), String> {
     let hint = "write each part with its identifier in brackets, such as \"(01)04012345678901(17)271231(10)AB1\"";
     let mut rest = value.trim();
+    // The largest code holds 3116 digits.
+    if rest.len() > 5000 {
+        return Err("a code of GS1 cannot hold so much".into());
+    }
     let (mut data, mut shown) = (String::new(), String::new());
     if !rest.starts_with('(') {
         return Err(hint.into());
@@ -901,6 +978,14 @@ fn gs1(value: &str) -> Result<(String, String), String> {
                 id.chars().take(20).collect::<String>()
             ));
         }
+        let two = &id[..2];
+        if let Some(len) = identifier_digits(two)
+            && id.len() != len
+        {
+            return Err(format!(
+                "\"({id})\" is no identifier of GS1: those that begin with {two} have {len} digits"
+            ));
+        }
         // A bracket may stand in a text; then no identifier follows it.
         let end = after
             .match_indices('(')
@@ -914,7 +999,6 @@ fn gs1(value: &str) -> Result<(String, String), String> {
         let (text, next) = after.split_at(end);
         rest = next;
         let digits = text.bytes().all(|b| b.is_ascii_digit());
-        let two = &id[..2];
         // How long the parts are that need no end.
         let fixed = match two {
             "00" => Some(18),
@@ -929,9 +1013,19 @@ fn gs1(value: &str) -> Result<(String, String), String> {
         let wrong = match fixed {
             Some(len) if !digits || text.len() != len => Some(format!("has {len} digits")),
             None if text.is_empty() || text.len() > 90 => Some("has 1 to 90 characters".into()),
-            _ if !text.bytes().all(|b| matches!(b, b'!'..=b'~')) => {
-                Some("has letters, digits and simple signs without spaces".into())
+            _ if !text
+                .bytes()
+                .all(|b| in_gs1(b) || (b == b'#' && id == "8010")) =>
+            {
+                Some(
+                    "has letters, digits and simple signs (!\"%&'()*+,-./:;<=>?_) without spaces"
+                        .into(),
+                )
             }
+            _ if matches!(two, "11" | "12" | "13" | "15" | "16" | "17") && !is_date(text) => Some(
+                "is a date: two digits each for the year, the month and the day, which may be 00"
+                    .into(),
+            ),
             _ => None,
         };
         if let Some(wrong) = wrong {
@@ -1318,5 +1412,59 @@ mod tests {
                 Symbol::new(kind, Level::Low, &text).expect("code");
             }
         }
+    }
+
+    #[test]
+    fn gs1_is_strict_about_form() {
+        let bad = |v: &str, why: &str| {
+            let e = gs1(v).expect_err(v);
+            assert!(e.contains(why), "{v}: {e}");
+        };
+        bad("(310)123456(10)A", "have 4 digits");
+        bad("(111)123456", "have 2 digits");
+        bad("(41)4012345678901", "have 3 digits");
+        bad("(10)A#", "simple signs");
+        bad("(10)A[", "simple signs");
+        bad("(17)999999", "is a date");
+        assert!(gs1("(17)270200").is_ok());
+        assert!(gs1("(8010)A#1").is_ok());
+        assert!(gs1("(3103)001500(10)A").is_ok());
+        let long = format!("(99){}", "a".repeat(47));
+        let e = Symbol::new(Kind::Gs1128, Level::Low, &long).expect_err("too long");
+        assert!(e.contains("48"), "{e}");
+        assert!(Symbol::new(Kind::Gs1DataMatrix, Level::Low, &long).is_ok());
+        // This once took an hour.
+        assert!(gs1(&format!("(10){}", "(".repeat(16_000_000))).is_err());
+    }
+
+    #[test]
+    fn check_digits_are_in_the_words() {
+        let s = Symbol::new(Kind::Ean13, Level::Low, "400638133393").expect("ean");
+        assert_eq!(s.words, "EAN-13: 4006381333931");
+        assert_eq!(s.overhang(), (8, 0, 0));
+        let s = Symbol::new(Kind::UpcA, Level::Low, "03600029145").expect("upc");
+        assert_eq!(s.overhang(), (9, 9, 0));
+    }
+
+    #[test]
+    fn separators_are_text_outside_gs1() {
+        let plain = data_matrix::data_matrix("\u{1d}01", false).expect("code");
+        let marked = data_matrix::data_matrix("01", true).expect("code");
+        assert_ne!(plain.dark, marked.dark);
+    }
+
+    #[test]
+    fn pdf417_has_a_lower_level() {
+        // One code may be larger by chance, as its rows must be full.
+        let size = |l| -> usize {
+            (50..350)
+                .map(|n| pdf417::pdf417(&"x".repeat(n), l).expect("code").dark.len())
+                .sum()
+        };
+        assert!(size(Level::Low) < size(Level::Medium));
+        let e = pdf417::pdf417(&"x".repeat(3000), Level::High)
+            .map(|_| ())
+            .expect_err("long");
+        assert!(!e.contains("lower"), "{e}");
     }
 }

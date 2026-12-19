@@ -14,7 +14,7 @@ use crate::frame::{
     ArtifactKind, Destination, Frame, Item, PathItem, Role, Shape, Tag, ellipse_path,
 };
 use crate::geom::{
-    Abs, HAlign, Length, Point, Sides, Size, Sizing, Spacing, Stroke, Transform, VAlign,
+    Abs, HAlign, Length, PT_PER_MM, Point, Sides, Size, Sizing, Spacing, Stroke, Transform, VAlign,
 };
 use crate::model::{self, Node};
 use crate::numbering::Numbering;
@@ -226,7 +226,7 @@ fn draw_floats<'a>(
 }
 
 /// Whether a node shows nothing and takes no room.
-fn invisible(node: &Node) -> bool {
+pub fn invisible(node: &Node) -> bool {
     match node {
         Node::Mark(_) => true,
         Node::Counter(c) => c.hidden,
@@ -1207,9 +1207,10 @@ impl Flow<'_, '_, '_> {
             note_marks(&frame, &mut marks, 0);
         }
         let mut frame = frame;
-        for anchor in self.marks_before(node_idx) {
-            frame.prepend(Point::ZERO, Item::Anchor(anchor));
-        }
+        let before = self.marks_before(node_idx).into_iter();
+        frame
+            .items
+            .splice(..0, before.map(|a| (Point::ZERO, Item::Anchor(a))));
         self.items.push(FItem::Frame { frame, x, valign });
         self.frames += 1;
         self.take_notes(marks, self.items.len() - 1)
@@ -1243,10 +1244,11 @@ impl Flow<'_, '_, '_> {
         }
     }
 
-    /// Marks after which nothing follows stand at the end.
-    fn last_marks(&mut self) {
+    /// Marks before a node that has no frame of its own, such as a column
+    /// break or the end, stand where the content ends.
+    fn place_marks(&mut self, node: usize) {
         let mut frame = Frame::new(Size::ZERO);
-        for anchor in self.marks_before(self.nodes.len()) {
+        for anchor in self.marks_before(node) {
             frame.push(Point::ZERO, Item::Anchor(anchor));
         }
         if !frame.items.is_empty() {
@@ -1623,7 +1625,8 @@ impl Flow<'_, '_, '_> {
                     first.prepend(Point::ZERO, Item::Anchor(anchor));
                 }
                 let known = self.engine.info.literature.as_ref();
-                let title = super::pages::plain_text(&h.text.0, known);
+                let counters = &self.engine.info.counters;
+                let title = super::pages::plain_text_with(&h.text.0, known, counters);
                 let tags = self
                     .engine
                     .tag(Role::Heading(h.level.clamp(1, 6), title.into()));
@@ -1676,6 +1679,8 @@ impl Flow<'_, '_, '_> {
             }
             Node::Colbreak(c) => {
                 if self.regions.can_break && !(c.weak && !self.has_frames()) {
+                    // Marks in front of the break belong in front of it.
+                    self.place_marks(idx);
                     self.finish_region()?;
                 }
             }
@@ -2498,12 +2503,29 @@ fn layout_barcode(
     const MAX: Abs = 1.0e5;
     // Sizes usual for reading from close by: 0.42 mm for the squares of a QR
     // code, 0.33 mm for the thinnest bar.
+    // ITF-14 stands on cartons and is larger by the rules of GS1.
     let square = symbol.height == Some(symbol.width);
-    let natural = if square { 1.2 } else { 0.935 };
+    let natural = if square {
+        1.2
+    } else if symbol.bearers {
+        0.495 * PT_PER_MM
+    } else {
+        0.935
+    };
     let base = if region.is_finite() { region } else { 0.0 };
     let given =
         |r: Option<crate::geom::Rel>| r.map(|r| r.resolve(style.size, base).clamp(0.0, MAX));
-    let (left, right, above) = if b.quiet { symbol.quiet } else { (0, 0, 0) };
+    // People read what the bars say below them.
+    let labelled = symbol.height.is_none()
+        && b.show_value
+            .unwrap_or(symbol.has_digits() || symbol.bearers);
+    let (left, right, above) = if b.quiet {
+        symbol.quiet
+    } else if labelled {
+        symbol.overhang()
+    } else {
+        (0, 0, 0)
+    };
     let across = (symbol.width + left + right) as f64;
     let width = given(b.width)
         // The height of a square code gives its width as well.
@@ -2515,13 +2537,9 @@ fn layout_barcode(
     let module = width / across;
     let height = match symbol.height {
         Some(h) => (h + 2 * above) as f64 * module,
-        None => given(b.height).unwrap_or(2.0 * 72.0 / 2.54),
+        None => given(b.height).unwrap_or(if symbol.bearers { 32.0 } else { 20.0 } * PT_PER_MM),
     };
-    // People read what the bars say below them.
-    let shown = symbol.height.is_none()
-        && b.show_value.unwrap_or(symbol.has_digits())
-        && width > 0.0
-        && height > 0.0;
+    let shown = labelled && width > 0.0 && height > 0.0;
     let mut texts = Vec::new();
     let mut high = height;
     let mut shorter = 0.0;
@@ -2538,6 +2556,12 @@ fn layout_barcode(
                 s.align = HAlign::Start;
                 s.smart_quotes = model::SmartQuotes::Off;
                 s.hyphenate = Some(false);
+                // It stands there as the bars say it, whatever is around.
+                s.dir = Some(crate::geom::Dir::Ltr);
+                s.case = model::Case::None;
+                s.smallcaps = false;
+                s.ligatures = false;
+                s.features = std::sync::Arc::from([]);
             });
             texts.clear();
             let mut widest: Abs = 0.0;
@@ -2922,7 +2946,7 @@ fn run_flow(
             let waiting =
                 flow.floats_wait() || flow.notes.as_ref().is_some_and(|n| !n.pending.is_empty());
             if !waiting {
-                flow.last_marks();
+                flow.place_marks(nodes.len());
                 break;
             }
             flow.engine.tick()?;

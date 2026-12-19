@@ -83,7 +83,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] PDF/UA-1 and tagged PDF: structure, table headers, alternative text, artifacts and language; the examples pass veraPDF, which cannot judge what only a person can
 - [x] File attachments
 - [x] Electronic invoices (ZUGFeRD, Factur-X, XRechnung): from data, calculated and checked, or from XML handed over; samples of every kind of tax pass the validator of KoSIT (XRechnung 3.0.2, EN 16931) and the PDFs pass veraPDF
-- [ ] PNG and SVG pages
+- [x] PNG and SVG pages: every kind of content, gradients, patterns, pictures and colour glyphs; without the colour profiles of pictures, and text in SVG as outlines
 - [ ] HTML
 
 ## 9. Beyond typesetting

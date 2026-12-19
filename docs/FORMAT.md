@@ -338,12 +338,16 @@ A `barcode` is a code to scan. `kind` says which:
 | `"ean13"`, `"ean8"`, `"upca"`, `"itf14"` | a number; its check digit may be left out, but has to be right if it is there |
 | `"gs1-128"`, `"gs1-datamatrix"` | parts with their identifiers in brackets, such as `"(01)04012345678901(17)271231(10)AB1"` |
 
-Of the parts of GS1 the form and the check digits are tested, not whether an
-identifier exists. `width` counts with the free space around
-that scanners need; `"quiet": false` leaves that space to you. `level` says how
+Of the parts of GS1 the length of the identifier, the characters, dates and
+check digits are tested, not whether an identifier exists; `"gs1-128"` holds at
+most 48 characters. `width` counts with the free space around that scanners
+need; `"quiet": false` leaves that space to you, except for digits that stand
+beside the bars. `level` says how
 much of a `"qr"`, `"aztec"` or `"pdf417"` code may be covered (`"low"`,
 `"medium"`, `"quartile"`, `"high"`). `show_value` writes below the bars what
-they say; `"ean13"`, `"ean8"` and `"upca"` do it anyway, unless it is `false`.
+they say; `"ean13"`, `"ean8"`, `"upca"` and `"itf14"` do it anyway, unless it is
+`false`. An `"itf14"` is as large as it has to be on a box, with a bar above
+and below.
 
 ```json
 {
@@ -711,7 +715,7 @@ last one again for deeper levels.
 | --- | --- |
 | `1` | 1, 2, 3; `001` writes at least three digits |
 | `a` `A` | letters |
-| `i` `I` | Roman numbers |
+| `i` `I` | Roman numbers, from 50 000 on digits |
 | `*` | `*`, `†`, `‡`, `§` and on |
 | `α` `Α` `א` `أ` `ক` | Greek, Hebrew, Arabic and Bengali letters |
 | `١` `۱` `१` `১` | Arabic, Persian, Hindi and Bengali digits |
@@ -721,7 +725,8 @@ last one again for deeper levels.
 | `①` `⓵` | circled numbers, up to 50 and up to 10 |
 
 Every other character stands as it is. Letters in words would count too, so a
-word stands between two apostrophes: `"'Annex' A.1"`. The bundled fonts do not
+word stands between two apostrophes: `"'Annex' A.1"`. A pattern has at most 256
+characters. The bundled fonts do not
 have the letters of all these scripts.
 
 `within` on a `figure`, `equation`, `footnote` or `counter` counts it anew
@@ -732,18 +737,20 @@ the style: `"styles": { "figure": { "within": 1 } }`.
 
 A **`counter`** counts something of your own in a line of text: `name` says
 what. It counts on by `step` (1) and shows the number by `numbering`; `set`
-gives it a number, `level` counts a deeper level, `hidden` shows nothing, and
+gives it a number, `level` counts a deeper level, `hidden` shows nothing (a
+`within` said once holds for all counters of that name), and
 `total` shows the number at the end of the document instead. With a `label` it can be
 referenced. `"heading"`, `"figure"`, `"table"`, `"equation"` and `"footnote"`
 are the counters of these elements, so a hidden counter can change what comes
-next. A counter in a heading is shown there and in the table of contents, but
-not in the bookmarks.
+next. A counter in a heading is shown wherever the heading is: in the table of
+contents, in bookmarks, references and running headings.
 
 A **`mark`** remembers a `text` at its place without showing it, and
 **`running`** shows it in a header or footer: the `"first"` mark of that name
 on the page or else the last one before it, the `"last"` up to the end of the
 page, or the last one `"before"` the page. Its `prefix` is shown only if there
-is a mark. This gives names as in a dictionary, or the sum that is carried to
+is a mark. A mark between two blocks belongs to the one that follows. Headers and
+footers do not count themselves, but a `counter` in a mark counts at its place. This gives names as in a dictionary, or the sum that is carried to
 the next page:
 
 ```json
@@ -1133,6 +1140,17 @@ check the sums and rules of such a file.
 Either way the PDF is PDF/A-3 and needs a date in `info`. `"standard"` may
 ask for `"a-3u"` or `"a-3a"` instead of `"a-3b"`.
 
+## Pages as pictures
+
+`medu render in.json -o page.svg` or `-o page.png` draws each page as a
+picture. These settings belong to the command, not to the document: `--pages
+1,3-5` chooses pages, `--ppi` says how many pixels of a PNG make an inch (144
+if not given), and `--transparent` leaves out the white ground. In an SVG,
+letters are outlines: it looks the same everywhere and needs no font, but its
+text cannot be selected. Links work in it, those inside the document only
+within the page. Attachments, bookmarks and the structure for reading aloud
+exist only in the PDF, as do colour profiles of pictures.
+
 ## Errors
 
 A document that is not valid is not rendered. Every problem is reported at
@@ -1154,8 +1172,9 @@ the library: 16 MB of input, 48 elements inside one another, 2000 pages,
 whole document together. A citation style may do only so much work for the
 sources it is given. A document has at most 20 000 works and 1000 in one
 citation.
+A page drawn as a PNG has at most 100 million pixels.
 Reaching one is an error. Page numbers that refer to each other are settled
 in at most 5 layout rounds; if they still move then, the document is written
 as it stands and a warning says so. Writing the PDF may take another 30
-seconds. Reading the JSON is not timed; its work grows with the size of the
+seconds, and so may drawing the pages as pictures. Reading the JSON is not timed; its work grows with the size of the
 input.

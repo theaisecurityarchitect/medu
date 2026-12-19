@@ -234,7 +234,8 @@ pub fn pdf417(value: &str, level: Level) -> Result<Matrix, String> {
         _ => 5,
     };
     let level = match level {
-        Level::Low | Level::Medium => usual,
+        Level::Low => usual - 1,
+        Level::Medium => usual,
         Level::Quartile => usual + 1,
         Level::High => usual + 2,
     };
@@ -246,9 +247,13 @@ pub fn pdf417(value: &str, level: Level) -> Result<Matrix, String> {
         .filter(|(c, r)| *r <= 90 && c * r <= 928)
         .min_by_key(|(c, r)| (17 * c + 69).abs_diff(3 * ROW * r))
     else {
-        return Err(format!(
-            "{long}: it needs {all} words of at most 928; a lower \"level\" may help"
-        ));
+        // The lowest level has 32 words of checks here.
+        let help = if words.len() + 1 + 32 <= 928 {
+            "; a lower \"level\" helps"
+        } else {
+            ""
+        };
+        return Err(format!("{long}: it needs {all} words of at most 928{help}"));
     };
     let count = columns * rows - check;
     let mut data = Vec::with_capacity(columns * rows);

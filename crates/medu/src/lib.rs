@@ -38,6 +38,7 @@ mod values;
 use std::time::Duration;
 
 pub use decode::Problem;
+pub use export::pages::{PageFormat, PageOptions};
 pub use font::FontBook;
 pub use image::Files;
 pub use model::Document;
@@ -64,6 +65,8 @@ pub struct Limits {
     pub max_image_pixels: u64,
     /// The most pixels all different pictures of a document may have together.
     pub max_total_image_pixels: u64,
+    /// The most pixels a page may have as a PNG picture.
+    pub max_page_pixels: u64,
 }
 
 impl Default for Limits {
@@ -78,6 +81,7 @@ impl Default for Limits {
             template: template::TemplateLimits::default(),
             max_image_pixels: 40_000_000,
             max_total_image_pixels: 250_000_000,
+            max_page_pixels: 100_000_000,
         }
     }
 }
@@ -423,6 +427,44 @@ pub fn render(input: &Input) -> Result<Rendered, Error> {
 fn render_here(input: &Input) -> Result<Rendered, Error> {
     let doc = parse_with_data(input.json, input.data, input.limits)?;
     render_document_here(&doc, input.fonts, input.files, input.limits)
+}
+
+/// What is known about a document whose pages became pictures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedPages {
+    /// The number of pages of the whole document.
+    pub pages: usize,
+    /// Notes for the author: things that worked, but probably not as meant.
+    pub warnings: Vec<String>,
+}
+
+/// Sets a document and makes a picture of each wanted page. `take` gets them
+/// one by one: the number of the page, from 1, the number of pages of the
+/// whole document, and the file. An error it returns ends the work.
+pub fn render_pages(
+    input: &Input,
+    options: &PageOptions,
+    take: &mut (dyn FnMut(usize, usize, Vec<u8>) -> Result<(), String> + Send),
+) -> Result<RenderedPages, Error> {
+    roomy(|| {
+        let doc = parse_with_data(input.json, input.data, input.limits)?;
+        let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
+        let count = layout.pages.len();
+        export::pages::export_pages(
+            &layout,
+            &doc.info,
+            doc.style.lang.as_deref().unwrap_or("en"),
+            options,
+            input.limits.max_page_pixels,
+            input.limits.max_time,
+            &mut |number, file| take(number, count, file),
+        )
+        .map_err(Error::Output)?;
+        Ok(RenderedPages {
+            pages: count,
+            warnings: layout.warnings,
+        })
+    })
 }
 
 /// Sets a document as PDF.

@@ -7,8 +7,9 @@ const USAGE: &str = "\
 medu - typeset documents from JSON
 
 Usage:
-  medu render <input.json> -o <output.pdf> [--data <data.json>] [--csv <name>=<table.csv>]...
+  medu render <input.json> -o <output.pdf, .svg or .png> [--data <data.json>] [--csv <name>=<table.csv>]...
               [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
+              [--format <pdf, svg or png>] [--pages <1,3-5>] [--ppi <number>] [--transparent]
   medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
   medu expand <input.json> [--data <data.json>] [--csv <name>=<table.csv>]...
   medu invoice <input.json> -o <invoice.xml> [--data <data.json>] [--csv <name>=<table.csv>]...
@@ -16,6 +17,12 @@ Usage:
   medu fonts  [--font <file>]...
 
 <input.json> may be - to read standard input; -o - writes to standard output.
+The ending of the output names its format; --format says it where there is none.
+SVG and PNG have one file for each page: {p} in the name stands for the number of the
+page, {0p} for the same with zeros in front, {t} for the number of all pages. Without
+them, several pages become name-1.png, name-2.png and so on.
+--pages chooses pages, --ppi the pixels per inch of a PNG (144 if not given), and
+--transparent leaves out the white ground. All three are for SVG and PNG.
 --data fills the values of a JSON file into the placeholders of a template.
 --csv hands over a table as a list under a name; its first line names the columns.
 --decimal says whether numbers in these tables have a point or a comma before their
@@ -63,6 +70,87 @@ struct Args {
     texts: Vec<String>,
     files: Vec<String>,
     json: bool,
+    format: Option<Format>,
+    pages: Vec<(usize, usize)>,
+    ppi: Option<f64>,
+    transparent: bool,
+}
+
+/// What a document is written as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Format {
+    Pdf,
+    Svg,
+    Png,
+}
+
+impl Format {
+    fn named(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "pdf" => Some(Self::Pdf),
+            "svg" => Some(Self::Svg),
+            "png" => Some(Self::Png),
+            _ => None,
+        }
+    }
+
+    /// The format of an output: what was asked for, or what its ending says.
+    /// Other endings are PDF.
+    fn of(args: &Args, output: &str) -> Self {
+        let ending = std::path::Path::new(output)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Self::named);
+        args.format.or(ending).unwrap_or(Self::Pdf)
+    }
+}
+
+/// Reads page numbers such as `1,3-5,8-`.
+fn parse_pages(text: &str) -> Result<Vec<(usize, usize)>, String> {
+    let bad = || format!("--pages {text} is not a list such as 1,3-5 or 8-");
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<usize>().ok())
+            .flatten()
+            .filter(|n| *n > 0)
+            .ok_or_else(bad)
+    };
+    text.split(',')
+        .map(|part| {
+            let part = part.trim();
+            let (from, to) = match part.split_once('-') {
+                None => (number(part)?, number(part)?),
+                Some((from, "")) => (number(from)?, usize::MAX),
+                Some(("", to)) => (1, number(to)?),
+                Some((from, to)) => (number(from)?, number(to)?),
+            };
+            if from > to {
+                Err(bad())
+            } else {
+                Ok((from, to))
+            }
+        })
+        .collect()
+}
+
+/// The name of the file for a page.
+fn page_name(output: &str, number: usize, count: usize, several: bool) -> String {
+    let width = count.to_string().len();
+    if ["{p}", "{0p}"].iter().any(|p| output.contains(p)) {
+        return output
+            .replace("{p}", &number.to_string())
+            .replace("{0p}", &format!("{number:0width$}"))
+            .replace("{t}", &count.to_string());
+    }
+    let output = output.replace("{t}", &count.to_string());
+    if !several {
+        return output;
+    }
+    let folder = output.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    match output.rfind('.').filter(|i| *i > folder) {
+        Some(dot) => format!("{}-{number}{}", &output[..dot], &output[dot..]),
+        None => format!("{output}-{number}"),
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -79,6 +167,10 @@ fn parse_args() -> Result<Args, String> {
         texts: Vec::new(),
         files: Vec::new(),
         json: false,
+        format: None,
+        pages: Vec::new(),
+        ppi: None,
+        transparent: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -104,6 +196,26 @@ fn parse_args() -> Result<Args, String> {
                 .files
                 .push(args.next().ok_or("--file needs a file name")?),
             "--json" => out.json = true,
+            "--format" => {
+                out.format = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(Format::named)
+                        .ok_or("--format is followed by pdf, svg or png")?,
+                );
+            }
+            "--pages" => {
+                out.pages = parse_pages(&args.next().ok_or("--pages needs page numbers")?)?;
+            }
+            "--ppi" => {
+                out.ppi = Some(
+                    args.next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .ok_or("--ppi needs a number above 0")?,
+                );
+            }
+            "--transparent" => out.transparent = true,
             "-" => out.input = Some(arg),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             _ if out.input.is_none() => out.input = Some(arg),
@@ -214,6 +326,70 @@ fn report(err: &medu::Error, json: bool) {
     }
 }
 
+/// Writes each page as a file of its own.
+fn render_pictures(
+    args: &Args,
+    input: &medu::Input,
+    output: &str,
+    format: Format,
+) -> Result<ExitCode, String> {
+    if args.ppi.is_some() && format == Format::Svg {
+        return Err("--ppi is for PNG; SVG has no pixels".into());
+    }
+    let options = medu::PageOptions {
+        format: if format == Format::Svg {
+            medu::PageFormat::Svg
+        } else {
+            medu::PageFormat::Png {
+                ppi: args.ppi.unwrap_or(144.0),
+            }
+        },
+        transparent: args.transparent,
+        pages: args.pages.clone(),
+    };
+    let mut names: Vec<String> = Vec::new();
+    // A file that cannot be written is no fault of the document.
+    let mut broken = None;
+    let result = medu::render_pages(input, &options, &mut |number, count, file| {
+        let several = options.chosen(count)?.len() > 1;
+        if output == "-" && several {
+            return Err("standard output holds one page only; choose it with --pages".into());
+        }
+        let name = if output == "-" {
+            output.to_owned()
+        } else {
+            page_name(output, number, count, several)
+        };
+        write_output(&name, &file).inspect_err(|e| broken = Some(e.clone()))?;
+        names.push(name);
+        Ok(())
+    });
+    if let Some(e) = broken {
+        return Err(e);
+    }
+    match result {
+        Ok(out) => {
+            if args.json && output != "-" {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true, "pages": out.pages, "files": names, "warnings": out.warnings
+                    })
+                );
+            } else {
+                for w in &out.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            report(&e, args.json);
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
 fn run() -> Result<ExitCode, String> {
     let args = parse_args()?;
     match args.command.as_str() {
@@ -313,6 +489,13 @@ fn run() -> Result<ExitCode, String> {
                 files: &files,
                 limits: &limits,
             };
+            let format = Format::of(&args, output);
+            if format != Format::Pdf {
+                return render_pictures(&args, &input, output, format);
+            }
+            if !args.pages.is_empty() || args.ppi.is_some() || args.transparent {
+                return Err("--pages, --ppi and --transparent are for SVG and PNG".into());
+            }
             match medu::render(&input) {
                 Ok(out) => {
                     write_output(output, &out.pdf)?;
@@ -349,5 +532,32 @@ fn main() -> ExitCode {
             eprintln!("medu: {message}\n\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_are_read() {
+        assert_eq!(parse_pages("2"), Ok(vec![(2, 2)]));
+        assert_eq!(
+            parse_pages("1, 3-5,8-,-2"),
+            Ok(vec![(1, 1), (3, 5), (8, usize::MAX), (1, 2)])
+        );
+        for bad in ["", "0", "a", "5-3", "1,,2", "-", "+1", "1-2-3"] {
+            assert!(parse_pages(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn files_are_named() {
+        assert_eq!(page_name("a.png", 1, 1, false), "a.png");
+        assert_eq!(page_name("a.png", 3, 12, true), "a-3.png");
+        assert_eq!(page_name("x.y/a", 3, 12, true), "x.y/a-3");
+        assert_eq!(page_name("a-{0p}-{t}.svg", 3, 12, true), "a-03-12.svg");
+        assert_eq!(page_name("{p}.svg", 3, 12, false), "3.svg");
+        assert_eq!(page_name("ü{t}.png", 2, 3, true), "ü3-2.png");
     }
 }

@@ -275,14 +275,18 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "medu"
 version = "0.0.1"
 dependencies = [
+ "gif",
  "harfrust",
  "hypher",
+ "image-webp",
  "krilla",
+ "png",
  "read-fonts 0.47.0",
  "roxmltree",
  "serde_json",
  "unicode-bidi",
  "unicode-linebreak",
+ "zune-jpeg",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! Pages: the document's content flowed into pages with margins, header,
 //! footer and page numbers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -221,8 +221,6 @@ pub struct HeadingInfo {
 /// A text remembered for headers and footers.
 #[derive(Debug, Clone)]
 pub struct MarkInfo {
-    /// What it is remembered as.
-    pub name: String,
     /// The anchor at its place.
     pub anchor: Arc<str>,
     /// The text.
@@ -233,17 +231,35 @@ pub struct MarkInfo {
 #[derive(Debug, Default)]
 struct Counts {
     by_name: HashMap<String, Count>,
-    /// How headings were last numbered.
-    heads: Option<Numbering>,
+    /// How the headings of each level were last numbered.
+    heads: [Option<Numbering>; 7],
+    /// How many headings with a number there were, of each level or a higher
+    /// one.
+    heads_seen: [u64; 7],
     /// Whether something was to be counted within headings without a number.
     astray: bool,
 }
 
-/// One counter: its numbers, and the heading they belong to.
+/// One counter.
 #[derive(Debug, Default)]
 struct Count {
     numbers: Vec<u64>,
-    under: Vec<u64>,
+    /// The headings there were when it last counted.
+    heads_seen: [u64; 7],
+    /// The levels of headings it starts anew with. What does not say it, such
+    /// as a citation among footnotes, counts as the others do.
+    within: u8,
+}
+
+/// The counter of the headings.
+const HEADING: &str = "heading";
+
+impl Count {
+    /// Whether a heading it starts anew with came since it last counted.
+    fn is_old(&self, heads_seen: &[u64; 7]) -> bool {
+        let level = usize::from(self.within).min(6);
+        level > 0 && self.heads_seen[level] != heads_seen[level]
+    }
 }
 
 impl Counts {
@@ -256,12 +272,16 @@ impl Counts {
         within: u8,
         change: impl FnOnce(&mut u64),
     ) -> (Vec<u64>, usize) {
+        let within = if name == HEADING { 0 } else { within };
         let under = self.under(within);
         let c = self.by_name.entry(name.to_owned()).or_default();
-        if c.under != under {
-            c.numbers.clear();
-            c.under.clone_from(&under);
+        if within > 0 {
+            c.within = within;
         }
+        if c.is_old(&self.heads_seen) {
+            c.numbers.clear();
+        }
+        c.heads_seen = self.heads_seen;
         c.numbers.resize(level.max(1), 0);
         if let Some((last, before)) = c.numbers.split_last_mut() {
             for n in before {
@@ -273,15 +293,21 @@ impl Counts {
         let count = under.len();
         let mut all = under;
         all.extend(&c.numbers);
+        if name == HEADING {
+            for seen in self.heads_seen.iter_mut().skip(level) {
+                *seen += 1;
+            }
+        }
         (all, count)
     }
 
     /// The numbers as they are.
     fn current(&mut self, name: &str, within: u8) -> (Vec<u64>, usize) {
+        let within = if name == HEADING { 0 } else { within };
         let mut all = self.under(within);
         let count = all.len();
         match self.by_name.get(name) {
-            Some(c) if !c.numbers.is_empty() && (within == 0 || c.under == all) => {
+            Some(c) if !c.numbers.is_empty() && !c.is_old(&self.heads_seen) => {
                 all.extend(&c.numbers);
             }
             _ => all.push(0),
@@ -302,7 +328,15 @@ impl Counts {
     /// Writes numbers by a pattern.
     fn written(&self, pattern: Option<Numbering>, (numbers, under): &(Vec<u64>, usize)) -> String {
         match pattern {
-            Some(p) => p.within(self.heads.as_ref(), *under).apply(numbers),
+            Some(p) => {
+                // As the deepest of these headings writes its number.
+                let head = self
+                    .heads
+                    .get(1..=*under)
+                    .and_then(|h| h.iter().rev().flatten().next())
+                    .or_else(|| self.heads.iter().flatten().next());
+                p.within(head, *under).apply(numbers)
+            }
             None => numbers.last().copied().unwrap_or(0).to_string(),
         }
     }
@@ -335,6 +369,8 @@ pub struct DocInfo {
     pub counters: HashMap<u32, HeadingInfo>,
     /// Texts remembered for headers and footers, in document order.
     pub marks: Vec<MarkInfo>,
+    /// The places of these in the list, by their name.
+    pub mark_names: BTreeMap<String, Vec<usize>>,
     /// The anchors of these by the number they were given when the document
     /// was read.
     pub mark_anchors: HashMap<u32, Arc<str>>,
@@ -482,6 +518,15 @@ fn change(nodes: &mut Vec<Node>, f: &mut impl FnMut(&mut Vec<Node>)) {
 
 /// The text of inline content without any styling.
 pub fn plain_text(nodes: &[Node], literature: Option<&Literature>) -> String {
+    plain_text_with(nodes, literature, &HashMap::new())
+}
+
+/// The same with the numbers of counters.
+pub fn plain_text_with(
+    nodes: &[Node],
+    literature: Option<&Literature>,
+    counters: &HashMap<u32, HeadingInfo>,
+) -> String {
     let mut out = String::new();
     walk(nodes, &mut |n| {
         if out.len() >= 4096 {
@@ -491,6 +536,14 @@ pub fn plain_text(nodes: &[Node], literature: Option<&Literature>) -> String {
             Node::Text(s) | Node::Code(crate::model::Code { text: s, .. }) => out.push_str(s),
             Node::Math(m, f) => out.push_str(m.alt.as_deref().unwrap_or(&f.words)),
             Node::Cited(runs, _) => runs.iter().for_each(|r| out.push_str(&r.text)),
+            Node::Counter(c) if !c.hidden => {
+                if let Some(HeadingInfo {
+                    number: Some(n), ..
+                }) = counters.get(&c.serial.0)
+                {
+                    out.push_str(n);
+                }
+            }
             Node::Cite(c) => {
                 if let Some(runs) = literature.and_then(|l| l.repeated(c)) {
                     runs.iter().for_each(|r| out.push_str(&r.text));
@@ -528,9 +581,16 @@ fn counting(info: &mut DocInfo, pattern: &str) -> Option<Numbering> {
     let found = Numbering::parse(pattern);
     if found.is_none() && pattern != "none" && info.notes.len() < 100 {
         let shown: String = pattern.chars().take(40).collect();
-        let note = format!(
-            "the numbering \"{shown}\" has no sign that counts, such as 1, a, A, i or I, as in \"(1)\""
-        );
+        let note = if pattern.chars().nth(Numbering::MAX).is_some() {
+            format!(
+                "the numbering \"{shown}…\" is longer than {} characters and is ignored",
+                Numbering::MAX
+            )
+        } else {
+            format!(
+                "the numbering \"{shown}\" has no sign that counts, such as 1, a, A, i or I, as in \"(1)\""
+            )
+        };
         if !info.notes.contains(&note) {
             info.notes.push(note);
         }
@@ -613,6 +673,76 @@ fn cite(
     Ok(())
 }
 
+/// Writes the numbers of counters in headings and captions into the texts
+/// that bookmarks, references and running headings show.
+fn count_in_titles(info: &mut DocInfo) {
+    let mut titles: HashMap<Arc<str>, String> = HashMap::new();
+    for entry in &mut info.outline {
+        let mut counted = false;
+        walk(&entry.body, &mut |n| {
+            counted |= matches!(n, Node::Counter(c) if !c.hidden);
+        });
+        if !counted {
+            continue;
+        }
+        let text = plain_text_with(&entry.body, None, &info.counters);
+        // The number of the entry stands in front of its text.
+        let before = entry.title.len().saturating_sub(entry.text.len());
+        let before = entry.title.get(..before).unwrap_or_default();
+        entry.title = format!("{before}{text}");
+        entry.text.clone_from(&text);
+        titles.insert(entry.anchor.clone(), text);
+    }
+    for target in info.targets.values_mut() {
+        if let Some(text) = titles.get(&target.anchor) {
+            target.title.clone_from(text);
+        }
+    }
+}
+
+/// Counts a counter of the document.
+fn count_on<'d>(
+    info: &mut DocInfo,
+    counts: &mut Counts,
+    totals: &mut Vec<&'d model::Counter>,
+    c: &'d model::Counter,
+) {
+    if c.total {
+        totals.push(c);
+        return;
+    }
+    let numbers = if c.step == 0 && c.set.is_none() {
+        counts.current(&c.name, c.within)
+    } else {
+        counts.count(&c.name, usize::from(c.level), c.within, |n| match c.set {
+            Some(to) => *n = u64::from(to),
+            None => *n += u64::from(c.step),
+        })
+    };
+    let pattern = counting(info, c.numbering.as_deref().unwrap_or("1"));
+    let number = counts.written(pattern, &numbers);
+    let label = claim(info, &c.label);
+    let anchor: Arc<str> = Arc::from(label.as_deref().unwrap_or_default());
+    if let Some(label) = label {
+        info.targets.insert(
+            label,
+            Target {
+                supplement: c.supplement.clone().unwrap_or_default(),
+                number: Some(number.replace(' ', "\u{a0}")),
+                title: number.clone(),
+                anchor: anchor.clone(),
+            },
+        );
+    }
+    info.counters.insert(
+        c.serial.0,
+        HeadingInfo {
+            number: Some(number),
+            anchor,
+        },
+    );
+}
+
 /// Gathers labels, heading numbers and the outline.
 /// `in_notes` is whether citations stand in footnotes, and `literature` is
 /// what they say, once that is known.
@@ -662,7 +792,7 @@ pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) 
             let number = pattern.and_then(|p| counting(&mut info, p)).map(|n| {
                 let (numbers, _) = counts.count("heading", level, 0, |n| *n += 1);
                 let text = n.apply(&numbers);
-                counts.heads = Some(n);
+                counts.heads[level] = Some(n);
                 text
             });
             let label = claim(&mut info, &h.label);
@@ -879,44 +1009,24 @@ pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) 
             info.figures
                 .insert(fig.serial.0, FigureInfo { prefix, anchor });
         }
-        Node::Counter(c) if c.total => totals.push(c),
-        Node::Counter(c) => {
-            let numbers = if c.step == 0 && c.set.is_none() {
-                counts.current(&c.name, c.within)
-            } else {
-                counts.count(&c.name, usize::from(c.level), c.within, |n| match c.set {
-                    Some(to) => *n = u64::from(to),
-                    None => *n += u64::from(c.step),
-                })
-            };
-            let pattern = counting(&mut info, c.numbering.as_deref().unwrap_or("1"));
-            let number = counts.written(pattern, &numbers);
-            let label = claim(&mut info, &c.label);
-            let anchor: Arc<str> = Arc::from(label.as_deref().unwrap_or_default());
-            if let Some(label) = label {
-                info.targets.insert(
-                    label,
-                    Target {
-                        supplement: c.supplement.clone().unwrap_or_default(),
-                        number: Some(number.replace(' ', "\u{a0}")),
-                        title: number.clone(),
-                        anchor: anchor.clone(),
-                    },
-                );
-            }
-            info.counters.insert(
-                c.serial.0,
-                HeadingInfo {
-                    number: Some(number),
-                    anchor,
-                },
-            );
-        }
+        Node::Counter(c) => count_on(&mut info, &mut counts, &mut totals, c),
         Node::Mark(m) => {
             let anchor: Arc<str> = Arc::from(format!("\u{1}mark-{}", info.marks.len()));
             info.mark_anchors.insert(m.serial.0, anchor.clone());
+            // Its text is shown elsewhere, but its counters count here.
+            walk(&m.text.0, &mut |n| {
+                if let Node::Counter(c) = n {
+                    count_on(&mut info, &mut counts, &mut totals, c);
+                }
+            });
+            let place = info.marks.len();
+            match info.mark_names.get_mut(&m.name) {
+                Some(places) => places.push(place),
+                None => {
+                    info.mark_names.insert(m.name.clone(), vec![place]);
+                }
+            }
             info.marks.push(MarkInfo {
-                name: m.name.clone(),
                 anchor,
                 body: for_contents(&m.text.0, literature),
             });
@@ -935,6 +1045,7 @@ pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) 
             },
         );
     }
+    count_in_titles(&mut info);
     if counts.astray {
         info.notes.push(
             "\"within\" counts by the numbers of headings, but there is something to count before the first heading with a number".into(),
@@ -1303,12 +1414,32 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     let mut restart: Option<usize> = None;
     let mut page_columns: Vec<Sheet> = Vec::new();
     let run_count = runs.len();
+    // Marks between two breaks, the second of them weak: they make no page
+    // of their own but go with what follows.
+    let mut carried: Vec<Node> = Vec::new();
     for (ri, (run, brk)) in runs.into_iter().enumerate() {
         let is_last = ri + 1 == run_count;
+        let joined;
+        let run = if carried.is_empty() {
+            run
+        } else {
+            let mut all = std::mem::take(&mut carried);
+            all.extend_from_slice(run);
+            joined = all;
+            joined.as_slice()
+        };
         let empty = run.is_empty();
+        let carry = !empty
+            && !is_last
+            && brk.is_some_and(|b| b.weak)
+            && run.iter().all(super::flow::invisible);
+        if carry {
+            carried = run.to_vec();
+        }
         // The run after the last break and runs ended by a weak break make
         // no page when they are empty.
-        let skip = empty && (brk.is_some_and(|b| b.weak) || (is_last && !page_columns.is_empty()));
+        let skip = carry
+            || empty && (brk.is_some_and(|b| b.weak) || (is_last && !page_columns.is_empty()));
         if !skip {
             let g = &geometry;
             let regions = Regions {
@@ -1543,6 +1674,8 @@ fn layout_marginal(
         .into_iter()
         .next()
         .unwrap_or_default();
+    // It is there once for every page.
+    engine.spend(inner.weight())?;
     let mut frame = Frame::new(area);
     let y = (area.h - inner.size.h) * valign.factor();
     frame.push_frame(Point::new(0.0, y), inner);
