@@ -1,0 +1,58 @@
+{
+"about": "Wrong answers, made from the right ones: what is changed in <task>-good.json as it is written without spaces and new lines. The check has to notice each.",
+"rechnung": [
+  ["the sums are exchanged", {"Netto 290,00": "Netto 345,10", "Zu zahlen 345,10": "Zu zahlen 290,00"}],
+  ["the tax and the sum before it are exchanged", {"Netto 290,00": "Netto 55,10", "19 % 55,10": "19 % 290,00"}],
+  ["the rows have each other's numbers", {"\"Beratung\"": "\"Bücher\"", "\"Bücher\"": "\"Beratung\""}],
+  ["the quantity and the price are exchanged", {"3 h": "80 h", "80,00 €": "3,00 €"}],
+  ["a price is wrong", {"25,00 €": "52,00 €"}],
+  ["it goes the other way", {"Nordwind GmbH an Petra Klein": "Petra Klein an Nordwind GmbH"}]
+ ],
+"brief": [
+  ["another day", {"zum 31. März 2027": "zum 30. April 2027, der Schlüssel folgt am 31. März 2027"}],
+  ["he writes to himself", {"Sehr geehrte Frau Klein": "Sehr geehrter Herr Berg"}],
+  ["somebody else signs", {"\"Mit freundlichen Grüßen\",\"Jonas Berg\"": "\"Mit freundlichen Grüßen\",\"Petra Klein\""}],
+  ["no subject", {"{\"text\":\"Kündigung der Wohnung\",\"type\":\"strong\"}": "\"Die Wohnung\"", "die Wohnung zum": "die Wohnung (Kündigung) zum"}]
+ ],
+"report": [
+  ["two quarters are exchanged", {"\"Q2\",\"Q3\"": "\"Q3\",\"Q2\""}],
+  ["the chart stands under Costs", {"\"text\":\"Sales\"": "\"text\":\"Costs\"", "\"text\":\"Costs\"": "\"text\":\"Sales\""}],
+  ["a chapter is empty", {"\"It is good.\"": "\" \""}],
+  ["no numbers of pages", {"\"numbering\":\"1\"": "\"footer\":[\"1\"]"}]
+ ],
+"template": [
+  ["the price instead of the product", {"{{ i.quantity * i.price | currency:EUR }}": "{{ i.price | currency:EUR }}"}],
+  ["the sum of the prices", {"items.*.quantity * items.*.price": "items.*.price"}],
+  ["the sum of the first two", {"sum(items.*.quantity * items.*.price)": "items.0.quantity * items.0.price + items.1.quantity * items.1.price"}],
+  ["a fixed name", {"{{ customer }}": "Anna Example"}]
+ ],
+"form": [
+  ["another country is chosen", {"\"value\":\"Germany\"": "\"value\":\"Austria\""}],
+  ["a country too many", {"\"Germany\",\"Austria\"": "\"Germany\",\"France\",\"Austria\""}],
+  ["the wrong field has to be filled in", {"\"required\":true,": "", "\"name\":\"country\",": "\"name\":\"country\",\"required\":true,"}],
+  ["names are exchanged", {"\"name\":\"name\"": "\"name\":\"newsletter\"", "\"name\":\"newsletter\"": "\"name\":\"name\""}]
+ ],
+"e-invoice": [
+  ["who sells and who buys is exchanged", {"\"name\":\"Example Ltd\"": "\"name\":\"Bakery Sunshine\"", "\"name\":\"Bakery Sunshine\"": "\"name\":\"Example Ltd\""}],
+  ["the days are exchanged", {"\"date\":\"2027-01-15\"": "\"date\":\"2027-01-14\"", "\"due\":\"2027-01-29\"": "\"due\":\"2027-01-15\""}],
+  ["another account", {"\"iban\":\"DE89 3704 0044 0532 0130 00\"": "\"iban\":\"DE02 1203 0000 0000 2020 51\""}],
+  ["the page says other sums", {"Net 1,000.00": "Net 1,190.00", "Total 1,190.00": "Total 1,000.00"}],
+  ["the quantity and the price are exchanged", {"\"quantity\":10": "\"quantity\":100", "\"price\":100": "\"price\":10"}]
+ ],
+"formula": [
+  ["another formula", {"a^2 + b^2 = c^2": "a^2 + c^2 = b^2"}],
+  ["no brackets", {"(1)": "1"}],
+  ["the sentence refers to the heading", {"\"to\":\"pythagoras\"": "\"to\":\"top\"", "\"text\":\"Theorem of Pythagoras\"": "\"text\":\"Theorem of Pythagoras\",\"numbering\":\"1\",\"label\":\"top\""}]
+ ],
+"vertrag": [
+  ["two headings are exchanged", {"\"Vergütung\"": "\"Laufzeit\"", "\"Laufzeit\"": "\"Vergütung\""}],
+  ["the page and the count are exchanged", {"page_number": "page_count", "page_count": "page_number"}],
+  ["letters instead of numbers", {"§ 1": "§ a"}],
+  ["the number of pages is written by hand", {"{\"type\":\"page_count\"}": "\"1\""}]
+ ],
+"mend": [
+  ["the numbers are exchanged", {"\"12\"": "\"30\"", "\"30\"": "\"12\""}],
+  ["the colour is gone", {"\"color\":\"navy\"": "\"color\":\"black\""}],
+  ["a row is gone", {",[\"Lamp\",\"30\"]": "", "\"Stock\"": "\"Stock without Lamp 30\""}]
+ ]
+}

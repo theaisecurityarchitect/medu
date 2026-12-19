@@ -1,0 +1,48 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "content": [
+  [
+   "Jonas Berg",
+   {
+    "type": "linebreak"
+   },
+   "Hauptstraße 1"
+  ],
+  [
+   "Petra Klein",
+   {
+    "type": "linebreak"
+   },
+   "Marktplatz 2"
+  ],
+  {
+   "type": "par",
+   "align": "right",
+   "text": "2. Dezember 2026"
+  },
+  {
+   "type": "heading",
+   "text": "Kündigung meines Mietvertrags vom 1. Mai 2020"
+  },
+  "Guten Tag Petra Klein,",
+  [
+   "ich kündige den Mietvertrag vom 1. Mai 2020 fristgerecht zum ",
+   {
+    "type": "strong",
+    "text": "31. März 2027"
+   },
+   ". Bitte bestätigen Sie mir das bis zum 15. Januar 2027."
+  ],
+  [
+   "Mit freundlichen Grüßen",
+   {
+    "type": "linebreak"
+   },
+   {
+    "type": "linebreak"
+   },
+   "Jonas Berg"
+  ]
+ ]
+}

@@ -1,0 +1,80 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "content": [
+  [
+   "Nordwind GmbH"
+  ],
+  [
+   "An ",
+   {
+    "type": "strong",
+    "text": "Petra Klein"
+   }
+  ],
+  {
+   "type": "title",
+   "text": "Rechnung 17"
+  },
+  "Sehr geehrte Frau Klein, wir berechnen Ihnen:",
+  {
+   "type": "table",
+   "columns": [
+    "1fr",
+    "auto",
+    "auto"
+   ],
+   "header": [
+    [
+     "Leistung",
+     "Einzelpreis",
+     "Summe"
+    ]
+   ],
+   "rows": [
+    [
+     "2 Bücher",
+     "25 EUR",
+     "50 EUR"
+    ],
+    [
+     "3 Stunden Beratung",
+     "80 EUR",
+     "240 EUR"
+    ]
+   ],
+   "footer": [
+    [
+     {
+      "type": "cell",
+      "colspan": 2,
+      "content": [
+       "Summe netto"
+      ]
+     },
+     "290 EUR"
+    ],
+    [
+     {
+      "type": "cell",
+      "colspan": 2,
+      "content": [
+       "zuzüglich 19 % MwSt."
+      ]
+     },
+     "55,10 EUR"
+    ],
+    [
+     {
+      "type": "cell",
+      "colspan": 2,
+      "content": [
+       "Gesamtbetrag"
+      ]
+     },
+     "345,10 EUR"
+    ]
+   ]
+  }
+ ]
+}

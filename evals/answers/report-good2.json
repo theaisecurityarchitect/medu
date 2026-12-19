@@ -1,0 +1,77 @@
+{
+ "medu": 1,
+ "page": {
+  "footer": [
+   [
+    "Page ",
+    {
+     "type": "page_number"
+    }
+   ]
+  ]
+ },
+ "styles": {
+  "heading": {
+   "numbering": "1.1"
+  }
+ },
+ "content": [
+  {
+   "type": "title",
+   "text": "The year in short"
+  },
+  {
+   "type": "outline"
+  },
+  {
+   "type": "heading",
+   "text": "Sales"
+  },
+  "Sales grew in the last quarter.",
+  {
+   "type": "figure",
+   "caption": "Sales in each quarter",
+   "content": [
+    {
+     "type": "chart",
+     "kind": "line",
+     "labels": [
+      "Q1 2026",
+      "Q2 2026",
+      "Q3 2026",
+      "Q4 2026"
+     ],
+     "series": [
+      {
+       "name": "Sales",
+       "values": [
+        120.0,
+        150.0,
+        90.0,
+        180.0
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "pagebreak"
+  },
+  {
+   "type": "heading",
+   "text": "Costs"
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Rent"
+  },
+  "The rent did not change.",
+  {
+   "type": "heading",
+   "text": "Outlook"
+  },
+  "We expect more of the same."
+ ]
+}
