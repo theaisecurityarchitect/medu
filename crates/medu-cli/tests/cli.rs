@@ -316,3 +316,26 @@ fn templates_themes_and_several_data_files() {
     let out = medu(&["check", &doc, "--theme", &list, "--json"]);
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn documents_cannot_write_to_the_terminal() {
+    let bad = write(
+        "escape.json",
+        "{\"medu\":1,\"content\":[{\"type\":\"paragraph\",\"text\":\"a\",\"x\\u001b[31m\\u202e\\u0007\":1}]}",
+    );
+    for json in [false, true] {
+        let mut args = vec!["check", bad.as_str()];
+        args.extend(json.then_some("--json"));
+        let out = medu(&args);
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(text.contains("[31m"), "{text}");
+        assert!(
+            !text.contains(|c: char| c != '\n' && (c.is_control() || c == '\u{202e}')),
+            "{text:?}"
+        );
+        if json {
+            let said: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(said.to_string().contains('\u{202e}'), "{said}");
+        }
+    }
+}

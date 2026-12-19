@@ -2561,7 +2561,7 @@ fn layout_image(
     };
     frame.push(
         Point::new((target.w - fitted.w) / 2.0, (target.h - fitted.h) / 2.0),
-        Item::Image(crate::frame::ImageItem {
+        Item::picture(crate::frame::ImageItem {
             picture,
             size: fitted,
             smooth: img.scaling != Some(model::ImageScaling::Pixelated),

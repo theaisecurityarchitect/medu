@@ -1011,7 +1011,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             natural,
             size,
         );
-        let item = Item::Image(ImageItem {
+        let item = Item::picture(ImageItem {
             picture,
             size: Size::new(natural.w * ts.sx, natural.h * ts.sy),
             smooth: look.smooth,

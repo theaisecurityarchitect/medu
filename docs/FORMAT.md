@@ -714,6 +714,11 @@ addresses by itself; a name that was not handed over is an error. PNG, JPEG,
 GIF (first frame), WebP and SVG are read; the kind is told from the content, not
 from the name.
 
+Photos stand upright as the camera says. What else a file tells beside its
+pixels does not get into the document: the place and time of a photo, the
+camera, comments, and small copies of the picture. Only its resolution and its
+colours are kept. Files in `attachments` stay as they are.
+
 An **SVG** stays a drawing: it is sharp at every size, and its letters are text
 in the PDF. Read are shapes, strokes and markers, groups and `use`, gradients
 and patterns, clipping and masks, opacity and the mixing of colours, text with

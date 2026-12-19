@@ -475,6 +475,45 @@ pub enum ArtifactKind {
     Decoration,
 }
 
+impl Item {
+    /// A picture as it is to be seen: the pixels of some photos lie on their
+    /// side or are mirrored, and the file says so. The size is the one seen.
+    pub fn picture(mut item: ImageItem) -> Self {
+        let turn = item.picture.turn;
+        let Size { w, h } = item.size;
+        // How the pixels run to the right, how they run down, and from where.
+        let (right, down, from) = match turn {
+            2 => ((-1.0, 0.0), (0.0, 1.0), (w, 0.0)),
+            3 => ((-1.0, 0.0), (0.0, -1.0), (w, h)),
+            4 => ((1.0, 0.0), (0.0, -1.0), (0.0, h)),
+            5 => ((0.0, 1.0), (1.0, 0.0), (0.0, 0.0)),
+            6 => ((0.0, 1.0), (-1.0, 0.0), (w, 0.0)),
+            7 => ((0.0, -1.0), (-1.0, 0.0), (w, h)),
+            8 => ((0.0, -1.0), (1.0, 0.0), (0.0, h)),
+            _ => return Self::Image(item),
+        };
+        if turn >= 5 {
+            item.size = Size::new(h, w);
+        }
+        let mut frame = Frame::new(item.size);
+        frame.push(Point::ZERO, Self::Image(item));
+        Self::Group(Group {
+            frame,
+            transform: Transform {
+                sx: right.0,
+                ky: right.1,
+                kx: down.0,
+                sy: down.1,
+                tx: from.0,
+                ty: from.1,
+            },
+            clip: None,
+            tags: Vec::new(),
+            effect: None,
+        })
+    }
+}
+
 /// A rectangular area with positioned items.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Frame {

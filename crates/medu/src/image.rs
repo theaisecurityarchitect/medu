@@ -112,6 +112,8 @@ pub struct Picture {
     pub height: u32,
     /// Pixels per inch, as the file says, or 72.
     pub dpi: f64,
+    /// How the camera was held: 1 for upright, up to 8 as in Exif.
+    pub turn: u8,
     /// What a file of lines and areas draws.
     pub drawing: Option<Drawing>,
 }
@@ -135,7 +137,14 @@ impl Picture {
     /// Its own size in units of which 96 make an inch, as the web counts.
     pub fn natural(&self) -> crate::geom::Size {
         self.drawing.as_ref().map_or_else(
-            || crate::geom::Size::new(f64::from(self.width), f64::from(self.height)),
+            || {
+                let (w, h) = (f64::from(self.width), f64::from(self.height));
+                if self.turn >= 5 {
+                    crate::geom::Size::new(h, w)
+                } else {
+                    crate::geom::Size::new(w, h)
+                }
+            },
             |d| d.frame.size,
         )
     }
@@ -150,6 +159,169 @@ impl Picture {
             ImageFormat::Gif | ImageFormat::WebP | ImageFormat::Svg => false,
         }
     }
+}
+
+/// What a file says beside its pixels: how it is to be turned, and the file
+/// without what a reader of the document should not learn, such as the place
+/// where a photo was taken, its time and small copies of it from before it was
+/// cut. `None` if there is nothing to take out.
+pub fn cleaned(d: &[u8], format: ImageFormat) -> (u8, Option<Vec<u8>>) {
+    let (turn, parts) = match format {
+        ImageFormat::Jpeg => jpeg_parts(d),
+        ImageFormat::Png => png_parts(d),
+        // These are unpacked, so that only their pixels get into a document.
+        ImageFormat::WebP => return (webp_turn(d).unwrap_or(1), None),
+        ImageFormat::Gif | ImageFormat::Svg => return (1, None),
+    };
+    let size: usize = parts.iter().map(ExactSizeIterator::len).sum();
+    if size == d.len() {
+        return (turn, None);
+    }
+    let mut out = Vec::with_capacity(size);
+    for part in parts {
+        out.extend_from_slice(d.get(part).unwrap_or(&[]));
+    }
+    (turn, Some(out))
+}
+
+/// The parts of a JPEG file that are needed to show it.
+fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
+    let mut turn = 1;
+    let mut out = Vec::new();
+    out.push(0..d.len().min(2));
+    let mut at = 2;
+    while let (Some(0xff), Some(&marker)) = (d.get(at), d.get(at + 1)) {
+        match marker {
+            0xff => {
+                at += 1;
+                continue;
+            }
+            0x01 | 0xd0..=0xd8 => {
+                out.push(at..at + 2);
+                at += 2;
+                continue;
+            }
+            // Behind the end some cameras keep further pictures.
+            0xd9 => {
+                out.push(at..at + 2);
+                return (turn, out);
+            }
+            _ => {}
+        }
+        let Some(len) = be16(d, at + 2).filter(|l| *l >= 2) else {
+            break;
+        };
+        let end = (at + 2 + len as usize).min(d.len());
+        let body = &d[(at + 4).min(end)..end];
+        let keep = match marker {
+            0xe1 => {
+                if let Some(tiff) = body.strip_prefix(b"Exif\0\0") {
+                    turn = orientation(tiff).unwrap_or(turn);
+                }
+                false
+            }
+            // The resolution without its small picture, colours, and how they
+            // were mixed.
+            0xe0 => body.starts_with(b"JFIF\0"),
+            0xe2 => body.starts_with(b"ICC_PROFILE\0"),
+            0xee => body.starts_with(b"Adobe"),
+            0xe3..=0xef | 0xfe => false,
+            _ => true,
+        };
+        if keep {
+            out.push(at..end);
+        }
+        at = end;
+        if marker == 0xda {
+            // The pixels reach to the next marker.
+            let pixels = d[at..]
+                .windows(2)
+                .position(|w| w[0] == 0xff && !matches!(w[1], 0 | 0xff | 0xd0..=0xd7));
+            let end = pixels.map_or(d.len(), |n| at + n);
+            out.push(at..end);
+            at = end;
+        }
+    }
+    out.push(at.min(d.len())..d.len());
+    (turn, out)
+}
+
+/// The parts of a PNG file that are needed to show it.
+fn png_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
+    let mut turn = 1;
+    let mut out = Vec::new();
+    out.push(0..d.len().min(8));
+    let mut at = 8_usize;
+    while let (Some(len), Some(kind)) = (be32(d, at), d.get(at + 4..at + 8)) {
+        let end = at.saturating_add(12).saturating_add(len as usize);
+        let end = end.min(d.len());
+        if kind == b"eXIf" {
+            turn = d.get(at + 8..end).and_then(orientation).unwrap_or(turn);
+        }
+        // A capital letter says that nobody can show it without this part.
+        let keep = kind[0].is_ascii_uppercase()
+            || matches!(
+                kind,
+                b"tRNS"
+                    | b"gAMA"
+                    | b"cHRM"
+                    | b"sRGB"
+                    | b"iCCP"
+                    | b"cICP"
+                    | b"sBIT"
+                    | b"pHYs"
+                    | b"bKGD"
+                    | b"acTL"
+                    | b"fcTL"
+                    | b"fdAT"
+            );
+        if keep {
+            out.push(at..end);
+        }
+        at = end;
+        if kind == b"IEND" {
+            return (turn, out);
+        }
+    }
+    out.push(at.min(d.len())..d.len());
+    (turn, out)
+}
+
+fn webp_turn(d: &[u8]) -> Option<u8> {
+    let mut at = 12_usize;
+    loop {
+        let kind = d.get(at..at + 4)?;
+        let len = le16(d, at + 4)? as usize | (le16(d, at + 6)? as usize) << 16;
+        if kind == b"EXIF" {
+            let body = d.get(at + 8..at.checked_add(8)?.checked_add(len)?)?;
+            return orientation(body.strip_prefix(b"Exif\0\0").unwrap_or(body));
+        }
+        at = at.checked_add(8)?.checked_add(len)?.checked_add(len % 2)?;
+    }
+}
+
+/// How Exif data says that a picture is to be turned.
+fn orientation(d: &[u8]) -> Option<u8> {
+    let big = match d.get(..4)? {
+        b"MM\0*" => true,
+        b"II*\0" => false,
+        _ => return None,
+    };
+    let two = |at: usize| if big { be16(d, at) } else { le16(d, at) };
+    let start = if big {
+        be32(d, 4)? as usize
+    } else {
+        le16(d, 4)? as usize | (le16(d, 6)? as usize) << 16
+    };
+    let count = two(start)? as usize;
+    for i in 0..count {
+        let at = start.checked_add(2 + 12 * i)?;
+        if two(at)? == 0x0112 {
+            let turn = u8::try_from(two(at + 8)?).ok()?;
+            return (1..=8).contains(&turn).then_some(turn);
+        }
+    }
+    None
 }
 
 /// Whether a PNG file holds several pictures.
@@ -412,6 +584,69 @@ pub fn data_uri(src: &str) -> Option<Result<Vec<u8>, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exif(turn: u8) -> Vec<u8> {
+        let mut d = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+        d.extend([turn, 0, 0]);
+        d.extend(b"GPS 52.5 13.4");
+        d
+    }
+
+    #[test]
+    fn photos_do_not_tell_where_they_were_taken() {
+        let segment = |marker: u8, body: &[u8]| {
+            let mut s = vec![0xff, marker];
+            s.extend((body.len() as u16 + 2).to_be_bytes());
+            s.extend(body);
+            s
+        };
+        let mut secret = b"Exif\0\0".to_vec();
+        secret.extend(exif(6));
+        let parts = [
+            vec![0xff, 0xd8],
+            segment(0xe0, b"JFIF\0\x01\x01\x01\0\x48\0\x48\0\0"),
+            segment(0xe1, &secret),
+            segment(0xe2, b"ICC_PROFILE\0\x01\x01abc"),
+            segment(0xe2, b"MPF\0GPS"),
+            segment(0xed, b"Photoshop GPS"),
+            segment(0xfe, b"GPS"),
+            segment(0xda, b"\x01"),
+            vec![1, 0xff, 0, 2, 0xff, 0xd0, 3],
+            segment(0xc4, b"x"),
+            segment(0xda, b"\x02"),
+            vec![4],
+            vec![0xff, 0xd9],
+            secret.clone(),
+        ];
+        let wanted: Vec<u8> = [0, 1, 3, 7, 8, 9, 10, 11, 12]
+            .iter()
+            .flat_map(|i| parts[*i].clone())
+            .collect();
+        let whole = parts.concat();
+        assert_eq!(
+            cleaned(&whole, ImageFormat::Jpeg),
+            (6, Some(wanted.clone()))
+        );
+        assert_eq!(cleaned(&wanted, ImageFormat::Jpeg), (1, None));
+        // Nothing breaks it, wherever it ends.
+        for n in 0..whole.len() {
+            cleaned(&whole[..n], ImageFormat::Jpeg);
+            cleaned(&whole[..n], ImageFormat::Png);
+            cleaned(&whole[..n], ImageFormat::WebP);
+        }
+        let plain = base64(PNG).expect("base64");
+        assert_eq!(cleaned(&plain, ImageFormat::Png), (1, None));
+        let mut with = plain[..33].to_vec();
+        for (kind, body) in [(b"eXIf", exif(8)), (b"tEXt", b"GPS".to_vec())] {
+            with.extend((body.len() as u32).to_be_bytes());
+            with.extend(kind);
+            with.extend(body);
+            with.extend([0; 4]);
+        }
+        with.extend(&plain[33..]);
+        with.extend(b"GPS");
+        assert_eq!(cleaned(&with, ImageFormat::Png), (8, Some(plain)));
+    }
 
     /// The smallest PNG: one pixel.
     pub const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";

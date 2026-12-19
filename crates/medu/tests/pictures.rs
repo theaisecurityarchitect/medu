@@ -759,3 +759,59 @@ fn tiles_hold_nothing_that_counts_and_no_other_tiles() {
         );
     }
 }
+
+fn base64(data: &[u8]) -> String {
+    const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for part in data.chunks(3) {
+        let n = (0..3).fold(0_u32, |n, i| n << 8 | u32::from(*part.get(i).unwrap_or(&0)));
+        for i in 0..4 {
+            out.push(if i <= part.len() {
+                char::from(SIGNS[(n >> (18 - 6 * i) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// Cameras store a photo as they were held and say how it is to be turned.
+#[test]
+fn photos_stand_upright() {
+    let colors: Vec<[u8; 3]> = (0..6).map(|i| [40 * i, 255 - 40 * i, 120]).collect();
+    for turn in 1..=8_u8 {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 3, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend([turn, 0, 0, 0, 0, 0, 0, 0]);
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
+            .unwrap();
+        writer.write_image_data(&colors.concat()).unwrap();
+        writer.finish().unwrap();
+        let (w, h) = if turn >= 5 { (2, 3) } else { (3, 2) };
+        let doc = json!({ "medu": 1,
+            "page": { "width": format!("{}pt", w * 10), "height": format!("{}pt", h * 10), "margin": "0pt" },
+            "content": [{ "type": "image", "alt": "x", "scaling": "pixelated", "width": "100%",
+                "src": format!("data:image/png;base64,{}", base64(&file)) }] });
+        let files = pages(&doc, &options(72.0), &FontBook::new(), &Limits::default());
+        let shot = shot(&files.unwrap()[0]);
+        for (x, y) in (0..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+            let (column, row) = match turn {
+                1 => (x, y),
+                2 => (2 - x, y),
+                3 => (2 - x, 1 - y),
+                4 => (x, 1 - y),
+                5 => (y, x),
+                6 => (y, 1 - x),
+                7 => (2 - y, 1 - x),
+                _ => (2 - y, x),
+            };
+            let [r, g, b] = colors[row * 3 + column];
+            shot.near(x * 10 + 5, y * 10 + 5, [r, g, b, 255]);
+        }
+    }
+}

@@ -761,6 +761,7 @@ fn bitmap(font: &Font, id: GlyphId) -> Option<Art> {
                 width,
                 height,
                 dpi,
+                turn: 1,
                 drawing: None,
             }),
             at,

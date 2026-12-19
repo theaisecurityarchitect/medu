@@ -684,6 +684,7 @@ impl<'a> Engine<'a> {
                 width: size.w.round().max(1.0) as u32,
                 height: size.h.round().max(1.0) as u32,
                 dpi: 96.0,
+                turn: 1,
                 drawing: Some(drawing),
             });
             self.pictures.insert(src.to_owned(), picture.clone());
@@ -705,6 +706,8 @@ impl<'a> Engine<'a> {
                 self.limits.max_total_image_pixels
             )));
         }
+        let (turn, clean) = crate::image::cleaned(&data, format);
+        let data = clean.map_or(data, std::sync::Arc::new);
         let picture = std::sync::Arc::new(crate::image::Picture {
             name: src.chars().take(60).collect(),
             data,
@@ -712,6 +715,7 @@ impl<'a> Engine<'a> {
             width,
             height,
             dpi,
+            turn,
             drawing: None,
         });
         self.pictures.insert(src.to_owned(), picture.clone());

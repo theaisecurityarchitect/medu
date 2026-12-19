@@ -402,11 +402,44 @@ fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Whether a sign could do something to a terminal: move, colour or hide text,
+/// or turn its direction.
+fn acts(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A message with names and texts of a document, safe to be shown.
+fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if acts(c) && c != '\n' {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The same for JSON, which says the same afterwards.
+fn safe_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if acts(c) && c != '\n' {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn report(err: &medu::Error, json: bool) {
     if json {
-        println!("{}", err.to_json());
+        println!("{}", safe_json(&err.to_json().to_string()));
     } else {
-        eprintln!("{err}");
+        eprintln!("{}", shown(&err.to_string()));
     }
 }
 
@@ -458,13 +491,16 @@ fn render_pictures(
             if args.json && output != "-" {
                 println!(
                     "{}",
-                    serde_json::json!({
-                        "ok": true, "pages": out.pages, "files": names, "warnings": out.warnings
-                    })
+                    safe_json(
+                        &serde_json::json!({
+                            "ok": true, "pages": out.pages, "files": names, "warnings": out.warnings
+                        })
+                        .to_string()
+                    )
                 );
             } else {
                 for w in &out.warnings {
-                    eprintln!("warning: {w}");
+                    eprintln!("warning: {}", shown(w));
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -489,7 +525,7 @@ fn run() -> Result<ExitCode, String> {
         "fonts" => {
             let book = load_fonts(&args.fonts)?;
             for family in book.families() {
-                println!("{family}");
+                println!("{}", shown(family));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -515,7 +551,7 @@ fn run() -> Result<ExitCode, String> {
                     Ok(filled) => {
                         let text =
                             serde_json::to_string_pretty(&filled).map_err(|e| e.to_string())?;
-                        println!("{text}");
+                        println!("{}", safe_json(&text));
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
@@ -532,11 +568,14 @@ fn run() -> Result<ExitCode, String> {
                         if args.json {
                             println!(
                                 "{}",
-                                serde_json::json!({ "ok": true, "warnings": warnings })
+                                safe_json(
+                                    &serde_json::json!({ "ok": true, "warnings": warnings })
+                                        .to_string()
+                                )
                             );
                         } else {
                             for w in &warnings {
-                                eprintln!("warning: {w}");
+                                eprintln!("warning: {}", shown(w));
                             }
                         }
                         ExitCode::SUCCESS
@@ -588,13 +627,10 @@ fn run() -> Result<ExitCode, String> {
                 Ok(out) => {
                     write_output(output, &out.pdf)?;
                     if args.json && output != "-" {
-                        println!(
-                            "{}",
-                            serde_json::json!({ "ok": true, "pages": out.pages, "warnings": out.warnings })
-                        );
+                        println!("{}", safe_json(&serde_json::json!({ "ok": true, "pages": out.pages, "warnings": out.warnings }).to_string()));
                     } else {
                         for w in &out.warnings {
-                            eprintln!("warning: {w}");
+                            eprintln!("warning: {}", shown(w));
                         }
                     }
                     Ok(ExitCode::SUCCESS)
@@ -617,7 +653,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("medu: {message}\n\n{USAGE}");
+            eprintln!("medu: {}\n\n{USAGE}", shown(&message));
             ExitCode::from(2)
         }
     }
