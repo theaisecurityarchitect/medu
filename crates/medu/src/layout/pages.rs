@@ -1371,7 +1371,11 @@ pub fn layout_document(
 fn finish_tiles(engine: &mut Engine, doc: &Document, pages: &mut [Page]) -> Result<()> {
     use crate::paint::{Paint, Tile};
     use std::collections::hash_map::Entry;
-    let style = Rc::new(Style::default()).apply(&doc.style);
+    let mut style = Rc::new(Style::default()).apply(&doc.style);
+    // Text painted with a tile cannot be painted so within that tile.
+    if matches!(style.color, Paint::Tile(..)) {
+        style = style.with(|s| s.color = Style::default().color);
+    }
     // By the address of what was read; the document holds it.
     let mut done: HashMap<usize, Paint> = HashMap::new();
     let mut failed = Ok(());
@@ -1855,11 +1859,8 @@ impl Lines {
                             to.apply(*pos).y,
                             to.apply(Point::new(pos.x, pos.y - height)).y,
                         );
-                        let scale = if *height > 0.0 {
-                            (y - top).abs() / height
-                        } else {
-                            1.0
-                        };
+                        // However the line is turned.
+                        let scale = (to.sx * to.sy - to.kx * to.ky).abs().sqrt();
                         out.push((y, (y - top).abs(), scale, numbers.clone()));
                     }
                     // The headings of a table that come again on the next

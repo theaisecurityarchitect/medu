@@ -1058,3 +1058,177 @@ fn the_most_a_code_holds_is_told_right() {
         assert!(err.contains(&format!("{most} fit")), "{err}");
     }
 }
+
+/// A document with one formula.
+fn formula(part: &str) -> String {
+    format!(r#"{{"medu":1,"content":[{{"type":"equation","formula":{part}}}]}}"#)
+}
+
+#[test]
+fn numbers_in_formulas_are_written_out() {
+    for (number, written) in [
+        ("0.00000015", "0.00000015"),
+        ("1.5e30", "1.5·1030"),
+        ("-2e-20", "−2·10−20"),
+        ("250", "250"),
+    ] {
+        let shown: String = text(&layout_of(&formula(number)), 0)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(shown, written, "{number}");
+    }
+}
+
+#[test]
+fn formulas_from_parts_have_a_limit() {
+    for part in [
+        format!("\"{}\"", "x".repeat(200_000)),
+        format!("[{}1]", "1,".repeat(200_000)),
+    ] {
+        let list = refused(&formula(&part));
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert!(list[0].1.contains("at most 100000"), "{list:?}");
+    }
+    let one = format!(r#"{{"type":"equation","tex":"{}"}},"#, "x".repeat(99_000));
+    let json = format!(r#"{{"medu":1,"content":[{}"x"]}}"#, one.repeat(12));
+    let list = refused(&json);
+    assert!(list[0].1.contains("too many signs"), "{list:?}");
+}
+
+#[test]
+fn what_is_said_about_lines_is_never_lost() {
+    let lines = r#"{"type":"lines","rows":[{"cells":["a"],"label":"q"}]}"#;
+    assert_refused(
+        &formula(&format!(r#"["x",{lines}]"#)),
+        "/content/0/formula",
+        "only the lines of the whole formula",
+    );
+    assert_refused(
+        &formula(&lines.replace("\"q\"", "\" \"")),
+        "/content/0/formula/rows/0/label",
+        "empty",
+    );
+}
+
+#[test]
+fn tiles_and_patterns_are_paints_wherever_paints_stand() {
+    for paint in [
+        r#"{"tile":["x"],"width":"5pt"}"#,
+        r##"{"pattern":"dots","color":"#f00"}"##,
+        r##"{"gradient":"linear","stops":["#f00","#00f"]}"##,
+    ] {
+        let json = format!(
+            r#"{{"medu":1,"content":[{{"type":"table","fill":{paint},"rows":[["a"]]}},{{"type":"paragraph","highlight":{paint},"text":"b"}}]}}"#
+        );
+        assert!(render(&json).expect(paint).warnings.is_empty());
+    }
+}
+
+#[test]
+fn equal_tiles_count_once() {
+    let one = r#"{"type":"rect","width":"3mm","height":"1mm","fill":{"tile":["o"]}},"#;
+    let json = format!(r#"{{"medu":1,"content":[{}"x"]}}"#, one.repeat(1500));
+    render(&json).expect("one tile");
+    assert_refused(
+        r#"{"medu":1,"content":[{"type":"rect","fill":{"tile":[["p. ",{"type":"page_number"}]]}}]}"#,
+        "/content/0/fill/tile",
+        "every page",
+    );
+}
+
+#[test]
+fn only_what_more_room_would_heal_is_made_smaller() {
+    let word = "Donaudampfschifffahrtsgesellschaft";
+    let size = |content: &str| {
+        let json = format!(
+            r#"{{"medu":1,"page":{{"width":"200pt","height":"200pt","margin":"10pt"}},"content":[{{"type":"fit","content":[{content},"next"]}}]}}"#
+        );
+        let mut scale = 0.0;
+        each(
+            &layout_of(&json).pages[0].frame,
+            Transform::IDENTITY,
+            &mut |item, ts| {
+                if let Item::Text(run) = item
+                    && run.text == "next"
+                {
+                    scale = ts.sx;
+                }
+            },
+        );
+        scale
+    };
+    let fixed = format!(r#"{{"type":"box","width":"30pt","content":["{word}"]}}"#);
+    assert_eq!(size(&fixed), 1.0);
+    let table = format!(r#"{{"type":"table","columns":["30pt","1fr"],"rows":[["{word}","b"]]}}"#);
+    assert_eq!(size(&table), 1.0);
+    let clipped = format!(r#"{{"type":"block","clip":true,"content":["{word}{word}"]}}"#);
+    assert_eq!(size(&clipped), 1.0);
+    let long = format!("\"{word}{word}\"");
+    assert!(size(&long) < 0.9);
+    let wide =
+        r#"{"type":"equation","numbering":"(1)","tex":"a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+r"}"#;
+    assert!(size(wide) < 0.9);
+    let plain = wide.replace(r#""numbering":"(1)","#, "");
+    // Nobody is told about versions that were only tried.
+    let json = format!(
+        r#"{{"medu":1,"page":{{"width":"200pt","height":"200pt","margin":"10pt"}},"content":[{{"type":"choose","options":[[{plain}],["short"]]}}]}}"#
+    );
+    let layout = layout_of(&json);
+    assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+    assert_eq!(all_text(&layout), "short");
+}
+
+#[test]
+fn only_the_line_that_is_too_wide_has_its_number_below() {
+    let json = r#"{"medu":1,"page":{"width":"200pt","height":"200pt","margin":"10pt"},"content":[
+        {"type":"equation","number_lines":true,"tex":"a &= b \\\\ c &= d+e+f+g+h+i+j+k+l+m+n+o \\\\ u &= v"}]}"#;
+    let runs = runs(&layout_of(json), 0);
+    let of = |text: &str| {
+        let found = runs.iter().find(|(t, ..)| t.contains(text));
+        found.unwrap_or_else(|| panic!("{text}: {runs:?}")).2
+    };
+    assert!((of("𝑎") - of("1")).abs() < 0.1);
+    assert!(of("2") > of("𝑐") + 5.0);
+    assert!((of("𝑢") - of("3")).abs() < 0.1);
+}
+
+#[test]
+fn cells_over_several_rows_keep_their_sides() {
+    let json = r##"{"medu":1,"content":[{"type":"table","columns":2,"row_gutter":"6pt","column_gutter":"6pt","stroke":"1pt #000000",
+        "rows":[[{"type":"cell","rowspan":3,"content":["a"]},"b"],["c"],["d"]]}]}"##;
+    let mut tall = 0;
+    each(
+        &layout_of(json).pages[0].frame,
+        Transform::IDENTITY,
+        &mut |item, _| {
+            if let Item::Shape(shape) = item
+                && let [PathItem::Move(a), PathItem::Line(b)] = shape.path.as_slice()
+                && b.y - a.y > 50.0
+            {
+                tall += 1;
+            }
+        },
+    );
+    assert_eq!(tall, 2);
+}
+
+#[test]
+fn numbers_of_turned_lines_have_their_size() {
+    let json = r#"{"medu":1,"line_numbers":true,"content":[
+        {"type":"rotate","angle":90,"reflow":true,"content":["one"]},"two"]}"#;
+    let mut sizes = Vec::new();
+    each(
+        &layout_of(json).pages[0].frame,
+        Transform::IDENTITY,
+        &mut |item, _| {
+            if let Item::Text(run) = item
+                && matches!(run.text.as_str(), "1" | "2")
+            {
+                sizes.push(run.size);
+            }
+        },
+    );
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(sizes[0], sizes[1]);
+}

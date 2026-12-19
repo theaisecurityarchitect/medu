@@ -14,10 +14,15 @@ pub use harfrust::font::glyph::color::CompositeMode;
 use crate::curve;
 use crate::font::Font;
 use crate::frame::Page;
-use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun, ellipse_path, rect_path};
+use crate::frame::{
+    Destination, Effect, Frame, ImageItem, Item, PathItem, Shape, TextRun, ellipse_path, rect_path,
+};
 use crate::geom::{Color, Point, Size, Stroke, Transform};
-use crate::image::{ImageFormat, Picture};
-use crate::paint::{Area, Gradient, GradientShape, Paint, PaintBase, Pattern, PatternKind, Tile};
+use crate::image::{Drawing, ImageFormat, Picture};
+pub use crate::paint::Spread;
+use crate::paint::{
+    Area, Gradient, GradientShape, Paint, PaintBase, Pattern, PatternKind, Placed, PlacedKind, Tile,
+};
 
 /// The most steps the drawing of one coloured glyph may have.
 const MAX_GLYPH_STEPS: usize = 4096;
@@ -128,17 +133,6 @@ pub fn tile_of(p: &Pattern) -> (f64, Vec<(Vec<PathItem>, Color)>) {
 /// A colour as red, green, blue and opacity from 0 to 1.
 pub type Rgba = [f32; 4];
 
-/// What happens beyond the ends of a gradient.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Spread {
-    /// The last colour goes on.
-    Pad,
-    /// The colours begin again.
-    Repeat,
-    /// The colours run back and forth.
-    Reflect,
-}
-
 /// What is painted with, with nothing left to look up. `ts` leads from the
 /// coordinates of the brush to those of the surface.
 #[derive(Debug, Clone, PartialEq)]
@@ -203,8 +197,49 @@ fn brush_of(paint: &Paint, canvas: &Canvas) -> Brush {
             ts: ts.pre_concat(Transform::rotate(t.angle)),
             tile: t.clone(),
         }),
+        Paint::Placed(p) => Some(placed_brush(p, canvas.origin)),
     };
     varied.unwrap_or_else(|| Brush::Solid(rgba(paint.color())))
+}
+
+fn placed_brush(p: &Placed, origin: Point) -> Brush {
+    let ts = Transform::translate(origin.x, origin.y).pre_concat(p.ts);
+    let colors = |stops: &[(f64, Color)]| {
+        stops
+            .iter()
+            .map(|(at, c)| (*at, rgba(*c)))
+            .collect::<Vec<_>>()
+    };
+    match &p.kind {
+        PlacedKind::Linear {
+            from,
+            to,
+            stops,
+            spread,
+        } => Brush::Linear {
+            ts,
+            from: *from,
+            to: *to,
+            stops: colors(stops),
+            spread: *spread,
+        },
+        PlacedKind::Radial {
+            from,
+            to,
+            stops,
+            spread,
+        } => Brush::Radial {
+            ts,
+            from: *from,
+            to: *to,
+            stops: colors(stops),
+            spread: *spread,
+        },
+        PlacedKind::Tile(tile) => Brush::Own {
+            ts,
+            tile: tile.clone(),
+        },
+    }
 }
 
 fn gradient_brush(g: &Gradient, ts: Transform, size: Size) -> Brush {
@@ -726,6 +761,7 @@ fn bitmap(font: &Font, id: GlyphId) -> Option<Art> {
                 width,
                 height,
                 dpi,
+                drawing: None,
             }),
             at,
         )
@@ -738,9 +774,27 @@ pub type Line<'a> = (&'a Stroke, Brush);
 /// Something a page is drawn on.
 pub trait Surface {
     /// Goes into other coordinates and cuts off what is outside an outline.
-    fn begin(&mut self, ts: Transform, clip: Option<&[PathItem]>) -> Result<(), String>;
+    fn begin(
+        &mut self,
+        ts: Transform,
+        clip: Option<&[PathItem]>,
+        even_odd: bool,
+    ) -> Result<(), String>;
     /// Undoes the last `begin`.
     fn end(&mut self);
+    /// What follows is the mask of the next layer.
+    fn begin_mask(&mut self) -> Result<(), String>;
+    /// The mask is complete. `alpha` says that only its opacity counts.
+    fn end_mask(&mut self, alpha: bool) -> Result<(), String>;
+    /// What follows is laid over what is there as one.
+    fn begin_layer(&mut self, effect: &Effect) -> Result<(), String>;
+    /// The end of the layer.
+    fn end_layer(&mut self, effect: &Effect) -> Result<(), String>;
+    /// Draws a drawing from a file, once or through its name.
+    fn drawing(&mut self, drawing: &Drawing, at: Transform) -> Result<bool, String> {
+        let _ = (drawing, at);
+        Ok(false)
+    }
     /// Draws an outline. `at` leads from its coordinates to the current ones,
     /// which brushes and strokes refer to.
     fn path(
@@ -768,6 +822,10 @@ pub trait Surface {
         smooth: bool,
         alt: Option<&str>,
     ) -> Result<(), String>;
+    /// What follows is a drawing with this description.
+    fn describe(&mut self, _alt: Option<&str>) {}
+    /// The end of the drawing.
+    fn described(&mut self, _alt: Option<&str>) {}
     /// An area that links somewhere, by its corners on the page.
     fn link(&mut self, _corners: [Point; 4], _to: &Destination, _id: u64) {}
 }
@@ -829,6 +887,28 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
+    /// A drawing from a file, stretched to the area of the picture and cut
+    /// off at its edges.
+    fn drawing(&mut self, item: &ImageItem, at: Point, depth: usize) -> Result<(), String> {
+        let Some(drawing) = &item.picture.drawing else {
+            return Ok(());
+        };
+        let size = drawing.frame.size;
+        let ts = Transform::translate(at.x, at.y)
+            .pre_concat(Transform::scale(item.size.w / size.w, item.size.h / size.h));
+        if !ts.is_drawable() {
+            return Ok(());
+        }
+        self.surface.describe(item.alt.as_deref());
+        if !self.surface.drawing(drawing, ts)? {
+            self.surface.begin(ts, Some(&rect_path(size)), false)?;
+            self.frame(&drawing.frame, Point::ZERO, ts, depth + 1)?;
+            self.surface.end();
+        }
+        self.surface.described(item.alt.as_deref());
+        Ok(())
+    }
+
     fn shape(&mut self, pos: Point, shape: &Shape, ts: Transform) -> Result<(), String> {
         if shape.path.is_empty() || (shape.fill.is_none() && shape.stroke.is_none()) {
             return Ok(());
@@ -893,6 +973,9 @@ impl Walker<'_> {
             match item {
                 Item::Text(run) => self.text(p, run, ts)?,
                 Item::Shape(shape) => self.shape(p, shape, ts)?,
+                Item::Image(item) if item.picture.drawing.is_some() => {
+                    self.drawing(item, p, depth)?;
+                }
                 Item::Image(item) => self.surface.picture(
                     &item.picture,
                     Transform::translate(p.x, p.y),
@@ -900,7 +983,9 @@ impl Walker<'_> {
                     item.smooth,
                     item.alt.as_deref(),
                 )?,
-                Item::Group(g) if g.transform.is_identity() && g.clip.is_none() => {
+                Item::Group(g)
+                    if g.transform.is_identity() && g.clip.is_none() && g.effect.is_none() =>
+                {
                     self.frame(&g.frame, p, ts, depth + 1)?;
                 }
                 Item::Group(g) => {
@@ -909,8 +994,25 @@ impl Walker<'_> {
                     if !inner.is_drawable() {
                         continue;
                     }
-                    self.surface.begin(local, g.clip.as_deref())?;
-                    self.frame(&g.frame, Point::ZERO, inner, depth + 1)?;
+                    let effect = g.effect.as_deref();
+                    self.surface.begin(
+                        local,
+                        g.clip.as_deref(),
+                        effect.is_some_and(|e| e.even_odd),
+                    )?;
+                    match effect.filter(|e| e.is_layer()) {
+                        None => self.frame(&g.frame, Point::ZERO, inner, depth + 1)?,
+                        Some(effect) => {
+                            if let Some(mask) = &effect.mask {
+                                self.surface.begin_mask()?;
+                                self.frame(&mask.frame, Point::ZERO, inner, depth + 1)?;
+                                self.surface.end_mask(mask.alpha)?;
+                            }
+                            self.surface.begin_layer(effect)?;
+                            self.frame(&g.frame, Point::ZERO, inner, depth + 1)?;
+                            self.surface.end_layer(effect)?;
+                        }
+                    }
                     self.surface.end();
                 }
                 Item::Link(to, size, id) => {

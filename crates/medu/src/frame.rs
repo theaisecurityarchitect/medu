@@ -297,6 +297,96 @@ pub struct Group {
     pub clip: Option<Vec<PathItem>>,
     /// The elements of the document the content belongs to, outermost first.
     pub tags: Vec<Tag>,
+    /// How the content as a whole is laid over what is below. It is found
+    /// only within drawings that were read from a file.
+    pub effect: Option<Box<Effect>>,
+}
+
+/// How content is laid over what is below it, as one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Effect {
+    /// How much is seen of it, from 0 to 1.
+    pub opacity: f64,
+    /// Whether colours within it are mixed only with each other.
+    pub isolated: bool,
+    /// How its colours are mixed with those below.
+    pub mix: Mix,
+    /// What lets parts of it through.
+    pub mask: Option<Mask>,
+    /// Whether the outline it is cut off at follows the even-odd rule.
+    pub even_odd: bool,
+}
+
+impl Default for Effect {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            isolated: false,
+            mix: Mix::Normal,
+            mask: None,
+            even_odd: false,
+        }
+    }
+}
+
+impl Effect {
+    /// Whether the content has to be drawn on its own first.
+    pub fn is_layer(&self) -> bool {
+        self.opacity < 1.0 || self.isolated || self.mix != Mix::Normal || self.mask.is_some()
+    }
+}
+
+/// Content that says how much of other content is seen at each place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mask {
+    /// The content, in the coordinates of what is masked.
+    pub frame: Arc<Frame>,
+    /// Whether only its opacity counts, not how bright it is.
+    pub alpha: bool,
+}
+
+/// How colours are mixed with those below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Mix {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl Mix {
+    /// All of them, with their names in CSS.
+    pub const ALL: [(Self, &str); 16] = [
+        (Self::Normal, "normal"),
+        (Self::Multiply, "multiply"),
+        (Self::Screen, "screen"),
+        (Self::Overlay, "overlay"),
+        (Self::Darken, "darken"),
+        (Self::Lighten, "lighten"),
+        (Self::ColorDodge, "color-dodge"),
+        (Self::ColorBurn, "color-burn"),
+        (Self::HardLight, "hard-light"),
+        (Self::SoftLight, "soft-light"),
+        (Self::Difference, "difference"),
+        (Self::Exclusion, "exclusion"),
+        (Self::Hue, "hue"),
+        (Self::Saturation, "saturation"),
+        (Self::Color, "color"),
+        (Self::Luminosity, "luminosity"),
+    ];
 }
 
 /// What a part of a page is for those who do not see it.
@@ -456,6 +546,7 @@ impl Frame {
                 transform: Transform::IDENTITY,
                 clip: None,
                 tags: Vec::new(),
+                effect: None,
             }),
         ));
     }
@@ -530,6 +621,7 @@ impl Frame {
                 transform: Transform::IDENTITY,
                 clip: None,
                 tags,
+                effect: None,
             }),
         ));
     }
@@ -546,6 +638,7 @@ impl Frame {
                     transform,
                     clip: None,
                     tags: Vec::new(),
+                    effect: None,
                 }),
             ));
         }
@@ -605,6 +698,7 @@ impl Frame {
                 transform: Transform::IDENTITY,
                 clip: Some(Border::new(size, stroke, radius).inside()),
                 tags: Vec::new(),
+                effect: None,
             }),
         ));
     }

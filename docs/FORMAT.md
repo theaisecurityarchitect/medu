@@ -366,6 +366,8 @@ Content can also follow the room there is:
 - `fit` makes its content smaller until it fits `width` and `height`; by default
   all the width there is and the height of the page. Text gets more words in a
   line as it shrinks. With `"grow": true` smaller content is made larger.
+  What is too wide for a box or a column of a fixed width inside of it does
+  not count, as it would stay so.
 - `choose` takes the first of its `options` that fits, or the last one if none
   does. What is counted or referred to cannot stand in it (headings, figures,
   footnotes, citations, numbered equations), because one version is shown.
@@ -502,7 +504,8 @@ A **tile** is content of your own that is repeated, such as a word, a logo or
 a few shapes: `tile` is an array of blocks, as large as it needs to be or as
 `width` and `height` say (then the rest is cut off), with a `gap` between
 repetitions and an `angle`. It holds nothing that is counted or listed, such as
-headings and footnotes, and no other tiles; a screen reader leaves it out.
+headings and footnotes, no numbers of pages, and no other tiles; a screen
+reader leaves it out. A document has at most 1000 different tiles.
 
 All are fitted to the shape, or on text to the whole paragraph; a box in a
 line has paragraphs of its own. With
@@ -663,9 +666,11 @@ program writes.
 ```
 
 A string holds plain signs: every letter is a variable, `*` and `-` become the
-signs of mathematics, and LaTeX in it is an error. An array puts parts one
+signs of mathematics, and LaTeX in it is an error. A number is written out, or
+with a power of ten if it is very large or small. An array puts parts one
 after the other. Words from the data belong in a `text`. The other parts have a
-`type`:
+`type`. Numbers, labels and tags belong to the lines of the whole formula, so
+`lines` is then the outermost part.
 
 | `type` | |
 |---|---|
@@ -701,8 +706,29 @@ after the other. Words from the data belong in a `text`. The other parts have a
 `--file logo=path/to/file.png` on the command line, `Files` in the library),
 or a `data:` address with base64 content. Medu opens no files and no web
 addresses by itself; a name that was not handed over is an error. PNG, JPEG,
-GIF (first frame) and WebP are read; the kind is told from the content, not
+GIF (first frame), WebP and SVG are read; the kind is told from the content, not
 from the name.
+
+An **SVG** stays a drawing: it is sharp at every size, and its letters are text
+in the PDF. Read are shapes, strokes and markers, groups and `use`, gradients
+and patterns, clipping and masks, opacity and the mixing of colours, text with
+`tspan`, style sheets with simple selectors, and the common filters (blur,
+shadow, colours, offset, merging; these become pixels). Text uses the fonts
+Medu was given, not those of the computer. Left out with a warning are text
+along a path, HTML in a drawing and rarer filters; scripts and animations are
+ignored. A picture in an SVG has to be written into it as a `data:` address, or
+be handed over like the others; nothing is fetched. A width without a unit
+counts 96 to the inch, as in a browser.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "image", "width": "3cm", "alt": "A blue ring",
+      "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0MCAyMCI+PGNpcmNsZSBjeD0iMjAiIGN5PSIxMCIgcj0iNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMjU2M2ViIiBzdHJva2Utd2lkdGg9IjMiLz48L3N2Zz4=" }
+  ]
+}
+```
 
 Without a size a picture has its own, by the resolution the file states (72
 dpi if it states none), and is made smaller if it does not fit. With `width`
@@ -712,7 +738,8 @@ everything, `stretch` distorts. `align` places a picture that is narrower
 than the space; `alt` describes it for those who cannot see it.
 
 A picture may have 40 million pixels, all pictures of a document together
-250 million (`Limits::max_image_pixels`, `max_total_image_pixels`).
+250 million (`Limits::max_image_pixels`, `max_total_image_pixels`). An SVG may
+have 32 MB, a million nodes and 500 000 drawn things.
 
 ## Figures, references and contents
 
@@ -1347,7 +1374,8 @@ tell, the fix:
 
 Input is treated as hostile. The limits, all adjustable through `Limits` in
 the library: 16 MB of input, 48 elements inside one another, 2000 pages,
-256 KB per paragraph, and 30 seconds for the literature and the layout of the
+256 KB per paragraph, 100 000 signs and parts in a formula and a million in all
+formulas, and 30 seconds for the literature and the layout of the
 whole document together. A citation style may do only so much work for the
 sources it is given. A document has at most 20 000 works and 1000 in one
 citation.

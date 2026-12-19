@@ -37,6 +37,8 @@ fn decode(picture: &Picture) -> Result<(u32, u32, Vec<[u8; 4]>), String> {
         ImageFormat::Jpeg => jpeg_pixels(data),
         ImageFormat::Gif => gif_pixels(data, u64::from(picture.width) * u64::from(picture.height)),
         ImageFormat::WebP => webp_pixels(data),
+        // Drawn elsewhere.
+        ImageFormat::Svg => Err("it is a drawing".into()),
     }
 }
 

@@ -223,7 +223,19 @@ fn guess_delimiter(text: &str) -> Result<char, String> {
         c => format!("\"{c}\""),
     };
     let mut even = found.iter().filter(|(.., even)| *even);
+    let most = found.iter().max_by_key(|(_, cells, _)| *cells);
     match (even.next(), even.next()) {
+        // Commas in amounts of money can divide every line evenly, while
+        // one line has a cell too few or too many.
+        (Some((c, cells, _)), None)
+            if let Some((other, more, _)) = most.filter(|m| m.1 > *cells) =>
+        {
+            Err(format!(
+                "{} divides the first line into {more} cells, but not all other lines; {} divides every line into {cells}. Say which it is (--separator <sign>), or repair the lines",
+                shown(*other),
+                shown(*c)
+            ))
+        }
         (Some((c, ..)), None) => Ok(*c),
         (Some((a, ..)), Some((b, ..))) => Err(format!(
             "the table can be divided at {} or at {}. Say which it is (--separator <sign>), or put cells that hold the other sign in quotation marks",
@@ -569,6 +581,19 @@ mod tests {
                 vec![Value::Null, json!("8")]
             ]
         );
+    }
+
+    #[test]
+    fn a_damaged_line_is_not_hidden_by_commas_in_amounts() {
+        let text = b"Name;Ort;Betrag, EUR\nA;K;1,50\nB;2,75\n";
+        let e = read(text, CsvOptions::default()).expect_err("ambiguous");
+        assert!(e.contains("3 cells") && e.contains("--separator"), "{e}");
+        let told = CsvOptions {
+            delimiter: Some(';'),
+            ..CsvOptions::default()
+        };
+        let e = read(text, told).expect_err("a cell is missing");
+        assert!(e.contains("line 3"), "{e}");
     }
 
     #[test]

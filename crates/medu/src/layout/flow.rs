@@ -1473,6 +1473,12 @@ impl Flow<'_, '_, '_> {
             for (gap, line) in lines {
                 self.space(gap, LEADING);
                 let h = line.size.h;
+                if full.is_finite() && h > full + 0.5 {
+                    self.engine.warn(format!(
+                        "a line of a formula is {:.0} pt higher than its page, and the rest is cut off",
+                        h - full
+                    ));
+                }
                 if !self.make_room(h, h)? {
                     return Ok(());
                 }
@@ -2497,7 +2503,7 @@ fn layout_image(
     use model::ImageFit;
     const MAX: Abs = 1.0e6;
     let picture = engine.picture(&img.src)?;
-    let (pw, ph) = (f64::from(picture.width), f64::from(picture.height));
+    let Size { w: pw, h: ph } = picture.natural();
     let ratio = pw / ph;
     let fs = style.size;
     let base = |v: Abs| if v.is_finite() { v } else { 0.0 };
@@ -2733,7 +2739,8 @@ fn layout_equation(
     let number = equation_number(engine, known.as_ref(), style, width)?;
     let room = number.as_ref().map_or(0.0, |n| n.size.w);
     let lines = matches!(&formula.body, crate::math::Math::Table(t) if t.lines);
-    let mut frame = beside(body, number, room, lines, style, width);
+    let reach = (0.0, body.size.w);
+    let mut frame = beside(body, reach, number, room, lines, style, width);
     if let Some(known) = known {
         frame.prepend(Point::ZERO, Item::Anchor(known.anchor));
     }
@@ -2741,7 +2748,10 @@ fn layout_equation(
 }
 
 fn too_wide(engine: &mut Engine, formula: Abs, width: Abs) {
-    if width.is_finite() && formula > width + 0.5 {
+    if width.is_finite() {
+        engine.overflow = engine.overflow.max(formula - width);
+    }
+    if width.is_finite() && formula > width + 0.5 && !engine.trying {
         engine.warn(format!(
             "a formula is {:.0} pt wider than its column; break it into lines with \\\\",
             formula - width
@@ -2762,7 +2772,12 @@ fn equation_lines(
     let lines = match super::math::lines(engine, formula, style, fonts)? {
         Some(lines) if !lines.is_empty() => lines,
         _ if e.number_lines => {
-            vec![(0.0, super::math::block(engine, formula, style, fonts)?)]
+            let frame = super::math::block(engine, formula, style, fonts)?;
+            vec![super::math::SetLine {
+                gap: 0.0,
+                reach: (0.0, frame.size.w),
+                frame,
+            }]
         }
         _ => return Ok(None),
     };
@@ -2778,8 +2793,8 @@ fn equation_lines(
         known
     };
     known.resize(lines.len(), None);
-    if let Some((_, line)) = lines.first() {
-        too_wide(engine, line.size.w, width);
+    if let Some(line) = lines.first() {
+        too_wide(engine, line.frame.size.w, width);
     }
     let mut numbers = Vec::with_capacity(lines.len());
     for known in &known {
@@ -2789,9 +2804,10 @@ fn equation_lines(
     let room = numbers.iter().flatten().map(|n| n.size.w);
     let room = room.fold(0.0, f64::max);
     let mut out = Vec::with_capacity(lines.len());
-    for (((gap, mut line), known), number) in lines.into_iter().zip(known).zip(numbers) {
+    for ((set, known), number) in lines.into_iter().zip(known).zip(numbers) {
+        let (gap, mut line) = (set.gap, set.frame);
         line.tag(tags.clone());
-        let mut frame = beside(line, number, room, false, style, width);
+        let mut frame = beside(line, set.reach, number, room, false, style, width);
         if let Some(known) = known {
             frame.prepend(Point::ZERO, Item::Anchor(known.anchor));
         }
@@ -2826,6 +2842,7 @@ fn equation_number(
 /// several lines.
 fn beside(
     body: Frame,
+    reach: (Abs, Abs),
     number: Option<Frame>,
     room: Abs,
     lines: bool,
@@ -2862,7 +2879,9 @@ fn beside(
     }
     let (mut top, mut at, mut height) = (0.0, 0.0, 0.0);
     if let Some(number) = &number {
-        at = if crowded {
+        let (from, to) = (x + reach.0, x + reach.1);
+        let taken = if rtl { from < room + gap } else { to > free };
+        at = if crowded && taken {
             // No room beside it: the number goes below.
             size.h + gap
         } else if lines {
@@ -3582,7 +3601,12 @@ pub fn layout_block(
             expand,
         }
     };
-    let frames = layout_flow(engine, &b.content.0, style, inner)?;
+    let lay = |engine: &mut Engine| layout_flow(engine, &b.content.0, style, inner);
+    let frames = match b.width {
+        _ if b.clip => engine.apart(f64::INFINITY, lay)?,
+        Sizing::Rel(rel) if rel.ratio == 0.0 => engine.apart(regions.width - width, lay)?,
+        _ => lay(engine)?,
+    };
     let stroke = resolve_strokes(&b.stroke, style.size, None);
     let fill = b.fill.resolve(None);
     let count = frames.len();
@@ -4258,9 +4282,11 @@ fn layout_fitted(
             full: regions.full,
             ..Regions::unbounded(width)
         };
-        let frames = layout_flow(engine, content, &st, room)?;
-        let frame = frames.into_iter().next().unwrap_or_default();
+        let trying = std::mem::replace(&mut engine.trying, true);
+        let frames = layout_flow(engine, content, &st, room);
+        engine.trying = trying;
         let over = std::mem::replace(&mut engine.overflow, before);
+        let frame = frames?.into_iter().next().unwrap_or_default();
         let size = if over > 1e-6 {
             Size::new(frame.size.w.max(width + over), frame.size.h)
         } else {
@@ -4275,7 +4301,14 @@ fn layout_fitted(
             let last = c.options.len().saturating_sub(1);
             for (i, option) in c.options.iter().enumerate() {
                 let (frame, size) = lay(engine, &option.0, room.w)?;
-                if i == last || fits(size, 1.0) {
+                let found = fits(size, 1.0);
+                if i == last && !found && size.w > room.w + 0.5 {
+                    engine.warn(format!(
+                        "none of the versions fits; the last one is {:.0} pt too wide",
+                        size.w - room.w
+                    ));
+                }
+                if i == last || found {
                     return Ok((frame, st));
                 }
             }
@@ -4597,10 +4630,12 @@ fn layout_shape(
             expand: fixed_w.is_some(),
             ..Regions::unbounded((avail - inset.horizontal()).max(0.0))
         };
-        let f = layout_flow(engine, &content.0, &st, r)?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let lay = |engine: &mut Engine| layout_flow(engine, &content.0, &st, r);
+        let frames = match width {
+            Sizing::Rel(rel) if rel.ratio == 0.0 => engine.apart(regions.width - avail, lay)?,
+            _ => lay(engine)?,
+        };
+        let f = frames.into_iter().next().unwrap_or_default();
         let mut w = f.size.w + inset.horizontal();
         let mut h = f.size.h + inset.vertical();
         if ellipse.is_some() {
@@ -4710,14 +4745,18 @@ pub fn layout_in_gap(
             };
             // Text alone keeps its baseline.
             let only_text = b.content.0.len() == 1 && matches!(&b.content.0[0], Node::Par(_));
-            let inner = if only_text && let Node::Par(p) = &b.content.0[0] {
-                let pst = st.apply(&p.style);
-                layout_inline_block(engine, &p.text.0, &pst, r)?
-            } else {
-                layout_flow(engine, &b.content.0, &st, r)?
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
+            let lay = |engine: &mut Engine| -> Result<Frame> {
+                if only_text && let Node::Par(p) = &b.content.0[0] {
+                    let pst = st.apply(&p.style);
+                    return layout_inline_block(engine, &p.text.0, &pst, r);
+                }
+                let frames = layout_flow(engine, &b.content.0, &st, r)?;
+                Ok(frames.into_iter().next().unwrap_or_default())
+            };
+            let inner = match (b.width, fixed_w) {
+                _ if b.clip => engine.apart(f64::INFINITY, lay)?,
+                (Sizing::Rel(rel), Some(w)) if rel.ratio == 0.0 => engine.apart(width - w, lay)?,
+                _ => lay(engine)?,
             };
             let baseline = inner.baseline.map(|bl| bl + inset.top);
             let mut f = pad_frame(inner, inset);

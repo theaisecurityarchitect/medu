@@ -410,6 +410,35 @@ pub fn bounds(items: &[PathItem]) -> Option<(Point, Point)> {
     (min.x <= max.x).then_some((min, max))
 }
 
+/// How long an outline is, curves measured in short straight pieces.
+pub fn length(items: &[PathItem]) -> f64 {
+    const PIECES: u32 = 32;
+    let (mut start, mut last, mut sum) = (Point::ZERO, Point::ZERO, 0.0);
+    for item in items {
+        let before = last;
+        let mut to = |p: Point| {
+            sum += (p.x - last.x).hypot(p.y - last.y);
+            last = p;
+        };
+        match *item {
+            PathItem::Move(p) => (start, last) = (p, p),
+            PathItem::Line(p) => to(p),
+            PathItem::Cubic(a, b, c) => {
+                for i in 1..=PIECES {
+                    let t = f64::from(i) / f64::from(PIECES);
+                    let u = 1.0 - t;
+                    to(scaled(before, u * u * u)
+                        + scaled(a, 3.0 * u * u * t)
+                        + scaled(b, 3.0 * u * t * t)
+                        + scaled(c, t * t * t));
+                }
+            }
+            PathItem::Close => to(start),
+        }
+    }
+    sum
+}
+
 /// Stretches an outline.
 pub fn stretch(items: &mut [PathItem], sx: f64, sy: f64) {
     each_point(items, |p| Point::new(p.x * sx, p.y * sy));
@@ -554,12 +583,23 @@ impl Scanner<'_> {
 
 /// Reads the notation SVG uses for outlines.
 pub fn parse_svg_path(text: &str) -> Result<Vec<PathItem>, String> {
+    let (items, error) = read_svg_path(text);
+    error.map_or(Ok(items), Err)
+}
+
+/// Reads an outline up to the first mistake, and says what that is.
+pub fn read_svg_path(text: &str) -> (Vec<PathItem>, Option<String>) {
+    let mut pen = Pen::default();
+    let error = draw_svg_path(text, &mut pen).err();
+    (pen.items, error)
+}
+
+fn draw_svg_path(text: &str, pen: &mut Pen) -> Result<(), String> {
     let mut s = Scanner {
         bytes: text.as_bytes(),
         text,
         pos: 0,
     };
-    let mut pen = Pen::default();
     // The kind of curve the last segment was; only such a one is continued.
     let mut previous = b' ';
     let mut first = true;
@@ -625,7 +665,7 @@ pub fn parse_svg_path(text: &str) -> Result<Vec<PathItem>, String> {
                     let (rx, ry, turn) = (s.number()?, s.number()?, s.number()?);
                     let (large, sweep) = (s.flag()?, s.flag()?);
                     let end = point(&mut s)?;
-                    arc(&mut pen, rx.abs(), ry.abs(), turn, large, sweep, end);
+                    arc(pen, rx.abs(), ry.abs(), turn, large, sweep, end);
                 }
                 _ => {
                     return Err(format!(
@@ -644,7 +684,7 @@ pub fn parse_svg_path(text: &str) -> Result<Vec<PathItem>, String> {
             }
         }
     }
-    Ok(pen.items)
+    Ok(())
 }
 
 /// Draws a part of an ellipse up to `end` with cubic curves.

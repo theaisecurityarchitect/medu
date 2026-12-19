@@ -263,6 +263,16 @@ pub fn block(
     Ok(piece.into_frame())
 }
 
+/// A line of a formula that is set on its own.
+pub struct SetLine {
+    /// The space before it.
+    pub gap: Abs,
+    /// The line, as wide as the widest one.
+    pub frame: Frame,
+    /// From where to where it is filled.
+    pub reach: (Abs, Abs),
+}
+
 /// Sets the lines of a formula of its own one by one, each with the space
 /// before it. All are equally wide, so that they stay aligned. `None` if the
 /// formula has no lines.
@@ -271,7 +281,7 @@ pub fn lines(
     formula: &Formula,
     style: &Rc<Style>,
     fonts: Option<&[String]>,
-) -> Result<Option<Vec<(Abs, Frame)>>> {
+) -> Result<Option<Vec<SetLine>>> {
     let Math::Table(table) = &formula.body else {
         return Ok(None);
     };
@@ -1504,7 +1514,7 @@ impl<'e, 'a> Setter<'e, 'a> {
         t: &Table,
         place: Place,
         out: &mut Vec<Piece>,
-        mut apart: Option<&mut Vec<(Abs, Frame)>>,
+        mut apart: Option<&mut Vec<SetLine>>,
     ) -> Result<()> {
         let em = self.em(place);
         let cell = match t.size {
@@ -1610,6 +1620,7 @@ impl<'e, 'a> Setter<'e, 'a> {
             y += a;
             above = a + d;
             baselines.push(y);
+            let mut reach = (width, 0.0_f64);
             for (i, piece) in cells.into_iter().enumerate() {
                 let rest = widths[i] - piece.width;
                 let dx = match align(i) {
@@ -1618,6 +1629,9 @@ impl<'e, 'a> Setter<'e, 'a> {
                     ColumnAlign::Right => rest,
                 };
                 let at = Point::new(starts[i] + dx, y);
+                if !piece.items.is_empty() {
+                    reach = (reach.0.min(at.x), reach.1.max(at.x + piece.width));
+                }
                 items.extend(piece.items.into_iter().map(|(p, item)| (p + at, item)));
             }
             y += d;
@@ -1625,7 +1639,11 @@ impl<'e, 'a> Setter<'e, 'a> {
                 let mut row = Piece::new(std::mem::take(&mut items), width, 0.0, a + d);
                 row.lower(-(y - d));
                 (row.ascent, row.descent) = (a, d);
-                rows.push((before, row.into_frame()));
+                rows.push(SetLine {
+                    gap: before,
+                    frame: row.into_frame(),
+                    reach,
+                });
             }
         }
         if count > 0 && t.horizontal.contains(&count) {

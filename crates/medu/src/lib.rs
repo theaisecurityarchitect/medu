@@ -17,6 +17,7 @@ pub mod bib;
 mod border;
 pub mod curve;
 pub mod decode;
+mod drawing;
 pub mod export;
 pub mod font;
 pub mod frame;

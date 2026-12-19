@@ -64,6 +64,11 @@ pub struct Variant {
     pub bold: bool,
     /// Whether they are slanted; by default variables are.
     pub italic: Option<bool>,
+    /// Whether the family was said where the letters stand, so that nothing
+    /// around them changes it.
+    pub own_family: bool,
+    /// The same for the weight.
+    pub own_bold: bool,
 }
 
 /// How large a formula is set.

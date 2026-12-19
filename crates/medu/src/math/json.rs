@@ -18,6 +18,41 @@ use crate::{keyword, object};
 /// LaTeX included.
 const MAX_DEPTH: usize = 80;
 
+/// The most signs and parts a formula may have.
+const MAX_PARTS: usize = 100_000;
+
+/// Counts signs or parts of a formula. `false` if there are too many, which
+/// is said once.
+pub fn take(n: usize, cx: &mut Cx) -> bool {
+    let left = cx.formula_left.unwrap_or(MAX_PARTS);
+    let message = if n > cx.formula_room {
+        if std::mem::replace(&mut cx.formulas_told.1, true) {
+            return false;
+        }
+        "the formulas of the document have too many signs and parts".to_owned()
+    } else if n > left {
+        if std::mem::replace(&mut cx.formulas_told.0, true) {
+            return false;
+        }
+        format!("a formula has at most {MAX_PARTS} signs and parts")
+    } else {
+        cx.formula_room -= n;
+        cx.formula_left = cx.formula_left.map(|_| left - n);
+        return true;
+    };
+    cx.error(message, None);
+    false
+}
+
+/// A name or a tag, which is not empty.
+fn named(key: &str, name: Option<&String>, cx: &mut Cx) {
+    if name.is_some_and(|n| n.trim().is_empty()) {
+        cx.key(key, |cx| {
+            cx.error("this is empty", Some("leave it out".into()))
+        });
+    }
+}
+
 /// A formula, or a part of one, put together from JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Part(pub Math);
@@ -240,6 +275,8 @@ impl Decode for LineRow {
                 if m.contains_key("number") && line.number && line.tag.is_some() {
                     cx.error("a line has a number or a tag, not both", None);
                 }
+                named("label", line.label.as_ref(), cx);
+                named("tag", line.tag.as_ref(), cx);
                 Some(Self(line))
             }
             Value::Array(_) => Vec::decode(v, cx).map(|cells| {
@@ -273,9 +310,24 @@ const KINDS: &[&str] = &[
 
 impl Decode for Part {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        // The outermost part begins the count of a formula.
+        if cx.formula_left.is_none() {
+            cx.formula_left = Some(MAX_PARTS);
+            cx.formulas_told.0 = false;
+            let part = Self::decode(v, cx);
+            cx.formula_left = None;
+            return part;
+        }
+        let count = match v {
+            Value::String(s) => s.len().max(1),
+            _ => 1,
+        };
+        if !take(count, cx) {
+            return None;
+        }
         match v {
             Value::String(s) => signs(s, cx).map(Self),
-            Value::Number(n) => signs(&n.to_string(), cx).map(Self),
+            Value::Number(n) => number(n, cx).map(Self),
             Value::Array(_) => {
                 let parts = cx.nested(|cx| Vec::<Self>::decode(v, cx))?;
                 Some(Self(Math::Row(parts.into_iter().map(|p| p.0).collect())))
@@ -319,9 +371,58 @@ impl Decode for Part {
             add("styled", StyledPart::schema(defs));
             add("cancel", CancelPart::schema(defs));
             add("boxed", BoxedPart::schema(defs));
+            let marks: Vec<&str> = ACCENTS.iter().map(|(name, ..)| *name).collect();
+            let marks = [marks, vec!["overline", "underline"]].concat();
+            defs.refine("AccentPart", "mark", json!({ "enum": marks }));
+            let one = |key: &str| json!({ "required": [key], "properties": { key: { "not": { "type": "null" } } } });
+            defs.refine("ScriptsPart", "", json!({ "anyOf": [one("above"), one("below")] }));
+            defs.refine("OperatorPart", "name", json!({ "pattern": "\\S" }));
+            for key in ["label", "tag"] {
+                defs.refine("LineParts", key, json!({ "pattern": "\\S" }));
+            }
+            let signs: String = (0x21..0x3000)
+                .filter_map(char::from_u32)
+                .filter(|c| is_bracket(*c))
+                .flat_map(|c| ['\\', c].into_iter().skip(usize::from(!c.is_ascii())))
+                .collect();
+            for name in ["FencedPart", "MatrixPart"] {
+                for key in ["open", "close"] {
+                    defs.refine(name, key, json!({ "pattern": format!("^\\s*[{signs}]\\s*$") }));
+                }
+            }
             json!({ "description": "A formula or a part of one.", "anyOf": variants })
         })
     }
+}
+
+/// A number, written out. Very large and very small ones are written with a
+/// power of ten.
+fn number(n: &serde_json::Number, cx: &mut Cx) -> Option<Math> {
+    let written = n.to_string();
+    let value = match n.as_f64() {
+        Some(v) if written.contains(['e', 'E']) => v,
+        _ => return signs(&written, cx),
+    };
+    if value == 0.0 || (1e-12..1e21).contains(&value.abs()) {
+        return signs(&value.to_string(), cx);
+    }
+    let written = format!("{value:e}");
+    let (digits, power) = written.split_once('e')?;
+    Some(Math::Row(vec![
+        signs(digits, cx)?,
+        signs("·", cx)?,
+        Math::Scripts {
+            base: Box::new(Math::Group(Box::new(signs("10", cx)?))),
+            below: None,
+            above: Some(Box::new(signs(power, cx)?)),
+        },
+    ]))
+}
+
+/// Whether a sign can stand at either side of something.
+fn is_bracket(c: char) -> bool {
+    matches!(class_of(c), Class::Opening | Class::Closing | Class::Fence) && !matches!(c, '!' | '?')
+        || matches!(c, '/' | '\\')
 }
 
 /// A string: every character is a sign.
@@ -372,13 +473,7 @@ fn bracket(key: &str, given: Option<String>, cx: &mut Cx) -> Option<char> {
     let given = given?;
     let mut chars = given.trim().chars();
     match (chars.next(), chars.next()) {
-        (Some(c), None)
-            if matches!(class_of(c), Class::Opening | Class::Closing | Class::Fence)
-                && !matches!(c, '!' | '?')
-                || matches!(c, '/' | '\\') =>
-        {
-            Some(c)
-        }
+        (Some(c), None) if is_bracket(c) => Some(c),
         _ => {
             cx.key(key, |cx| {
                 cx.error(
@@ -427,6 +522,9 @@ fn object(m: &Map<String, Value>, cx: &mut Cx) -> Option<Math> {
     Some(match kind {
         "tex" => {
             let p: TexPart = decode_map(m, cx);
+            if !take(p.tex.len(), cx) {
+                return None;
+            }
             let wrong = match parse(&p.tex) {
                 Ok(f) if f.lines.iter().all(LineMark::is_usual) => return Some(f.body),
                 Ok(_) => (
@@ -600,10 +698,20 @@ fn object(m: &Map<String, Value>, cx: &mut Cx) -> Option<Math> {
             if family.is_some() || p.bold.is_some() || p.italic.is_some() {
                 inner.restyle(&|v: &mut Variant| {
                     // What was said further inside stays.
-                    if let (Some(f), Alphabet::Plain) = (family, v.alphabet) {
+                    if let Some(f) = family
+                        && !v.own_family
+                        && v.alphabet == Alphabet::Plain
+                    {
                         v.alphabet = f;
+                        v.own_family = true;
                     }
-                    v.bold |= p.bold == Some(true);
+                    if let Some(bold) = p.bold
+                        && !v.own_bold
+                        && !v.bold
+                    {
+                        v.bold = bold;
+                        v.own_bold = true;
+                    }
                     v.italic = v.italic.or(p.italic);
                 });
             }
@@ -649,5 +757,26 @@ pub fn formula(part: &Part, cx: &mut Cx) -> Option<Formula> {
         );
         return None;
     }
-    Some(Formula::of(body))
+    let mut of = Formula::of(body);
+    if lost_marks(&mut of.body, true) {
+        cx.error(
+            "only the lines of the whole formula have numbers, labels and tags; these lines stand inside of another part",
+            Some("make the \"lines\" the outermost part, or leave out \"number\", \"label\" and \"tag\"".into()),
+        );
+        return None;
+    }
+    Some(of)
+}
+
+/// Whether something is said about lines that are not those of the formula.
+fn lost_marks(m: &mut Math, outermost: bool) -> bool {
+    if let Math::Table(t) = m
+        && !(outermost && t.lines)
+        && !t.marks.iter().all(LineMark::is_usual)
+    {
+        return true;
+    }
+    let mut lost = false;
+    m.inside(&mut |m| lost |= lost_marks(m, false));
+    lost
 }

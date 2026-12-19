@@ -545,7 +545,7 @@ impl Decode for Highlight {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
         match v {
             Value::Bool(true) => return Some(Self::marker()),
-            Value::Object(m) if !m.contains_key("gradient") && !m.contains_key("pattern") => {
+            Value::Object(m) if !Paint::is_meant(m) => {
                 return HighlightParts::decode(v, cx).map(|p| Self::On(p.into()));
             }
             _ => {}
@@ -1489,7 +1489,10 @@ impl Decode for RowSpec {
         defs.refine(
             "Row",
             "height",
-            json!({ "not": { "type": "string", "pattern": "fr\\s*$" } }),
+            json!({
+                "minimum": 0,
+                "not": { "type": "string", "pattern": "fr\\s*$|^\\s*-[^%]*$" }
+            }),
         );
         json!({ "anyOf": [cells, row] })
     }
@@ -1529,11 +1532,14 @@ pub struct CellFill {
 
 impl Decode for CellFill {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
-        let Value::Object(map) = v else {
-            return Fill::decode(v, cx).map(|all| Self {
-                all,
-                ..Default::default()
-            });
+        let map = match v {
+            Value::Object(map) if !Paint::is_meant(map) => map,
+            _ => {
+                return Fill::decode(v, cx).map(|all| Self {
+                    all,
+                    ..Default::default()
+                });
+            }
         };
         let mut out = Self::default();
         const KEYS: &[&str] = &["all", "odd", "even", "header", "footer"];
@@ -1822,7 +1828,7 @@ keyword! {
 }
 
 object! {
-    /// A picture: PNG, JPEG, GIF or WebP.
+    /// A picture: PNG, JPEG, GIF, WebP or SVG.
     pub struct Image {
         /// The name of a file handed over by the caller, or a `data:` address with base64 content. Medu opens no files and no web addresses on its own.
         pub src: String,
@@ -2948,6 +2954,7 @@ object! {
         pub height: Option<Rel>,
     }
     flatten(style: StyleProps)
+    required(options)
 }
 
 object! {
@@ -3046,6 +3053,9 @@ fn read_formula(
     }
     // A formula that is missing or no text was reported already.
     if !m.get("tex").is_some_and(Value::is_string) {
+        return None;
+    }
+    if !cx.key("tex", |cx| crate::math::json::take(tex.len(), cx)) {
         return None;
     }
     match crate::math::parse(tex) {
@@ -3836,9 +3846,32 @@ pub(crate) fn only_here(content: &Content, place: &str, cx: &mut Cx) {
         counted.get_or_insert(name);
     });
     if let Some(name) = counted {
+        let a = if name.starts_with(['e', 'o']) {
+            "an"
+        } else {
+            "a"
+        };
         cx.error(
-            format!("a {name} cannot stand in {place}"),
+            format!("{a} {name} cannot stand in {place}"),
             Some("put it before or after".into()),
+        );
+    }
+}
+
+/// What stands in a tile is drawn once, not anew for every page.
+pub(crate) fn no_pages(content: &Content, place: &str, cx: &mut Cx) {
+    let mut found = None;
+    crate::layout::pages::walk(&content.0, &mut |n| {
+        if let Node::PageNumber(_) = n {
+            found.get_or_insert("page_number");
+        } else if let Node::PageCount(_) = n {
+            found.get_or_insert("page_count");
+        }
+    });
+    if let Some(name) = found {
+        cx.error(
+            format!("a {name} cannot stand in {place}, which looks the same on every page"),
+            Some("write it into the header, the footer or the background of the page".into()),
         );
     }
 }
@@ -3954,11 +3987,25 @@ impl Decode for Node {
             el!("hide", Hide);
             defs.refine("Choose", "options", json!({ "minItems": 1, "maxItems": 16 }));
             let one = |a: &str, b: &str| json!({ "required": [a], "not": { "required": [b] } });
+            // Null is the same as nothing.
+            let given = |a: &str, b: &str| {
+                json!({
+                    "required": [a],
+                    "properties": { a: { "not": { "type": "null" } }, b: { "type": "null" } }
+                })
+            };
             defs.refine(
                 "Rule",
                 "",
-                json!({ "oneOf": [one("under", "after"), one("after", "under")] }),
+                json!({ "oneOf": [given("under", "after"), given("after", "under")] }),
             );
+            for name in ["InlineMath", "Equation"] {
+                defs.refine(
+                    name,
+                    "",
+                    json!({ "oneOf": [one("tex", "formula"), one("formula", "tex")] }),
+                );
+            }
             json!({
                 "description": "An element. Every element may also carry \"style\": the name of a style, or an array of names.",
                 "oneOf": variants

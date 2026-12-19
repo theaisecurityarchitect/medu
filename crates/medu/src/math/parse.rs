@@ -409,6 +409,7 @@ impl Parser {
                                 "cal" => None,
                                 _ => Some(false),
                             },
+                            ..Variant::default()
                         };
                         let outer = std::mem::replace(&mut self.variant, letters);
                         let rest = self.deeper(Self::row);

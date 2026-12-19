@@ -109,7 +109,7 @@ fn wrong_formulas_say_what_is_wrong() {
         (r"\textcolor{nocolour}{x}", "colo"),
         ("\\", "backslash"),
         (&"{".repeat(60), "deep"),
-        (&"x".repeat(100_001), "long"),
+        (&"x".repeat(100_001), "at most"),
     ] {
         let said = refused(tex);
         assert!(said.contains(word), "{tex:.40}: {said}");

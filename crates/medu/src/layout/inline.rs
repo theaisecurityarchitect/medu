@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::{Engine, Result, cjk, words};
+use super::{Engine, Result, cjk};
 use crate::font::Font;
 use crate::frame::{Frame, Glyph, Item, Shape, TextRun, rounded_rect_path};
 use crate::geom::{Abs, Color, Corners, Point, Size, Stroke};
@@ -1188,6 +1188,8 @@ struct Prepared {
     /// over it (`u32::MAX` if none).
     cover: Vec<(u32, u32)>,
     marks: cjk::Marks,
+    /// Where lines may end inside of words written together.
+    words: Rc<[usize]>,
     /// Letters give way in justified lines too.
     letters: bool,
     /// Per item: its glyphs are in text order (reversed for right-to-left).
@@ -1216,8 +1218,7 @@ impl Prepared {
         let hyphenate = self.style.hyphenates();
         let quotes = text.contains(['“', '”', '‘', '’']) && text.chars().any(cjk::is_sign);
         let mut last = 0;
-        let inner = words::inner_breaks(text);
-        let mut inner = inner.into_iter().peekable();
+        let mut inner = self.words.iter().copied().peekable();
         let mut points = unicode_linebreak::linebreaks(text).peekable();
         loop {
             // The rules for text know nothing of web addresses.
@@ -2297,6 +2298,7 @@ impl Prepared {
                                 transform: crate::geom::Transform::IDENTITY,
                                 clip: None,
                                 tags: Vec::new(),
+                                effect: None,
                             }),
                         ));
                     }
@@ -2333,6 +2335,7 @@ impl Prepared {
                                                 crate::frame::ArtifactKind::Decoration,
                                             ),
                                         }],
+                                        effect: None,
                                     }),
                                 ));
                                 dx += step + apart;
@@ -2356,6 +2359,7 @@ impl Prepared {
                             transform: crate::geom::Transform::IDENTITY,
                             clip: None,
                             tags: Vec::new(),
+                            effect: None,
                         }),
                     ));
                     x += w + after;
@@ -2885,6 +2889,7 @@ pub fn layout_par(
         });
     }
 
+    let found = engine.word_breaks(&text)?;
     let p = Prepared {
         addresses: addresses(&text),
         text,
@@ -2902,6 +2907,7 @@ pub fn layout_par(
         any_rtl,
         cover,
         marks: cjk::Marks::of(&style.lang, style.region.as_deref()),
+        words: found,
         letters: !(style.limits.tracking.0.is_zero() && style.limits.tracking.1.is_zero()),
         mono,
     };
@@ -2932,7 +2938,9 @@ pub fn layout_par(
         start = end;
     }
     if width.is_finite() {
-        let least = |m: &Metrics| m.width - if m.justify { m.shrink } else { 0.0 };
+        // Lines are pressed together as far as they can be, the last one of
+        // a paragraph too.
+        let least = |m: &Metrics| m.width - m.shrink;
         let widest = lines.iter().map(|l| least(&l.metrics)).fold(0.0, f64::max);
         engine.overflow = engine.overflow.max(widest + hang - width);
     }

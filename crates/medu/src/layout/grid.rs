@@ -159,6 +159,8 @@ struct Layouter<'a, 'g> {
     /// Finished cell frames for rows that are not split.
     frames: Vec<Option<Frame>>,
     total_width: Abs,
+    /// The room the table stands in.
+    room: Abs,
     /// The first of the numbers for sections, rows and cells.
     first_element: u64,
     /// Which rows of headers and footers were placed before: what is
@@ -209,6 +211,24 @@ impl<'a, 'g> Layouter<'a, 'g> {
             expand: width.is_finite(),
             ..regions
         };
+        // Columns of a fixed width stay as narrow when there is more room.
+        let end = (cell.x + cell.colspan).min(self.g.cols.len());
+        let fixed = |c: &Sizing| matches!(c, Sizing::Rel(rel) if rel.ratio == 0.0);
+        if width.is_finite() && self.g.cols[cell.x..end].iter().all(fixed) {
+            let right = self.xs.get(cell.x).map_or(0.0, |x| x + width);
+            return engine.apart((self.room - right).max(0.0), |e| {
+                self.cell_content(e, cell, regions)
+            });
+        }
+        self.cell_content(engine, cell, regions)
+    }
+
+    fn cell_content(
+        &self,
+        engine: &mut Engine,
+        cell: &GCell<'a>,
+        regions: Regions,
+    ) -> Result<Vec<Frame>> {
         // The table or list around the cell counted the level already.
         match &cell.body {
             Body::Flow(nodes) => layout_flow(engine, nodes, &cell.style, regions),
@@ -513,6 +533,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         slots,
         frames: (0..g.cells.len()).map(|_| None).collect(),
         total_width: 0.0,
+        room: regions.width,
         first_element: engine.elements_from(3 + g.rows + g.cells.len()),
         done: vec![false; g.rows],
     };
@@ -1179,13 +1200,28 @@ impl<'a, 'g> Layouter<'a, 'g> {
             let apart = positions.len() > 1;
             for (at, x) in positions.into_iter().enumerate() {
                 let mut run: Option<(Abs, Abs, Drawn)> = None;
+                let mut above: Option<usize> = None;
                 for p in placed {
+                    // Gaps between rows are crossed by rules and along the
+                    // sides of cells that cover them.
+                    let sides = [
+                        (col.checked_sub(1)).filter(|_| !apart || at == 0),
+                        Some(col).filter(|c| *c < ncols && (!apart || at == 1)),
+                    ];
+                    let one = above.replace(p.row).is_some_and(|above| {
+                        sides.iter().flatten().any(|x| {
+                            let ci = self.slot(*x, p.row);
+                            ci.is_some() && ci == self.slot(*x, above)
+                        })
+                    });
                     let stroke = self.vline(col, p.row, apart.then_some(at == 0));
                     let (y0, y1) = (p.y, p.y + p.height);
                     match (&mut run, stroke) {
                         (Some((_, end, s)), Some(st))
                             if *s == st
-                                && ((*end - y0).abs() < 1e-6 || st.origin == Origin::Rule) =>
+                                && ((*end - y0).abs() < 1e-6
+                                    || one
+                                    || st.origin == Origin::Rule) =>
                         {
                             *end = y1;
                         }

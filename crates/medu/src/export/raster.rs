@@ -13,7 +13,7 @@ use super::draw::{
 };
 use super::pixels::{Pixel, Pixels};
 use crate::frame::Page;
-use crate::frame::{PathItem, TextRun, rect_path};
+use crate::frame::{Effect, Mix, PathItem, TextRun, rect_path};
 use crate::geom::{LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::image::Picture;
 use crate::paint::{Pattern, PatternKind, Tile};
@@ -808,17 +808,28 @@ fn shade<'b>(brush: &'b Brush, ts: Transform, own: Option<&'b Drawn>) -> Option<
             let back = back(ts)?;
             let (size, pixels) = (tile.frame.as_ref()?.size, &own?.pixels);
             let (w, h) = (pixels.width as f64, pixels.height as f64);
+            // The pixels of the tile are about as large as those drawn, so the
+            // four around a place are enough.
+            let to_pixels = Transform::scale(w / size.w, h / size.h).pre_concat(back);
+            let around = |v: f64, n: usize| {
+                let v = v - 0.5;
+                let first = v.floor();
+                let at = first.rem_euclid(n as f64) as usize;
+                let at = if at >= n { 0 } else { at };
+                let next = if at + 1 == n { 0 } else { at + 1 };
+                (at, next, (v - first) as f32)
+            };
             Box::new(move |x, y| {
+                let p = to_pixels.apply(middle(x, y));
+                let (left, right, dx) = around(p.x, pixels.width);
+                let (top, bottom, dy) = around(p.y, pixels.height);
                 let mut sum = [0.0_f32; 4];
-                for (dx, dy) in &PLACES {
-                    let p = back.apply(Point::new(f64::from(x) + dx, f64::from(y) + dy));
-                    let col = p.x.rem_euclid(size.w) / size.w * w;
-                    let row = p.y.rem_euclid(size.h) / size.h * h;
-                    let col = (col as usize).min(pixels.width - 1);
-                    let row = (row as usize).min(pixels.height - 1);
-                    let c = pixels.data.get(row * pixels.width + col);
-                    for (s, v) in sum.iter_mut().zip(unit(c.copied().unwrap_or_default())) {
-                        *s += v / PLACES.len() as f32;
+                for (row, share) in [(top, 1.0 - dy), (bottom, dy)] {
+                    for (col, share) in [(left, share * (1.0 - dx)), (right, share * dx)] {
+                        let c = pixels.data.get(row * pixels.width + col);
+                        for (s, v) in sum.iter_mut().zip(c.copied().unwrap_or_default()) {
+                            *s += f32::from(v) * share / 255.0;
+                        }
                     }
                 }
                 sum
@@ -862,6 +873,8 @@ pub struct Raster<'a> {
     sheets: Vec<(Sheet, CompositeMode)>,
     clips: Vec<Clip>,
     transforms: Vec<Transform>,
+    /// Masks that are complete and wait for their layer.
+    masks: Vec<Clip>,
     store: &'a mut Store,
     clock: Clock,
     /// The bytes masks and layers may still take.
@@ -888,7 +901,7 @@ struct Drawn {
 }
 
 /// The most pixels a tile is drawn with. A larger one is drawn coarser.
-const MAX_TILE_PIXELS: f64 = 4.0e6;
+const MAX_TILE_PIXELS: f64 = 16.0e6;
 /// How many of them are remembered.
 const MAX_TILES: usize = 16;
 
@@ -976,6 +989,7 @@ impl<'a> Raster<'a> {
             )],
             clips: vec![Clip { area, mask: None }],
             transforms: vec![ts],
+            masks: Vec::new(),
             store,
             clock,
             spare: area.len().saturating_mul(SPARE).max(LEAST_SPARE),
@@ -1047,6 +1061,57 @@ impl<'a> Raster<'a> {
         Ok(Some(drawn))
     }
 
+    /// Where the content of a tile stands if a large outline shows no more
+    /// than one repetition of it, such as a page with writing behind its
+    /// text. It is then drawn as it is, not as pixels of its own.
+    fn seen_once<'b>(
+        &self,
+        path: &[PathItem],
+        at: Transform,
+        brush: &'b Brush,
+    ) -> Option<(Transform, &'b Arc<Tile>)> {
+        let Brush::Own { ts: inner, tile } = brush else {
+            return None;
+        };
+        let ts = self.ts();
+        let area = reached(path, ts.pre_concat(at))?.and(self.clip().area);
+        if area.len() < 10_000 {
+            return None;
+        }
+        let size = tile.frame.as_ref()?.size;
+        let to = ts.pre_concat(*inner);
+        let (back, scale) = (to.invert()?, stretch(to).max(1.0e-9));
+        let (x0, y0) = (f64::from(area.x0), f64::from(area.y0));
+        let (x1, y1) = (f64::from(area.x1), f64::from(area.y1));
+        let cells = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| {
+            let p = back.apply(Point::new(x, y));
+            // The area is a pixel wider than the outline.
+            let whole = |v: f64, slack: f64| {
+                if (v - v.round()).abs() < slack {
+                    v.round()
+                } else {
+                    v
+                }
+            };
+            let slack = 1.01 / scale;
+            (
+                whole(p.x / size.w, slack / size.w),
+                whole(p.y / size.h, slack / size.h),
+            )
+        });
+        let first = cells.map(|(x, y)| (x.floor(), y.floor()));
+        let (col, row) = first
+            .iter()
+            .fold((f64::MAX, f64::MAX), |a, b| (a.0.min(b.0), a.1.min(b.1)));
+        cells
+            .iter()
+            .all(|(x, y)| *x <= col + 1.0 && *y <= row + 1.0)
+            .then(|| {
+                let to = Transform::translate(col * size.w, row * size.h);
+                (inner.pre_concat(to), tile)
+            })
+    }
+
     fn fill(
         &mut self,
         path: &[PathItem],
@@ -1055,6 +1120,19 @@ impl<'a> Raster<'a> {
         brush: &Brush,
     ) -> Result<(), String> {
         let ts = self.ts();
+        if let Some((inner, tile)) = self.seen_once(path, at, brush)
+            && let Some(frame) = &tile.frame
+        {
+            let mut path = path.to_vec();
+            draw::map(&mut path, at);
+            self.begin(Transform::IDENTITY, Some(&path), even_odd)?;
+            self.begin(inner, None, false)?;
+            let clock = self.clock;
+            draw::content(self, frame, clock)?;
+            self.end();
+            self.end();
+            return Ok(());
+        }
         let own = self.tile(brush)?;
         let Some(shade) = shade(brush, ts, own.as_deref()) else {
             return Ok(());
@@ -1084,7 +1162,7 @@ impl<'a> Raster<'a> {
     }
 
     /// Starts a layer that is later mixed with what is below as one.
-    fn begin_layer(&mut self, mode: CompositeMode) -> Result<(), String> {
+    fn push_layer(&mut self, mode: CompositeMode) -> Result<(), String> {
         let area = self.clip().area;
         self.take(area.len() * size_of::<Pixel>())?;
         self.sheets.push((
@@ -1097,7 +1175,7 @@ impl<'a> Raster<'a> {
         Ok(())
     }
 
-    fn end_layer(&mut self) -> Result<(), String> {
+    fn pop_layer(&mut self, opacity: f32) -> Result<(), String> {
         if self.sheets.len() < 2 {
             return Ok(());
         }
@@ -1114,7 +1192,7 @@ impl<'a> Raster<'a> {
                 self.clock.check()?;
             }
             for x in top.area.x0..top.area.x1 {
-                let k = clip.cover(x, y);
+                let k = clip.cover(x, y) * opacity;
                 let Some(s) = top.data.get(top.area.at(x, y)) else {
                     continue;
                 };
@@ -1132,7 +1210,7 @@ impl<'a> Raster<'a> {
 
     fn steps(&mut self, steps: &[Step], at: Transform) -> Result<(), String> {
         self.clock.check()?;
-        self.begin(at, None)?;
+        self.begin(at, None, false)?;
         // Layers need no more room than the glyph.
         let mut around: Option<Area> = None;
         for step in steps {
@@ -1149,15 +1227,15 @@ impl<'a> Raster<'a> {
             match step {
                 Step::Fill { clips, path, brush } => {
                     for clip in clips {
-                        self.begin(Transform::IDENTITY, Some(clip))?;
+                        self.begin(Transform::IDENTITY, Some(clip), false)?;
                     }
                     self.fill(path, Transform::IDENTITY, false, brush)?;
                     for _ in clips {
                         self.end();
                     }
                 }
-                Step::Begin(mode) => self.begin_layer(*mode)?,
-                Step::End => self.end_layer()?,
+                Step::Begin(mode) => self.push_layer(*mode)?,
+                Step::End => self.pop_layer(1.0)?,
             }
         }
         self.end();
@@ -1165,8 +1243,66 @@ impl<'a> Raster<'a> {
     }
 }
 
+/// The way of mixing colours in the terms of this module.
+pub fn mode_of(mix: Mix) -> CompositeMode {
+    use CompositeMode as M;
+    match mix {
+        Mix::Normal => M::SrcOver,
+        Mix::Multiply => M::Multiply,
+        Mix::Screen => M::Screen,
+        Mix::Overlay => M::Overlay,
+        Mix::Darken => M::Darken,
+        Mix::Lighten => M::Lighten,
+        Mix::ColorDodge => M::ColorDodge,
+        Mix::ColorBurn => M::ColorBurn,
+        Mix::HardLight => M::HardLight,
+        Mix::SoftLight => M::SoftLight,
+        Mix::Difference => M::Difference,
+        Mix::Exclusion => M::Exclusion,
+        Mix::Hue => M::HslHue,
+        Mix::Saturation => M::HslSaturation,
+        Mix::Color => M::HslColor,
+        Mix::Luminosity => M::HslLuminosity,
+    }
+}
+
+/// How bright a colour is, as the PDF format and CSS have it.
+fn light(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+/// How far the parts of a colour lie apart.
+fn range(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+/// The colour made as bright as asked.
+fn with_light(c: [f32; 3], to: f32) -> [f32; 3] {
+    let by = to - light(c);
+    let c = c.map(|v| v + by);
+    let l = light(c);
+    let (low, high) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    if low < 0.0 && l > low {
+        c.map(|v| l + (v - l) * l / (l - low))
+    } else if high > 1.0 && high > l {
+        c.map(|v| l + (v - l) * (1.0 - l) / (high - l))
+    } else {
+        c
+    }
+}
+
+/// The colour with its parts as far apart as asked.
+fn with_range(c: [f32; 3], to: f32) -> [f32; 3] {
+    let low = c[0].min(c[1]).min(c[2]);
+    let span = range(c);
+    if span <= 0.0 {
+        return [0.0; 3];
+    }
+    c.map(|v| (v - low) * to / span)
+}
+
 /// Mixes a pixel with the one below it. Colours are multiplied by opacity.
-fn composite(mode: CompositeMode, s: Rgba, b: Rgba) -> Rgba {
+pub fn composite(mode: CompositeMode, s: Rgba, b: Rgba) -> Rgba {
     use CompositeMode as M;
     let (sa, ba) = (s[3], b[3]);
     let sum = |fs: f32, fb: f32| std::array::from_fn(|i| s[i] * fs + b[i] * fb);
@@ -1239,8 +1375,24 @@ fn composite(mode: CompositeMode, s: Rgba, b: Rgba) -> Rgba {
         M::Difference => blend(&|b, s| (b - s).abs()),
         M::Exclusion => blend(&|b, s| b + s - 2.0 * b * s),
         M::Multiply => blend(&|b, s| b * s),
-        // The modes that take hue and lightness apart are very rare; what is
-        // above then simply covers what is below.
+        M::HslHue | M::HslSaturation | M::HslColor | M::HslLuminosity => {
+            let plain = |v: Rgba, a: f32| -> [f32; 3] {
+                std::array::from_fn(|i| if a > 0.0 { (v[i] / a).min(1.0) } else { 0.0 })
+            };
+            let (pb, ps) = (plain(b, ba), plain(s, sa));
+            let mixed = match mode {
+                M::HslHue => with_light(with_range(ps, range(pb)), light(pb)),
+                M::HslSaturation => with_light(with_range(pb, range(ps)), light(pb)),
+                M::HslColor => with_light(ps, light(pb)),
+                _ => with_light(pb, light(ps)),
+            };
+            let mut out = [0.0; 4];
+            for i in 0..3 {
+                out[i] = s[i] * (1.0 - ba) + b[i] * (1.0 - sa) + sa * ba * mixed[i];
+            }
+            out[3] = sa + ba - sa * ba;
+            out
+        }
         _ => sum(1.0, 1.0 - sa),
     }
 }
@@ -1270,7 +1422,12 @@ fn whole_rect(path: &[PathItem], ts: Transform) -> Option<Area> {
 }
 
 impl Surface for Raster<'_> {
-    fn begin(&mut self, ts: Transform, clip: Option<&[PathItem]>) -> Result<(), String> {
+    fn begin(
+        &mut self,
+        ts: Transform,
+        clip: Option<&[PathItem]>,
+        even_odd: bool,
+    ) -> Result<(), String> {
         let ts = self.ts().pre_concat(ts);
         self.transforms.push(ts);
         let now = self.clip();
@@ -1296,7 +1453,7 @@ impl Surface for Raster<'_> {
                     }
                     self.take(area.len())?;
                     let mut mask = vec![0_u8; area.len()];
-                    edges.scan(false, self.clock, |y, x0, cover| {
+                    edges.scan(even_odd, self.clock, |y, x0, cover| {
                         if y < area.y0 || y >= area.y1 {
                             return;
                         }
@@ -1330,6 +1487,76 @@ impl Surface for Raster<'_> {
         {
             self.spare += mask.len();
         }
+    }
+
+    fn begin_mask(&mut self) -> Result<(), String> {
+        let mut clip = self.clip();
+        clip.mask = None;
+        self.clips.push(clip);
+        self.push_layer(CompositeMode::SrcOver)
+    }
+
+    fn end_mask(&mut self, alpha: bool) -> Result<(), String> {
+        self.clips.pop();
+        let Some((sheet, _)) = (self.sheets.len() > 1).then(|| self.sheets.pop()).flatten() else {
+            return Ok(());
+        };
+        let area = sheet.area;
+        self.spare += area.len() * size_of::<Pixel>();
+        self.take(area.len())?;
+        let now = self.clip();
+        let mut mask = vec![0_u8; area.len()];
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 {
+                let at = area.at(x, y);
+                if let (Some(c), Some(to)) = (sheet.data.get(at), mask.get_mut(at)) {
+                    let c = unit(*c);
+                    // The colours are multiplied by the opacity already.
+                    let seen = if alpha {
+                        c[3]
+                    } else {
+                        0.2125 * c[0] + 0.7154 * c[1] + 0.0721 * c[2]
+                    };
+                    *to = (seen * now.cover(x, y) * 255.0).round() as u8;
+                }
+            }
+        }
+        self.masks.push(Clip {
+            area,
+            mask: Some((area, Rc::new(mask))),
+        });
+        Ok(())
+    }
+
+    fn begin_layer(&mut self, effect: &Effect) -> Result<(), String> {
+        let outer = if effect.mask.is_some() {
+            self.masks.pop().unwrap_or_else(|| self.clip())
+        } else {
+            self.clip()
+        };
+        // What is cut off is cut off once, when the layer is laid down.
+        let inner = Clip {
+            area: outer.area,
+            mask: None,
+        };
+        self.clips.push(outer);
+        self.push_layer(mode_of(effect.mix))?;
+        self.clips.push(inner);
+        Ok(())
+    }
+
+    fn end_layer(&mut self, effect: &Effect) -> Result<(), String> {
+        self.clips.pop();
+        self.pop_layer(effect.opacity.clamp(0.0, 1.0) as f32)?;
+        if let Some(Clip {
+            mask: Some((_, mask)),
+            ..
+        }) = self.clips.pop()
+            && let Ok(mask) = Rc::try_unwrap(mask)
+        {
+            self.spare += mask.len();
+        }
+        Ok(())
     }
 
     fn path(
@@ -1515,6 +1742,22 @@ fn finish(mut raster: Raster, width: usize, height: usize) -> Result<Pixels, Str
         height,
         data: sheet.data,
     })
+}
+
+/// Draws a part of a frame with this many pixels.
+pub fn draw_frame(
+    frame: &crate::frame::Frame,
+    at: Point,
+    size: Size,
+    (w, h): (u32, u32),
+    clock: Clock,
+) -> Result<Pixels, String> {
+    let mut store = Store::default();
+    let ts = Transform::scale(f64::from(w) / size.w, f64::from(h) / size.h)
+        .pre_concat(Transform::translate(-at.x, -at.y));
+    let mut raster = Raster::new(w, h, ts, &mut store, clock);
+    draw::content(&mut raster, frame, clock)?;
+    finish(raster, w as usize, h as usize)
 }
 
 /// Draws a coloured glyph for places that cannot mix its layers: a picture

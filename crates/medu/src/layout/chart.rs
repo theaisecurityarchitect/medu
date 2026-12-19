@@ -858,6 +858,7 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
                         },
                         clip: None,
                         tags: Vec::new(),
+                        effect: None,
                     }),
                 );
             }
@@ -959,6 +960,7 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
                 transform: Transform::IDENTITY,
                 clip: Some(path.collect()),
                 tags: Vec::new(),
+                effect: None,
             }),
         );
     } else {

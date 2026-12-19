@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
+use krilla::blend::BlendMode;
 use krilla::destination::{Destination as KDest, XyzDestination};
 use krilla::embed::{AssociationKind, EmbedError, EmbeddedFile, MimeType};
 use krilla::geom::{PathBuilder, Point as KPoint, Rect, Transform as KTransform};
+use krilla::mask::MaskType;
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
@@ -23,12 +25,14 @@ use super::draw::{Canvas, linear_ends, tile_of};
 use super::einvoice;
 use super::pixels::Pixels;
 use super::tags::{Place, Structure};
-use crate::frame::{Destination, Frame, Item, PathItem, Shape, TextRun};
+use crate::frame::{
+    Destination, Effect, Frame, ImageItem, Item, Mix, PathItem, Shape, TextRun, rect_path,
+};
 use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::invoice::EInvoice;
 use crate::layout::pages::{Layout, anchor_positions};
 use crate::model::Info;
-use crate::paint::{Gradient, GradientShape, Paint, Pattern, Tile};
+use crate::paint::{Gradient, GradientShape, Paint, Pattern, Placed, PlacedKind, Spread, Tile};
 
 /// Why a PDF could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,9 +65,8 @@ fn color_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
     (color.into(), opacity)
 }
 
-fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint {
-    let stops = g
-        .stops
+fn stops_of(stops: &[(f64, Color)]) -> Vec<Stop> {
+    stops
         .iter()
         .map(|(at, color)| {
             let (color, opacity) = solid_of(*color);
@@ -73,7 +76,57 @@ fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint 
                 opacity,
             }
         })
-        .collect();
+        .collect()
+}
+
+fn least(v: &[f64]) -> f64 {
+    v.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+fn most(v: &[f64]) -> f64 {
+    v.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// A gradient that repeats, written out as one from `from` to `to` or a
+/// little beyond: where it begins and ends and its colours. A PDF could only
+/// repeat it with a program, which archives do not allow. `None` if it does
+/// not repeat or would become too long.
+fn repeated(
+    stops: &[(f64, Color)],
+    spread: Spread,
+    from: f64,
+    to: f64,
+) -> Option<(f64, f64, Vec<Stop>)> {
+    const MOST: f64 = 4000.0;
+    let (start, end) = (stops.first()?.0, stops.last()?.0);
+    let len = end - start;
+    let (first, last) = (((from - start) / len).floor(), ((to - start) / len).ceil());
+    let last = last.max(first + 1.0);
+    let turns = last - first;
+    let fits = (1.0..=MOST).contains(&(turns * stops.len() as f64));
+    if spread == Spread::Pad || len < 1.0e-6 || !fits {
+        return None;
+    }
+    let mut out = Vec::new();
+    for turn in 0..turns as i64 {
+        let back = spread == Spread::Reflect && (first as i64 + turn).rem_euclid(2) == 1;
+        let mut one = |at: f64, color: Color| {
+            let share = (at - start) / len;
+            let share = if back { 1.0 - share } else { share };
+            out.push(((turn as f64 + share) / turns, color));
+        };
+        if back {
+            stops.iter().rev().for_each(|(at, c)| one(*at, *c));
+        } else {
+            stops.iter().for_each(|(at, c)| one(*at, *c));
+        }
+    }
+    let place = |turn: f64| start + turn * len;
+    Some((place(first), place(last), stops_of(&out)))
+}
+
+fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint {
+    let stops = stops_of(&g.stops);
     let spread_method = SpreadMethod::Pad;
     let (w, h) = (size.w, size.h);
     match &g.shape {
@@ -221,8 +274,33 @@ fn join_links(links: Vec<([Point; 4], Destination, usize)>) -> Vec<([f64; 4], De
 /// The most items written for tiles, all uses together.
 const MAX_IN_TILES: usize = 500_000;
 
+/// The most parts of drawings from files, all uses together.
+const MAX_IN_DRAWINGS: usize = 3_000_000;
+
+fn blend_of(mix: Mix) -> BlendMode {
+    match mix {
+        Mix::Normal => BlendMode::Normal,
+        Mix::Multiply => BlendMode::Multiply,
+        Mix::Screen => BlendMode::Screen,
+        Mix::Overlay => BlendMode::Overlay,
+        Mix::Darken => BlendMode::Darken,
+        Mix::Lighten => BlendMode::Lighten,
+        Mix::ColorDodge => BlendMode::ColorDodge,
+        Mix::ColorBurn => BlendMode::ColorBurn,
+        Mix::HardLight => BlendMode::HardLight,
+        Mix::SoftLight => BlendMode::SoftLight,
+        Mix::Difference => BlendMode::Difference,
+        Mix::Exclusion => BlendMode::Exclusion,
+        Mix::Hue => BlendMode::Hue,
+        Mix::Saturation => BlendMode::Saturation,
+        Mix::Color => BlendMode::Color,
+        Mix::Luminosity => BlendMode::Luminosity,
+    }
+}
+
 struct Exporter {
     in_tiles: usize,
+    in_drawings: usize,
     fonts: HashMap<usize, krilla::text::Font>,
     /// Pictures by the address of their data, so that one file is embedded once.
     images: HashMap<(usize, bool), krilla::image::Image>,
@@ -259,8 +337,110 @@ impl Exporter {
                 (Some((ts, _)), Some(frame)) => Some(self.tile_of(surface, t, frame, ts)?),
                 _ => None,
             },
+            Paint::Placed(p) => self.placed(surface, p, canvas)?,
         };
         Ok(varied.map_or_else(|| color_of(paint.color()), |p| (p, NormalizedF32::ONE)))
+    }
+
+    /// A paint from a drawing.
+    fn placed(
+        &mut self,
+        surface: &mut Surface,
+        p: &Placed,
+        canvas: &Canvas,
+    ) -> Result<Option<krilla::paint::Paint>, PdfError> {
+        let ts = Transform::translate(canvas.origin.x, canvas.origin.y).pre_concat(p.ts);
+        let transform = ktransform(ts);
+        // The corners of what is painted, as the gradient sees them.
+        let (at, size) = canvas.own;
+        let corners = p.ts.invert().map(|back| {
+            [(0.0, 0.0), (size.w, 0.0), (0.0, size.h), (size.w, size.h)]
+                .map(|(x, y)| back.apply(at + Point::new(x, y)))
+        });
+        let spread = |s: &Spread| match s {
+            Spread::Pad => SpreadMethod::Pad,
+            Spread::Repeat => SpreadMethod::Repeat,
+            Spread::Reflect => SpreadMethod::Reflect,
+        };
+        Ok(match &p.kind {
+            PlacedKind::Linear {
+                from,
+                to,
+                stops,
+                spread: s,
+            } => {
+                let d = *to - *from;
+                let written = corners
+                    .map(|c| {
+                        c.map(|p| {
+                            ((p - *from).x * d.x + (p - *from).y * d.y) / (d.x * d.x + d.y * d.y)
+                        })
+                    })
+                    .and_then(|t| repeated(stops, *s, least(&t), most(&t)));
+                let (first, last, stops, method) = match written {
+                    Some((first, last, stops)) => (first, last, stops, SpreadMethod::Pad),
+                    None => (0.0, 1.0, stops_of(stops), spread(s)),
+                };
+                let at = |t: f64| *from + Point::new(d.x * t, d.y * t);
+                let (from, to) = (at(first), at(last));
+                Some(
+                    LinearGradient {
+                        x1: from.x as f32,
+                        y1: from.y as f32,
+                        x2: to.x as f32,
+                        y2: to.y as f32,
+                        transform,
+                        spread_method: method,
+                        stops,
+                        anti_alias: true,
+                    }
+                    .into(),
+                )
+            }
+            PlacedKind::Radial {
+                from,
+                to,
+                stops,
+                spread: s,
+            } => {
+                let (d, dr) = (to.0 - from.0, to.1 - from.1);
+                // How much every further circle reaches beyond the last one.
+                let grows = dr - d.x.hypot(d.y);
+                let written = corners
+                    .map(|c| c.map(|p| ((p - from.0).x.hypot((p - from.0).y) - from.1) / grows))
+                    .filter(|_| grows > 0.0)
+                    .and_then(|t| {
+                        // Inwards the circles end at a point.
+                        repeated(stops, *s, -from.1 / dr, most(&t))
+                            .filter(|(first, ..)| from.1 + first * dr >= -1.0e-9)
+                    });
+                let (first, last, stops, method) = match written {
+                    Some((first, last, stops)) => (first, last, stops, SpreadMethod::Pad),
+                    None => (0.0, 1.0, stops_of(stops), spread(s)),
+                };
+                let at = |t: f64| from.0 + Point::new(d.x * t, d.y * t);
+                let (focus, center) = (at(first), at(last));
+                Some(
+                    RadialGradient {
+                        fx: focus.x as f32,
+                        fy: focus.y as f32,
+                        fr: (from.1 + first * dr).max(0.0) as f32,
+                        cx: center.x as f32,
+                        cy: center.y as f32,
+                        cr: (from.1 + last * dr) as f32,
+                        transform,
+                        spread_method: method,
+                        stops,
+                        anti_alias: true,
+                    }
+                    .into(),
+                )
+            }
+            PlacedKind::Tile(tile) => match &tile.frame {
+                Some(frame) => Some(self.tile_of(surface, tile, frame, ts)?),
+                None => None,
+            },
+        })
     }
 
     /// Repeated content.
@@ -273,7 +453,7 @@ impl Exporter {
     ) -> Result<krilla::paint::Paint, PdfError> {
         let before = self.written;
         let page = std::mem::replace(&mut self.page, frame.size);
-        self.structure.bare = true;
+        let bare = std::mem::replace(&mut self.structure.bare, true);
         let mut builder = surface.stream_builder();
         let mut inner = builder.surface();
         let drawn = self.frame(
@@ -286,7 +466,7 @@ impl Exporter {
         );
         inner.finish();
         let stream = builder.finish();
-        self.structure.bare = false;
+        self.structure.bare = bare;
         self.page = page;
         drawn?;
         // Every use is written again.
@@ -354,6 +534,89 @@ impl Exporter {
                 })
             }),
         })
+    }
+
+    /// Begins a layer and says how many times the surface has to go back.
+    fn begin(
+        &mut self,
+        surface: &mut Surface,
+        effect: &Effect,
+        ts: Transform,
+        depth: usize,
+    ) -> Result<usize, PdfError> {
+        let mask = match &effect.mask {
+            None => None,
+            Some(mask) => {
+                let bare = std::mem::replace(&mut self.structure.bare, true);
+                let mut builder = surface.stream_builder();
+                let mut inner = builder.surface();
+                let root = Structure::root();
+                let drawn = self.frame(&mut inner, &mask.frame, Point::ZERO, ts, root, depth + 1);
+                inner.finish();
+                let stream = builder.finish();
+                self.structure.bare = bare;
+                drawn?;
+                let kind = if mask.alpha {
+                    MaskType::Alpha
+                } else {
+                    MaskType::Luminosity
+                };
+                Some(krilla::mask::Mask::new(stream, kind))
+            }
+        };
+        let mut layers = 0;
+        if effect.mix != Mix::Normal {
+            surface.push_blend_mode(blend_of(effect.mix));
+            layers += 1;
+        }
+        if let Some(mask) = mask {
+            surface.push_mask(mask);
+            layers += 1;
+        }
+        if effect.opacity < 1.0 {
+            let opacity = effect.opacity.clamp(0.0, 1.0) as f32;
+            surface.push_opacity(NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE));
+            layers += 1;
+        } else if effect.isolated || effect.mix != Mix::Normal {
+            surface.push_isolated();
+            layers += 1;
+        }
+        Ok(layers)
+    }
+
+    /// Draws a drawing from a file into the area of a picture. What is in it
+    /// is one picture for those who cannot see it.
+    fn drawing(
+        &mut self,
+        surface: &mut Surface,
+        at: Point,
+        item: &ImageItem,
+        ts: Transform,
+        place: Place,
+        depth: usize,
+    ) -> Result<(), PdfError> {
+        let Some(drawing) = &item.picture.drawing else {
+            return Ok(());
+        };
+        self.in_drawings += 1 + drawing.items;
+        if self.in_drawings > MAX_IN_DRAWINGS {
+            return Err(PdfError("its drawings have too many parts".into()));
+        }
+        let size = drawing.frame.size;
+        let local = Transform::translate(at.x, at.y)
+            .pre_concat(Transform::scale(item.size.w / size.w, item.size.h / size.h));
+        let ts = ts.pre_concat(local);
+        let (true, Some(edge)) = (ts.is_drawable(), path_of(&rect_path(size))) else {
+            return Ok(());
+        };
+        surface.push_transform(&ktransform(local));
+        surface.push_clip_path(&edge, &FillRule::NonZero);
+        let bare = std::mem::replace(&mut self.structure.bare, true);
+        let done = self.frame(surface, &drawing.frame, Point::ZERO, ts, place, depth + 1);
+        self.structure.bare = bare;
+        surface.pop();
+        surface.pop();
+        done
     }
 
     fn font(&mut self, font: &crate::font::Font) -> Result<krilla::text::Font, PdfError> {
@@ -508,6 +771,8 @@ impl Exporter {
                         .and_then(|p| p.to_png(None))
                         .and_then(|png| krilla::image::Image::from_png(png.into(), smooth)),
                     ImageFormat::WebP => krilla::image::Image::from_webp(data, smooth),
+                    // Drawn elsewhere.
+                    ImageFormat::Svg => Err("it is a drawing".to_owned()),
                 }
                 .map_err(|e| {
                     PdfError(if e.starts_with("the picture") {
@@ -553,11 +818,15 @@ impl Exporter {
                 Item::Shape(shape) => self.shape(surface, p, shape, ts, place)?,
                 Item::Image(image) => {
                     self.structure.drawing(surface, place);
-                    self.image(surface, p, image)?;
+                    if image.picture.drawing.is_some() {
+                        self.drawing(surface, p, image, ts, place, depth)?;
+                    } else {
+                        self.image(surface, p, image)?;
+                    }
                 }
                 Item::Group(g) => {
                     let place = self.structure.enter(place, &g.tags);
-                    if g.transform.is_identity() && g.clip.is_none() {
+                    if g.transform.is_identity() && g.clip.is_none() && g.effect.is_none() {
                         self.frame(surface, &g.frame, p, ts, place, depth + 1)?;
                     } else {
                         let local = Transform::translate(p.x, p.y).pre_concat(g.transform);
@@ -570,19 +839,38 @@ impl Exporter {
                         surface.push_transform(&ktransform(local));
                         let clipped = g.clip.as_ref().and_then(|c| path_of(c));
                         if let Some(path) = &clipped {
-                            surface.push_clip_path(path, &FillRule::NonZero);
+                            let rule = match &g.effect {
+                                Some(e) if e.even_odd => FillRule::EvenOdd,
+                                _ => FillRule::NonZero,
+                            };
+                            surface.push_clip_path(path, &rule);
                         }
+                        let inner = ts.pre_concat(local);
+                        let layer = g.effect.as_deref().filter(|e| e.is_layer());
+                        let layers = match layer {
+                            Some(effect) => self.begin(surface, effect, inner, depth),
+                            None => Ok(0),
+                        };
                         // The surface wants everything closed, also when
                         // something went wrong.
-                        let written = self.frame(
-                            surface,
-                            &g.frame,
-                            Point::ZERO,
-                            ts.pre_concat(local),
-                            place,
-                            depth + 1,
-                        );
+                        let (layers, written) = match layers {
+                            Ok(n) => {
+                                let done = self.frame(
+                                    surface,
+                                    &g.frame,
+                                    Point::ZERO,
+                                    inner,
+                                    place,
+                                    depth + 1,
+                                );
+                                (n, done)
+                            }
+                            Err(e) => (0, Err(e)),
+                        };
                         self.structure.finish(surface);
+                        for _ in 0..layers {
+                            surface.pop();
+                        }
                         if clipped.is_some() {
                             surface.pop();
                         }
@@ -1031,6 +1319,7 @@ pub fn export_pdf(
         });
     let mut ex = Exporter {
         in_tiles: 0,
+        in_drawings: 0,
         fonts: HashMap::new(),
         images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),
@@ -1202,7 +1491,7 @@ pub fn export_pdf(
                         "a text or list in it is longer than the standard allows"
                     }
                     E::ContainsPostScript(_) => {
-                        "it has a conic gradient, which the standard does not allow"
+                        "it has a conic gradient, or one that repeats very often, which the standard does not allow"
                     }
                     E::MissingAltText(_) => {
                         "a picture has no description; set alt, or alt \"\" if it is decoration"

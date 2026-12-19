@@ -53,7 +53,8 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Bibliography and citations: BibTeX and CSL-JSON sources, works in the document, four own styles, CSL files
 
 ## 5. Drawing and pictures
-- [ ] PNG, JPEG, GIF, WebP, SVG and PDF pages as pictures; fit, scaling, alternative text, colour profiles
+- [x] PNG, JPEG, GIF, WebP and SVG as pictures; fit, scaling, alternative text
+- [ ] Pages of PDF files as pictures; colour profiles of pictures
 - [x] Line, rectangle, square, circle, ellipse, polygon, curves
 - [x] Strokes: dashes, caps, joins
 - [x] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB

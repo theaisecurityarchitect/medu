@@ -93,6 +93,8 @@ pub enum ImageFormat {
     Gif,
     /// WebP.
     WebP,
+    /// SVG.
+    Svg,
 }
 
 /// A picture ready to be placed.
@@ -110,6 +112,17 @@ pub struct Picture {
     pub height: u32,
     /// Pixels per inch, as the file says, or 72.
     pub dpi: f64,
+    /// What a file of lines and areas draws.
+    pub drawing: Option<Drawing>,
+}
+
+/// A drawing read from a file.
+#[derive(Debug, Clone)]
+pub struct Drawing {
+    /// What it draws; the size is that of the visible part.
+    pub frame: Arc<crate::frame::Frame>,
+    /// How many items it has, with those within others.
+    pub items: usize,
 }
 
 impl PartialEq for Picture {
@@ -119,6 +132,14 @@ impl PartialEq for Picture {
 }
 
 impl Picture {
+    /// Its own size in units of which 96 make an inch, as the web counts.
+    pub fn natural(&self) -> crate::geom::Size {
+        self.drawing.as_ref().map_or_else(
+            || crate::geom::Size::new(f64::from(self.width), f64::from(self.height)),
+            |d| d.frame.size,
+        )
+    }
+
     /// Whether the file can go into a web page as it is: one picture that
     /// stands still, in colours every program reads the same way.
     pub fn is_plain(&self) -> bool {
@@ -126,7 +147,7 @@ impl Picture {
         match self.format {
             ImageFormat::Png => !png_moves(d),
             ImageFormat::Jpeg => jpeg_colors(d).is_some_and(|n| n <= 3),
-            ImageFormat::Gif | ImageFormat::WebP => false,
+            ImageFormat::Gif | ImageFormat::WebP | ImageFormat::Svg => false,
         }
     }
 }
@@ -293,14 +314,12 @@ pub fn probe(data: &[u8]) -> Result<(ImageFormat, u32, u32, f64), String> {
             .map(|(w, h)| (ImageFormat::Gif, w, h, 72.0))
     } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
         probe_webp(data).map(|(w, h, dpi)| (ImageFormat::WebP, w, h, dpi))
-    } else if data.starts_with(b"<svg") || data.starts_with(b"<?xml") {
-        return Err("SVG pictures are not supported yet; use PNG, JPEG, GIF or WebP".into());
     } else if data.starts_with(b"%PDF") {
         return Err(
-            "PDF pages as pictures are not supported yet; use PNG, JPEG, GIF or WebP".into(),
+            "PDF pages as pictures are not supported yet; use PNG, JPEG, GIF, WebP or SVG".into(),
         );
     } else {
-        return Err("this is not a PNG, JPEG, GIF or WebP picture".into());
+        return Err("this is not a PNG, JPEG, GIF, WebP or SVG picture".into());
     };
     match found {
         Some((format, w, h, dpi)) if w > 0 && h > 0 => {

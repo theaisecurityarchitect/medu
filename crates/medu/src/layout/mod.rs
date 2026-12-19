@@ -286,6 +286,8 @@ pub struct Engine<'a> {
     pub files: &'a crate::image::Files,
     /// Pictures already looked at, by their source.
     pictures: HashMap<String, std::sync::Arc<crate::image::Picture>>,
+    /// How many drawings are being read right now, one within the other.
+    pub drawings: usize,
     /// The pixels of all different pictures so far.
     picture_pixels: u64,
     /// The limits.
@@ -295,6 +297,12 @@ pub struct Engine<'a> {
     /// By how much the widest line reached beyond its room since this was
     /// last set to 0.
     pub overflow: Abs,
+    /// Where lines may end inside of words written together, by text. The
+    /// search takes long, and the same text is often set several times.
+    pub words: HashMap<String, std::rc::Rc<[usize]>>,
+    /// Whether it is tried out how content fits. What is too wide is then
+    /// the business of the one who tries.
+    pub trying: bool,
     /// Page facts for headers and footers.
     pub page: PageCx,
     /// Facts gathered from the document before layout.
@@ -377,6 +385,7 @@ impl<'a> Engine<'a> {
             fonts,
             files,
             pictures: HashMap::new(),
+            drawings: 0,
             picture_pixels: 0,
             limits,
             warnings: Vec::new(),
@@ -405,6 +414,8 @@ impl<'a> Engine<'a> {
             told: std::collections::HashSet::new(),
             wishes: HashMap::new(),
             overflow: 0.0,
+            trying: false,
+            words: HashMap::new(),
             instances: HashMap::new(),
             outlines: HashMap::new(),
             drawing_room: DRAWING_ROOM,
@@ -461,6 +472,13 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Until when drawing may go on.
+    pub fn clock(&self) -> crate::export::draw::Clock {
+        crate::export::draw::Clock {
+            until: self.limits.max_time.map(|max| self.started + max),
+        }
+    }
+
     /// The time spent so far.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
@@ -499,6 +517,36 @@ impl<'a> Engine<'a> {
         if self.warnings.len() < MAX_WARNINGS && !self.warnings.contains(&message) {
             self.warnings.push(message);
         }
+    }
+
+    /// Where lines may end inside of words written together.
+    pub fn word_breaks(&mut self, text: &str) -> Result<std::rc::Rc<[usize]>> {
+        if !words::is_needed(text) {
+            return Ok(std::rc::Rc::default());
+        }
+        if let Some(known) = self.words.get(text) {
+            return Ok(known.clone());
+        }
+        let found: std::rc::Rc<[usize]> = words::breaks_in(text, &mut || self.tick())?.into();
+        if self.words.len() < 10_000 {
+            self.words.insert(text.to_owned(), found.clone());
+        }
+        Ok(found)
+    }
+
+    /// Lays out something whose width does not follow from the room around
+    /// it. Lines too wide for it count only as far as they reach beyond
+    /// that room; `left` is what remains of it to the right.
+    pub fn apart<T>(&mut self, left: Abs, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = std::mem::replace(&mut self.overflow, 0.0);
+        let trying = std::mem::replace(&mut self.trying, false);
+        let out = f(self);
+        let over = std::mem::replace(&mut self.overflow, before);
+        self.trying = trying;
+        if over > 0.0 {
+            self.overflow = self.overflow.max(over - left);
+        }
+        out
     }
 
     /// The font for a style.
@@ -626,6 +674,21 @@ impl<'a> Engine<'a> {
         }
         let shown: String = src.chars().take(60).collect();
         let data = self.files.resolve(src).map_err(Error::Image)?;
+        if crate::drawing::is_svg(&data) {
+            let drawing = crate::drawing::read(self, &data, &shown)?;
+            let size = drawing.frame.size;
+            let picture = std::sync::Arc::new(crate::image::Picture {
+                name: shown,
+                data,
+                format: crate::image::ImageFormat::Svg,
+                width: size.w.round().max(1.0) as u32,
+                height: size.h.round().max(1.0) as u32,
+                dpi: 96.0,
+                drawing: Some(drawing),
+            });
+            self.pictures.insert(src.to_owned(), picture.clone());
+            return Ok(picture);
+        }
         let (format, width, height, dpi) =
             crate::image::probe(&data).map_err(|e| Error::Image(format!("\"{shown}\": {e}")))?;
         let pixels = u64::from(width) * u64::from(height);
@@ -649,6 +712,7 @@ impl<'a> Engine<'a> {
             width,
             height,
             dpi,
+            drawing: None,
         });
         self.pictures.insert(src.to_owned(), picture.clone());
         Ok(picture)

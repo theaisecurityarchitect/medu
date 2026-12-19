@@ -8,9 +8,9 @@ use super::draw::{self, Art, Brush, Clock, CompositeMode, Glyphs, Line, Rgba, Sp
 use super::pixels::Pixels;
 use super::raster;
 use crate::frame::Page;
-use crate::frame::{Destination, PathItem, TextRun, rect_path};
+use crate::frame::{Destination, Effect, Mix, PathItem, TextRun, rect_path};
 use crate::geom::{LineCap, LineJoin, Point, Size, Transform};
-use crate::image::{ImageFormat, Picture};
+use crate::image::{Drawing, ImageFormat, Picture};
 
 /// The largest file, in bytes.
 const MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -149,6 +149,10 @@ struct Writer<'a> {
     prefix: String,
     /// Areas of links, by the number of the link.
     links: BTreeMap<u64, (Destination, Vec<[Point; 4]>)>,
+    /// What was written before the mask or drawing that is being written.
+    outer: Vec<String>,
+    /// The names of masks that wait for their layer.
+    masks: Vec<String>,
     /// Pictures named by their address, held so that it stays theirs.
     held: Vec<Arc<Picture>>,
     clock: Clock,
@@ -161,7 +165,8 @@ impl Writer<'_> {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
-        if self.body.len() + self.defs.len() > MAX_BYTES {
+        let outer: usize = self.outer.iter().map(String::len).sum();
+        if self.body.len() + self.defs.len() + outer > MAX_BYTES {
             return Err(format!(
                 "a page is larger than {} MB as SVG",
                 MAX_BYTES >> 20
@@ -538,11 +543,16 @@ impl Writer<'_> {
 }
 
 impl draw::Surface for Writer<'_> {
-    fn begin(&mut self, ts: Transform, clip: Option<&[PathItem]>) -> Result<(), String> {
+    fn begin(
+        &mut self,
+        ts: Transform,
+        clip: Option<&[PathItem]>,
+        even_odd: bool,
+    ) -> Result<(), String> {
         self.check()?;
         let clip = clip.map(|path| {
             let data = path_data(path, Transform::IDENTITY, 4);
-            self.clip(&data, false)
+            self.clip(&data, even_odd)
         });
         self.body.push_str("<g");
         if !ts.is_identity() {
@@ -557,6 +567,106 @@ impl draw::Surface for Writer<'_> {
 
     fn end(&mut self) {
         self.body.push_str("</g>\n");
+    }
+
+    fn begin_mask(&mut self) -> Result<(), String> {
+        self.outer.push(std::mem::take(&mut self.body));
+        self.check()
+    }
+
+    fn end_mask(&mut self, alpha: bool) -> Result<(), String> {
+        let outer = self.outer.pop().unwrap_or_default();
+        let inner = std::mem::replace(&mut self.body, outer);
+        let kind = if alpha {
+            " style=\"mask-type:alpha\""
+        } else {
+            ""
+        };
+        // The area is far larger than anything seen.
+        let body = format!(
+            " maskUnits=\"userSpaceOnUse\" x=\"-1000000\" y=\"-1000000\" width=\"2000000\" height=\"2000000\"{kind}>\n{inner}"
+        );
+        let name = self.define(format!("mask{body}"), |name| {
+            format!("<mask id=\"{name}\"{body}</mask>\n")
+        });
+        self.masks.push(name);
+        self.check()
+    }
+
+    fn begin_layer(&mut self, effect: &Effect) -> Result<(), String> {
+        self.body.push_str("<g");
+        if effect.mask.is_some()
+            && let Some(name) = self.masks.pop()
+        {
+            let _ = write!(self.body, " mask=\"url(#{name})\"");
+        }
+        if effect.opacity < 1.0 {
+            let _ = write!(self.body, " opacity=\"{}\"", nums(&[effect.opacity], 4));
+        }
+        if effect.isolated && effect.mix == Mix::Normal {
+            self.body.push_str(" style=\"isolation:isolate\"");
+        }
+        if let Some((_, name)) = Mix::ALL.iter().find(|(m, _)| *m == effect.mix)
+            && effect.mix != Mix::Normal
+        {
+            let _ = write!(self.body, " style=\"mix-blend-mode:{name}\"");
+        }
+        self.body.push_str(">\n");
+        self.check()
+    }
+
+    fn end_layer(&mut self, _effect: &Effect) -> Result<(), String> {
+        self.body.push_str("</g>\n");
+        Ok(())
+    }
+
+    fn drawing(&mut self, drawing: &Drawing, at: Transform) -> Result<bool, String> {
+        let key = format!("drawing {:p}", Arc::as_ptr(&drawing.frame));
+        let name = match self.known.get(&key) {
+            Some(name) => name.clone(),
+            None => {
+                self.outer.push(std::mem::take(&mut self.body));
+                let clock = self.clock;
+                let done = draw::content(self, &drawing.frame, clock);
+                let outer = self.outer.pop().unwrap_or_default();
+                let inner = std::mem::replace(&mut self.body, outer);
+                done?;
+                let clip = self.clip(
+                    &path_data(&rect_path(drawing.frame.size), Transform::IDENTITY, 4),
+                    false,
+                );
+                self.define(key, |name| {
+                    format!("<g id=\"{name}\" clip-path=\"url(#{clip})\">\n{inner}</g>\n")
+                })
+            }
+        };
+        let _ = writeln!(
+            self.body,
+            "<use href=\"#{name}\" transform=\"{}\"/>",
+            transform(at)
+        );
+        self.check()?;
+        Ok(true)
+    }
+
+    fn describe(&mut self, alt: Option<&str>) {
+        if let Some(alt) = alt {
+            if alt.trim().is_empty() {
+                self.body.push_str("<g aria-hidden=\"true\">\n");
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    "<g role=\"img\" aria-label=\"{}\">",
+                    escape(alt.trim())
+                );
+            }
+        }
+    }
+
+    fn described(&mut self, alt: Option<&str>) {
+        if alt.is_some() {
+            self.body.push_str("</g>\n");
+        }
     }
 
     fn path(
@@ -753,6 +863,8 @@ pub fn write_page(
         glyphs,
         prefix: format!("p{}", setup.number),
         links: BTreeMap::new(),
+        outer: Vec::new(),
+        masks: Vec::new(),
         held: Vec::new(),
         clock,
         failed: None,

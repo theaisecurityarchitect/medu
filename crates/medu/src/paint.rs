@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::decode::{Cx, Decode, Defs};
-use crate::geom::{Angle, Color, Length, Point, Size};
+use crate::geom::{Angle, Color, Length, Point, Size, Transform};
 use crate::values::{hsl_to_rgb, oklab_to_rgb, srgb_to_linear};
 use crate::{keyword, object};
 
@@ -32,6 +32,57 @@ pub enum Paint {
     Pattern(Arc<Pattern>, Option<Area>),
     /// Content repeated over the area.
     Tile(Arc<Tile>, Option<Area>),
+    /// Something that knows its place already, from a drawing.
+    Placed(Arc<Placed>),
+}
+
+/// What happens beyond the ends of a gradient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spread {
+    /// The last colour goes on.
+    Pad,
+    /// The colours begin again.
+    Repeat,
+    /// The colours run back and forth.
+    Reflect,
+}
+
+/// A paint with its place, seen from the painted item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    /// The way from the coordinates of the paint to those of the item.
+    pub ts: Transform,
+    /// What it is.
+    pub kind: PlacedKind,
+}
+
+/// The kinds of paints that know their place.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlacedKind {
+    /// A gradient along a line.
+    Linear {
+        /// The start.
+        from: Point,
+        /// The end.
+        to: Point,
+        /// The colours with their places from 0 to 1 in order.
+        stops: Vec<(f64, Color)>,
+        /// What happens beyond the ends.
+        spread: Spread,
+    },
+    /// A gradient from one circle, usually within the other, to the other.
+    Radial {
+        /// The centre and radius of the first.
+        from: (Point, f64),
+        /// The centre and radius of the second.
+        to: (Point, f64),
+        /// The colours with their places from 0 to 1 in order.
+        stops: Vec<(f64, Color)>,
+        /// What happens beyond the ends.
+        spread: Spread,
+    },
+    /// Repeated content.
+    Tile(Arc<Tile>),
 }
 
 impl Paint {
@@ -43,6 +94,12 @@ impl Paint {
             Self::Gradient(g, _) => g.stops.iter().any(|s| clear(&s.1)),
             Self::Pattern(p, _) => clear(&p.color) || p.background.as_ref().is_none_or(clear),
             Self::Tile(..) => true,
+            Self::Placed(p) => match &p.kind {
+                PlacedKind::Linear { stops, .. } | PlacedKind::Radial { stops, .. } => {
+                    stops.iter().any(|s| clear(&s.1))
+                }
+                PlacedKind::Tile(_) => true,
+            },
         }
     }
 }
@@ -61,6 +118,12 @@ impl Paint {
             Self::Gradient(g, _) => g.at(0.5),
             Self::Pattern(p, _) => p.color,
             Self::Tile(..) => Color::Luma(0.5, 0.0),
+            Self::Placed(p) => match &p.kind {
+                PlacedKind::Linear { stops, .. } | PlacedKind::Radial { stops, .. } => stops
+                    .get(stops.len() / 2)
+                    .map_or(Color::Luma(0.5, 0.0), |s| s.1),
+                PlacedKind::Tile(_) => Color::Luma(0.5, 0.0),
+            },
         }
     }
 
@@ -72,7 +135,7 @@ impl Paint {
     /// Fits the paint to an area, unless it has one already.
     pub fn fit(&mut self, to: Area) {
         match self {
-            Self::Solid(_) => {}
+            Self::Solid(_) | Self::Placed(_) => {}
             Self::Gradient(_, area) | Self::Pattern(_, area) | Self::Tile(_, area) => {
                 area.get_or_insert(to);
             }
@@ -83,6 +146,15 @@ impl Paint {
 impl From<Color> for Paint {
     fn from(c: Color) -> Self {
         Self::Solid(c)
+    }
+}
+
+impl Paint {
+    /// Whether an object describes a paint, by the keys one has to have.
+    pub fn is_meant(m: &serde_json::Map<String, Value>) -> bool {
+        ["gradient", "pattern", "tile"]
+            .iter()
+            .any(|key| m.contains_key(*key))
     }
 }
 
@@ -98,14 +170,21 @@ impl Decode for Paint {
                     cx.error("a tile cannot hold another one", None);
                     return None;
                 }
+                let written = v.to_string();
+                if let Some(known) = cx.tiles.get(&written) {
+                    return Some(Self::Tile(known.clone(), None));
+                }
                 cx.in_tile = true;
                 let spec = cx.nested(|cx| TileSpec::decode(v, cx));
                 cx.in_tile = false;
                 let spec = spec?;
                 cx.key("tile", |cx| {
-                    crate::model::only_here(&spec.tile, "a tile", cx)
+                    crate::model::only_here(&spec.tile, "a tile", cx);
+                    crate::model::no_pages(&spec.tile, "a tile", cx);
                 });
-                spec.build(cx).map(|t| Self::Tile(Arc::new(t), None))
+                let tile = Arc::new(spec.build(cx)?);
+                cx.tiles.insert(written, tile.clone());
+                Some(Self::Tile(tile, None))
             }
             Value::Object(_) => {
                 let spec = GradientSpec::decode(v, cx)?;
@@ -116,7 +195,15 @@ impl Decode for Paint {
     }
 
     fn schema(defs: &mut Defs) -> Value {
-        json!({ "anyOf": [Color::schema(defs), GradientSpec::schema(defs), PatternSpec::schema(defs), TileSpec::schema(defs)] })
+        let tile = TileSpec::schema(defs);
+        for (key, least) in [("gap", 0.0), ("width", 0.5), ("height", 0.5)] {
+            defs.refine(
+                "TileSpec",
+                key,
+                json!({ "minimum": least, "maximum": 2000, "not": { "type": "string", "pattern": "em\\s*$" } }),
+            );
+        }
+        json!({ "anyOf": [Color::schema(defs), GradientSpec::schema(defs), PatternSpec::schema(defs), tile] })
     }
 }
 

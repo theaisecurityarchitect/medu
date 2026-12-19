@@ -48,8 +48,18 @@ pub struct Cx<'a> {
     pub barcode_room: Option<usize>,
     /// How many more tiles the document may have; each is laid out.
     pub tile_room: usize,
+    /// The tiles read so far by how they are written. One that is used in
+    /// many places is laid out and kept once.
+    pub tiles: std::collections::HashMap<String, std::sync::Arc<crate::paint::Tile>>,
     /// Whether the content of a tile is read.
     pub in_tile: bool,
+    /// How many more signs and parts the formulas of the document may have.
+    /// Each takes far more room than in the document.
+    pub formula_room: usize,
+    /// The same for the formula that is being read.
+    pub formula_left: Option<usize>,
+    /// Whether it was said that this formula, or all together, are too large.
+    pub formulas_told: (bool, bool),
     serial: u32,
 }
 
@@ -69,7 +79,11 @@ impl<'a> Cx<'a> {
             gradient_room: 1 << 20,
             barcode_room: Some(3 << 20),
             tile_room: 1000,
+            tiles: std::collections::HashMap::new(),
             in_tile: false,
+            formula_room: 1_000_000,
+            formula_left: None,
+            formulas_told: (false, false),
             serial: 0,
         }
     }
