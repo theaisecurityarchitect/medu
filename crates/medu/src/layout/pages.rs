@@ -407,9 +407,9 @@ macro_rules! inside {
                 let rows = t
                     .header
                     .$iter()
-                    .chain(t.rows.$iter().map(|r| &$($m)? r.0.cells))
+                    .chain(t.rows.$iter())
                     .chain(t.footer.$iter());
-                for cell in rows.flatten() {
+                for cell in rows.flat_map(|r| r.0.cells.$iter()) {
                     $f(&$($m)? cell.0.content.0);
                 }
             }

@@ -1,0 +1,417 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10pt",
+  "info": {
+    "title": "{{words.invoice}} {{invoice.number}}",
+    "author": "{{company.legal}}",
+    "date": "{{invoice.date}}"
+  },
+  "pdf": {
+    "e_invoice": {
+      "profile": "{{invoice.profile}}",
+      "number": "{{invoice.number}}",
+      "buyer_reference": "{{invoice.buyer_reference}}",
+      "seller": {
+        "name": "{{company.legal}}",
+        "vat_id": "{{company.vat_id}}",
+        "street": "{{company.street}}",
+        "postcode": "{{company.postcode}}",
+        "city": "{{company.city}}",
+        "country": "{{company.country}}",
+        "contact": {
+          "name": "{{company.management}}",
+          "phone": "{{company.phone}}",
+          "email": "{{company.email}}"
+        }
+      },
+      "buyer": {
+        "name": "{{customer.name}}",
+        "street": "{{customer.street}}",
+        "postcode": "{{customer.postcode}}",
+        "city": "{{customer.city}}",
+        "country": "{{customer.country}}",
+        "electronic_address": "{{customer.email}}"
+      },
+      "period": { "start": "{{invoice.start}}", "end": "{{invoice.end}}" },
+      "items": [
+        {
+          "type": "each",
+          "in": "items",
+          "as": "it",
+          "content": [
+            {
+              "name": "{{it.text}}",
+              "note": "{{it.note | default:''}}",
+              "quantity": "{{it.qty}}",
+              "unit": "{{it.code}}",
+              "price": "{{it.price}}",
+              "tax_rate": "{{tax_rate}}"
+            }
+          ]
+        }
+      ],
+      "payment": {
+        "iban": "{{company.iban}}",
+        "bic": "{{company.bic}}",
+        "account_name": "{{company.legal}}",
+        "due": "{{invoice.due}}"
+      },
+      "total": "{{total}}"
+    }
+  },
+  "page": {
+    "paper": "a4",
+    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.2cm" },
+    "footer": [
+      { "type": "line", "stroke": "0.5pt + #c8ced6", "below": "6pt" },
+      {
+        "type": "grid",
+        "columns": ["1fr", "1fr", "1fr", "auto"],
+        "column-gutter": "12pt",
+        "size": "7.5pt",
+        "color": "#5b6470",
+        "rows": [
+          [
+            "{{company.legal}}\n{{company.street}}\n{{company.postcode}} {{company.city}}",
+            "{{company.phone}}\n{{company.email}}\n{{company.web}}",
+            "{{company.bank}}\nIBAN {{company.iban}}\nBIC {{company.bic}}",
+            {
+              "type": "cell",
+              "align": "right",
+              "content": [
+                ["{{words.page}} ", {"type": "page-number"}, " {{words.of}} ", {"type": "page-count"}]
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "heading": { "color": "{{company.color}}" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" }
+  },
+  "data": {
+    "company": {
+      "name": "Nordlicht Software",
+      "legal": "Nordlicht Software GmbH",
+      "tagline": "Software für den Mittelstand",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "Hafenstraße 12",
+      "postcode": "20457",
+      "city": "Hamburg",
+      "country": "DE",
+      "phone": "+49 40 1234567",
+      "email": "post@nordlicht.example",
+      "web": "nordlicht.example",
+      "bank": "Förde Bank",
+      "iban": "DE89 3704 0044 0532 0130 00",
+      "bic": "COBADEFFXXX",
+      "vat_id": "DE123456789",
+      "register": "Amtsgericht Hamburg, HRB 123456",
+      "management": "Jonas Petersen"
+    },
+    "customer": {
+      "name": "Bäckerei Sonnenschein KG",
+      "contact": "Frau Marlene Überbacher",
+      "street": "Mühlenweg 7",
+      "postcode": "34117",
+      "city": "Kassel",
+      "country": "DE",
+      "email": "buero@sonnenschein.example"
+    },
+    "invoice": {
+      "number": "2026-0417",
+      "date": "2026-12-18",
+      "period": "November 2026",
+      "due": "2027-01-08",
+      "salutation": "Sehr geehrte Frau Überbacher,",
+      "intro": "für unsere Leistungen im November berechnen wir Ihnen:",
+      "tax_note": "",
+      "thanks": "Vielen Dank für Ihr Vertrauen und die gute Zusammenarbeit.",
+      "start": "2026-11-01",
+      "end": "2026-11-30",
+      "profile": "en16931",
+      "buyer_reference": "K-1042"
+    },
+    "tax_rate": 0.19,
+    "items": [
+      {
+        "text": "Wartungsvertrag Kassensystem",
+        "note": "Monatspauschale laut Vertrag vom 1. März 2025",
+        "qty": 1,
+        "unit": "Monat",
+        "price": 189,
+        "code": "flat"
+      },
+      {
+        "text": "Einrichtung Online-Bestellformular",
+        "qty": 6.5,
+        "unit": "Std.",
+        "price": 96,
+        "code": "hour"
+      },
+      { "text": "Schulung der Mitarbeitenden vor Ort", "qty": 3, "unit": "Std.", "price": 96, "code": "hour" },
+      { "text": "Anfahrt Hamburg–Kassel und zurück", "qty": 620, "unit": "km", "price": 0.42, "code": "km" },
+      { "text": "Bondrucker TM-T88VII", "qty": 2, "unit": "Stück", "price": 329, "code": "piece" }
+    ],
+    "words": {
+      "page": "Seite",
+      "of": "von",
+      "pos": "Pos.",
+      "item": "Leistung",
+      "qty": "Menge",
+      "price": "Einzelpreis",
+      "amount": "Betrag",
+      "net": "Zwischensumme",
+      "tax": "Umsatzsteuer",
+      "invoice": "Rechnung",
+      "number": "Rechnungsnummer",
+      "date": "Rechnungsdatum",
+      "period": "Leistungszeitraum",
+      "vat_id": "USt-IdNr.",
+      "total": "Rechnungsbetrag",
+      "pay": "Bitte überweisen Sie den Betrag von",
+      "until": "bis zum",
+      "on": "unter Angabe der Rechnungsnummer auf das unten genannte Konto.",
+      "closing": "Mit freundlichen Grüßen"
+    }
+  },
+  "let": {
+    "net": "sum(round(items.*.qty * items.*.price, 2))",
+    "tax": "round(net * tax_rate, 2)",
+    "total": "net + tax"
+  },
+  "components": {
+    "head": {
+      "params": {},
+      "content": [
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "8.9cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "19.4cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "block",
+          "height": "2.9cm",
+          "below": "0pt",
+          "content": [
+            {
+              "type": "if",
+              "test": "company.logo",
+              "content": [
+                { "type": "image", "src": "{{company.logo}}", "height": "1.5cm", "alt": "{{company.name}}" }
+              ],
+              "else": [
+                {
+                  "type": "paragraph",
+                  "size": "20pt",
+                  "weight": "bold",
+                  "color": "{{company.color}}",
+                  "text": "{{company.name}}"
+                },
+                { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "columns": ["8.5cm", "1fr"],
+          "column-gutter": "1cm",
+          "rows": [
+            [
+              {
+                "type": "block",
+                "height": "4.5cm",
+                "content": [
+                  {
+                    "type": "paragraph",
+                    "style": "label",
+                    "size": "7pt",
+                    "below": "8pt",
+                    "text": "{{company.legal}} · {{company.street}} · {{company.postcode}} {{company.city}}"
+                  },
+                  {
+                    "type": "paragraph",
+                    "text": [
+                      "{{customer.name}}",
+                      { "type": "if", "test": "customer.contact", "content": ["\n{{customer.contact}}"] },
+                      "\n{{customer.street}}\n{{customer.postcode}} {{customer.city}}"
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "grid",
+                "columns": ["auto", "1fr"],
+                "column-gutter": "10pt",
+                "row-gutter": "5pt",
+                "size": "9.5pt",
+                "rows": [
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.number}}" },
+                    "{{invoice.number}}"
+                  ],
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.date}}" },
+                    "{{invoice.date | date}}"
+                  ],
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.period}}" },
+                    "{{invoice.period}}"
+                  ],
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.vat_id}}" },
+                    "{{company.vat_id}}"
+                  ]
+                ]
+              }
+            ]
+          ]
+        },
+        { "type": "space", "amount": "0.6cm" }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "head" },
+    { "type": "heading", "text": "{{words.invoice}} {{invoice.number}}", "size": "16pt", "below": "14pt" },
+    "{{invoice.salutation}}",
+    "{{invoice.intro}}",
+    {
+      "type": "table",
+      "columns": ["auto", "1fr", "auto", "auto", "auto"],
+      "column-align": ["left", "left", "right", "right", "right"],
+      "repeat": "header",
+      "inset": { "x": "6pt", "y": "5.5pt" },
+      "stroke": {
+        "top": "none",
+        "header": "none",
+        "rows": "0.5pt + #c8ced6",
+        "footer": "0.8pt + {{company.color}}",
+        "bottom": "none"
+      },
+      "header": [
+        {
+          "type": "row",
+          "fill": "{{company.color}}",
+          "color": "#ffffff",
+          "cells": [
+            "{{words.pos}}",
+            "{{words.item}}",
+            "{{words.qty}}",
+            "{{words.price}}",
+            "{{words.amount}}"
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "type": "each",
+          "in": "items",
+          "as": "it",
+          "index": "n",
+          "let": { "amount": "round(it.qty * it.price, 2)" },
+          "content": [
+            [
+              "{{n}}",
+              [
+                "{{it.text}}",
+                {
+                  "type": "if",
+                  "test": "it.note",
+                  "content": [{"type": "paragraph", "style": "fine", "above": "3pt", "text": "{{it.note}}"}]
+                }
+              ],
+              [["{{it.qty | number}}", {"type": "if", "test": "it.unit", "content": [" {{it.unit}}"]}]],
+              "{{it.price | currency:EUR}}",
+              "{{amount | currency:EUR}}"
+            ]
+          ]
+        }
+      ],
+      "footer": [
+        [
+          { "type": "cell", "colspan": 4, "align": "right", "content": "{{words.net}}" },
+          { "type": "cell", "content": "{{net | currency:EUR}}" }
+        ],
+        [
+          {
+            "type": "cell",
+            "colspan": 4,
+            "align": "right",
+            "stroke": { "top": "none" },
+            "content": "{{words.tax}} {{tax_rate | percent}}"
+          },
+          { "type": "cell", "stroke": {"top": "none"}, "content": "{{tax | currency:EUR}}" }
+        ],
+        [
+          {
+            "type": "cell",
+            "colspan": 4,
+            "align": "right",
+            "weight": "bold",
+            "size": "11.5pt",
+            "stroke": { "top": "none" },
+            "content": "{{words.total}}"
+          },
+          {
+            "type": "cell",
+            "weight": "bold",
+            "size": "11.5pt",
+            "stroke": { "top": "none" },
+            "content": "{{total | currency:EUR}}"
+          }
+        ]
+      ]
+    },
+    {
+      "type": "if",
+      "test": "invoice.tax_note",
+      "content": [{"type": "paragraph", "style": "fine", "text": "{{invoice.tax_note}}"}]
+    },
+    {
+      "type": "block",
+      "fill": "#f4f6f8",
+      "inset": "10pt",
+      "stroke": { "left": "2pt + {{company.color}}" },
+      "breakable": false,
+      "content": [
+        {
+          "type": "paragraph",
+          "text": [
+            "{{words.pay}} ",
+            { "type": "strong", "text": "{{total | currency:EUR}}" },
+            " {{words.until}} ",
+            { "type": "strong", "text": "{{invoice.due | date}}" },
+            " {{words.on}}"
+          ]
+        }
+      ]
+    },
+    "{{invoice.thanks}}",
+    {
+      "type": "block",
+      "breakable": false,
+      "content": [
+        "{{words.closing}}",
+        { "type": "space", "amount": "0.9cm" },
+        { "type": "paragraph", "text": "{{company.management}}\n{{company.legal}}" }
+      ]
+    }
+  ]
+}

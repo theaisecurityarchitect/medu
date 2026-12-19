@@ -1,0 +1,381 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10pt",
+  "info": { "title": "{{words.offer}} {{offer.number}}", "author": "{{company.legal}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.2cm" },
+    "footer": [
+      { "type": "line", "stroke": "0.5pt + #c8ced6", "below": "6pt" },
+      {
+        "type": "grid",
+        "columns": ["1fr", "1fr", "1fr", "auto"],
+        "column-gutter": "12pt",
+        "size": "7.5pt",
+        "color": "#5b6470",
+        "rows": [
+          [
+            "{{company.legal}}\n{{company.street}}\n{{company.postcode}} {{company.city}}",
+            "{{company.phone}}\n{{company.email}}\n{{company.web}}",
+            "{{company.bank}}\nIBAN {{company.iban}}\nBIC {{company.bic}}",
+            {
+              "type": "cell",
+              "align": "right",
+              "content": [
+                ["{{words.page}} ", {"type": "page-number"}, " {{words.of}} ", {"type": "page-count"}]
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "heading": { "color": "{{company.color}}" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" }
+  },
+  "data": {
+    "company": {
+      "name": "Nordlicht Software",
+      "legal": "Nordlicht Software GmbH",
+      "tagline": "Software für den Mittelstand",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "Hafenstraße 12",
+      "postcode": "20457",
+      "city": "Hamburg",
+      "country": "DE",
+      "phone": "+49 40 1234567",
+      "email": "post@nordlicht.example",
+      "web": "nordlicht.example",
+      "bank": "Förde Bank",
+      "iban": "DE89 3704 0044 0532 0130 00",
+      "bic": "COBADEFFXXX",
+      "vat_id": "DE123456789",
+      "register": "Amtsgericht Hamburg, HRB 123456",
+      "management": "Jonas Petersen"
+    },
+    "customer": {
+      "name": "Bäckerei Sonnenschein KG",
+      "contact": "Frau Marlene Überbacher",
+      "street": "Mühlenweg 7",
+      "postcode": "34117",
+      "city": "Kassel",
+      "country": "DE",
+      "email": "buero@sonnenschein.example"
+    },
+    "offer": {
+      "number": "A-2026-031",
+      "date": "2026-12-18",
+      "valid": "2027-01-31",
+      "subject": "Umstellung des Kassensystems",
+      "salutation": "Sehr geehrte Frau Überbacher,",
+      "intro": "vielen Dank für Ihr Interesse. Gern bieten wir Ihnen die folgenden Leistungen an:",
+      "outro": "Wir freuen uns auf die Zusammenarbeit mit Ihnen.",
+      "conditions": [
+        "Zahlbar innerhalb von 21 Tagen nach Erhalt der Rechnung.",
+        "Beginn der Arbeiten spätestens zwei Wochen nach der Bestellung.",
+        "Reisekosten werden nach Aufwand berechnet."
+      ]
+    },
+    "tax_rate": 0.19,
+    "items": [
+      {
+        "text": "Wartungsvertrag Kassensystem",
+        "note": "Monatspauschale laut Vertrag vom 1. März 2025",
+        "qty": 1,
+        "unit": "Monat",
+        "price": 189
+      },
+      { "text": "Einrichtung Online-Bestellformular", "qty": 6.5, "unit": "Std.", "price": 96 },
+      { "text": "Schulung der Mitarbeitenden vor Ort", "qty": 3, "unit": "Std.", "price": 96 },
+      { "text": "Anfahrt Hamburg–Kassel und zurück", "qty": 620, "unit": "km", "price": 0.42 }
+    ],
+    "words": {
+      "page": "Seite",
+      "of": "von",
+      "pos": "Pos.",
+      "item": "Leistung",
+      "qty": "Menge",
+      "price": "Einzelpreis",
+      "amount": "Betrag",
+      "net": "Zwischensumme",
+      "tax": "Umsatzsteuer",
+      "contact": "Ansprechpartner",
+      "offer": "Angebot",
+      "number": "Angebotsnummer",
+      "date": "Datum",
+      "valid": "Gültig bis",
+      "total": "Gesamtbetrag",
+      "closing": "Mit freundlichen Grüßen",
+      "conditions": "Bedingungen",
+      "accept": "Auftrag erteilt",
+      "accept_text": "Hiermit nehmen wir das Angebot an.",
+      "sign": "Ort, Datum",
+      "signature": "Unterschrift und Stempel"
+    }
+  },
+  "let": {
+    "net": "sum(round(items.*.qty * items.*.price, 2))",
+    "tax": "round(net * tax_rate, 2)",
+    "total": "net + tax"
+  },
+  "components": {
+    "head": {
+      "params": {},
+      "content": [
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "8.9cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "19.4cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "block",
+          "height": "2.9cm",
+          "below": "0pt",
+          "content": [
+            {
+              "type": "if",
+              "test": "company.logo",
+              "content": [
+                { "type": "image", "src": "{{company.logo}}", "height": "1.5cm", "alt": "{{company.name}}" }
+              ],
+              "else": [
+                {
+                  "type": "paragraph",
+                  "size": "20pt",
+                  "weight": "bold",
+                  "color": "{{company.color}}",
+                  "text": "{{company.name}}"
+                },
+                { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "columns": ["8.5cm", "1fr"],
+          "column-gutter": "1cm",
+          "rows": [
+            [
+              {
+                "type": "block",
+                "height": "4.5cm",
+                "content": [
+                  {
+                    "type": "paragraph",
+                    "style": "label",
+                    "size": "7pt",
+                    "below": "8pt",
+                    "text": "{{company.legal}} · {{company.street}} · {{company.postcode}} {{company.city}}"
+                  },
+                  {
+                    "type": "paragraph",
+                    "text": [
+                      "{{customer.name}}",
+                      { "type": "if", "test": "customer.contact", "content": ["\n{{customer.contact}}"] },
+                      "\n{{customer.street}}\n{{customer.postcode}} {{customer.city}}"
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "grid",
+                "columns": ["auto", "1fr"],
+                "column-gutter": "10pt",
+                "row-gutter": "5pt",
+                "size": "9.5pt",
+                "rows": [
+                  [{"type": "paragraph", "style": "label", "text": "{{words.number}}"}, "{{offer.number}}"],
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.date}}" },
+                    "{{offer.date | date}}"
+                  ],
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.valid}}" },
+                    "{{offer.valid | date}}"
+                  ],
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.contact}}" },
+                    "{{company.management}}"
+                  ]
+                ]
+              }
+            ]
+          ]
+        },
+        { "type": "space", "amount": "0.6cm" }
+      ]
+    },
+    "signatures": {
+      "params": { "who": [], "room": "1.5cm" },
+      "content": [
+        { "type": "space", "amount": "{{room}}" },
+        {
+          "type": "grid",
+          "columns": ["1fr", "1fr"],
+          "column-gutter": "1.5cm",
+          "rows": [
+            [
+              {
+                "type": "each",
+                "in": "who",
+                "as": "w",
+                "content": [
+                  [
+                    { "type": "line", "stroke": "0.5pt", "below": "4pt" },
+                    { "type": "paragraph", "style": "label", "text": "{{w}}" }
+                  ]
+                ]
+              }
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "head" },
+    { "type": "heading", "text": "{{words.offer}}: {{offer.subject}}", "size": "15pt", "below": "14pt" },
+    "{{offer.salutation}}",
+    "{{offer.intro}}",
+    {
+      "type": "table",
+      "columns": ["auto", "1fr", "auto", "auto", "auto"],
+      "column-align": ["left", "left", "right", "right", "right"],
+      "repeat": "header",
+      "inset": { "x": "6pt", "y": "5.5pt" },
+      "stroke": {
+        "top": "none",
+        "header": "none",
+        "rows": "0.5pt + #c8ced6",
+        "footer": "0.8pt + {{company.color}}",
+        "bottom": "none"
+      },
+      "header": [
+        {
+          "type": "row",
+          "fill": "{{company.color}}",
+          "color": "#ffffff",
+          "cells": [
+            "{{words.pos}}",
+            "{{words.item}}",
+            "{{words.qty}}",
+            "{{words.price}}",
+            "{{words.amount}}"
+          ]
+        }
+      ],
+      "rows": [
+        {
+          "type": "each",
+          "in": "items",
+          "as": "it",
+          "index": "n",
+          "let": { "amount": "round(it.qty * it.price, 2)" },
+          "content": [
+            [
+              "{{n}}",
+              [
+                "{{it.text}}",
+                {
+                  "type": "if",
+                  "test": "it.note",
+                  "content": [{"type": "paragraph", "style": "fine", "above": "3pt", "text": "{{it.note}}"}]
+                }
+              ],
+              [["{{it.qty | number}}", {"type": "if", "test": "it.unit", "content": [" {{it.unit}}"]}]],
+              "{{it.price | currency:EUR}}",
+              "{{amount | currency:EUR}}"
+            ]
+          ]
+        }
+      ],
+      "footer": [
+        [
+          { "type": "cell", "colspan": 4, "align": "right", "content": "{{words.net}}" },
+          { "type": "cell", "content": "{{net | currency:EUR}}" }
+        ],
+        [
+          {
+            "type": "cell",
+            "colspan": 4,
+            "align": "right",
+            "stroke": { "top": "none" },
+            "content": "{{words.tax}} {{tax_rate | percent}}"
+          },
+          { "type": "cell", "stroke": {"top": "none"}, "content": "{{tax | currency:EUR}}" }
+        ],
+        [
+          {
+            "type": "cell",
+            "colspan": 4,
+            "align": "right",
+            "weight": "bold",
+            "size": "11.5pt",
+            "stroke": { "top": "none" },
+            "content": "{{words.total}}"
+          },
+          {
+            "type": "cell",
+            "weight": "bold",
+            "size": "11.5pt",
+            "stroke": { "top": "none" },
+            "content": "{{total | currency:EUR}}"
+          }
+        ]
+      ]
+    },
+    {
+      "type": "if",
+      "test": "offer.conditions",
+      "content": [
+        { "type": "heading", "level": 2, "size": "11.5pt", "below": "8pt", "text": "{{words.conditions}}" },
+        {
+          "type": "list",
+          "items": [{"type": "each", "in": "offer.conditions", "as": "c", "content": ["{{c}}"]}]
+        }
+      ]
+    },
+    "{{offer.outro}}",
+    {
+      "type": "block",
+      "breakable": false,
+      "content": [
+        "{{words.closing}}",
+        { "type": "space", "amount": "0.5cm" },
+        { "type": "paragraph", "text": "{{company.management}}\n{{company.legal}}" }
+      ]
+    },
+    {
+      "type": "block",
+      "breakable": false,
+      "above": "10pt",
+      "inset": "10pt",
+      "stroke": "0.5pt + #c8ced6",
+      "radius": "3pt",
+      "content": [
+        { "type": "paragraph", "weight": "bold", "color": "{{company.color}}", "text": "{{words.accept}}" },
+        "{{words.accept_text}}",
+        {
+          "type": "use",
+          "component": "signatures",
+          "with": { "who": ["{{words.sign}}", "{{words.signature}}"], "room": "0.6cm" }
+        }
+      ]
+    }
+  ]
+}

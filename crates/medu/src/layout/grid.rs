@@ -125,8 +125,10 @@ pub struct GridInput<'a> {
     pub header_rows: usize,
     /// Rows at the bottom that repeat in every region.
     pub footer_rows: usize,
-    /// Whether header and footer repeat.
-    pub repeat: bool,
+    /// Whether the header, and headings within the body, are repeated in every region.
+    pub repeat_header: bool,
+    /// Whether the footer is.
+    pub repeat_footer: bool,
     /// Headings within the body, in order.
     pub headers: Vec<Header>,
     /// The lines.
@@ -618,7 +620,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
 
     macro_rules! finish_region {
         ($with_footer:expr) => {{
-            if $with_footer && footer > 0 && g.repeat {
+            if $with_footer && footer > 0 && g.repeat_footer {
                 place_rows!(body_end, g.rows);
             }
             let height = (y - g.row_gutter).max(0.0);
@@ -636,13 +638,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         }};
     }
 
-    let reserve_footer = |repeat: bool| {
-        if repeat && footer > 0 {
-            footer_block
-        } else {
-            0.0
-        }
-    };
+    let reserved = if g.repeat_footer { footer_block } else { 0.0 };
 
     if header > 0 {
         place_rows!(0, header);
@@ -655,10 +651,10 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             place_headers!($row, None)
         };
         ($row:expr, $keep:expr) => {
-            if header > 0 && (g.repeat || header_pending) {
+            if header > 0 && (g.repeat_header || header_pending) {
                 place_rows!(0, header);
             }
-            if g.repeat {
+            if g.repeat_header {
                 let active = headings.above($row);
                 let h: Abs = active.iter().map(|h| span_height(h.start, h.end)).sum();
                 if $keep.unwrap_or(h < capacity / 2.0) {
@@ -675,8 +671,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         engine.tick()?;
         let end = group_end[row].min(body_end).max(row + 1);
         let need = span_height(row, end);
-        let reserve = reserve_footer(g.repeat)
-            + if end == body_end && !g.repeat {
+        let reserve = reserved
+            + if end == body_end && !g.repeat_footer {
                 footer_block
             } else {
                 0.0
@@ -739,7 +735,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             continue;
         }
         // Split the row: every cell flows through the regions.
-        let first_h = (capacity - y - reserve_footer(g.repeat)).max(0.0);
+        let first_h = (capacity - y - reserved).max(0.0);
         let active = headings.above(row);
         let above: Abs = active.iter().map(|h| span_height(h.start, h.end)).sum();
         // Decided once, as the parts are made for what is left beside them.
@@ -749,8 +745,12 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         } else {
             0.0
         };
-        let repeated = if g.repeat { header_block + above } else { 0.0 };
-        let taken = repeated + reserve_footer(g.repeat);
+        let repeated = if g.repeat_header {
+            header_block + above
+        } else {
+            0.0
+        };
+        let taken = repeated + reserved;
         let rest_h = (cur.rest - taken).max(1.0);
         let mut cell_parts: Vec<(usize, Vec<Frame>)> = Vec::new();
         let mut seen = Vec::new();
@@ -817,7 +817,11 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
 
     if footer > 0 {
         // The footer of the last region; it moves on if it does not fit.
-        if !g.repeat && footer_h > capacity - y + 1e-6 && cur.can_break && body_rows_in_region > 0 {
+        if !g.repeat_footer
+            && footer_h > capacity - y + 1e-6
+            && cur.can_break
+            && body_rows_in_region > 0
+        {
             finish_region!(false);
             // Nothing after the footer looks at these any more.
             let _ = (capacity, cur, region_fresh, body_rows_in_region);
@@ -828,6 +832,41 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
     let frame = l.build(engine, &placed, parts, height)?;
     out.push(frame);
     Ok(out)
+}
+
+/// Joins neighbouring areas of one colour, so that no light shines through
+/// between them on a screen: first cells side by side, then whole rows.
+fn joined(fills: Vec<(Point, Size, Paint)>) -> Vec<(Point, Size, Paint)> {
+    let same = |a: Abs, b: Abs| (a - b).abs() < 1e-6;
+    let join = |fills: Vec<(Point, Size, Paint)>, down: bool| {
+        let mut out: Vec<(Point, Size, Paint)> = Vec::with_capacity(fills.len());
+        for (at, size, fill) in fills {
+            if let Some((p, s, paint)) = out.last_mut()
+                && matches!(fill, Paint::Solid(_))
+                && *paint == fill
+            {
+                if down {
+                    if same(p.x, at.x) && same(s.w, size.w) && same(p.y + s.h, at.y) {
+                        s.h = at.y + size.h - p.y;
+                        continue;
+                    }
+                } else if same(p.y, at.y) && same(s.h, size.h) {
+                    if same(p.x + s.w, at.x) {
+                        s.w = at.x + size.w - p.x;
+                        continue;
+                    }
+                    if same(at.x + size.w, p.x) {
+                        s.w = p.x + s.w - at.x;
+                        p.x = at.x;
+                        continue;
+                    }
+                }
+            }
+            out.push((at, size, fill));
+        }
+        out
+    };
+    join(join(fills, false), true)
 }
 
 impl<'a, 'g> Layouter<'a, 'g> {
@@ -842,7 +881,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let g = self.g;
         let ncols = g.cols.len();
         let mut frame = Frame::new(Size::new(self.total_width, height));
-        let mut fills: Vec<(Point, Item)> = Vec::new();
+        let mut fills: Vec<(Point, Size, Paint)> = Vec::new();
         let mut content: Vec<(Point, Frame, Vec<Tag>)> = Vec::new();
 
         // Where each row sits in this region.
@@ -874,7 +913,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 let pos = Point::new(self.place(self.xs[cx], w), p.y);
                 let cell = &g.cells[ci];
                 if let Some(fill) = &cell.fill {
-                    fills.push((pos, Item::Shape(Shape::rect(Size::new(w, h), fill.clone()))));
+                    fills.push((pos, Size::new(w, h), fill.clone()));
                 }
                 let inset = cell.inset;
                 let valign = cell.style.valign.factor();
@@ -901,7 +940,8 @@ impl<'a, 'g> Layouter<'a, 'g> {
                     let w = self.span_width(cell.x, cell.colspan);
                     fills.push((
                         Point::new(self.place(self.xs[x], w), p.y),
-                        Item::Shape(Shape::rect(Size::new(w, p.height), fill.clone())),
+                        Size::new(w, p.height),
+                        fill.clone(),
                     ));
                 }
             }
@@ -916,7 +956,10 @@ impl<'a, 'g> Layouter<'a, 'g> {
             ));
         }
 
-        frame.items.extend(fills);
+        let fills = joined(fills).into_iter();
+        frame
+            .items
+            .extend(fills.map(|(at, size, fill)| (at, Item::Shape(Shape::rect(size, fill)))));
         for (pos, mut f, tags) in content {
             if !tags.is_empty() {
                 f.tag(tags);

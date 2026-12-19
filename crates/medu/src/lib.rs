@@ -32,6 +32,8 @@ pub mod numbering;
 pub mod paint;
 pub mod quotes;
 pub mod style;
+pub mod templates;
+pub mod theme;
 mod values;
 
 use std::time::Duration;
@@ -283,6 +285,33 @@ fn parse_here(
     }
 }
 
+/// Reads JSON that is not larger than it may be.
+fn read_json(json: &str, limits: &Limits) -> Result<serde_json::Value, Error> {
+    if json.len() > limits.max_input_bytes {
+        return Err(Error::Invalid(vec![Problem {
+            path: String::new(),
+            message: format!(
+                "the input has {} bytes; the limit is {}",
+                json.len(),
+                limits.max_input_bytes
+            ),
+            hint: None,
+        }]));
+    }
+    serde_json::from_str(json).map_err(|e| Error::Syntax {
+        message: {
+            // serde_json appends the position; it is reported separately.
+            let s = e.to_string();
+            match s.rfind(" at line ") {
+                Some(i) => s[..i].to_owned(),
+                None => s,
+            }
+        },
+        line: e.line(),
+        column: e.column(),
+    })
+}
+
 /// Reads a document and fills in its data, without checking the result:
 /// repetition, conditions and components are resolved, and `data` and
 /// `components` are gone. A document that uses none of this comes back as
@@ -300,28 +329,7 @@ pub fn expand(
             hint,
         }])
     };
-    if json.len() > limits.max_input_bytes {
-        return Err(invalid(
-            format!(
-                "the input has {} bytes; the limit is {}",
-                json.len(),
-                limits.max_input_bytes
-            ),
-            None,
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::Syntax {
-        message: {
-            // serde_json appends the position; it is reported separately.
-            let s = e.to_string();
-            match s.rfind(" at line ") {
-                Some(i) => s[..i].to_owned(),
-                None => s,
-            }
-        },
-        line: e.line(),
-        column: e.column(),
-    })?;
+    let value = read_json(json, limits)?;
     let serde_json::Value::Object(map) = &value else {
         return Err(invalid(
             format!(

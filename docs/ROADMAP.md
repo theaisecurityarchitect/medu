@@ -11,7 +11,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Limits for input size, depth, pages, images, layout rounds and time; hostile input tests and fuzzing
 - [x] The same input gives the same bytes
 - [x] Lengths (absolute, em, percent, fractions), angles, alignment, directions
-- [ ] Styles: defaults by element type, named styles, inheritance, themes
+- [x] Styles: defaults by element type, named styles, inheritance, themes
 - [x] Comparison tool: the same document set by Medu and by Typst, as pictures and as numbers (development only)
 - [x] A stable core of the format that other programs can share ([CORE.md](CORE.md)), held by a test
 
@@ -78,7 +78,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Bounded repetition and conditions over supplied data; no general programming language
 - [x] Data from CSV and JSON handed over by the caller; formats for numbers, dates and currencies by language
 - [x] Calculated totals
-- [ ] Company templates: logo, colours, fonts, letterhead; a set of good ones for invoice, offer, contract, report, letter, minutes, CV and slides
+- [x] Company templates: logo, colours, fonts, letterhead; ready-made ones for invoice, electronic invoice, offer, contract, report, letter, minutes, CV and slides, in German and English
 
 ## 8. Output
 - [ ] PDF 1.4 to 2.0 with subset fonts, bookmarks, named destinations, page labels

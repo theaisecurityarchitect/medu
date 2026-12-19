@@ -1,0 +1,213 @@
+{
+  "medu": 1,
+  "lang": "en",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10.5pt",
+  "justify": true,
+  "info": { "title": "{{contract.title}}", "author": "{{company.legal}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "x": "2.8cm", "top": "3cm", "bottom": "2.8cm" },
+    "header": [
+      {
+        "type": "grid",
+        "columns": ["1fr", "auto"],
+        "size": "8.5pt",
+        "color": "#5b6470",
+        "rows": [["{{contract.title}}", "{{company.legal}}"]]
+      },
+      { "type": "line", "stroke": "0.5pt + #c8ced6", "above": "4pt" }
+    ],
+    "footer": [
+      {
+        "type": "paragraph",
+        "align": "center",
+        "size": "8.5pt",
+        "color": "#5b6470",
+        "text": ["{{words.page}} ", {"type": "page-number"}, " {{words.of}} ", {"type": "page-count"}]
+      }
+    ]
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" },
+    "heading": { "numbering": "§ 1", "below": "9pt", "size": "12pt", "color": "{{company.color}}" }
+  },
+  "data": {
+    "company": {
+      "name": "Northlight Software",
+      "legal": "Northlight Software Ltd",
+      "tagline": "Software for growing companies",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "12 Harbour Road",
+      "postcode": "BS1 4RN",
+      "city": "Bristol",
+      "country": "GB",
+      "phone": "+44 117 496 0000",
+      "email": "post@northlight.example",
+      "web": "northlight.example",
+      "bank": "Severn Bank",
+      "iban": "GB82 WEST 1234 5698 7654 32",
+      "bic": "WESTGB22XXX",
+      "vat_id": "GB123456789",
+      "register": "Company No. 01234567",
+      "management": "Jonah Peters"
+    },
+    "contract": {
+      "title": "Service Agreement",
+      "first": {
+        "name": "Northlight Software Ltd",
+        "address": "12 Harbour Road, Bristol BS1 4RN",
+        "role": "the Contractor"
+      },
+      "second": {
+        "name": "Sunshine Bakery Ltd",
+        "address": "7 Mill Lane, Leeds LS1 4DY",
+        "role": "the Client"
+      },
+      "sections": [
+        {
+          "title": "Subject",
+          "clauses": [
+            "The Contractor maintains and looks after the till system described in Annex 1 for the Client, including its software.",
+            "Services beyond this are ordered separately and paid by the hour."
+          ]
+        },
+        {
+          "title": "Fees",
+          "clauses": [
+            "The Client pays a flat monthly fee of 189.00 euros plus value added tax.",
+            "Further services are charged at 96.00 euros an hour, in steps of a quarter of an hour.",
+            "Invoices are payable in full within 21 days of receipt."
+          ]
+        },
+        {
+          "title": "Cooperation",
+          "clauses": [
+            "The Client grants access to the systems, names a competent contact and sees to regular backups."
+          ]
+        },
+        {
+          "title": "Liability",
+          "clauses": [
+            "Each party is liable without limit for intent and gross negligence and for harm to life, body and health.",
+            "In cases of slight negligence liability is limited to the damage that is typical and foreseeable."
+          ]
+        },
+        {
+          "title": "Term and termination",
+          "clauses": [
+            "This agreement begins on 1 January 2027 and runs for an indefinite time.",
+            "Either party may end it in writing with three months' notice to the end of a quarter."
+          ]
+        },
+        {
+          "title": "Final provisions",
+          "clauses": [
+            "Changes to this agreement have to be made in writing.",
+            "If a provision is void, the others remain in force."
+          ]
+        }
+      ],
+      "signatures": ["Place, date, the Contractor", "Place, date, the Client"]
+    },
+    "words": { "page": "Page", "of": "of", "between": "between", "and": "and" }
+  },
+  "components": {
+    "signatures": {
+      "params": { "who": [], "room": "1.5cm" },
+      "content": [
+        { "type": "space", "amount": "{{room}}" },
+        {
+          "type": "grid",
+          "columns": ["1fr", "1fr"],
+          "column-gutter": "1.5cm",
+          "rows": [
+            [
+              {
+                "type": "each",
+                "in": "who",
+                "as": "w",
+                "content": [
+                  [
+                    { "type": "line", "stroke": "0.5pt", "below": "4pt" },
+                    { "type": "paragraph", "style": "label", "text": "{{w}}" }
+                  ]
+                ]
+              }
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "content": [
+    {
+      "type": "title",
+      "text": "{{contract.title}}",
+      "align": "center",
+      "size": "20pt",
+      "color": "{{company.color}}",
+      "below": "16pt"
+    },
+    {
+      "type": "grid",
+      "columns": ["1fr", "auto", "1fr"],
+      "column-gutter": "10pt",
+      "justify": false,
+      "below": "20pt",
+      "rows": [
+        [
+          {
+            "type": "cell",
+            "inset": "10pt",
+            "fill": "#f4f6f8",
+            "content": [
+              { "type": "paragraph", "weight": "bold", "text": "{{contract.first.name}}" },
+              { "type": "paragraph", "above": "5pt", "text": "{{contract.first.address}}" },
+              { "type": "paragraph", "style": "fine", "above": "6pt", "text": "– {{contract.first.role}} –" }
+            ]
+          },
+          { "type": "cell", "align": "center horizon", "content": "{{words.and}}" },
+          {
+            "type": "cell",
+            "inset": "10pt",
+            "fill": "#f4f6f8",
+            "content": [
+              { "type": "paragraph", "weight": "bold", "text": "{{contract.second.name}}" },
+              { "type": "paragraph", "above": "5pt", "text": "{{contract.second.address}}" },
+              { "type": "paragraph", "style": "fine", "above": "6pt", "text": "– {{contract.second.role}} –" }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "type": "each",
+      "in": "contract.sections",
+      "as": "s",
+      "content": [
+        { "type": "heading", "text": "{{s.title}}" },
+        {
+          "type": "if",
+          "test": "count(s.clauses) > 1",
+          "content": [
+            {
+              "type": "enum",
+              "numbering": "(1)",
+              "spacing": "7pt",
+              "items": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+            }
+          ],
+          "else": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+        }
+      ]
+    },
+    {
+      "type": "block",
+      "breakable": false,
+      "content": [{"type": "use", "component": "signatures", "with": {"who": "{{contract.signatures}}"}}]
+    }
+  ]
+}

@@ -280,3 +280,39 @@ fn data_stays_text_in_formulas() {
     let out = medu(&["render", &input, "--data", &data, "-o", "-"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
 }
+
+#[test]
+fn templates_themes_and_several_data_files() {
+    let list = medu(&["template"]);
+    assert_eq!(list.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("invoice "));
+    let file = scratch("letter.json").to_string_lossy().into_owned();
+    let out = medu(&["template", "letter", "--lang", "de", "-o", &file]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        std::fs::read_to_string(&file)
+            .expect("written")
+            .contains("Sehr geehrte")
+    );
+    assert_eq!(medu(&["template", "nothing"]).status.code(), Some(2));
+    assert_eq!(
+        medu(&["template", "letter", "--lang", "xx"]).status.code(),
+        Some(2)
+    );
+
+    let doc = write("themed.json", r#"{"medu":1,"content":["{{a}}{{b}}{{c}}"]}"#);
+    let house = write("house.json", r#"{"size":"9pt","data":{"a":1,"b":1,"c":1}}"#);
+    let one = write("one.json", r#"{"b":2,"c":2}"#);
+    let two = write("two.json", r#"{"c":3}"#);
+    let list = write("list.json", "[]");
+    let out = medu(&[
+        "expand", &doc, "--theme", &house, "--data", &one, "--data", &two,
+    ]);
+    let filled: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(filled["content"][0], "123");
+    assert_eq!(filled["size"], "9pt");
+    let out = medu(&["check", &doc, "--data", &one, "--data", &list]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = medu(&["check", &doc, "--theme", &list, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+}

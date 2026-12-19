@@ -1020,6 +1020,10 @@ object! {
     pub struct Par {
         /// The text.
         pub text: Inline,
+        /// The space above, in place of the paragraph spacing.
+        pub above: Option<Length>,
+        /// The space below, in place of the paragraph spacing.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -1278,6 +1282,10 @@ object! {
         pub dir: Dir = Dir::Ttb,
         /// The space between items.
         pub spacing: Option<Spacing>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -1630,6 +1638,43 @@ impl Decode for TableStroke {
     }
 }
 
+/// Which parts of a table are repeated on every page it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRepeat {
+    /// The header.
+    pub header: bool,
+    /// The footer.
+    pub footer: bool,
+}
+
+impl Default for TableRepeat {
+    fn default() -> Self {
+        Self {
+            header: true,
+            footer: true,
+        }
+    }
+}
+
+impl Decode for TableRepeat {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let (header, footer) = match v {
+            Value::Bool(both) => (*both, *both),
+            Value::String(s) if s == "header" => (true, false),
+            Value::String(s) if s == "footer" => (false, true),
+            other => {
+                cx.expected("true, false, \"header\" or \"footer\"", other);
+                return None;
+            }
+        };
+        Some(Self { header, footer })
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "enum": [true, false, "header", "footer"] })
+    }
+}
+
 object! {
     /// A table. Also the element for layout grids: a grid is a table
     /// without lines and padding.
@@ -1641,11 +1686,11 @@ object! {
         /// The rows of the body. Each row is an array of cells.
         pub rows: Vec<RowSpec>,
         /// Rows repeated at the top of every page the table covers.
-        pub header: Vec<Vec<CellSpec>>,
+        pub header: Vec<RowSpec>,
         /// Rows repeated at the bottom of every page the table covers.
-        pub footer: Vec<Vec<CellSpec>>,
-        /// Whether header and footer are repeated on every page.
-        pub repeat: bool = true,
+        pub footer: Vec<RowSpec>,
+        /// Whether header and footer are repeated on every page: true, false, or "header" or "footer" for one of them.
+        pub repeat: TableRepeat,
         /// How many columns at the start name their rows. They are bold like the header.
         pub header_columns: usize,
         /// The lines.
@@ -1693,6 +1738,10 @@ object! {
         pub spacing: Option<Length>,
         /// Whether items sit close together.
         pub tight: bool = true,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -1764,6 +1813,10 @@ object! {
         pub spacing: Option<Length>,
         /// Whether items sit close together.
         pub tight: bool = true,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -1793,6 +1846,10 @@ object! {
         pub spacing: Option<Length>,
         /// Whether items sit close together.
         pub tight: bool = true,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -2314,6 +2371,10 @@ object! {
         pub inset: Option<Sides<Rel>>,
         /// How far the shape reaches beyond its size.
         pub outset: Sides<Rel>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -2337,6 +2398,10 @@ object! {
         pub inset: Option<Sides<Rel>>,
         /// Set by the element name.
         pub circle: bool,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -2719,6 +2784,10 @@ object! {
         pub attribution: Option<Inline>,
         /// Whether quotation marks are added. By default in the line but not for a block.
         pub quotes: Option<bool>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -2833,6 +2902,10 @@ object! {
         pub content: Content,
         /// The space on each side.
         pub padding: Sides<Rel>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
     }
     flatten(style: StyleProps)
 }
@@ -3500,6 +3573,22 @@ impl Node {
             "stack" => Self::Stack(decode_map(m, cx)),
             "table" | "grid" => {
                 let mut t: Table = decode_map(m, cx);
+                for (key, rows) in [("header", &t.header), ("footer", &t.footer)] {
+                    for (i, row) in rows.iter().enumerate() {
+                        if row.0.header.is_some() {
+                            cx.key(key, |cx| {
+                                cx.index(i, |cx| {
+                                    cx.key("header", |cx| {
+                                        cx.error(
+                                            "only a row in \"rows\" can be a heading of the rows after it",
+                                            None,
+                                        );
+                                    });
+                                });
+                            });
+                        }
+                    }
+                }
                 t.grid = tag == "grid";
                 t.serial = Serial(cx.serial());
                 let odd = |r: &Rule| r.under.is_some() == r.after.is_some();

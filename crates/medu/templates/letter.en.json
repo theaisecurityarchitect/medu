@@ -1,0 +1,230 @@
+{
+  "medu": 1,
+  "lang": "en",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10.5pt",
+  "info": { "title": "{{letter.subject}}", "author": "{{company.legal}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.2cm" },
+    "footer": [
+      { "type": "line", "stroke": "0.5pt + #c8ced6", "below": "6pt" },
+      {
+        "type": "grid",
+        "columns": ["1fr", "1fr", "1fr", "auto"],
+        "column-gutter": "12pt",
+        "size": "7.5pt",
+        "color": "#5b6470",
+        "rows": [
+          [
+            "{{company.legal}}\n{{company.street}}\n{{company.postcode}} {{company.city}}",
+            "{{company.phone}}\n{{company.email}}\n{{company.web}}",
+            "{{company.bank}}\nIBAN {{company.iban}}\nBIC {{company.bic}}",
+            {
+              "type": "cell",
+              "align": "right",
+              "content": [
+                ["{{words.page}} ", {"type": "page-number"}, " {{words.of}} ", {"type": "page-count"}]
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "heading": { "color": "{{company.color}}" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" }
+  },
+  "data": {
+    "company": {
+      "name": "Northlight Software",
+      "legal": "Northlight Software Ltd",
+      "tagline": "Software for growing companies",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "12 Harbour Road",
+      "postcode": "BS1 4RN",
+      "city": "Bristol",
+      "country": "GB",
+      "phone": "+44 117 496 0000",
+      "email": "post@northlight.example",
+      "web": "northlight.example",
+      "bank": "Severn Bank",
+      "iban": "GB82 WEST 1234 5698 7654 32",
+      "bic": "WESTGB22XXX",
+      "vat_id": "GB123456789",
+      "register": "Company No. 01234567",
+      "management": "Jonah Peters"
+    },
+    "customer": {
+      "name": "Sunshine Bakery Ltd",
+      "contact": "Ms Marlene Baker",
+      "street": "7 Mill Lane",
+      "postcode": "LS1 4DY",
+      "city": "Leeds",
+      "country": "GB",
+      "email": "office@sunshine.example"
+    },
+    "letter": {
+      "date": "2026-12-18",
+      "reference": "JP/2026-118",
+      "subject": "Your enquiry about the new till system",
+      "salutation": "Dear Ms Baker,",
+      "text": [
+        "Thank you for the pleasant conversation last week. We are glad to sum up what we discussed and how things can go on from here.",
+        "Both of your shops can be moved to the new system within one weekend. Your staff will be trained beforehand, and one of our technicians will be with you on the first day after the change.",
+        "You will find a detailed offer enclosed. Please do get in touch if you have any questions."
+      ],
+      "closing": "Yours sincerely,",
+      "signer": "Jonah Peters",
+      "role": "Managing Director",
+      "enclosures": ["Offer A-2026-031"]
+    },
+    "words": {
+      "page": "Page",
+      "of": "of",
+      "date": "Date",
+      "reference": "Our reference",
+      "phone": "Phone",
+      "email": "Email",
+      "enclosures": "Enclosures"
+    }
+  },
+  "components": {
+    "head": {
+      "params": {},
+      "content": [
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "8.9cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "19.4cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "block",
+          "height": "2.9cm",
+          "below": "0pt",
+          "content": [
+            {
+              "type": "if",
+              "test": "company.logo",
+              "content": [
+                { "type": "image", "src": "{{company.logo}}", "height": "1.5cm", "alt": "{{company.name}}" }
+              ],
+              "else": [
+                {
+                  "type": "paragraph",
+                  "size": "20pt",
+                  "weight": "bold",
+                  "color": "{{company.color}}",
+                  "text": "{{company.name}}"
+                },
+                { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "columns": ["8.5cm", "1fr"],
+          "column-gutter": "1cm",
+          "rows": [
+            [
+              {
+                "type": "block",
+                "height": "4.5cm",
+                "content": [
+                  {
+                    "type": "paragraph",
+                    "style": "label",
+                    "size": "7pt",
+                    "below": "8pt",
+                    "text": "{{company.legal}} · {{company.street}} · {{company.postcode}} {{company.city}}"
+                  },
+                  {
+                    "type": "paragraph",
+                    "text": [
+                      "{{customer.name}}",
+                      { "type": "if", "test": "customer.contact", "content": ["\n{{customer.contact}}"] },
+                      "\n{{customer.street}}\n{{customer.postcode}} {{customer.city}}"
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "grid",
+                "columns": ["auto", "1fr"],
+                "column-gutter": "10pt",
+                "row-gutter": "5pt",
+                "size": "9.5pt",
+                "rows": [
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.date}}" },
+                    "{{letter.date | date}}"
+                  ],
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.reference}}" },
+                    "{{letter.reference}}"
+                  ],
+                  [{"type": "paragraph", "style": "label", "text": "{{words.phone}}"}, "{{company.phone}}"],
+                  [{"type": "paragraph", "style": "label", "text": "{{words.email}}"}, "{{company.email}}"]
+                ]
+              }
+            ]
+          ]
+        },
+        { "type": "space", "amount": "0.6cm" }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "head" },
+    {
+      "type": "paragraph",
+      "weight": "bold",
+      "size": "12pt",
+      "color": "{{company.color}}",
+      "below": "14pt",
+      "text": "{{letter.subject}}"
+    },
+    "{{letter.salutation}}",
+    { "type": "each", "in": "letter.text", "as": "t", "content": ["{{t}}"] },
+    {
+      "type": "block",
+      "breakable": false,
+      "content": [
+        "{{letter.closing}}",
+        { "type": "space", "amount": "1.3cm" },
+        {
+          "type": "paragraph",
+          "text": [
+            "{{letter.signer}}",
+            { "type": "if", "test": "letter.role", "content": ["\n{{letter.role}}"] }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "if",
+      "test": "letter.enclosures",
+      "content": [
+        {
+          "type": "paragraph",
+          "style": "fine",
+          "above": "18pt",
+          "text": "{{words.enclosures}}: {{join(letter.enclosures, ', ')}}"
+        }
+      ]
+    }
+  ]
+}

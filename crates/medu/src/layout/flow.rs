@@ -1364,7 +1364,7 @@ impl Flow<'_, '_, '_> {
         &mut self,
         nodes: &[Node],
         style: &Rc<Style>,
-        outer_size: Abs,
+        [above, below]: [(Abs, u8); 2],
         role: Role,
         idx: usize,
     ) -> Result<()> {
@@ -1377,11 +1377,9 @@ impl Flow<'_, '_, '_> {
             self.regions.expand,
             indent,
         )?;
-        let _ = outer_size;
         let tags = self.engine.tag(role);
         tag_all(&mut lines, &tags);
-        let spacing = (style.abs(style.par_spacing), PAR);
-        self.lines(lines, style, spacing, spacing, idx)
+        self.lines(lines, style, above, below, idx)
     }
 
     /// Places the lines of a text, so that no single line is left alone at
@@ -1622,7 +1620,9 @@ impl Flow<'_, '_, '_> {
                 } else {
                     Role::Paragraph
                 };
-                self.par(&p.text.0, &st, style.size, role, idx)?;
+                let usual = (st.abs(st.par_spacing), PAR);
+                let around = [p.above, p.below].map(|g| spacing_or(g, usual, style));
+                self.par(&p.text.0, &st, around, role, idx)?;
                 self.after_par = true;
             }
             n if n.is_inline() => {
@@ -1630,7 +1630,7 @@ impl Flow<'_, '_, '_> {
                 self.par(
                     std::slice::from_ref(n),
                     style,
-                    style.size,
+                    [(style.abs(style.par_spacing), PAR); 2],
                     Role::Paragraph,
                     idx,
                 )?;
@@ -1758,8 +1758,9 @@ impl Flow<'_, '_, '_> {
             Node::Pad(p) => {
                 let st = style.apply(&p.style);
                 let sp = (st.abs(Length::em(1.2)), PAR);
+                let around = [p.above, p.below].map(|g| spacing_or(g, sp, style));
                 let nodes: Vec<&Node> = p.content.0.iter().collect();
-                self.pad(&nodes, p.padding, &st, [sp, sp], None, idx)?;
+                self.pad(&nodes, p.padding, &st, around, None, idx)?;
             }
             Node::Columns(c) => {
                 let st = style.apply(&c.style);
@@ -1864,32 +1865,37 @@ impl Flow<'_, '_, '_> {
                 }
             }
             Node::List(_) | Node::Enum(_) | Node::Terms(_) => {
-                let (st, tight) = match node {
-                    Node::List(l) => (style.apply(&l.style), l.tight),
-                    Node::Enum(l) => (style.apply(&l.style), l.tight),
-                    Node::Terms(l) => (style.apply(&l.style), l.tight),
-                    _ => (style.clone(), true),
+                let (props, tight, above, below) = match node {
+                    Node::List(l) => (&l.style, l.tight, l.above, l.below),
+                    Node::Enum(l) => (&l.style, l.tight, l.above, l.below),
+                    Node::Terms(l) => (&l.style, l.tight, l.above, l.below),
+                    _ => return Ok(()),
                 };
-                if tight && self.attach && was_par {
+                let st = style.apply(props);
+                let usual = (st.abs(Length::em(1.2)), PAR);
+                let above = spacing_or(above, usual, style);
+                let below = spacing_or(below, usual, style);
+                if tight && self.attach && was_par && above.1 == PAR {
                     // A tight list right after the text of its item belongs
                     // to that text: only a line's distance apart.
                     self.space(st.abs(st.leading), BLOCK);
                 } else {
-                    self.space(st.abs(Length::em(1.2)), PAR);
+                    self.space(above.0, above.1);
                 }
                 let mut frames = self.broken(&|e, regions| layout_list(e, node, &st, regions))?;
                 let tags = self.engine.tag(Role::List {
                     numbered: matches!(node, Node::Enum(_)),
                 });
                 tag_all(&mut frames, &tags);
-                self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx)?;
+                self.multi(frames, &st, below, false, idx)?;
             }
             Node::Stack(s) => {
                 let st = style.apply(&s.style);
                 let regions = self.child_regions();
                 let frame = self.engine.nested(|e| layout_stack(e, s, &st, regions))?;
                 let sp = (st.abs(Length::em(1.2)), PAR);
-                self.single(frame, &st, sp, sp, false, idx)?;
+                let [above, below] = [s.above, s.below].map(|g| spacing_or(g, sp, style));
+                self.single(frame, &st, above, below, false, idx)?;
             }
             Node::Line(l) => {
                 let frame = layout_line(l, style, self.regions.width);
@@ -2044,17 +2050,23 @@ impl Flow<'_, '_, '_> {
                     top: crate::geom::Rel::ZERO,
                     bottom: crate::geom::Rel::ZERO,
                 };
-                let above = (st.abs(Length::em(2.4)), BLOCK);
-                let below = (st.abs(Length::em(1.8)), BLOCK);
+                let above = spacing_or(q.above, (st.abs(Length::em(2.4)), BLOCK), style);
+                let below = spacing_or(q.below, (st.abs(Length::em(1.8)), BLOCK), style);
                 self.pad(&nodes, padding, &st, [above, below], Some(Role::Quote), idx)?;
             }
             Node::Rect(_) | Node::Ellipse(_) => {
+                let (above, below) = match node {
+                    Node::Rect(r) => (r.above, r.below),
+                    Node::Ellipse(e) => (e.above, e.below),
+                    _ => (None, None),
+                };
                 let regions = self.child_regions();
                 let frame = self
                     .engine
                     .nested(|e| layout_shape(e, node, style, regions))?;
-                let sp = (style.abs(Length::em(1.2)), PAR);
-                self.single(frame, style, sp, sp, false, idx)?;
+                let above = spacing_of(above, style);
+                let below = spacing_of(below, style);
+                self.single(frame, style, above, below, false, idx)?;
             }
             _ => {}
         }
@@ -2462,7 +2474,8 @@ impl Flow<'_, '_, '_> {
                 footer_rows: 0,
                 headers: Vec::new(),
                 rules: super::grid::Rules::default(),
-                repeat: false,
+                repeat_header: false,
+                repeat_footer: false,
                 lines: GridLines::default(),
                 width: None,
                 font_size: st.size,
@@ -2487,10 +2500,13 @@ impl Flow<'_, '_, '_> {
 /// The spacing around a block: what the document says, or the default,
 /// which gives way to any spacing that was asked for.
 fn spacing_of(given: Option<Length>, style: &Style) -> (Abs, u8) {
-    match given {
-        Some(l) => (style.abs(l), BLOCK),
-        None => (style.abs(Length::em(1.2)), PAR),
-    }
+    spacing_or(given, (style.abs(Length::em(1.2)), PAR), style)
+}
+
+/// The space given above or below a block, measured in the text around it,
+/// or else what is usual there.
+fn spacing_or(given: Option<Length>, usual: (Abs, u8), around: &Style) -> (Abs, u8) {
+    given.map_or(usual, |l| (around.abs(l), BLOCK))
 }
 
 /// A picture in the space of `region`, sized as Typst sizes pictures.
@@ -3710,11 +3726,11 @@ impl Placer<'_> {
 
 /// How many columns a table has that does not say it.
 fn count_columns(t: &model::Table) -> usize {
-    let rows = t.header.iter().chain(t.rows.iter().map(|r| &r.0.cells));
-    let width = |cells: &Vec<model::CellSpec>| {
+    let rows = t.header.iter().chain(&t.rows).chain(&t.footer);
+    let width = |row: &model::RowSpec| {
         let mut x = 0usize;
         let mut most = 0;
-        for c in cells {
+        for c in &row.0.cells {
             if let Some(column) = c.0.column {
                 x = column.saturating_sub(1);
             }
@@ -3723,8 +3739,7 @@ fn count_columns(t: &model::Table) -> usize {
         }
         most
     };
-    rows.chain(&t.footer)
-        .map(width)
+    rows.map(width)
         .max()
         .unwrap_or(1)
         .clamp(1, model::MAX_TRACKS)
@@ -3874,13 +3889,15 @@ pub fn layout_table(
         ncols,
         taken: &mut taken,
     };
-    let sections = t.header.iter().map(|cells| (0, cells, None));
-    let sections = sections.chain(t.rows.iter().map(|r| (1, &r.0.cells, Some(&r.0))));
-    let sections = sections.chain(t.footer.iter().map(|cells| (2, cells, None)));
+    let rows = || {
+        let header = t.header.iter().map(|r| (0, &r.0));
+        let body = t.rows.iter().map(|r| (1, &r.0));
+        header.chain(body).chain(t.footer.iter().map(|r| (2, &r.0)))
+    };
     let mut headings = headers.iter().peekable();
     // The stripes count the rows between the headings.
     let mut body_row = 0usize;
-    for (y, (section, row, settings)) in sections.enumerate() {
+    for (y, (section, row)) in rows().enumerate() {
         engine.tick()?;
         while headings.next_if(|h| h.end <= y).is_some() {}
         let next = headings.peek().copied();
@@ -3906,9 +3923,7 @@ pub fn layout_table(
                 stripe.resolve(all())
             }
         };
-        if let Some(r) = settings {
-            fill = r.fill.resolve(fill);
-        }
+        fill = row.fill.resolve(fill);
         let heads_column = section == 0 || heading.is_some();
         let make = constrain(|cell: &model::Cell, x: usize| -> GCell {
             let mut st = style.clone();
@@ -3926,10 +3941,7 @@ pub fn layout_table(
             if (heads_column || heads_row) && !t.grid {
                 st = st.with(|s| s.weight = s.weight.max(700));
             }
-            if let Some(r) = settings {
-                st = st.apply(&r.style);
-            }
-            let st = st.apply(&cell.style);
+            let st = st.apply(&row.style).apply(&cell.style);
             let stroke = Sides {
                 left: cell_stroke(&cell.stroke.left, st.size),
                 top: cell_stroke(&cell.stroke.top, st.size),
@@ -3956,14 +3968,13 @@ pub fn layout_table(
                 style: st,
             }
         });
-        place.row(engine, row, y, end, make, &mut cells);
+        place.row(engine, &row.cells, y, end, make, &mut cells);
     }
     let mut row_sizes = t.row_heights.0.clone();
-    for (i, row) in t.rows.iter().enumerate() {
-        if row.0.height != Sizing::Auto {
-            let y = header_rows + i;
+    for (y, (_, row)) in rows().enumerate() {
+        if row.height != Sizing::Auto {
             row_sizes.resize(row_sizes.len().max(y + 1), Sizing::Auto);
-            row_sizes[y] = row.0.height;
+            row_sizes[y] = row.height;
         }
     }
 
@@ -3982,7 +3993,8 @@ pub fn layout_table(
         footer_rows: t.footer.len(),
         headers,
         rules,
-        repeat: t.repeat,
+        repeat_header: t.repeat.header,
+        repeat_footer: t.repeat.footer,
         lines,
         width,
         font_size: fs,
@@ -4089,7 +4101,8 @@ fn layout_list_inner(
                 footer_rows: 0,
                 headers: Vec::new(),
                 rules: super::grid::Rules::default(),
-                repeat: false,
+                repeat_header: false,
+                repeat_footer: false,
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
@@ -4167,7 +4180,8 @@ fn layout_list_inner(
                 footer_rows: 0,
                 headers: Vec::new(),
                 rules: super::grid::Rules::default(),
-                repeat: false,
+                repeat_header: false,
+                repeat_footer: false,
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,
@@ -4218,7 +4232,7 @@ fn layout_list_inner(
                 };
                 leads.push(Node::Par(model::Par {
                     text: model::Inline(inline),
-                    style: model::StyleProps::default(),
+                    ..Default::default()
                 }));
                 rests.push(rest);
             }
@@ -4240,7 +4254,8 @@ fn layout_list_inner(
                 footer_rows: 0,
                 headers: Vec::new(),
                 rules: super::grid::Rules::default(),
-                repeat: false,
+                repeat_header: false,
+                repeat_footer: false,
                 lines: GridLines::default(),
                 width: None,
                 font_size: fs,

@@ -1,4 +1,5 @@
-//! The `medu` command: `render`, `check`, `expand`, `invoice`, `schema` and `fonts`.
+//! The `medu` command: `render`, `check`, `expand`, `invoice`, `template`,
+//! `schema` and `fonts`.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -7,12 +8,13 @@ const USAGE: &str = "\
 medu - typeset documents from JSON
 
 Usage:
-  medu render <input.json> -o <output.pdf, .svg or .png> [--data <data.json>] [--csv <name>=<table.csv>]...
+  medu render <input.json> -o <output.pdf, .svg or .png> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
               [--separator <sign or tab>] [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
               [--format <pdf, svg or png>] [--pages <1,3-5>] [--ppi <number>] [--transparent]
-  medu check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
-  medu expand <input.json> [--data <data.json>] [--csv <name>=<table.csv>]...
-  medu invoice <input.json> -o <invoice.xml> [--data <data.json>] [--csv <name>=<table.csv>]...
+  medu check  <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
+  medu expand <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
+  medu invoice <input.json> -o <invoice.xml> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
+  medu template [<name>] [--lang <de or en>] [-o <output.json>]
   medu schema
   medu fonts  [--font <file>]...
 
@@ -23,7 +25,11 @@ page, {0p} for the same with zeros in front, {t} for the number of all pages. Wi
 them, several pages become name-1.png, name-2.png and so on.
 --pages chooses pages, --ppi the pixels per inch of a PNG (144 if not given), and
 --transparent leaves out the white ground. All three are for SVG and PNG.
---data fills the values of a JSON file into the placeholders of a template.
+template lists the ready-made documents, or prints one to start from.
+--theme puts a file with the fonts, styles and page of a house under the document;
+what the document says itself wins.
+--data fills the values of a JSON file into the placeholders of a template; of several
+files the later ones win.
 --csv hands over a table as a list under a name; its first line names the columns.
 --separator says what stands between the cells of these tables; without it, the sign
 that fits all lines is found, and a table that fits two of them is an error.
@@ -66,7 +72,9 @@ struct Args {
     input: Option<String>,
     output: Option<String>,
     fonts: Vec<String>,
-    data: Option<String>,
+    data: Vec<String>,
+    theme: Option<String>,
+    lang: Option<String>,
     tables: Vec<String>,
     decimal: Option<char>,
     separator: Option<char>,
@@ -171,7 +179,9 @@ fn parse_args() -> Result<Args, String> {
         input: None,
         output: None,
         fonts: Vec::new(),
-        data: None,
+        data: Vec::new(),
+        theme: None,
+        lang: None,
         tables: Vec::new(),
         decimal: None,
         separator: None,
@@ -189,7 +199,11 @@ fn parse_args() -> Result<Args, String> {
             "--font" => out
                 .fonts
                 .push(args.next().ok_or("--font needs a file name")?),
-            "--data" => out.data = Some(args.next().ok_or("--data needs a file name")?),
+            "--data" => out
+                .data
+                .push(args.next().ok_or("--data needs a file name")?),
+            "--theme" => out.theme = Some(args.next().ok_or("--theme needs a file name")?),
+            "--lang" => out.lang = Some(args.next().ok_or("--lang needs a language")?),
             "--csv" => out
                 .tables
                 .push(args.next().ok_or("--csv needs a name and a file")?),
@@ -281,6 +295,52 @@ fn load_files(specs: &[String]) -> Result<medu::Files, String> {
         }
     }
     Ok(files)
+}
+
+fn read_json(path: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_slice(&read_input(path)?).map_err(|e| format!("{path} is not valid JSON: {e}"))
+}
+
+/// Reads the data for a template. Files after the first add their values to
+/// it, or replace those of the same name.
+fn load_data(paths: &[String]) -> Result<Option<serde_json::Value>, String> {
+    let mut all: Option<serde_json::Value> = None;
+    for path in paths {
+        let next = read_json(path)?;
+        all = Some(match (all, next) {
+            (None, next) => next,
+            (Some(serde_json::Value::Object(mut all)), serde_json::Value::Object(next)) => {
+                all.extend(next);
+                serde_json::Value::Object(all)
+            }
+            _ => return Err("several --data files can only be joined if each is an object".into()),
+        });
+    }
+    Ok(all)
+}
+
+/// Lists the ready-made documents, or writes one of them.
+fn template(args: &Args) -> Result<ExitCode, String> {
+    use medu::templates;
+    let Some(name) = args.input.as_deref() else {
+        for t in templates::ALL {
+            println!("{:<10} {}", t.name, t.about);
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let found = templates::get(name).ok_or_else(|| {
+        let names: Vec<&str> = templates::ALL.iter().map(|t| t.name).collect();
+        format!(
+            "there is no template {name}; there are {}",
+            names.join(", ")
+        )
+    })?;
+    let lang = args.lang.as_deref().unwrap_or("en");
+    let json = found
+        .json(lang)
+        .ok_or_else(|| format!("there are templates in de and en, not in {lang}"))?;
+    write_output(args.output.as_deref().unwrap_or("-"), json.as_bytes())?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Adds tables to the data, each as a list under its name.
@@ -425,6 +485,7 @@ fn run() -> Result<ExitCode, String> {
             println!("{text}");
             Ok(ExitCode::SUCCESS)
         }
+        "template" => template(&args),
         "fonts" => {
             let book = load_fonts(&args.fonts)?;
             for family in book.families() {
@@ -438,17 +499,17 @@ fn run() -> Result<ExitCode, String> {
             let text =
                 String::from_utf8(bytes).map_err(|_| format!("{input} is not UTF-8 text"))?;
             let limits = medu::Limits::default();
-            let data: Option<serde_json::Value> = match args.data.as_deref() {
-                None => None,
-                Some(path) => {
-                    let bytes = read_input(path)?;
-                    Some(
-                        serde_json::from_slice(&bytes)
-                            .map_err(|e| format!("{path} is not valid JSON: {e}"))?,
-                    )
-                }
+            let text = match args.theme.as_deref() {
+                None => text,
+                Some(path) => match medu::theme::apply(&text, &read_json(path)?, &limits) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        report(&e, args.json);
+                        return Ok(ExitCode::from(1));
+                    }
+                },
             };
-            let data = load_tables(&args, data)?;
+            let data = load_tables(&args, load_data(&args.data)?)?;
             if args.command == "expand" {
                 return Ok(match medu::expand(&text, data.as_ref(), &limits) {
                     Ok(filled) => {

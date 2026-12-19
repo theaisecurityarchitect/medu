@@ -26,6 +26,8 @@ Medu is at its beginning. What works is ticked in the
 medu render invoice.json -o invoice.pdf     # set a document
 medu render in.json -o out.pdf --font Brand.ttf --json
 medu render in.json -o page.png --pages 1-3 --ppi 200    # page-1.png and on
+medu template invoice --lang de -o invoice.json   # a ready-made one to start from
+medu render letter.json --theme house.json --data customer.json -o letter.pdf
 medu check invoice.json                     # only say what is wrong
 medu schema > medu.schema.json              # the JSON Schema of the format
 medu fonts                                  # the fonts Medu knows

@@ -1,0 +1,254 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10.5pt",
+  "justify": true,
+  "info": { "title": "{{report.title}}", "author": "{{company.legal}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "x": "2.5cm", "top": "3cm", "bottom": "2.6cm" },
+    "fill": "{{company.color}}"
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" },
+    "heading": { "numbering": "1.1", "color": "{{company.color}}" },
+    "heading1": { "size": "18pt", "below": "12pt" },
+    "heading2": { "size": "12.5pt", "below": "8pt" },
+    "figure": { "justify": false }
+  },
+  "data": {
+    "company": {
+      "name": "Nordlicht Software",
+      "legal": "Nordlicht Software GmbH",
+      "tagline": "Software für den Mittelstand",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "Hafenstraße 12",
+      "postcode": "20457",
+      "city": "Hamburg",
+      "country": "DE",
+      "phone": "+49 40 1234567",
+      "email": "post@nordlicht.example",
+      "web": "nordlicht.example",
+      "bank": "Förde Bank",
+      "iban": "DE89 3704 0044 0532 0130 00",
+      "bic": "COBADEFFXXX",
+      "vat_id": "DE123456789",
+      "register": "Amtsgericht Hamburg, HRB 123456",
+      "management": "Jonas Petersen"
+    },
+    "report": { "title": "Geschäftsbericht 2026", "subtitle": "Wachstum mit Augenmaß", "date": "2027-02-15" },
+    "figures": [
+      { "value": "+18 %", "what": "Umsatz gegenüber 2025" },
+      { "value": "412", "what": "Kunden mit Wartungsvertrag" },
+      { "value": "97 %", "what": "gelöste Anfragen am selben Tag" }
+    ],
+    "quarters": [
+      { "name": "1. Quartal", "before": 410000, "revenue": 468000 },
+      { "name": "2. Quartal", "before": 455000, "revenue": 531000 },
+      { "name": "3. Quartal", "before": 440000, "revenue": 528000 },
+      { "name": "4. Quartal", "before": 495000, "revenue": 597000 }
+    ],
+    "words": { "quarter": "Quartal", "before": "2025", "now": "2026", "sum": "Summe" }
+  },
+  "let": { "revenue": "sum(quarters.*.revenue)", "before": "sum(quarters.*.before)" },
+  "components": {
+    "note": {
+      "params": { "title": "", "body": "" },
+      "content": [
+        {
+          "type": "block",
+          "fill": "#f4f6f8",
+          "inset": "10pt",
+          "stroke": { "left": "2pt + {{company.color}}" },
+          "breakable": false,
+          "content": [
+            { "type": "paragraph", "weight": "bold", "color": "{{company.color}}", "text": "{{title}}" },
+            "{{body}}"
+          ]
+        }
+      ]
+    },
+    "cover": {
+      "params": {},
+      "content": [
+        {
+          "type": "block",
+          "color": "#ffffff",
+          "justify": false,
+          "content": [
+            {
+              "type": "if",
+              "test": "company.logo",
+              "content": [
+                { "type": "image", "src": "{{company.logo}}", "height": "1.6cm", "alt": "{{company.name}}" }
+              ],
+              "else": [{"type": "paragraph", "size": "16pt", "weight": "bold", "text": "{{company.name}}"}]
+            },
+            { "type": "space", "amount": "7.5cm" },
+            {
+              "type": "title",
+              "text": "{{report.title}}",
+              "size": "38pt",
+              "align": "left",
+              "color": "#ffffff"
+            },
+            { "type": "line", "length": "3cm", "stroke": "2pt + #ffffff", "above": "14pt", "below": "14pt" },
+            { "type": "paragraph", "size": "16pt", "text": "{{report.subtitle}}" },
+            { "type": "space", "amount": "6.5cm" },
+            { "type": "paragraph", "size": "11pt", "text": "{{company.legal}} · {{report.date | date}}" }
+          ]
+        }
+      ]
+    },
+    "key-figures": {
+      "params": {},
+      "content": [
+        {
+          "type": "grid",
+          "columns": ["1fr", "1fr", "1fr"],
+          "column-gutter": "10pt",
+          "justify": false,
+          "rows": [
+            [
+              {
+                "type": "each",
+                "in": "figures",
+                "as": "f",
+                "content": [
+                  {
+                    "type": "cell",
+                    "inset": "12pt",
+                    "fill": "#f4f6f8",
+                    "content": [
+                      {
+                        "type": "paragraph",
+                        "size": "22pt",
+                        "weight": "bold",
+                        "color": "{{company.color}}",
+                        "text": "{{f.value}}"
+                      },
+                      { "type": "paragraph", "style": "fine", "above": "5pt", "text": "{{f.what}}" }
+                    ]
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "cover" },
+    {
+      "type": "pagebreak",
+      "number": 1,
+      "page": {
+        "fill": null,
+        "numbering": "1",
+        "header": [
+          {
+            "type": "grid",
+            "columns": ["1fr", "auto"],
+            "size": "8.5pt",
+            "color": "#5b6470",
+            "rows": [["{{company.legal}}", "{{report.title}}"]]
+          },
+          { "type": "line", "stroke": "0.5pt + #c8ced6", "above": "4pt" }
+        ]
+      }
+    },
+    { "type": "outline" },
+    { "type": "pagebreak" },
+    { "type": "heading", "text": "Überblick" },
+    "Das Jahr 2026 war für uns ein Jahr des Wachstums. Der Umsatz ist in jedem Quartal gestiegen, und noch nie haben uns so viele Betriebe die Pflege ihrer Systeme anvertraut.",
+    { "type": "use", "component": "key-figures" },
+    {
+      "type": "use",
+      "component": "note",
+      "with": {
+        "title": "Ausblick",
+        "body": "Für 2027 erwarten wir ein Wachstum von 10 bis 12 Prozent. Grundlage sind die bereits unterschriebenen Verträge."
+      }
+    },
+    { "type": "heading", "text": "Umsatz" },
+    [
+      "Der Umsatz lag bei {{revenue | currency:EUR:0}} nach {{before | currency:EUR:0}} im Vorjahr. ",
+      { "type": "ref", "to": "chart" },
+      " zeigt den Verlauf, ",
+      { "type": "ref", "to": "table" },
+      " die Zahlen dazu."
+    ],
+    {
+      "type": "figure",
+      "label": "chart",
+      "caption": "Umsatz nach Quartalen",
+      "content": [
+        {
+          "type": "chart",
+          "kind": "column",
+          "height": "4.8cm",
+          "labels": [{"type": "each", "in": "quarters", "as": "q", "content": ["{{q.name}}"]}],
+          "series": [
+            {
+              "name": "{{words.before}}",
+              "color": "#b9c4cf",
+              "values": [{"type": "each", "in": "quarters", "as": "q", "content": ["{{q.before}}"]}]
+            },
+            {
+              "name": "{{words.now}}",
+              "color": "{{company.color}}",
+              "values": [{"type": "each", "in": "quarters", "as": "q", "content": ["{{q.revenue}}"]}]
+            }
+          ],
+          "format": "currency:EUR:0"
+        }
+      ]
+    },
+    {
+      "type": "figure",
+      "label": "table",
+      "caption": "Umsatz in Zahlen",
+      "content": [
+        {
+          "type": "table",
+          "columns": ["1fr", "auto", "auto", "auto"],
+          "column-align": ["left", "right"],
+          "stroke": { "rows": "0.5pt + #c8ced6" },
+          "header": [["{{words.quarter}}", "{{words.before}}", "{{words.now}}", "±"]],
+          "rows": [
+            {
+              "type": "each",
+              "in": "quarters",
+              "as": "q",
+              "content": [
+                [
+                  "{{q.name}}",
+                  "{{q.before | currency:EUR:0}}",
+                  "{{q.revenue | currency:EUR:0}}",
+                  "{{q.revenue / q.before - 1 | percent:1}}"
+                ]
+              ]
+            }
+          ],
+          "footer": [
+            [
+              "{{words.sum}}",
+              "{{before | currency:EUR:0}}",
+              "{{revenue | currency:EUR:0}}",
+              "{{revenue / before - 1 | percent:1}}"
+            ]
+          ]
+        }
+      ]
+    },
+    { "type": "heading", "text": "Kunden" },
+    { "type": "heading", "level": 2, "text": "Wartung" },
+    "Wartungsverträge sind die Grundlage unserer Arbeit. Sie sichern den Betrieb unserer Kunden und machen unsere Einnahmen planbar.",
+    { "type": "heading", "level": 2, "text": "Neue Branchen" },
+    "Neben Bäckereien und Cafés gewinnen wir zunehmend Werkstätten und Hofläden."
+  ]
+}

@@ -249,7 +249,7 @@ over pages it shows the number of the first one.
 |---|---|
 | `paragraph` | A paragraph: `text` |
 | `heading` | `text`, `level` 1 to 6, `numbering` such as `"1.1"`, `label`, `outlined`, `bookmarked` |
-| `block` | A box around `content`: `width`, `height`, `inset`, `outset`, `fill`, `stroke`, `radius`, `clip`, `breakable`, `sticky`, `above`, `below`, `spacing` |
+| `block` | A box around `content`: `width`, `height`, `inset`, `outset`, `fill`, `stroke`, `radius`, `clip`, `breakable`, `sticky`, `spacing` |
 | `pad` | `content` with `padding` around it |
 | `stack` | `items` one below the other with `spacing` |
 | `table`, `grid` | See below |
@@ -274,6 +274,11 @@ over pages it shows the number of the first one.
   ]
 }
 ```
+
+`above` and `below` set the space before and after a block; text, lists,
+tables, boxes, shapes, pictures and formulas take them. Between two blocks what
+is set counts before what is usual, and the larger of two that are set; at the
+top of a page or box there is none. An `em` is measured in the text around the block.
 
 A block without a `width` is as wide as the room it has. Its `align` places
 what is in it and the block itself, if it is narrower. The `radius` of a corner
@@ -1057,7 +1062,8 @@ array of blocks. In an `enum` an item may bring its number,
 a row is an array of cells. A cell is a string, an array of content, or a
 `cell` object with `content`, `colspan`, `rowspan`, `align`, `fill`, `inset`
 and `stroke`. `header` and `footer` rows are repeated on every page the table
-covers.
+covers; `"repeat": "header"` (or `"footer"`, or `false`) repeats only that. The
+total of an invoice belongs in a footer that is not repeated.
 
 ```json
 {
@@ -1113,9 +1119,9 @@ Rows, places and headings can be set one by one:
 }
 ```
 
-- A **row** is an array of cells. In `rows` it may also be a `row` object with `cells`, `height`,
-  `fill` and text properties for all its cells.
-- `header` in a row makes it a heading of the rows after it, at a level from
+- A **row** is an array of cells. It may also be a `row` object with `cells`, `height`,
+  `fill` and text properties for all its cells, in `header` and `footer` too.
+- `header` in a row of `rows` makes it a heading of the rows after it, at a level from
   1 to 6. It stays with the next row, and on further pages it is repeated
   under the header of the table, until a heading of the same or a lower level
   takes its place. Neighbouring rows of one level are one heading. Headings
@@ -1208,6 +1214,45 @@ empty cell is a value that does not exist. The library offers the same as
 A template cannot run away: there is no loop without a list and no
 recursion, and the filled document, its text and the calculation are
 limited (`Limits::template`).
+
+### Ready-made documents
+
+`medu template` lists documents to start from: letter, invoice, e-invoice,
+offer, contract, minutes, CV, report and slides, each in German and English.
+`medu template invoice --lang de` prints one. They are ordinary documents with
+the data of an invented company, so there are two ways to use them: change the
+JSON, or keep it and hand over data.
+
+```sh
+medu template invoice --lang de -o invoice.json
+medu render invoice.json --data company.json --data order-417.json --file logo.png -o 417.pdf
+```
+
+Data replaces that of the document by its top name: `company.json` holds a
+whole `company` with all it needs, `order-417.json` the `customer`, `invoice`
+and `items`. Of several files the later ones win. In `company`, `color` is the
+colour of headings and lines, `font` the typeface, and `logo` the name of a
+picture handed over with `--file`; without it the name is set instead. All
+fixed words stand in `words`. From Rust: `medu::templates::get("invoice")`.
+
+### Themes
+
+A theme holds what the documents of a house have in common. It is written like
+a document without `content`:
+
+```jsonc
+{
+  "font": "Example Sans",
+  "page": { "paper": "a4", "margin": "2.5cm", "numbering": "1 / 1" },
+  "styles": { "heading": { "color": "#0b4f6c" }, "note": { "fill": "#f4f6f8", "inset": "8pt" } },
+  "components": { "brand": { "content": [{ "type": "image", "src": "logo.png", "height": "1.2cm" }] } }
+}
+```
+
+`medu render letter.json --theme house.json -o letter.pdf` lays the document
+over it (from Rust: `medu::theme::apply`). What the document says itself always
+wins: in `styles` one property at a time; in `page`, `components`, `data`,
+`let`, `info` and `pdf` one entry at a time.
 
 ## The PDF file
 
