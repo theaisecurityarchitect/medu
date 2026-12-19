@@ -471,6 +471,11 @@ impl Font {
         let Ok(font) = FontRef::from_index((**self.data()).as_ref(), self.index()) else {
             return false;
         };
+        // Wider ones would be written with a width below zero.
+        let width = font.hmtx().ok().and_then(|all| all.advance(id));
+        if width.is_none_or(|w| w > i16::MAX as u16) {
+            return false;
+        }
         if let Some(data) = font.table_data(read_fonts::types::Tag::new(b"CFF ")) {
             let Ok(font) = CffFontRef::new_cff(data.as_bytes(), 0, None) else {
                 return false;

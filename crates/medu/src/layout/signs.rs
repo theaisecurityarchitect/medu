@@ -157,7 +157,8 @@ fn is_around_space(text: &str, at: usize, c: char) -> bool {
 
 /// Whether a letter is a vowel, also with an accent.
 fn is_vowel(c: char) -> bool {
-    "aeiouyäöåαεηιουωάέήίόύώϊϋΐΰ".contains(c.to_lowercase().next().unwrap_or(c))
+    "aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿāēīōūęąőűıαεηιουωάέήίόύώϊϋΐΰаеёиоуыэюяіїє"
+        .contains(c.to_lowercase().next().unwrap_or(c))
 }
 
 /// Whether many fonts draw two letters as one.
@@ -341,7 +342,7 @@ pub fn signs(text: &str) -> Option<String> {
     // How many letters there were since the last place where a word may part.
     let mut since = 2;
     let (mut odd, mut turns, mut forms, mut marks) = (0, 0, 0, 0);
-    let (mut times, mut letters) = (0, 0);
+    let (mut times, mut letters, mut parted) = (0, 0, 0);
     let ways = ways(text);
     let mut looks = [0_usize; 16];
     let mut kinds: Vec<char> = Vec::new();
@@ -439,6 +440,10 @@ pub fn signs(text: &str) -> Option<String> {
                     letters += usize::from(before.is_alphabetic() && next.is_alphabetic());
                     times += 1;
                     is_odd |= letters > 3 * MARKS || times > 8 * MARKS;
+                }
+                if c == '\u{200b}' && before.is_lowercase() && next.is_lowercase() {
+                    parted += 1;
+                    is_odd |= parted > MARKS;
                 }
                 if matches!(c, '\u{ad}' | '\u{200b}') {
                     since = 0;

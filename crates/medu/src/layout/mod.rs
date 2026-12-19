@@ -339,6 +339,8 @@ pub struct Engine<'a> {
     missing: BTreeSet<char>,
     /// The glyphs that were looked at: their fonts and numbers.
     glyphs: std::collections::HashSet<(usize, u16)>,
+    /// How much time is left for that.
+    glyph_time: std::time::Duration,
     /// How deep block layout is nested right now.
     pub depth: usize,
     /// The lists of font families that were checked already, by their place.
@@ -405,7 +407,7 @@ impl<'a> Engine<'a> {
             pdfs: HashMap::new(),
             drawings: 0,
             picture_pixels: 0,
-            photo_pixels: 60_000_000,
+            photo_pixels: 1_000_000_000,
             limits,
             warnings: Vec::new(),
             page: PageCx::default(),
@@ -422,6 +424,7 @@ impl<'a> Engine<'a> {
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
             glyphs: std::collections::HashSet::new(),
+            glyph_time: std::time::Duration::from_secs(1),
             depth: 0,
             balancing: false,
             caption: None,
@@ -929,7 +932,19 @@ impl<'a> Engine<'a> {
 
     /// Notes that a font has a damaged glyph for something that is written.
     pub fn look_at_glyph(&mut self, font: &Font, id: u16) {
-        if self.glyphs.insert((font.base(), id)) && !font.has_whole_glyph(id) {
+        if self.glyph_time.is_zero() || !self.glyphs.insert((font.base(), id)) {
+            return;
+        }
+        let begun = Instant::now();
+        let is_whole = font.has_whole_glyph(id);
+        self.glyph_time = self.glyph_time.saturating_sub(begun.elapsed());
+        if self.glyph_time.is_zero() {
+            self.warn(format!(
+                "the letters of the font \"{}\" take so long to draw that not all were looked at; the PDF may be one that cannot be signed",
+                font.info().family
+            ));
+        }
+        if !is_whole {
             self.warn(format!(
                 "the font \"{}\" is damaged: programs show one of its letters in different ways, and the PDF cannot be signed",
                 font.info().family

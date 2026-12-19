@@ -427,7 +427,7 @@ fn day_at(words: &[&str], at: usize) -> Option<Day> {
             let year = year_of(at + 1);
             (Some(day), month, year, at + 1 + usize::from(year.is_some()))
         }
-        [day] if word(at).ends_with('.') => {
+        [day] if word(at).ends_with('.') || month_of(at + 1).is_some() => {
             let number = clean(at + 1).parse().ok();
             let number = number.filter(|_| word(at + 1).ends_with('.'));
             let month = month_of(at + 1).or(number)?;
@@ -452,7 +452,10 @@ fn day_at(words: &[&str], at: usize) -> Option<Day> {
 /// or the letter arrives say nothing about that.
 fn gives_notice(text: &str) -> bool {
     const DAY: &str = "31. märz 2027";
-    const BETWEEN: [&str; 13] = [
+    const BETWEEN: [&str; 16] = [
+        "quartalsende",
+        "jahresende",
+        "sonntag",
         "den",
         "dem",
         "des",
@@ -478,20 +481,26 @@ fn gives_notice(text: &str) -> bool {
         let begun = at;
         at = found.end;
         let mut from = begun;
-        while from > 0 && (BETWEEN.contains(&clean(from - 1)) || clean(from - 1) == "sonntag") {
+        while from > 0 && BETWEEN.contains(&clean(from - 1)) {
             from -= 1;
         }
         let word = |back: usize| from.checked_sub(back).map_or("", clean);
         let is_for = matches!(word(1), "zum" | "per" | "auf" | "termin" | "zeitpunkt")
-            || word(1) == "vom" && word(2) == "wirkung";
+            || word(1) == "vom" && word(2) == "wirkung"
+            || word(1) == "am" && ["endet", "enden", "beendet", "ende"].contains(&word(2))
+            || (from..begun).any(|i| clean(i) == "ablauf");
         // "den zum 1. Mai begonnenen Vertrag", "bis zum 3. Januar".
-        let mut near = (at..words.len().min(at + 4))
-            .take_while(|i| !["den", "meinen", "unseren", "diesen"].contains(&clean(*i)));
+        let mut near = (at..words.len().min(at + 8)).take_while(|i| {
+            !["den", "meinen", "unseren", "diesen", "einen", "bitte", "um"].contains(&clean(*i))
+        });
         let is_other = near.any(|i| {
             let w = clean(i);
             [
                 "geschlossen",
                 "begonnen",
+                "erhöht",
+                "geändert",
+                "verlängert",
                 "gemietet",
                 "eingezogen",
                 "unterzeichnet",

@@ -22,7 +22,7 @@ impl Budget {
         let now = (!cfg!(target_family = "wasm")).then(std::time::Instant::now);
         Self {
             strokes: 200_000_000,
-            until: now.and_then(|now| now.checked_add(std::time::Duration::from_secs(60))),
+            until: now.and_then(|now| now.checked_add(std::time::Duration::from_secs(20))),
         }
     }
 
@@ -337,7 +337,11 @@ impl Steps<'_> {
         }
         // Behind its end a gradient leaves the place under its last colour,
         // which all programs take from the top.
-        let colors = self.colors(second);
+        // Nothing may come after it that would reach that place.
+        let is_last = self.words[self.at.min(self.words.len())..]
+            .iter()
+            .all(|w| matches!(*w, b"}" | b"ifelse"));
+        let colors = if is_last { self.colors(second) } else { 0 };
         if colors > 0 && colors <= one.len() && other.len() == one.len() + 1 {
             other.remove(one.len() - colors);
         }
@@ -406,6 +410,9 @@ mod tests {
             "{dup div}",
             "{pop dup 3 le {pop 1 0} {1 1 add 1} ifelse}",
             "{pop dup 3 le {1 0} {pop 1 0} ifelse}",
+            // What was left behind is reached later.
+            "{exch dup 3 le {pop 1 0} {1 0} ifelse pop}",
+            "{exch dup 3 le {pop pop 1 0 0}{exch dup 50 ge {pop 1 1}{1 0} ifelse pop pop dup 3 le {3 3 sub div pop 1 0 0}{pop 0 1 0} ifelse} ifelse}",
             "{pop dup 3 le {pop 0} {dup 4 le {3 3 sub div} {pop 1} ifelse} ifelse}",
             "{dup 3 le {pop 0} {exch dup 3 le {3 3 sub div} {pop 1} ifelse} ifelse pop}",
             "{50 index}",

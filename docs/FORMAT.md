@@ -1568,6 +1568,9 @@ computer, or `--date`. Only files can be signed that are just as Medu wrote them
 not ones that another program saved anew, and none that are encrypted: Medu has
 a list of all it writes into a PDF and refuses what is not on it. `medu sign`
 does not write over the key, the certificates or the files with passwords.
+If `-o` names a file that is there already, also the PDF itself, it is replaced
+only once the signed one is complete; notes that the system keeps beside the old
+file are lost. A run that is stopped halfway may leave a hidden `.part` file.
 
 A time service can prove when a file was signed (level B-T). Medu never uses the
 network, so you carry the question there and the answer back; the question holds

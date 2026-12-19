@@ -509,12 +509,12 @@ fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
             .write_all(bytes)
             .map_err(|e| format!("cannot write standard output: {e}"))
     } else {
-        Waiting::new(output, bytes).and_then(Waiting::finish)
+        std::fs::write(output, bytes).map_err(|e| format!("cannot write {output}: {e}"))
     }
 }
 
-/// A file that was written beside its place, so that the one that stands there
-/// stays whole until all is there.
+/// A signed file, written beside its place so that the one that stands there,
+/// which may be the only copy, stays whole until all is there.
 struct Waiting<'b> {
     name: String,
     bytes: &'b [u8],
@@ -532,6 +532,10 @@ impl<'b> Waiting<'b> {
             bytes,
             beside: None,
         };
+        // What stands for something that is open already cannot be replaced.
+        if output == "-" || place.starts_with("/dev") {
+            return Ok(waiting);
+        }
         let to = match fs::metadata(place) {
             Ok(about) => {
                 // It has to be one that may be written.
@@ -551,17 +555,32 @@ impl<'b> Waiting<'b> {
         };
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let short: String = name.chars().take(40).collect();
-        let beside = to.with_file_name(format!(".{short}.{}.part", std::process::id()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&beside);
+        let old = fs::metadata(&to).ok();
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if old.is_some() {
+            // Nobody else reads it before it has the rights of the old one.
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        // Some may be left from a run that was stopped.
+        let names = (0..100).map(|i| format!(".{short}.{}-{i}.part", std::process::id()));
+        let mut beside = std::path::PathBuf::new();
+        let mut file = Err(std::io::ErrorKind::AlreadyExists.into());
+        for name in names {
+            beside = to.with_file_name(name);
+            file = options.open(&beside);
+            let is_taken = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AlreadyExists;
+            if !file.as_ref().is_err_and(is_taken) {
+                break;
+            }
+        }
         match file {
             Ok(mut file) => {
-                let mut written = file.write_all(bytes).and_then(|()| file.sync_all());
-                if let Ok(about) = fs::metadata(&to) {
-                    written = written.and_then(|()| file.set_permissions(about.permissions()));
-                }
+                let rights = old.map_or(Ok(()), |old| file.set_permissions(old.permissions()));
+                let written = rights
+                    .and_then(|()| file.write_all(bytes))
+                    .and_then(|()| file.sync_all());
                 if let Err(e) = written {
                     let _ = fs::remove_file(&beside);
                     return Err(wrong(e));
@@ -576,13 +595,22 @@ impl<'b> Waiting<'b> {
     }
 
     fn finish(mut self) -> Result<(), String> {
-        let done = match self.beside.take() {
-            Some((beside, to)) => std::fs::rename(&beside, to).inspect_err(|_| {
-                let _ = std::fs::remove_file(&beside);
-            }),
-            None => std::fs::write(&self.name, self.bytes),
-        };
-        done.map_err(|e| format!("cannot write {}: {e}", self.name))
+        if self.name == "-" {
+            return write_output("-", self.bytes);
+        }
+        if let Some((beside, to)) = self.beside.take() {
+            if std::fs::rename(&beside, to).is_ok() {
+                return Ok(());
+            }
+            // Some files may be changed, but not replaced.
+            if std::fs::remove_file(&beside).is_err() {
+                eprintln!(
+                    "warning: {} is left over and can be deleted",
+                    shown(&beside.to_string_lossy())
+                );
+            }
+        }
+        write_output(&self.name, self.bytes)
     }
 }
 
@@ -969,10 +997,7 @@ fn run() -> Result<ExitCode, String> {
                     if let (Some(path), Some(request)) = (&args.time_request, request) {
                         // Whether the signed file can be written shows before
                         // the question is.
-                        let waiting = match &output[..] {
-                            "-" => None,
-                            output => Some(Waiting::new(output, &pdf)?),
-                        };
+                        let waiting = Waiting::new(&output, &pdf)?;
                         let is_new = std::fs::symlink_metadata(path).is_err();
                         write_output(path, &request)?;
                         // Two names that differ for Medu can be one for the
@@ -980,7 +1005,7 @@ fn run() -> Result<ExitCode, String> {
                         let written = if is_same(path, &output) {
                             Err("--time-request needs another file than -o".into())
                         } else {
-                            waiting.map_or_else(|| write_output(&output, &pdf), Waiting::finish)
+                            waiting.finish()
                         };
                         if written.is_err() && is_new && path != "-" {
                             // Nothing is left to ask a time for.
@@ -988,7 +1013,7 @@ fn run() -> Result<ExitCode, String> {
                         }
                         written?;
                     } else {
-                        write_output(&output, &pdf)?;
+                        Waiting::new(&output, &pdf)?.finish()?;
                     }
                     Ok(ExitCode::SUCCESS)
                 }
@@ -1009,7 +1034,7 @@ fn run() -> Result<ExitCode, String> {
             let answer = read_input(&need(&args.answer, "--answer <time.tsr>")?)?;
             match medu::sign::add_time(&pdf, &answer) {
                 Ok((pdf, time)) => {
-                    write_output(&output, &pdf)?;
+                    Waiting::new(&output, &pdf)?.finish()?;
                     eprintln!("the time service says {time}");
                     Ok(ExitCode::SUCCESS)
                 }

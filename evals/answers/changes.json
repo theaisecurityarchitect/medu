@@ -9,6 +9,10 @@
   ["it goes the other way", {"Nordwind GmbH an Petra Klein": "Petra Klein an Nordwind GmbH"}]
  ],
 "brief": [
+  ["a day without a point", {"zum 31. März 2027": "zum 30 April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["at the end of", {"zum 31. März 2027": "mit Ablauf des 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["it ends on", {"zum 31. März 2027": "; der Vertrag endet am 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["the end of a quarter", {"zum 31. März 2027": "zum Quartalsende, 30. Juni 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["a day in numbers with gaps", {"zum 31. März 2027": "zum 30. 4. 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["the name of the day", {"zum 31. März 2027": "zum Freitag, den 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["a short month", {"zum 31. März 2027": "zum 30. Apr. 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
@@ -73,6 +77,9 @@
  ],
 "right": {
  "brief": [
+    ["a rent that was raised", {"zum 31. März 2027": ", deren Miete zuletzt zum 1. Januar 2025 erhöht wurde, zum 31. März 2027"}],
+    ["with whom the contract was made", {"zum 31. März 2027": "und den zum 1. Mai 2020 mit Ihnen und Herrn Meier geschlossenen Vertrag zum 31. März 2027"}],
+    ["at the end of", {"zum 31. März 2027": "mit Ablauf des 31. März 2027"}],
     ["when the contract was made", {"zum 31. März 2027": "den zum 1. Januar 2026 geschlossenen Mietvertrag zum 31. März 2027"}],
     ["when it began", {"zum 31. März 2027": "den zum 1. Mai begonnenen Mietvertrag zum 31. März 2027"}],
     ["when the letter arrives", {"zum 31. März 2027": "spätestens zum 3. Januar 2027 bei Ihnen eingehend, zum 31. März 2027"}],

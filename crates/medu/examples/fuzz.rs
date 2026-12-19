@@ -77,7 +77,11 @@ fn main() {
 fn keys(file: &Path) -> Option<Signer> {
     file.ancestors().skip(1).find_map(|folder| {
         let read = |name| std::fs::read_to_string(folder.join(name)).ok();
-        let signer = Signer::from_pem(&read("key.pem")?, &read("chain.pem")?);
+        let (key, chain) = (read("key.pem"), read("chain.pem"));
+        if key.is_none() && chain.is_none() {
+            return None;
+        }
+        let signer = Signer::from_pem(&key.unwrap_or_default(), &chain.unwrap_or_default());
         // Without it nothing would be signed, and nobody would notice.
         Some(signer.expect("a key and certificates that can be used"))
     })
