@@ -471,6 +471,16 @@ pub fn walk<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
     }
 }
 
+/// The same without what stands in footnotes.
+fn walk_text<'a>(nodes: &'a [Node], f: &mut impl FnMut(&'a Node)) {
+    for node in nodes {
+        f(node);
+        if !matches!(node, Node::Hide(_) | Node::Footnote(_)) {
+            inside!(node, |nodes: &'a Vec<Node>| walk_text(nodes, f), iter);
+        }
+    }
+}
+
 /// Whether `f` holds for any element in the content, hidden or not.
 pub fn any(nodes: &[Node], f: &mut impl FnMut(&Node) -> bool) -> bool {
     let mut found = false;
@@ -508,7 +518,7 @@ pub fn plain_text_with(
     counters: &HashMap<u32, HeadingInfo>,
 ) -> String {
     let mut out = String::new();
-    walk(nodes, &mut |n| {
+    walk_text(nodes, &mut |n| {
         if out.len() >= 4096 {
             return;
         }

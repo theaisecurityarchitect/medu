@@ -2270,7 +2270,14 @@ impl Prepared {
             {
                 // Where the baseline is, for what stands on it.
                 said.push(words("", last, false));
-                said.push(object);
+                // A box that says nothing is a gap in the line.
+                let is_gap = matches!(&object.1, Item::Group(g)
+                    if g.frame.size.w > 0.0 && says_nothing(&g.frame));
+                if is_gap {
+                    said.push(words(" ", last, false));
+                } else {
+                    said.push(object);
+                }
             }
         }
         let ends = line.end >= self.text.len();
@@ -3168,4 +3175,13 @@ fn fit_paints(lines: &mut [Frame], leading: Abs) {
 /// The horizontal alignment that applies to a block in this style.
 pub fn halign_factor(style: &Style) -> f64 {
     style.align.factor(style.rtl())
+}
+
+/// Whether there is nothing in a frame that a page without places shows.
+fn says_nothing(frame: &Frame) -> bool {
+    frame.items.iter().all(|(_, item)| match item {
+        Item::Group(g) => g.tags.is_empty() && says_nothing(&g.frame),
+        Item::Words(_) | Item::Field(_) | Item::Anchor(_) | Item::Note(_) => false,
+        _ => true,
+    })
 }

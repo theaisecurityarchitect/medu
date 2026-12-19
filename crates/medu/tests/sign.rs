@@ -402,6 +402,65 @@ fn files_that_can_be_read_in_two_ways_are_not_signed() {
         parts[i] = part;
         assert!(sign(&file(&parts, "")).is_err(), "{part}");
     }
+    // What lets the page look different later on, or makes it do something.
+    for (i, part) in [
+        (
+            2,
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/MediaBox[0 0 8 8]>>",
+        ),
+        (
+            2,
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Font<</F 4 0 R/F 2 0 R>>>>>>",
+        ),
+        (
+            2,
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</F#6fnt 4 0 R>>>>",
+        ),
+        (2, "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]%x\n>>"),
+        (
+            2,
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/AA<</O<</S/JavaScript/JS(x)>>>>>>",
+        ),
+        (
+            2,
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 9 0 R>>",
+        ),
+        (
+            0,
+            "<</Type/Catalog/Pages 2 0 R/AcroForm 4 0 R/OpenAction<</S/JavaScript/JS(x)>>>>",
+        ),
+        (
+            0,
+            "<</Type/Catalog/Pages 2 0 R/AcroForm 4 0 R/OpenAction<</S/Launch/F(x)>>>>",
+        ),
+        (0, "<</Type/Catalog/Pages 2 0 R/AcroForm 4 0 R/AA<<>>>>"),
+        (
+            0,
+            "<</Type/Catalog/Pages 2 0 R/AcroForm 4 0 R/OCProperties<<>>>>",
+        ),
+        (3, "<</Fields[]/XFA(x)>>"),
+        (3, "<</Fields[]/NeedAppearances true>>"),
+    ] {
+        let mut parts = parts;
+        parts[i] = part;
+        assert!(sign(&file(&parts, "")).is_err(), "{part}");
+    }
+    // A part that nothing leads to, and content that lies in another file.
+    let mut more = parts.to_vec();
+    more.push("<</Type/Page/Parent 2 0 R>>");
+    assert!(sign(&file(&more, "")).is_err());
+    let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 5 0 R>>";
+    for (content, is_good) in [
+        ("<</Length 1>>\nstream\nq\nendstream", true),
+        ("<</Length 1/F(x)>>\nstream\nq\nendstream", false),
+    ] {
+        let parts = [parts[0], parts[1], page, parts[3], content];
+        assert_eq!(sign(&file(&parts, "")).is_ok(), is_good, "{content}");
+    }
+    // Rows of the table that are shorter than they should be.
+    let text = String::from_utf8(good.clone()).unwrap();
+    let short = text.replace(" 00000 n \n", " 00000 n\n");
+    assert!(sign(short.as_bytes()).is_err());
     // Words between the parts, before and after them.
     for (at, word) in [
         (9, "x"),

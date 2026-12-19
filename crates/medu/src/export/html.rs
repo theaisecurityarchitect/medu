@@ -12,7 +12,9 @@ use std::sync::Arc;
 use super::draw::{Clock, Glyphs};
 use super::svg::{self, escape, nums};
 use crate::field::{FieldKind, Placed};
-use crate::frame::{Destination, Frame, Group, Item, Look, Panel, Role, Tag, Words};
+use crate::frame::{
+    ArtifactKind, Destination, Frame, Group, Item, Look, Page, Panel, Role, Tag, Words,
+};
 use crate::geom::{Color, HAlign, Point, Size, Transform};
 use crate::layout::pages::Layout;
 use crate::model::{Heads, Info};
@@ -22,9 +24,20 @@ const MAX_BYTES: usize = 256 << 20;
 /// How deep elements may lie within each other.
 const DEPTH: usize = 512;
 
-/// The outermost element, and the one that holds the footnotes.
+/// The outermost element, the one that holds the footnotes, and those for what
+/// stands above and below the text of a page.
 const ROOT: usize = 0;
 const NOTES: usize = 1;
+const HEADER: usize = 2;
+const FOOTER: usize = 3;
+/// The sizes in points that a page in a browser starts from, and the smallest
+/// text as a part of that.
+const SIZES: (f64, f64) = (8.0, 20.0);
+const SMALLEST: f64 = 0.6;
+/// The contrast below which text cannot be told from its ground, and the one
+/// it gets on a ground that it did not have on its page.
+const SEEN: f64 = 1.5;
+const CLEAR: f64 = 4.5;
 
 enum Child {
     Element(usize),
@@ -36,7 +49,7 @@ enum Child {
 }
 
 struct Element {
-    /// `None` for the two that hold all others.
+    /// `None` for those that hold all others.
     role: Option<Role>,
     children: Vec<Child>,
 }
@@ -54,6 +67,11 @@ struct Reader<'a> {
     pieces: svg::Pieces<'a>,
     /// How many points one unit of the page has.
     unit: f64,
+    /// The colour of the paper, and the one behind what is read.
+    paper: Color,
+    ground: Color,
+    /// Whether what is read stood on the same ground on its page.
+    is_own: bool,
     clock: Clock,
 }
 
@@ -85,13 +103,13 @@ impl Reader<'_> {
 
     /// Where text goes: what stands in no paragraph gets one of its own.
     fn place(&mut self, node: usize) -> usize {
-        if node != ROOT {
+        if !matches!(node, ROOT | HEADER | FOOTER) {
             return node;
         }
         match self.loose {
             Some(at) => at,
             None => {
-                let at = self.add(ROOT, Role::Paragraph);
+                let at = self.add(node, Role::Paragraph);
                 self.loose = Some(at);
                 at
             }
@@ -123,6 +141,7 @@ impl Reader<'_> {
                 Item::Words(words) => {
                     line = Some(at.y);
                     let place = self.place(node);
+                    let words = self.legible(words);
                     self.put(place, Child::Words(words.clone()));
                     if words.ends {
                         self.loose = None;
@@ -139,7 +158,35 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Text that stood on another paper gets a colour that is clear on this.
+    fn legible(&self, words: &Arc<Words>) -> Arc<Words> {
+        let marked = words.look.ground.map(|g| over(g, self.ground));
+        let is_own = self.is_own || words.look.ground.is_some_and(|g| g.to_rgba()[3] > 0.99);
+        let color = readable(words.look.color, marked.unwrap_or(self.ground), CLEAR);
+        if is_own || color == words.look.color {
+            return words.clone();
+        }
+        let mut words = (**words).clone();
+        words.look.color = color;
+        Arc::new(words)
+    }
+
     fn group(
+        &mut self,
+        group: &Group,
+        at: Point,
+        line: Option<f64>,
+        node: usize,
+        depth: usize,
+    ) -> Result<(), String> {
+        let before = (self.ground, self.is_own);
+        let done = self.group_on(group, at, line, node, depth);
+        (self.ground, self.is_own) = before;
+        done
+    }
+
+    /// The same; the ground may be another one afterwards.
+    fn group_on(
         &mut self,
         group: &Group,
         at: Point,
@@ -166,15 +213,105 @@ impl Reader<'_> {
                         _ => self.enter(node, tag),
                     };
                     let alt = alt.filter(|_| is_first);
+                    let is_drawn = matches!(role, Role::Formula(_))
+                        || Told::by(&group.frame, false, depth).is_drawn;
+                    if !is_drawn {
+                        // It is text on a ground.
+                        break;
+                    }
                     return self.drawing(group, at, line, alt.as_deref(), node, depth);
                 }
                 _ => node = self.enter(node, tag),
             }
-            if node != ROOT {
-                self.loose = None;
+            let ground = match &tag.role {
+                Role::Cell { ground, .. } => *ground,
+                Role::Panel(panel) => panel.ground,
+                _ => None,
+            };
+            if let Some(ground) = ground {
+                self.ground = over(ground, self.ground);
+                self.is_own |= ground.to_rgba()[3] > 0.99;
             }
+            self.loose = None;
         }
         self.frame(&group.frame, line.map(|l| l - at.y), node, depth + 1)
+    }
+
+    /// Reads what stands above or below the text on the first page where that
+    /// says something which is nowhere else.
+    fn margin(
+        &mut self,
+        pages: &[Page],
+        kind: ArtifactKind,
+        node: usize,
+        own: impl Fn(&Page) -> bool,
+    ) -> Result<(), String> {
+        // What differs from page to page only in its numbers counts them.
+        let bare = |text: &str| -> String {
+            let kept = text.chars().filter(|c| !c.is_numeric());
+            kept.filter(|c| !c.is_whitespace()).collect()
+        };
+        let mut body: Option<String> = None;
+        let mut all: HashMap<String, (String, bool)> = HashMap::new();
+        for page in pages {
+            for text in margin_of(page, kind).into_iter().flat_map(paragraphs) {
+                self.clock.check()?;
+                let known = all.entry(bare(&text)).or_insert((text.clone(), false));
+                known.1 |= known.0 != text;
+            }
+        }
+        for page in pages {
+            let Some(group) = margin_of(page, kind) else {
+                continue;
+            };
+            let texts = paragraphs(group);
+            let body = body.get_or_insert_with(|| {
+                let all = pages.iter().map(|p| said(&p.frame));
+                all.collect::<Vec<_>>().join("\n")
+            });
+            let is_new = |text: &String| {
+                // "Page 1 of 4" says nothing here, but "Page 1, IBAN ..." does.
+                let words = text.split(|c: char| !c.is_alphabetic());
+                let is_short = words.filter(|w| !w.is_empty()).count() <= 2;
+                let mut numbers = text.split(|c: char| !c.is_numeric());
+                let is_one = text.contains('1') && numbers.all(|n| matches!(n, "" | "1"));
+                let differs = all.get(&bare(text)).is_some_and(|a| a.1);
+                let counts = is_short && (differs || pages.len() == 1 && is_one);
+                text.contains(char::is_alphabetic) && !counts && !body.contains(text.as_str())
+            };
+            let kept: HashSet<String> = texts.into_iter().filter(is_new).collect();
+            if kept.is_empty() {
+                continue;
+            }
+            let first = self.elements.len();
+            self.loose = None;
+            (self.ground, self.is_own) = (self.paper, own(page));
+            self.frame(&group.frame, None, node, 0)?;
+            self.loose = None;
+            for element in &mut self.elements[first..] {
+                let mut out: Vec<Child> = Vec::new();
+                let (mut start, mut text) = (0, String::new());
+                for child in std::mem::take(&mut element.children) {
+                    let mut ends = false;
+                    if let Child::Words(w) = &child {
+                        text.push_str(&w.text.replace('\n', " "));
+                        ends = w.ends;
+                    }
+                    out.push(child);
+                    if ends {
+                        if !kept.contains(text.trim()) {
+                            let rest = out.split_off(start);
+                            let is_words = |c: &Child| matches!(c, Child::Words(_));
+                            out.extend(rest.into_iter().filter(|c| !is_words(c)));
+                        }
+                        (start, text) = (out.len(), String::new());
+                    }
+                }
+                element.children = out;
+            }
+            break;
+        }
+        Ok(())
     }
 
     /// Something that is drawn. Its caption is text.
@@ -189,7 +326,8 @@ impl Reader<'_> {
     ) -> Result<(), String> {
         let mut captions = Vec::new();
         let mut labels = Vec::new();
-        let inner = split(&group.frame, &mut captions, &mut labels, depth)?;
+        let mut live = Vec::new();
+        let inner = split(&group.frame, &mut captions, &mut labels, &mut live, depth)?;
         for label in labels {
             self.put(node, Child::Anchor(label));
         }
@@ -238,6 +376,12 @@ impl Reader<'_> {
             let drawn = self.pieces.draw(&whole, from, size, alt, &style)?;
             self.put(node, Child::Drawing(drawn));
         }
+        if !live.is_empty() {
+            let place = self.add(node, Role::Paragraph);
+            for child in live {
+                self.put(place, child);
+            }
+        }
         for (tags, frame) in captions {
             let group = Group {
                 frame,
@@ -252,12 +396,56 @@ impl Reader<'_> {
     }
 }
 
-/// What is drawn, and apart from it the captions and the places that links
-/// lead to.
+/// What is in a picture besides its caption.
+#[derive(Default)]
+struct Told {
+    /// Whether there is something to read or to fill in.
+    is_text: bool,
+    /// Whether there are drawings that are more than the ground of text.
+    is_drawn: bool,
+}
+
+impl Told {
+    fn by(frame: &Frame, is_panel: bool, depth: usize) -> Self {
+        let mut told = Self::default();
+        told.add(frame, is_panel, depth);
+        // Without text it is a picture, whatever is in it.
+        told.is_drawn |= !told.is_text;
+        told
+    }
+
+    /// `is_panel` says that what lies here is the ground of what is in it.
+    fn add(&mut self, frame: &Frame, is_panel: bool, depth: usize) {
+        if depth > DEPTH {
+            self.is_drawn = true;
+            return;
+        }
+        let has_words = |(_, item): &(Point, Item)| matches!(item, Item::Words(_));
+        let is_line = frame.items.iter().any(has_words);
+        self.is_text |= is_line;
+        for (_, item) in &frame.items {
+            match item {
+                Item::Group(g) if g.tags.iter().any(|t| t.role == Role::Caption) => {}
+                Item::Group(g) => {
+                    let is_panel = g.tags.iter().any(|t| matches!(t.role, Role::Panel(_)));
+                    self.add(&g.frame, is_panel, depth + 1);
+                }
+                Item::Field(_) => self.is_text = true,
+                Item::Shape(_) | Item::Text(_) => self.is_drawn |= !is_line && !is_panel,
+                Item::Image(_) => self.is_drawn = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// What is drawn, and apart from it the captions, the places that links lead
+/// to, and what does something: fields and the calls of notes.
 fn split(
     frame: &Frame,
     captions: &mut Vec<(Vec<Tag>, Frame)>,
     labels: &mut Vec<Arc<str>>,
+    live: &mut Vec<Child>,
     depth: usize,
 ) -> Result<Frame, String> {
     if depth > DEPTH {
@@ -272,7 +460,7 @@ fn split(
                     continue;
                 }
                 let inner = Group {
-                    frame: split(&g.frame, captions, labels, depth + 1)?,
+                    frame: split(&g.frame, captions, labels, live, depth + 1)?,
                     transform: g.transform,
                     clip: g.clip.clone(),
                     tags: Vec::new(),
@@ -281,7 +469,13 @@ fn split(
                 out.items.push((*at, Item::Group(inner)));
             }
             Item::Anchor(label) => labels.push(label.clone()),
-            Item::Words(_) | Item::Note(_) | Item::Line(..) => {}
+            Item::Field(field) => live.push(Child::Field(field.clone())),
+            Item::Words(words) => {
+                if let Some((Destination::Label(_), _)) = &words.look.link {
+                    live.push(Child::Words(words.clone()));
+                }
+            }
+            Item::Note(_) | Item::Line(..) => {}
             item => out.items.push((*at, item.clone())),
         }
     }
@@ -379,6 +573,10 @@ struct Writer<'a> {
     base: Look,
     /// The colour behind what is written.
     ground: Color,
+    /// Which elements stand within a line, and which are written as if they
+    /// did, because only that is allowed where they are.
+    inline: Vec<bool>,
+    forced: Vec<bool>,
     /// By how much headings go down, because the title is above them.
     down: u8,
     /// The places of the notes, and whether a link to them was written.
@@ -399,7 +597,7 @@ fn css_color(c: Color) -> String {
 
 /// The colour of text on a ground. Where it cannot be told from it, since
 /// what is behind it on the page is not here, black or white take its place.
-fn readable(color: Color, ground: Color) -> Color {
+fn readable(color: Color, ground: Color, least: f64) -> Color {
     let light = |c: Color| {
         let [r, g, b, _] = c.to_rgba();
         let part = |v: f32| f64::from(v).clamp(0.0, 1.0).powf(2.2);
@@ -407,7 +605,7 @@ fn readable(color: Color, ground: Color) -> Color {
     };
     let (text, behind) = (light(color), light(ground));
     let contrast = (text.max(behind) + 0.05) / (text.min(behind) + 0.05);
-    if contrast >= 1.25 && color.to_rgba()[3] >= 0.15 {
+    if contrast >= least && color.to_rgba()[3] >= 0.15 {
         color
     } else if behind > 0.18 {
         Color::BLACK
@@ -462,36 +660,74 @@ fn scope(heads: Heads) -> Option<&'static str> {
     }
 }
 
+/// Which elements stand within a line, and which only because nothing else may
+/// stand where they are.
+fn lines(elements: &[Element]) -> (Vec<bool>, Vec<bool>) {
+    let count = elements.len();
+    let inner = |e: &Element| -> Vec<usize> {
+        let found = e.children.iter().filter_map(|c| match c {
+            Child::Element(e) => Some(*e),
+            _ => None,
+        });
+        found.collect()
+    };
+    // What is within others comes after them.
+    let mut fits = vec![false; count];
+    for (at, element) in elements.iter().enumerate().rev() {
+        fits[at] = matches!(
+            element.role,
+            Some(
+                Role::Link
+                    | Role::Field
+                    | Role::Label
+                    | Role::Paragraph
+                    | Role::Panel(_)
+                    | Role::Formula(_)
+                    | Role::Figure(_)
+            )
+        ) && inner(element).iter().all(|e| fits[*e]);
+    }
+    let (mut inline, mut forced) = (vec![false; count], vec![false; count]);
+    for (at, element) in elements.iter().enumerate() {
+        let is_title = matches!(
+            element.role,
+            Some(Role::Heading(..) | Role::Title | Role::Entry(_))
+        );
+        let is_line = match element.role {
+            Some(Role::Paragraph | Role::Caption | Role::Label) => true,
+            Some(Role::Panel(_) | Role::Link | Role::Field) => inline[at],
+            _ => is_title,
+        };
+        for e in inner(element) {
+            let is_small = matches!(
+                elements[e].role,
+                Some(Role::Link | Role::Field | Role::Label)
+            );
+            inline[e] = fits[e] && (is_line || is_small);
+            forced[e] = !inline[e] && (is_title || forced[at]);
+        }
+    }
+    (inline, forced)
+}
+
 impl<'a> Writer<'a> {
     fn role(&self, at: usize) -> Option<&'a Role> {
         self.elements[at].role.as_ref()
     }
 
-    /// Whether an element stands within a line.
-    fn is_inline(&self, at: usize, parent: usize) -> bool {
-        match self.role(at) {
-            Some(Role::Link | Role::Field | Role::Label) => true,
-            // A box in a line.
-            Some(Role::Paragraph | Role::Panel(_)) => {
-                matches!(
-                    self.role(parent),
-                    Some(Role::Paragraph | Role::Heading(..) | Role::Title | Role::Caption)
-                ) && (self.is_only(at) || self.is_simple(at))
-            }
-            Some(Role::Formula(_) | Role::Figure(_)) => {
-                matches!(
-                    self.role(parent),
-                    Some(Role::Paragraph | Role::Heading(..) | Role::Title | Role::Caption)
-                )
-            }
-            _ => false,
-        }
+    /// Whether an element is a part of a line that has lines of its own.
+    fn is_box(&self, child: Option<&Child>) -> bool {
+        let Some(Child::Element(at)) = child else {
+            return false;
+        };
+        (self.inline[*at] || self.forced[*at])
+            && !matches!(self.role(*at), Some(Role::Link | Role::Field | Role::Label))
     }
 
     /// Whether an element holds only what stands in lines.
     fn is_simple(&self, at: usize) -> bool {
         self.elements[at].children.iter().all(|c| match c {
-            Child::Element(e) => self.is_inline(*e, at),
+            Child::Element(e) => self.inline[*e],
             _ => true,
         })
     }
@@ -514,9 +750,7 @@ impl<'a> Writer<'a> {
                             None => {}
                         }
                     }
-                    Child::Element(e)
-                        if depth < 8 && (self.is_inline(*e, node) || self.is_only(node)) =>
-                    {
+                    Child::Element(e) if depth < 8 && (self.inline[*e] || self.is_only(node)) => {
                         open.push((*e, depth + 1));
                     }
                     _ => {}
@@ -550,12 +784,10 @@ impl<'a> Writer<'a> {
         if look.fonts != outer.fonts {
             let _ = write!(out, "font-family:{};", families(&look.fonts));
         }
-        if (look.size - outer.size).abs() > 0.01 {
-            let _ = write!(
-                out,
-                "font-size:{}rem;",
-                nums(&[look.size / self.base.size], 4)
-            );
+        let [size, around] = [look, outer].map(|l| l.size.max(SMALLEST * self.base.size));
+        if (size - around).abs() > 0.01 {
+            let size = nums(&[size / self.base.size], 4);
+            let _ = write!(out, "font-size:{size}rem;");
         }
         if look.weight != outer.weight {
             let _ = write!(out, "font-weight:{};", look.weight);
@@ -701,6 +933,17 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// What stood above or below the text of a page.
+    fn margin(&mut self, node: usize, tag: &str, base: &Look) -> Result<(), String> {
+        if self.elements[node].children.is_empty() {
+            return Ok(());
+        }
+        let _ = writeln!(self.out, "<{tag}>");
+        self.children(node, base, false, 0)?;
+        let _ = writeln!(self.out, "</{tag}>");
+        Ok(())
+    }
+
     fn check(&self) -> Result<(), String> {
         if self.out.len() > MAX_BYTES {
             return Err(format!("the HTML is larger than {} MB", MAX_BYTES >> 20));
@@ -759,6 +1002,8 @@ impl<'a> Writer<'a> {
             .rposition(|c| matches!(c, Child::Words(w) if !w.text.trim().is_empty()));
         // The link that the text before belongs to.
         let mut link: Option<u64> = None;
+        // Whether a box is open that holds several blocks.
+        let mut is_open = false;
         let mut i = 0;
         while let Some(child) = children.get(i) {
             i += 1;
@@ -767,6 +1012,20 @@ impl<'a> Writer<'a> {
                 Child::Anchor(_) => link,
                 _ => None,
             };
+            // What is not seen needs no link.
+            let is_seen = |c: char| !c.is_whitespace() && !matches!(c, '\u{2060}' | '\u{fffc}');
+            if matches!(child, Child::Words(w) if !w.ends && !w.text.contains(is_seen)
+                && now != link && now.is_some())
+            {
+                if let Child::Words(w) = child {
+                    if link.take().is_some() {
+                        self.out.push_str("</a>");
+                    }
+                    self.out
+                        .push_str(if w.text.contains(' ') { " " } else { "" });
+                }
+                continue;
+            }
             if now != link {
                 if link.take().is_some() {
                     self.out.push_str("</a>");
@@ -823,10 +1082,29 @@ impl<'a> Writer<'a> {
                     self.field(field);
                 }
                 Child::Element(e) => {
+                    // What lies in one box in a line stays below each other.
+                    if self.is_box(Some(child)) {
+                        let after = children[i..]
+                            .iter()
+                            .find(|c| !matches!(c, Child::Anchor(_)));
+                        let goes_on = self.is_box(after);
+                        if goes_on && !is_open {
+                            self.out.push_str("<span class=\"box\">");
+                            is_open = true;
+                        }
+                        self.element(*e, at, outer, depth + 1)?;
+                        if goes_on {
+                            self.out.push_str("<br>");
+                        } else if is_open {
+                            self.out.push_str("</span>");
+                            is_open = false;
+                        }
+                        continue;
+                    }
                     // A formula and its number stand beside each other.
                     let is_label = |c: Option<&Child>| matches!(c, Some(Child::Element(l)) if self.role(*l) == Some(&Role::Label));
                     if matches!(self.role(*e), Some(Role::Formula(_)))
-                        && !self.is_inline(*e, at)
+                        && !self.inline[*e]
                         && let Some(Child::Element(label)) = children.get(i)
                         && is_label(children.get(i))
                     {
@@ -955,7 +1233,7 @@ impl<'a> Writer<'a> {
         // Elements that say it already.
         let mut plain = look.clone();
         let behind = look.ground.map_or(self.ground, |g| over(g, self.ground));
-        plain.color = readable(look.color, behind);
+        plain.color = readable(look.color, behind, SEEN);
         let mut tags: Vec<&str> = Vec::new();
         if look.up.abs() > 0.01 {
             tags.push(if look.up > 0.0 { "sup" } else { "sub" });
@@ -1039,9 +1317,26 @@ impl<'a> Writer<'a> {
         // The look of a block holds for all within it.
         let mut own = self.look(at).cloned();
         if let Some(look) = &mut own {
-            look.color = readable(look.color, self.ground);
+            look.color = readable(look.color, self.ground, SEEN);
         }
         let block = own.as_ref().unwrap_or(outer);
+        if self.forced[at] {
+            return self.in_line(at, role, block, outer, depth);
+        }
+        // Tables and lists say themselves which way they run.
+        let turned = match role {
+            Role::Table { rtl } | Role::List { rtl, .. } if *rtl != outer.rtl => Some(Look {
+                rtl: *rtl,
+                ..outer.clone()
+            }),
+            _ => None,
+        };
+        let dir = match &turned {
+            Some(l) if l.rtl => " dir=\"rtl\"",
+            Some(_) => " dir=\"ltr\"",
+            None => "",
+        };
+        let outer = turned.as_ref().unwrap_or(outer);
         let has = |kind: fn(&Role) -> bool| {
             children
                 .iter()
@@ -1052,11 +1347,9 @@ impl<'a> Writer<'a> {
             Role::Paragraph if self.is_only(at) || self.is_only(parent) => {
                 return self.children(at, outer, false, depth);
             }
-            Role::Paragraph if self.is_inline(at, parent) => {
-                ("span", " class=\"box\"".into(), outer)
-            }
+            Role::Paragraph if self.inline[at] => ("span", " class=\"box\"".into(), outer),
             Role::Panel(panel) => {
-                let is_line = self.is_inline(at, parent);
+                let is_line = self.inline[at];
                 let is_only = is_simple || self.is_only(at);
                 let block = if is_only { block } else { outer };
                 let css = self.panel(panel, is_line);
@@ -1083,11 +1376,16 @@ impl<'a> Writer<'a> {
                 self.out.push_str("</code></pre>\n");
                 return Ok(());
             }
-            Role::List { numbered } => (if *numbered { "ol" } else { "ul" }, String::new(), outer),
+            // Without marks of their own some readers do not say it is a list.
+            Role::List { numbered, .. } => (
+                if *numbered { "ol" } else { "ul" },
+                format!(" role=\"list\"{dir}"),
+                outer,
+            ),
             Role::Entry(level) => return self.entry(at, *level, outer, depth),
             Role::Item => ("li", String::new(), outer),
             Role::Label => ("span", " class=\"label\"".into(), outer),
-            Role::Table => ("table", String::new(), outer),
+            Role::Table { .. } => ("table", dir.to_owned(), outer),
             Role::Head => ("thead", String::new(), outer),
             Role::Rows => ("tbody", String::new(), outer),
             Role::Foot => ("tfoot", String::new(), outer),
@@ -1120,10 +1418,10 @@ impl<'a> Writer<'a> {
             Role::Body | Role::Note if is_simple || self.is_only(at) => {
                 ("div", self.block(block, outer), block)
             }
-            Role::Figure(_) if self.is_inline(at, parent) => {
+            Role::Figure(_) if self.inline[at] => {
                 return self.children(at, outer, false, depth);
             }
-            Role::Formula(_) if self.is_inline(at, parent) => {
+            Role::Formula(_) if self.inline[at] => {
                 return self.children(at, outer, false, depth);
             }
             Role::Formula(_) => ("div", " class=\"formula\"".into(), outer),
@@ -1132,7 +1430,8 @@ impl<'a> Writer<'a> {
             Role::Caption => {
                 let tag = match self.role(parent) {
                     Some(Role::Figure(_) | Role::Part) => "figcaption",
-                    _ => "p",
+                    _ if is_simple => "p",
+                    _ => "div",
                 };
                 (tag, self.block(block, outer), block)
             }
@@ -1196,6 +1495,55 @@ impl<'a> Writer<'a> {
         if tag != "span" {
             self.out.push('\n');
         }
+        Ok(())
+    }
+
+    /// A list, a table or the like where only text may stand, such as in a
+    /// heading.
+    fn in_line(
+        &mut self,
+        at: usize,
+        role: &Role,
+        block: &Look,
+        outer: &Look,
+        depth: usize,
+    ) -> Result<(), String> {
+        let (name, css) = match role {
+            Role::List { .. } => ("list", "display:inline-block;"),
+            Role::Item => ("listitem", "display:block;"),
+            Role::Table { .. } => ("table", "display:inline-table;"),
+            Role::Head | Role::Rows | Role::Foot => ("rowgroup", "display:table-row-group;"),
+            Role::Row => ("row", "display:table-row;"),
+            Role::Cell { heads, .. } => (
+                match scope(*heads) {
+                    None => "cell",
+                    Some("row") => "rowheader",
+                    Some(_) => "columnheader",
+                },
+                "display:table-cell;padding:0 .5rem 0 0;",
+            ),
+            Role::Code => ("", "display:inline-block;white-space:pre-wrap;"),
+            _ => ("", "display:inline-block;"),
+        };
+        let is_text = matches!(role, Role::Code | Role::Paragraph | Role::Cell { .. });
+        let inner = if is_text { block } else { outer };
+        let mut css = if is_text {
+            self.css(block, outer, true) + css
+        } else {
+            css.to_owned()
+        };
+        if let Role::Panel(panel) = role {
+            css = self.panel(panel, true);
+        }
+        let class = self.class(css);
+        let role_is = if name.is_empty() {
+            String::new()
+        } else {
+            format!(" role=\"{name}\"")
+        };
+        let _ = write!(self.out, "<span{class}{role_is}>");
+        self.children(at, inner, *role == Role::Code, depth)?;
+        self.out.push_str("</span>");
         Ok(())
     }
 
@@ -1345,11 +1693,14 @@ li>div{flex:1;min-width:0}\
 .wide{overflow-x:auto;margin:0 0 .9rem}\
 table{border-collapse:collapse}\
 th,td{padding:.35rem .6rem;text-align:start;vertical-align:top;font-weight:inherit;border-bottom:1px solid #8886}\
+header{margin-bottom:2rem}\
+footer{margin-top:2.5rem}\
 .formula{margin:0 0 .9rem;overflow-x:auto}\
 .formula svg{display:block;margin:auto}\
 .equation{display:flex;align-items:center;gap:.5rem;margin:0 0 .9rem}\
 .equation .formula{flex:1;margin:0}\
 .box{display:inline-block}\
+[role=listitem]>.label{margin-inline-end:.5rem}\
 .hold{white-space:nowrap}\
 sup,sub{font-size:inherit;line-height:0}\
 :is(p,ul,ol,.wide,pre):last-child:is(td>*,th>*,li>div>*,blockquote>*,div[class]>*){margin-bottom:0}\
@@ -1392,37 +1743,60 @@ pub fn export_html(
         },
         |c| c.0.clone(),
     );
-    base.size = base.size.max(1.0);
+    base.size = base.size.clamp(SIZES.0, SIZES.1);
     base.lang = lang.into();
     base.align = HAlign::Start;
 
     let white = Color::Rgb(1.0, 1.0, 1.0, 1.0);
-    let paper = layout.pages.first().and_then(|p| p.fill.as_ref());
-    let paper = paper.map(|p| p.color()).filter(|c| c.to_rgba()[3] > 0.99);
+    // The paper that most of the text stands on.
+    let paper_of = |page: &Page| {
+        let fill = page.fill.as_ref().map(|p| p.color());
+        fill.filter(|c| c.to_rgba()[3] > 0.99)
+    };
+    let mut papers: Vec<(Option<Color>, usize)> = Vec::new();
+    for page in &layout.pages {
+        let (paper, size) = (paper_of(page), amount(&page.frame, 0));
+        let room = papers.len() < 64;
+        match papers.iter_mut().find(|(p, _)| *p == paper) {
+            Some(known) => known.1 += size,
+            None if room => papers.push((paper, size)),
+            None => {}
+        }
+    }
+    let most = papers.iter().map(|p| p.1).max();
+    let paper = papers.iter().find(|p| Some(p.1) == most);
+    let paper = paper.and_then(|p| p.0);
     let ground = paper.unwrap_or(white);
-    base.color = readable(base.color, ground);
+    base.color = readable(base.color, ground, SEEN);
 
     let mut glyphs = Glyphs::default();
     let mut reader = Reader {
-        elements: vec![
-            Element {
+        elements: [ROOT, NOTES, HEADER, FOOTER]
+            .map(|_| Element {
                 role: None,
                 children: Vec::new(),
-            },
-            Element {
-                role: None,
-                children: Vec::new(),
-            },
-        ],
+            })
+            .into(),
         known: HashMap::new(),
         loose: None,
         said: HashSet::new(),
         pieces: svg::Pieces::new(&mut glyphs, clock),
         unit: base.size,
+        paper: ground,
+        ground,
+        is_own: true,
         clock,
     };
+    let own = |page: &Page| paper_of(page).unwrap_or(white) == ground;
     for page in &layout.pages {
+        reader.is_own = own(page);
         reader.frame(&page.frame, None, ROOT, 0)?;
+    }
+    for (kind, node) in [
+        (ArtifactKind::Header, HEADER),
+        (ArtifactKind::Footer, FOOTER),
+    ] {
+        reader.margin(&layout.pages, kind, node, own)?;
     }
     let elements = reader.elements;
 
@@ -1449,6 +1823,7 @@ pub fn export_html(
             }
         }
     }
+    let (inline, forced) = lines(&elements);
     let has_title = elements.iter().any(|e| e.role == Some(Role::Title));
     let mut writer = Writer {
         elements: &elements,
@@ -1459,10 +1834,13 @@ pub fn export_html(
         waiting: Vec::new(),
         base: base.clone(),
         ground,
+        inline,
+        forced,
         down: u8::from(has_title),
         notes,
         clock,
     };
+    writer.margin(HEADER, "header", &base)?;
     writer.children(ROOT, &base, false, 0)?;
     if !elements[NOTES].children.is_empty() {
         writer
@@ -1471,6 +1849,7 @@ pub fn export_html(
         writer.children(NOTES, &base, false, 0)?;
         writer.out.push_str("</section>\n");
     }
+    writer.margin(FOOTER, "footer", &base)?;
     writer.arrive();
     writer.check()?;
 
@@ -1527,6 +1906,63 @@ pub fn export_html(
     out.push_str(&writer.out);
     out.push_str("</body>\n</html>\n");
     Ok(out)
+}
+
+/// What stands above or below the text of a page.
+fn margin_of(page: &Page, kind: ArtifactKind) -> Option<&Group> {
+    fn find<'a>(frame: &'a Frame, role: &Role, depth: usize) -> Option<&'a Group> {
+        frame.items.iter().find_map(|(_, item)| match item {
+            Item::Group(g) if g.tags.iter().any(|t| t.role == *role) => Some(g),
+            Item::Group(g) if g.tags.is_empty() && depth < 4 => find(&g.frame, role, depth + 1),
+            _ => None,
+        })
+    }
+    find(&page.frame, &Role::Artifact(kind), 0)
+}
+
+/// The text of all paragraphs, each on a line of its own, without what stands
+/// above and below the text of the page.
+fn said(frame: &Frame) -> String {
+    fn add(frame: &Frame, out: &mut String, depth: usize) {
+        for (_, item) in &frame.items {
+            match item {
+                Item::Group(g)
+                    if depth < DEPTH
+                        && !g.tags.iter().any(|t| matches!(t.role, Role::Artifact(_))) =>
+                {
+                    add(&g.frame, out, depth + 1);
+                }
+                Item::Words(w) => {
+                    // Lines of one paragraph belong together.
+                    out.push_str(&w.text.replace('\n', " "));
+                    if w.ends {
+                        out.push('\n');
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = String::new();
+    add(frame, &mut out, 0);
+    out
+}
+
+/// The paragraphs in a group that say something.
+fn paragraphs(group: &Group) -> Vec<String> {
+    let all = said(&group.frame);
+    let all = all.lines().map(str::trim).filter(|l| !l.is_empty());
+    all.map(str::to_owned).collect()
+}
+
+/// How much text a page has.
+fn amount(frame: &Frame, depth: usize) -> usize {
+    let each = frame.items.iter().map(|(_, item)| match item {
+        Item::Group(g) if depth < DEPTH => amount(&g.frame, depth + 1),
+        Item::Words(w) => w.text.len(),
+        _ => 0,
+    });
+    each.sum()
 }
 
 /// Counts how much text has which look, and notes where links lead.

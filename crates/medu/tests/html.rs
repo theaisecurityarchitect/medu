@@ -20,7 +20,11 @@ fn made(doc: &Value) -> RenderedHtml {
 
 /// What stands in the body of a document with this content.
 fn body(content: Value) -> String {
-    let html = made(&json!({ "medu": 1, "content": content })).html;
+    body_of(&json!({ "medu": 1, "content": content }))
+}
+
+fn body_of(doc: &Value) -> String {
+    let html = made(doc).html;
     let from = html.find("<body>\n").unwrap() + 7;
     html[from..html.find("</body>").unwrap()].to_owned()
 }
@@ -31,8 +35,8 @@ fn tags(html: &str) -> impl Iterator<Item = &str> {
         .map(|t| t.split('>').next().unwrap())
 }
 
-/// All elements end in the order in which they begin, and no paragraph holds
-/// a block, which browsers would take apart.
+/// All elements end in the order in which they begin, and what may hold only
+/// text holds no block, which browsers would take apart.
 fn balanced(html: &str) {
     let mut open: Vec<&str> = Vec::new();
     let mut ids = std::collections::HashSet::new();
@@ -59,9 +63,16 @@ fn balanced(html: &str) {
             "pre",
             "h1",
             "blockquote",
+            "nav",
+            "li",
         ];
         if block.contains(&name) {
-            assert!(!open.contains(&"p"), "<{name}> in a paragraph");
+            let text = ["p", "span", "a", "h1", "h2", "h3", "pre"];
+            let around = open.iter().find(|t| text.contains(t));
+            assert!(around.is_none(), "<{name}> in <{}>", around.unwrap());
+        }
+        if ["a", "input", "select", "textarea"].contains(&name) {
+            assert!(!open.contains(&"a"), "<{name}> in a link");
         }
         open.push(name);
     }
@@ -98,8 +109,8 @@ fn web_pages_keep_the_structure() {
         ">First</h2>",
         ">Second</h3>",
         "<strong>this</strong>",
-        "<ul>",
-        "<ol>",
+        "<ul role=\"list\">",
+        "<ol role=\"list\">",
         "<span class=\"label\">1.</span>",
         "<blockquote>",
         "<th scope=\"col\"",
@@ -182,7 +193,10 @@ fn text_of_web_pages_is_whole() {
         "content": [long] }))
     .html;
     assert!(html.contains(long.trim()), "the text has changed");
-    assert!(!html.contains("Top"));
+    // What stands on each page is there once, and its number is not.
+    assert_eq!(html.matches("Top").count(), 1);
+    assert!(html.contains("<header>\n<p>Top</p>\n</header>"));
+    assert!(!html.contains("<footer>"));
     // What is written from the right comes in the order of reading.
     let html = body(
         json!(["Left to right, and more of that. ".repeat(2), { "type": "par", "lang": "ar", "dir": "rtl", "text": "مرحبا 123 (abc) نص" }]),
@@ -236,4 +250,92 @@ fn examples_of_the_guide_are_web_pages() {
         };
         balanced(&medu::render_html(&input).unwrap().html);
     }
+}
+
+#[test]
+fn boxes_in_a_line_keep_their_text_apart() {
+    let html = body(json!([
+        ["In ", { "type": "box", "content": ["100", "200"] }, " end"],
+        ["100", { "type": "box", "width": "1cm" }, "200"],
+        ["Sum ", { "type": "box", "content": [{ "type": "grid", "columns": 2, "rows": [["3", "4"]] }] }],
+        ["q", { "type": "box", "content": [{ "type": "code", "text": "a b" }] }],
+        { "type": "heading", "text": ["Head ", { "type": "box", "content": ["p1", { "type": "list", "items": ["a"] },
+            { "type": "table", "columns": 1, "rows": [["c"]] }] }] },
+        ["a ", { "type": "link", "to": "https://a.example", "text": ["x ", { "type": "field", "name": "f" },
+            { "type": "footnote", "content": "note" }] }]
+    ]));
+    let text: String = {
+        let html = html.replace("<br>", "|");
+        let parts = html.split('<').filter_map(|t| t.split_once('>'));
+        parts.map(|p| p.1).collect()
+    };
+    for what in ["In 100|200 end", "100 200", "3|4"] {
+        assert!(text.contains(what), "{what} in {text}");
+    }
+    assert!(html.contains("role=\"listitem\""), "{html}");
+    assert!(!html.contains("\"></a>"), "{html}");
+}
+
+#[test]
+fn what_shapes_in_figures_hold_is_there() {
+    let html = body(json!([
+        { "type": "figure", "caption": ["Form", { "type": "footnote", "content": "below" }], "content": [
+            { "type": "rect", "fill": "#eeeeee", "content": ["Terms apply", { "type": "field", "name": "y" },
+                ["n", { "type": "footnote", "content": "inside" }]] }] },
+        { "type": "figure", "caption": "Mixed", "content": [{ "type": "circle" },
+            { "type": "rect", "content": ["Said", { "type": "field", "name": "z" }] }] }
+    ]));
+    assert!(html.contains("Terms apply</p>"), "{html}");
+    assert_eq!(html.matches("<input").count(), 2);
+    assert_eq!(html.matches("role=\"doc-noteref\"").count(), 2);
+    assert!(html.contains("aria-label=\"Said\""), "{html}");
+    assert!(!html.contains("Formbelow"));
+}
+
+#[test]
+fn one_odd_page_does_not_change_the_others() {
+    let long = "Black on white, as most of it. ".repeat(20);
+    let html = made(
+        &json!({ "medu": 1, "page": { "fill": "#0b3d91" }, "content": [
+        { "type": "par", "color": "#ffffff", "text": "Cover" },
+        { "type": "pagebreak", "page": { "fill": null } },
+        long, { "type": "par", "color": "#333333", "text": "grey" }
+    ] }),
+    )
+    .html;
+    assert!(html.contains("<p>Cover</p>"), "{html}");
+    assert!(!html.contains("#0b3d91") && html.contains("color:#333333"));
+    // Nor does tiny text make all the others huge, and it can be read.
+    let html = made(&json!({ "medu": 1, "content": ["Normal",
+        { "type": "par", "size": "0.2pt", "text": "Tiny text that is longer than the other one" }] }))
+    .html;
+    assert!(html.contains("font-size:0.6rem"), "{html}");
+    assert!(html.contains("font-size:1.375rem"), "{html}");
+}
+
+#[test]
+fn what_stands_on_every_page_is_there_once() {
+    let footer = |text: Value| {
+        body_of(&json!({ "medu": 1, "page": { "footer": [text] },
+            "content": ["One", { "type": "pagebreak" }, "Two, see Nowhere Ltd"] }))
+    };
+    let number = json!({ "type": "page_number" });
+    let html = footer(json!("IBAN DE02 1203\nBIC BYLADEM1001"));
+    assert!(
+        html.contains("<footer>\n<p>IBAN DE02 1203<br>BIC BYLADEM1001</p>"),
+        "{html}"
+    );
+    assert!(footer(json!(["Page ", number, ", IBAN DE02"])).contains("IBAN DE02"));
+    assert!(!footer(json!(["Page ", number])).contains("<footer>"));
+    assert!(!footer(json!("Nowhere Ltd")).contains("<footer>"));
+}
+
+#[test]
+fn tables_and_lists_run_their_own_way() {
+    let html = body(json!(["Most of it runs from left to right, as here.",
+        { "type": "table", "lang": "ar", "columns": 2, "rows": [["واحد", "اثنان"]] },
+        { "type": "list", "lang": "ar", "items": ["واحد"] }
+    ]));
+    assert!(html.contains("<table dir=\"rtl\">"), "{html}");
+    assert!(html.contains("<ul role=\"list\" dir=\"rtl\">"), "{html}");
 }

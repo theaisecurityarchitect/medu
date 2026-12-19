@@ -32,6 +32,15 @@ const PLACES: usize = 1024;
 const FAIR: f64 = 0.2;
 /// How much of a paint has to have a colour for that to count.
 const PAINTED: f64 = 0.1;
+/// How long a part of a text is that counts on its own, in font sizes, and how
+/// many letters a text has at least that is looked at for such parts.
+const STRETCH: f64 = 4.0;
+const LETTERS: usize = 8;
+/// How thick an outline around letters is at least that makes them seen, on
+/// average over its dashes and gaps.
+const OUTLINED: f64 = 0.05;
+/// The most outlines one place in a mask is cut off at.
+const FORMS: usize = 8;
 /// At how many places a gradient is looked at.
 const SAMPLES: u8 = 20;
 /// The most outlines that lie around a ground and are all looked at.
@@ -151,11 +160,53 @@ impl Area {
 /// Straight lines, and whether what they go around twice is outside.
 type Outline = (Vec<(Point, Point)>, bool);
 
-/// Where a mask lets something through, in its own coordinates.
+/// Where all of some outlines overlap.
+type Overlap = Vec<Arc<Outline>>;
+
+/// A place where a mask lets something through, in its own coordinates.
+#[derive(Clone)]
+struct Place {
+    area: Area,
+    /// The outlines it is within, if it is no plain box.
+    within: Overlap,
+    /// What was covered again.
+    without: Vec<Overlap>,
+}
+
+/// Where a mask lets something through.
 struct Places {
-    all: Vec<Area>,
+    all: Vec<Place>,
     /// Whether it lets everything through there, and nothing elsewhere.
     is_exact: bool,
+}
+
+/// The way from the page to a text, so that the line it stands on is level,
+/// however it is turned.
+#[derive(Clone, Copy)]
+struct Own {
+    back: Transform,
+    /// Whether boxes on the page stay boxes.
+    is_straight: bool,
+}
+
+impl Own {
+    fn new(ts: Transform) -> Option<Self> {
+        let back = ts.invert()?;
+        let Transform { sx, kx, ky, sy, .. } = back;
+        let most = [sx, kx, ky, sy]
+            .into_iter()
+            .fold(0.0, |m: f64, v| m.max(v.abs()));
+        let none = |a: f64, b: f64| a.abs().max(b.abs()) <= 1e-9 * most;
+        Some(Self {
+            back,
+            is_straight: none(kx, ky) || none(sx, sy),
+        })
+    }
+
+    /// The box around a box of the page.
+    fn of(self, area: Area) -> Area {
+        Area::of(area.from, area.to, self.back)
+    }
 }
 
 /// What something is painted within, or cut off at, if that is no plain box.
@@ -243,15 +294,6 @@ fn edge(from: f64, to: f64, i: usize, n: usize) -> f64 {
 }
 
 impl Area {
-    /// The middle of a column of the grid.
-    fn column(self, i: usize) -> f64 {
-        edge(self.from.x, self.to.x, 2 * i + 1, 2 * COLUMNS)
-    }
-
-    fn row(self, i: usize) -> f64 {
-        edge(self.from.y, self.to.y, 2 * i + 1, 2 * ROWS)
-    }
-
     /// Some cells next to each other in one row.
     fn cells(self, row: usize, first: usize, end: usize) -> Self {
         let Self { from, to } = self;
@@ -272,61 +314,204 @@ fn bit(row: usize, column: usize) -> Cells {
     1 << (row * COLUMNS + column)
 }
 
-/// The cells whose middle is inside an outline.
-fn cells_inside(area: Area, (lines, even_odd): &Outline) -> Cells {
-    let mut cells = 0;
-    let mut crossed: Vec<(f64, i32)> = Vec::new();
-    for row in 0..ROWS {
-        let y = area.row(row);
-        crossed.clear();
-        for (a, b) in lines {
-            if (a.y <= y) != (b.y <= y) {
-                let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x);
-                crossed.push((x, if b.y > a.y { 1 } else { -1 }));
+/// How much of each cell something covers.
+struct Covered {
+    area: Area,
+    all: [f64; COLUMNS * ROWS],
+}
+
+impl Covered {
+    fn new(area: Area) -> Self {
+        Self {
+            area,
+            all: [0.0; COLUMNS * ROWS],
+        }
+    }
+
+    /// Adds a part of one row from one place to another.
+    fn add(&mut self, row: usize, x0: f64, x1: f64, high: f64) {
+        let Area { from, to } = self.area;
+        let (x0, x1) = (x0.max(from.x), x1.min(to.x));
+        if x1 <= x0 {
+            return;
+        }
+        let wide = (to.x - from.x) / COLUMNS as f64;
+        let first = ((x0 - from.x) / wide) as usize;
+        for column in first.min(COLUMNS - 1)..COLUMNS {
+            let left = from.x + wide * column as f64;
+            if left >= x1 {
+                break;
+            }
+            let part = (left + wide).min(x1) - left.max(x0);
+            self.all[row * COLUMNS + column] += part.max(0.0) * high;
+        }
+    }
+
+    /// The cells of which at least half is covered.
+    fn cells(&self) -> Cells {
+        let half = 0.5 * self.area.size() / (COLUMNS * ROWS) as f64;
+        let mut cells = 0;
+        for (i, size) in self.all.iter().enumerate() {
+            // What ends in the middle of a cell covers it.
+            if *size >= half * (1.0 - 1e-9) {
+                cells |= 1 << i;
             }
         }
+        cells
+    }
+}
+
+/// The cells of which at least half is inside an outline that lies on the page
+/// or is brought there. `None` if that takes longer than what is `left`.
+fn cells_inside(
+    area: Area,
+    (lines, even_odd): &Outline,
+    ts: Transform,
+    left: &mut usize,
+) -> Option<Cells> {
+    let mut pay = |cost: usize| {
+        let rest = left.checked_sub(cost);
+        *left = rest.unwrap_or(0);
+        rest.is_some()
+    };
+    if !pay(1 + lines.len()) {
+        return None;
+    }
+    let Area { from, to } = area;
+    // From top to bottom, with the way they go.
+    let mut edges: Vec<(Point, Point, i32)> = lines
+        .iter()
+        .filter_map(|(a, b)| {
+            let (a, b) = (ts.apply(*a), ts.apply(*b));
+            let one = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+            let is_near = one.0.y < to.y && one.1.y > from.y && a.x.min(b.x) < to.x;
+            (is_near && a.y != b.y).then_some(one)
+        })
+        .collect();
+    edges.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    // Between these heights no line begins or ends, so that what is between two
+    // lines is as wide on average as in the middle. Three in each row are for
+    // lines that cross each other.
+    let mut heights: Vec<f64> = edges
+        .iter()
+        .flat_map(|e| [e.0.y, e.1.y])
+        .filter(|y| *y > from.y && *y < to.y)
+        .chain((0..=3 * ROWS).map(|i| edge(from.y, to.y, i, 3 * ROWS)))
+        .collect();
+    heights.sort_by(f64::total_cmp);
+    if !pay(8 * edges.len()) {
+        return None;
+    }
+    let least = 1e-9 * (to.y - from.y);
+    let mut covered = Covered::new(area);
+    let mut next = edges.iter().peekable();
+    let mut here: Vec<&(Point, Point, i32)> = Vec::new();
+    let mut crossed: Vec<(f64, i32)> = Vec::new();
+    let mut top = from.y;
+    for bottom in heights {
+        if bottom - top <= least {
+            continue;
+        }
+        let (high, y) = (bottom - top, (top + bottom) / 2.0);
+        top = bottom;
+        while let Some(one) = next.next_if(|e| e.0.y <= y) {
+            here.push(one);
+        }
+        here.retain(|e| e.1.y > y);
+        if !pay(1 + here.len()) {
+            return None;
+        }
+        crossed.clear();
+        crossed.extend(here.iter().map(|(a, b, turn)| {
+            let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x);
+            (x, *turn)
+        }));
         crossed.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (mut next, mut turns) = (crossed.iter().peekable(), 0);
-        for column in 0..COLUMNS {
-            let x = area.column(column);
-            while let Some((_, turn)) = next.next_if(|c| c.0 <= x) {
-                turns += turn;
-            }
-            if if *even_odd {
+        let row = ((y - from.y) / (to.y - from.y) * ROWS as f64) as usize;
+        let mut turns = 0;
+        for (i, (x, turn)) in crossed.iter().enumerate() {
+            turns += turn;
+            let is_in = if *even_odd {
                 turns % 2 != 0
             } else {
                 turns != 0
-            } {
-                cells |= bit(row, column);
+            };
+            if is_in {
+                // Lines to the right of the box were left out.
+                let end = crossed.get(i + 1).map_or(to.x, |c| c.0);
+                covered.add(row.min(ROWS - 1), *x, end, high);
             }
         }
     }
-    cells
+    Some(covered.cells())
 }
 
-/// The cells that a mask lets something through in.
-fn cells_lit(area: Area, places: &Places, ts: Transform) -> Cells {
-    let mut cells = 0;
-    for place in &places.all {
-        let there = Area::of(place.from, place.to, ts);
-        if !there.touches(area) {
-            continue;
-        }
-        for row in 0..ROWS {
-            for column in 0..COLUMNS {
-                let is_lit = if places.is_exact {
-                    let (x, y) = (area.column(column), area.row(row));
-                    there.from.x <= x && x < there.to.x && there.from.y <= y && y < there.to.y
-                } else {
-                    there.touches(area.cells(row, column, column + 1))
-                };
-                if is_lit {
-                    cells |= bit(row, column);
-                }
-            }
+/// The cells of which at least half is in a box that is brought to the text.
+fn cells_boxed(area: Area, there: Area, ts: Transform, is_straight: bool) -> Cells {
+    if !is_straight {
+        let Area { from, to } = there;
+        let corners = [from, Point::new(to.x, from.y), to, Point::new(from.x, to.y)];
+        let lines = (0..4).map(|i| (corners[i], corners[(i + 1) % 4])).collect();
+        return cells_inside(area, &(lines, false), ts, &mut 1000).unwrap_or(EVERY);
+    }
+    let there = Area::of(there.from, there.to, ts);
+    if there.holds(area) {
+        return EVERY;
+    }
+    let mut covered = Covered::new(area);
+    for row in 0..ROWS {
+        let one = area.cells(row, 0, COLUMNS).cut(there);
+        covered.add(row, one.from.x, one.to.x, (one.to.y - one.from.y).max(0.0));
+    }
+    covered.cells()
+}
+
+/// The parts of a text that are seen, column by column.
+struct Shown {
+    area: Area,
+    all: [f64; COLUMNS],
+}
+
+impl Shown {
+    fn new(area: Area) -> Self {
+        Self {
+            area,
+            all: [0.0; COLUMNS],
         }
     }
-    cells
+
+    fn add(&mut self, part: Area) {
+        for (i, size) in self.all.iter_mut().enumerate() {
+            let column = Area {
+                from: Point::new(
+                    edge(self.area.from.x, self.area.to.x, i, COLUMNS),
+                    part.from.y,
+                ),
+                to: Point::new(
+                    edge(self.area.from.x, self.area.to.x, i + 1, COLUMNS),
+                    part.to.y,
+                ),
+            };
+            *size += column.cut(part).size();
+        }
+    }
+
+    /// How long the longest part is that is not seen. `all` is the whole text.
+    fn longest_gap(&self, all: Area) -> f64 {
+        let wide = (self.area.to.x - self.area.from.x) / COLUMNS as f64;
+        let enough = FAIR * self.area.size() / COLUMNS as f64;
+        let mut gap = self.area.from.x - all.from.x;
+        let mut longest = 0.0_f64;
+        for size in self.all {
+            if size >= enough {
+                longest = longest.max(gap);
+                gap = 0.0;
+            } else {
+                gap += wide;
+            }
+        }
+        longest.max(gap + all.to.x - self.area.to.x)
+    }
 }
 
 /// Cuts a part of the box into what is in some cells and what is not.
@@ -424,6 +609,35 @@ struct Layer {
     is_dim: bool,
 }
 
+/// What is around a part of a mask.
+#[derive(Clone)]
+struct Light {
+    seen: Area,
+    within: Overlap,
+    /// Whether what is painted there covers what lies below it.
+    is_full: bool,
+    /// Whether the mask goes by how opaque something is, not by how bright.
+    alpha: bool,
+}
+
+impl Light {
+    /// Whether something is let through where a paint is, or nothing any more.
+    /// `None` if the paint changes nothing.
+    fn is_bright(&self, paint: &Paint) -> Option<bool> {
+        let parts = Parts::of(paint);
+        let bright = parts.share(|color| {
+            let [r, g, b, a] = color.to_rgba();
+            a > 0.01 && (self.alpha || 0.3 * r + 0.59 * g + 0.11 * b > 0.02)
+        });
+        let opaque = parts.share(|color| color.alpha() >= OPAQUE);
+        if bright > 0.0 {
+            Some(true)
+        } else {
+            (self.is_full && !self.alpha && opaque > 0.99).then_some(false)
+        }
+    }
+}
+
 /// Something that was painted on the page.
 struct Ground<'p> {
     area: Area,
@@ -435,6 +649,33 @@ struct Ground<'p> {
     layers: Rc<[Layer]>,
     /// Whether nothing shines through it.
     is_opaque: bool,
+}
+
+/// Text that is seen on a page.
+struct Seen<'p> {
+    run: &'p TextRun,
+    ts: Transform,
+    color: Rgba,
+    /// How much was painted before it.
+    before: usize,
+}
+
+/// A text that is compared with what is behind it.
+#[derive(Clone, Copy)]
+struct Asked<'a, 'p> {
+    run: &'p TextRun,
+    paints: &'a [Parts],
+    view: &'a View<'p>,
+    own: Own,
+    /// The box of it on the page.
+    on_page: Area,
+    /// All of it, and what is looked at, as it stands on its line.
+    all: Area,
+    area: Area,
+    /// The cells of it that nothing cuts off.
+    lit: Cells,
+    /// How long a part is that counts on its own.
+    long: f64,
 }
 
 /// What can be seen of something.
@@ -554,9 +795,8 @@ struct Search<'p> {
     paper: Tint,
     /// Where something was painted on this page so far.
     painted: Vec<Ground<'p>>,
-    /// Text that is seen on this page, with its colour, and how much was
-    /// painted before it.
-    texts: Vec<(Area, Rgba, usize)>,
+    /// Text that is seen on this page.
+    texts: Vec<Seen<'p>>,
     /// The colours of the paper and of what was painted on it. `None` if there
     /// are too many, or something that lets others shine through.
     colors: Option<Vec<Rgba>>,
@@ -571,9 +811,9 @@ struct Search<'p> {
     drawn: usize,
     /// Whether there was too much to look at all of it.
     unchecked: bool,
-    /// What was found: the reason, the first page, the first words, and how
-    /// many pieces there are.
-    found: Vec<(Why, usize, String)>,
+    /// What was found: the reason, the page, the first words, and whether it is
+    /// only a part of them.
+    found: Vec<(Why, usize, String, bool)>,
     counts: [usize; Why::ALL.len()],
 }
 
@@ -746,9 +986,10 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
     }
     let mut notes: Vec<String> = Vec::new();
     for why in Why::ALL {
-        for (_, page, words) in search.found.iter().filter(|(w, ..)| *w == why) {
+        for (_, page, words, is_part) in search.found.iter().filter(|(w, ..)| *w == why) {
+            let what = if *is_part { "a part of the" } else { "the" };
             notes.push(format!(
-                "the text \"{words}\" on page {page} {} and will not be seen, but it is in the file",
+                "{what} text \"{words}\" on page {page} {} and will not be seen, but it is in the file",
                 why.says()
             ));
         }
@@ -769,13 +1010,14 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
 /// A note on signs in a text that are not shown, but make people and programs
 /// read different things.
 pub fn signs(text: &str) -> Option<String> {
-    // All of them have four bytes or begin with this one.
-    if !text.bytes().any(|b| b == 0xe2 || b == 0xf3) {
+    // All of them begin with one of these.
+    if !text.bytes().any(|b| matches!(b, 0xe2 | 0xef | 0xf3)) {
         return None;
     }
     let near = |at: usize| -> String {
         let shown = |c: &char| {
-            !c.is_control() && !matches!(u32::from(*c), 0x202a..=0x202e | 0xe0000..=0xe007f)
+            !c.is_control()
+                && !matches!(u32::from(*c), 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0xfe00..=0xfe0f | 0xfeff | 0xe0000..=0xe01ef)
         };
         text[at..].chars().filter(shown).take(30).collect()
     };
@@ -797,27 +1039,74 @@ pub fn signs(text: &str) -> Option<String> {
         }
         flag = c == '\u{1f3f4}' || flag && tag(c);
     }
+    // One sign that chooses how the letter before it looks is usual, after
+    // letters that have several looks. The others say nothing, and neither do
+    // many signs without a width one after the other.
+    let chooses = |c: char| matches!(u32::from(c), 0xfe00..=0xfe0f | 0xe0100..=0xe01ef);
+    let is_empty =
+        |c: char| chooses(c) || matches!(u32::from(c), 0x200b..=0x200d | 0x2060..=0x2064 | 0xfeff);
+    let (mut last, mut run) = (' ', 0);
+    for (at, c) in text.char_indices() {
+        run = if is_empty(c) { run + 1 } else { 0 };
+        let is_odd = chooses(c)
+            && (chooses(last)
+                || last.is_ascii_alphabetic()
+                || last.is_whitespace()
+                || u32::from(c) >= 0xe0100 && u32::from(last) < 0x2e80);
+        if is_odd || run > 3 {
+            return Some(format!(
+                "there are signs before \"{}\" that are never shown, but that can hold words for programs (U+{:04X})",
+                near(at + c.len_utf8()),
+                u32::from(c)
+            ));
+        }
+        last = c;
+    }
     None
 }
 
-/// The box on the page that most of the ink of a text is in. A ground that is
-/// cut close around the letters fills it.
-fn ink_area(run: &TextRun, ts: Transform) -> Area {
-    Area::of(
-        Point::new(0.0, -0.7 * run.size),
-        Point::new(run.width().max(0.01), 0.0),
-        ts,
-    )
+/// The box that most of the ink of a text is in. A ground that is cut close
+/// around the letters fills it.
+fn ink_area(run: &TextRun) -> Area {
+    Area {
+        from: Point::new(0.0, -0.7 * run.size),
+        to: Point::new(run.width().max(0.01), 0.0),
+    }
 }
 
-/// The box around a text on the page.
-fn text_area(run: &TextRun, ts: Transform) -> Area {
+/// The box around a text.
+fn text_area(run: &TextRun) -> Area {
     // Letters reach about this far above and below their line.
-    Area::of(
-        Point::new(0.0, -0.8 * run.size),
-        Point::new(run.width().max(0.01), 0.25 * run.size),
-        ts,
-    )
+    Area {
+        from: Point::new(0.0, -0.8 * run.size),
+        to: Point::new(run.width().max(0.01), 0.25 * run.size),
+    }
+}
+
+/// Which part of a line its dashes draw.
+fn drawn_share(stroke: &Stroke) -> f64 {
+    let Some((all, _)) = &stroke.dash else {
+        return 1.0;
+    };
+    // Ends that stick out make dashes longer.
+    let more = match stroke.cap {
+        LineCap::Butt => 0.0,
+        _ => stroke.thickness,
+    };
+    // With an odd number, dashes and gaps change places each time.
+    let twice = all.iter().chain(all).enumerate();
+    let (mut drawn, mut long) = (0.0, 0.0);
+    for (i, part) in twice {
+        long += part;
+        if i % 2 == 0 {
+            drawn += part + more;
+        }
+    }
+    if long > 0.0 {
+        (drawn / long).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 impl<'p> Search<'p> {
@@ -984,13 +1273,11 @@ impl<'p> Search<'p> {
         (!matches!(tint, Tint::Unknown) || self.tells(&parts, view, paper)).then_some(tint)
     }
 
-    /// The cells of a box that are inside of something. `None` if there is too
+    /// The cells of a text that are inside of something. `None` if there is too
     /// much to look at.
-    fn cells(&mut self, cut: &Cut<'_>, area: Area) -> Option<Cells> {
+    fn cells(&mut self, cut: &Cut<'_>, area: Area, own: Own) -> Option<Cells> {
         if let Cut::Mask(places, ts) = cut {
-            return self
-                .may(places.all.len())
-                .then(|| cells_lit(area, places, *ts));
+            return self.cells_lit(area, places, own.back.pre_concat(*ts));
         }
         let cost = cut.cost();
         if !self.may(cost) {
@@ -1002,20 +1289,55 @@ impl<'p> Search<'p> {
             return None;
         };
         // Making an outline takes longer than looking at it.
-        let times = if cost > 0 { 8 } else { 1 };
-        self.may(1 + times * outline.0.len())
-            .then(|| cells_inside(area, outline))
+        if cost > 0 && !self.may(8 * outline.0.len()) {
+            return None;
+        }
+        self.inside(area, outline, own.back)
     }
 
-    /// The cells of a box that all that is around something lets through.
-    fn cells_within(&mut self, windows: &Windows<'_>, area: Area) -> Option<Cells> {
+    fn inside(&mut self, area: Area, outline: &Outline, ts: Transform) -> Option<Cells> {
+        let cells = cells_inside(area, outline, ts, &mut self.left);
+        self.unchecked |= cells.is_none();
+        cells
+    }
+
+    /// The cells that a mask lets something through in.
+    fn cells_lit(&mut self, area: Area, places: &Places, ts: Transform) -> Option<Cells> {
+        if !self.may(places.all.len()) {
+            return None;
+        }
+        let is_straight = Own::new(ts).is_some_and(|o| o.is_straight);
+        let mut cells = 0;
+        for place in &places.all {
+            let Area { from, to } = place.area;
+            if cells == EVERY || !Area::of(from, to, ts).touches(area) {
+                continue;
+            }
+            let mut lit = cells_boxed(area, place.area, ts, is_straight);
+            for outline in &place.within {
+                lit &= self.inside(area, outline, ts)?;
+            }
+            for overlap in &place.without {
+                let mut dark = EVERY;
+                for outline in overlap {
+                    dark &= self.inside(area, outline, ts)?;
+                }
+                lit &= !dark;
+            }
+            cells |= lit;
+        }
+        Some(cells)
+    }
+
+    /// The cells of a text that all that is around something lets through.
+    fn cells_within(&mut self, windows: &Windows<'_>, area: Area, own: Own) -> Option<Cells> {
         let mut cells = EVERY;
         let mut next = windows.as_deref();
         while let Some(window) = next {
             if cells == 0 {
                 break;
             }
-            cells &= self.cells(&window.cut, area)?;
+            cells &= self.cells(&window.cut, area, own)?;
             next = window.outer.as_deref();
         }
         Some(cells)
@@ -1083,14 +1405,13 @@ impl<'p> Search<'p> {
         }
         let mut out = Vec::new();
         self.is_exact = true;
-        let all = self.lit(
-            &mask.frame,
-            Transform::IDENTITY,
-            Area::ALL,
-            mask.alpha,
-            &mut out,
-            depth,
-        );
+        let light = Light {
+            seen: Area::ALL,
+            within: Vec::new(),
+            is_full: true,
+            alpha: mask.alpha,
+        };
+        let all = self.lit(&mask.frame, Transform::IDENTITY, &light, &mut out, depth);
         if all.is_none() {
             self.unchecked = true;
         }
@@ -1106,22 +1427,15 @@ impl<'p> Search<'p> {
         &mut self,
         mask: &Frame,
         ts: Transform,
-        seen: Area,
-        alpha: bool,
-        out: &mut Vec<Area>,
+        light: &Light,
+        out: &mut Vec<Place>,
         depth: usize,
     ) -> Option<()> {
         if depth > DEPTH || self.drawn < mask.items.len() {
             return None;
         }
         self.drawn -= mask.items.len();
-        // Whether something is let through where a paint is.
-        let bright = |paint: &Paint| {
-            Parts::of(paint).share(|color| {
-                let [r, g, b, a] = color.to_rgba();
-                a > 0.01 && (alpha || 0.3 * r + 0.59 * g + 0.11 * b > 0.02)
-            }) > 0.0
-        };
+        let alpha = light.alpha;
         for (at, item) in &mask.items {
             let ts = ts.pre_concat(Transform::translate(at.x, at.y));
             self.is_exact &= match item {
@@ -1145,56 +1459,143 @@ impl<'p> Search<'p> {
             match item {
                 Item::Group(group) => {
                     let ts = ts.pre_concat(group.transform);
-                    let mut seen = seen;
+                    let mut light = light.clone();
                     if let Some(clip) = &group.clip {
                         match crate::curve::bounds(clip) {
-                            Some((from, to)) => seen = seen.cut(Area::of(from, to, ts)),
+                            Some((from, to)) => {
+                                light.seen = light.seen.cut(Area::of(from, to, ts));
+                            }
                             None => continue,
                         }
+                        if !is_box(clip, ts) {
+                            let odd = group.effect.as_ref().is_some_and(|e| e.even_odd);
+                            let outline = self.outline(clip, odd, ts)?;
+                            light.within.push(outline);
+                        }
                     }
-                    if group.effect.as_ref().is_none_or(|e| e.opacity > 0.01) && !seen.is_empty() {
-                        self.lit(&group.frame, ts, seen, alpha, out, depth + 1)?;
+                    if let Some(effect) = &group.effect {
+                        if effect.opacity <= 0.01 {
+                            continue;
+                        }
+                        light.is_full &= !effect.is_layer();
+                        // A mask for a mask is too much to tell, unless it
+                        // lets everything through.
+                        if let Some(inner) = &effect.mask {
+                            let is_exact = self.is_exact;
+                            let places = self.places(inner, depth + 1);
+                            self.is_exact = is_exact;
+                            if places.is_some() {
+                                return None;
+                            }
+                        }
+                    }
+                    if !light.seen.is_empty() {
+                        self.lit(&group.frame, ts, &light, out, depth + 1)?;
                     }
                 }
-                Item::Text(run) => {
-                    if bright(&run.fill) || run.stroke.is_some() {
-                        out.push(text_area(run, ts).cut(seen));
-                    }
-                }
+                // Letters leave most of their box free: they show a picture
+                // behind them, but no other text.
+                Item::Text(_) => {}
                 Item::Shape(shape) => {
                     let Some((from, to)) = crate::curve::bounds(&shape.path) else {
                         continue;
                     };
-                    let wide = shape.stroke.as_ref().filter(|s| bright(&s.paint));
-                    let area = Area::of(from, to, ts);
-                    if shape.fill.as_ref().is_some_and(&bright) || wide.is_some() {
-                        let more = wide.map_or(0.0, |s| s.thickness);
-                        let (from, to) = (
-                            Point::new(from.x - more, from.y - more),
-                            Point::new(to.x + more, to.y + more),
-                        );
-                        out.push(Area::of(from, to, ts).cut(seen));
-                    } else if let Some(Paint::Solid(black)) = &shape.fill
-                        && !alpha
-                        && black.alpha() >= 1.0
-                        && is_box(&shape.path, ts)
+                    if let Some(fill) = &shape.fill
+                        && let Some(is_bright) = light.is_bright(fill)
                     {
-                        // What was let through before is covered again.
-                        let area = area.cut(seen);
-                        if out.len() > PLACES || !self.may(4 * out.len()) {
+                        let mut within = light.within.clone();
+                        if !is_box(&shape.path, ts) {
+                            within.push(self.outline(&shape.path, shape.even_odd, ts)?);
+                        }
+                        let area = Area::of(from, to, ts).cut(light.seen);
+                        self.place(area, within, is_bright, out)?;
+                    }
+                    if let Some(stroke) = &shape.stroke
+                        && let Some(is_bright) = light.is_bright(&stroke.paint)
+                        && stroke.thickness > 0.0
+                    {
+                        if !self.may(64 * shape.path.len()) {
                             return None;
                         }
-                        *out = out.iter().flat_map(|a| a.without(area)).collect();
+                        let clock = Clock { until: None };
+                        let path =
+                            stroke_outline(&shape.path, Transform::IDENTITY, stroke, clock).ok()?;
+                        let Some((from, to)) = crate::curve::bounds(&path) else {
+                            continue;
+                        };
+                        let mut within = light.within.clone();
+                        within.push(self.outline(&path, false, ts)?);
+                        let area = Area::of(from, to, ts).cut(light.seen);
+                        self.place(area, within, is_bright, out)?;
                     }
                 }
                 Item::Image(image) => {
                     let Size { w, h } = image.size;
-                    out.push(Area::of(Point::ZERO, Point::new(w, h), ts).cut(seen));
+                    let area = Area::of(Point::ZERO, Point::new(w, h), ts).cut(light.seen);
+                    self.place(area, light.within.clone(), true, out)?;
                 }
                 _ => {}
             }
         }
-        out.retain(|a| !a.is_empty());
+        Some(())
+    }
+
+    /// An outline in a mask. `None` if there are too many of them.
+    fn outline(&mut self, path: &[PathItem], odd: bool, ts: Transform) -> Option<Arc<Outline>> {
+        let lines = lines(path, ts)?;
+        // They are kept, so they also take space.
+        self.may(16 * (1 + lines.len()))
+            .then(|| Arc::new((lines, odd)))
+    }
+
+    /// Adds a place to those where a mask lets something through, or takes it
+    /// away from them.
+    fn place(
+        &mut self,
+        area: Area,
+        within: Overlap,
+        is_bright: bool,
+        out: &mut Vec<Place>,
+    ) -> Option<()> {
+        if area.is_empty() {
+            return Some(());
+        }
+        if out.len() >= PLACES || within.len() > FORMS {
+            return None;
+        }
+        if is_bright {
+            out.push(Place {
+                area,
+                within,
+                without: Vec::new(),
+            });
+            return Some(());
+        }
+        if !self.may(4 * out.len()) {
+            return None;
+        }
+        // What was let through before is covered again.
+        let mut next = Vec::with_capacity(out.len());
+        for mut place in out.drain(..) {
+            let covered = place.area.cut(area);
+            if covered.is_empty() {
+                next.push(place);
+                continue;
+            }
+            next.extend(place.area.without(area).map(|area| Place {
+                area,
+                ..place.clone()
+            }));
+            if !within.is_empty() {
+                if place.without.len() >= FORMS {
+                    return None;
+                }
+                place.area = covered;
+                place.without.push(within.clone());
+                next.push(place);
+            }
+        }
+        *out = next;
         Some(())
     }
 
@@ -1220,14 +1621,15 @@ impl<'p> Search<'p> {
         part >= PAINTED
     }
 
-    fn text(&mut self, run: &TextRun, ts: Transform, view: &View<'p>) {
+    fn text(&mut self, run: &'p TextRun, ts: Transform, view: &View<'p>) {
         if run.text.chars().all(char::is_whitespace) {
             return;
         }
-        let area = text_area(run, ts);
+        let whole = text_area(run);
+        let on_page = Area::of(whole.from, whole.to, ts);
         let scale = least_scale(ts);
         let stroke = run.stroke.as_ref();
-        let stroke = stroke.filter(|s| s.thickness * scale > 0.02);
+        let stroke = stroke.filter(|s| s.thickness * scale * drawn_share(s) >= OUTLINED);
         let paints: Vec<Parts> = std::iter::once(&run.fill)
             .chain(stroke.map(|s| &s.paint))
             .map(Parts::of)
@@ -1235,40 +1637,24 @@ impl<'p> Search<'p> {
         if !self.may(paints.iter().map(Parts::cost).sum()) {
             return;
         }
-        let ink = ink_area(run, ts).cut(view.seen);
-        let ink = if ink.is_empty() {
-            area.cut(view.seen)
+        let own = Own::new(ts).filter(|_| run.size * scale >= SMALLEST);
+        let found = if !on_page.touches(view.page) {
+            Some((Why::Outside, false))
+        } else if !on_page.touches(view.seen) {
+            Some((Why::CutOff, false))
+        } else if let Some(own) = own {
+            self.hidden(run, view, &paints, own, on_page)
         } else {
-            ink
+            Some((Why::Small, false))
         };
-        let (on_page, there) = (area.cut(view.page), area.cut(view.seen));
-        // If that cannot be told all of it counts as seen.
-        let lit = self.cells_within(&view.windows, ink).unwrap_or(EVERY);
-        // Whether it changes no colour at all. If it is mixed, something else in
-        // the same group may still show it.
-        let is_nothing = !paints.iter().any(|p| self.tells(p, view, None));
-        let why = if !area.touches(view.page) {
-            Why::Outside
-        } else if !area.touches(view.seen) {
-            Why::CutOff
-        } else if run.size * scale < SMALLEST {
-            Why::Small
-        } else if on_page.size() < FAIR * area.size() {
-            Why::Outside
-        } else if there.is_empty()
-            || there.size() < FAIR * on_page.size()
-            || f64::from(lit.count_ones()) < FAIR * (COLUMNS * ROWS) as f64
-        {
-            Why::CutOff
-        } else if is_nothing && view.mix == Mix::Normal {
-            Why::SeeThrough
-        } else if let Some(why) = self.is_lost(&paints, view, ink, lit)
-            && !crate::model::is_redacted(&run.text)
-        {
-            if is_nothing { Why::SeeThrough } else { why }
-        } else {
+        let Some((why, is_part)) = found else {
             if let Some(color) = one_color(&run.fill) {
-                self.texts.push((ink, color, self.painted.len()));
+                self.texts.push(Seen {
+                    run,
+                    ts,
+                    color,
+                    before: self.painted.len(),
+                });
             }
             return;
         };
@@ -1278,19 +1664,125 @@ impl<'p> Search<'p> {
             if words.len() < run.text.trim().len() {
                 words.push('…');
             }
-            self.found.push((why, self.page, words));
+            self.found.push((why, self.page, words, is_part));
         }
     }
 
-    /// Whether a text has the colours of what is behind it. Once that was asked
-    /// too often the answer is no, and a note says so.
-    fn is_lost(
+    /// Why a text is not seen that is partly in the box it can be seen in, and
+    /// whether that is so only for a part of it.
+    fn hidden(
         &mut self,
+        run: &'p TextRun,
+        view: &View<'p>,
         paints: &[Parts],
-        view: &View<'_>,
-        area: Area,
-        lit: Cells,
-    ) -> Option<Why> {
+        own: Own,
+        on_page: Area,
+    ) -> Option<(Why, bool)> {
+        let (whole, ink) = (text_area(run), ink_area(run));
+        // The share of it that is in a box of the page.
+        let share = |there: Area| {
+            if own.is_straight {
+                own.of(there).cut(whole).size() / whole.size()
+            } else {
+                let cells = cells_boxed(whole, there, own.back, false);
+                f64::from(cells.count_ones()) / (COLUMNS * ROWS) as f64
+            }
+        };
+        let (page, seen) = (share(view.page), share(view.seen));
+        if page < FAIR {
+            return Some((Why::Outside, false));
+        }
+        if seen < FAIR * page {
+            return Some((Why::CutOff, false));
+        }
+        let area = if own.is_straight {
+            let there = own.of(view.seen);
+            let cut = ink.cut(there);
+            if cut.is_empty() {
+                whole.cut(there)
+            } else {
+                cut
+            }
+        } else {
+            ink
+        };
+        // If that cannot be told all of it counts as seen.
+        let mut lit = self.cells_within(&view.windows, area, own).unwrap_or(EVERY);
+        if !own.is_straight {
+            lit &= cells_boxed(area, view.seen, own.back, false);
+        }
+        if f64::from(lit.count_ones()) < FAIR * (COLUMNS * ROWS) as f64 {
+            return Some((Why::CutOff, false));
+        }
+        // Whether it changes no colour at all. If it is mixed, something else in
+        // the same group may still show it.
+        let is_nothing = !paints.iter().any(|p| self.tells(p, view, None));
+        if is_nothing && view.mix == Mix::Normal {
+            return Some((Why::SeeThrough, false));
+        }
+        let letters = run.text.chars().filter(|c| !c.is_whitespace()).count();
+        let long = if letters < LETTERS {
+            f64::INFINITY
+        } else {
+            STRETCH * run.size
+        };
+        let asked = Asked {
+            run,
+            paints,
+            view,
+            own,
+            on_page,
+            all: Area {
+                from: Point::new(ink.from.x, area.from.y),
+                to: Point::new(ink.to.x, area.to.y),
+            },
+            area,
+            lit,
+            long,
+        };
+        let found = self.is_lost(&asked);
+        let is_whole = found.is_some_and(|f| !f.1);
+        if !is_whole {
+            // Whether a long part of it is cut off.
+            let gap = |cells: Cells| {
+                let mut shown = Shown::new(area);
+                for part in split(area, area, cells).0 {
+                    shown.add(part);
+                }
+                if cells == 0 {
+                    ink.to.x - ink.from.x
+                } else {
+                    shown.longest_gap(ink)
+                }
+            };
+            if gap(lit) >= long {
+                let outside = if own.is_straight {
+                    let there = own.of(view.page);
+                    (there.from.x - ink.from.x).max(ink.to.x - there.to.x)
+                } else {
+                    gap(cells_boxed(area, view.page, own.back, false))
+                };
+                let why = if outside >= long {
+                    Why::Outside
+                } else {
+                    Why::CutOff
+                };
+                return Some((why, true));
+            }
+        }
+        let (why, is_part) = found?;
+        if crate::model::is_redacted(&run.text) {
+            return None;
+        }
+        let why = if is_nothing { Why::SeeThrough } else { why };
+        Some((why, is_part))
+    }
+
+    /// Whether a text has the colours of what is behind it, and whether only a
+    /// part of it has. Once that was asked too often the answer is no, and a
+    /// note says so.
+    fn is_lost(&mut self, asked: &Asked<'_, 'p>) -> Option<(Why, bool)> {
+        let Asked { paints, view, .. } = *asked;
         // Mostly a text differs from all there is on a page.
         let differs = |c: &Rgba| paints.iter().any(|p| self.tells(p, view, Some(*c)));
         if self
@@ -1301,21 +1793,33 @@ impl<'p> Search<'p> {
             return None;
         }
         let painted = std::mem::take(&mut self.painted);
-        let why = self.compared(&painted, paints, view, area, lit);
+        let found = self.compared(&painted, asked);
         self.painted = painted;
-        let why = why?;
-        // It may stand on its own shadow, if nothing covers that.
+        let found = found?;
+        // It may stand on its own shadow, if nothing covers that: the same
+        // words almost at the same place.
         let texts = std::mem::take(&mut self.texts);
         let on_text = self.may(texts.len())
-            && texts.iter().any(|(there, color, before)| {
-                there.cut(area).size() >= 0.5 * area.size()
+            && texts.iter().any(|seen| {
+                let near = asked.own.back.pre_concat(seen.ts);
+                let size = asked.run.size;
+                let is_near = |a: f64, b: f64, by: f64| (a - b).abs() <= by;
+                seen.run.text == asked.run.text
+                    && is_near(seen.run.size * near.sy, size, 0.2 * size)
+                    && is_near(seen.run.width() * near.sx, asked.run.width(), 0.5 * size)
+                    && is_near(near.kx, 0.0, 0.05)
+                    && is_near(near.ky, 0.0, 0.05)
+                    && is_near(near.tx, 0.0, 0.3 * size)
+                    && is_near(near.ty, 0.0, 0.3 * size)
                     && paints
                         .iter()
-                        .any(|p| self.tells(p, view, Some(over(*color, [1.0; 4]))))
-                    && !self.painted[*before..].iter().any(|g| g.area.touches(area))
+                        .any(|p| self.tells(p, view, Some(over(seen.color, [1.0; 4]))))
+                    && !self.painted[seen.before..]
+                        .iter()
+                        .any(|g| g.area.touches(asked.on_page))
             });
         self.texts = texts;
-        (!on_text).then_some(why)
+        (!on_text).then_some(found)
     }
 
     /// Whether a piece of a text differs from what is behind it, and whether
@@ -1403,14 +1907,15 @@ impl<'p> Search<'p> {
         (seen >= PAINTED, on_ground)
     }
 
-    fn compared(
-        &mut self,
-        painted: &[Ground<'_>],
-        paints: &[Parts],
-        view: &View<'_>,
-        area: Area,
-        lit: Cells,
-    ) -> Option<Why> {
+    fn compared(&mut self, painted: &[Ground<'_>], asked: &Asked<'_, '_>) -> Option<(Why, bool)> {
+        let Asked {
+            paints,
+            view,
+            own,
+            area,
+            lit,
+            ..
+        } = *asked;
         // What is still to be covered, and what shines through on the way.
         let mut rest: Vec<Piece> = split(area, area, lit)
             .0
@@ -1419,19 +1924,27 @@ impl<'p> Search<'p> {
             .collect();
         let enough = FAIR * rest.iter().map(|p| p.0.size()).sum::<f64>();
         let (mut seen, mut on_ground) = (0.0, false);
+        let mut shown = Shown::new(area);
         // What was painted last lies on top.
         for (i, ground) in painted.iter().enumerate().rev() {
             if !self.may(1) {
                 return None;
             }
-            if !ground.area.touches(area) {
+            if !ground.area.touches(asked.on_page) {
                 continue;
             }
-            let mut cells = self.cells_within(&ground.windows, area)?;
+            let there = own.of(ground.area);
+            if !there.touches(area) {
+                continue;
+            }
+            let mut cells = self.cells_within(&ground.windows, area, own)?;
+            if cells != 0 && !own.is_straight {
+                cells &= cells_boxed(area, ground.area, own.back, false);
+            }
             if cells != 0
                 && let Some(form) = &ground.form
             {
-                cells &= self.cells(form, area)?;
+                cells &= self.cells(form, area, own)?;
             }
             if cells == 0 {
                 continue;
@@ -1443,7 +1956,7 @@ impl<'p> Search<'p> {
             // Pieces with the same things above them look the same.
             let mut known: Option<(Vec<usize>, bool)> = None;
             for (piece, mut behind) in rest {
-                let covered = piece.cut(ground.area);
+                let covered = piece.cut(there);
                 if covered.is_empty() {
                     next.push((piece, behind));
                     continue;
@@ -1459,13 +1972,14 @@ impl<'p> Search<'p> {
                 }
                 next.extend(
                     piece
-                        .without(ground.area)
+                        .without(there)
                         .chain(outside)
                         .map(|a| (a, behind.clone())),
                 );
                 let size: f64 = inside.iter().map(|a| a.size()).sum();
                 if matches!(ground.tint, Tint::Unknown) {
                     seen += size;
+                    inside.iter().for_each(|a| shown.add(*a));
                     continue;
                 }
                 if behind.len() >= LAYERS {
@@ -1488,10 +2002,11 @@ impl<'p> Search<'p> {
                 };
                 if tells {
                     seen += size;
+                    inside.iter().for_each(|a| shown.add(*a));
                 }
             }
             rest = next;
-            if seen >= enough {
+            if seen >= enough && shown.longest_gap(asked.all) < asked.long {
                 return None;
             }
             if rest.is_empty() {
@@ -1515,9 +2030,12 @@ impl<'p> Search<'p> {
             };
             if tells {
                 seen += piece.size();
+                shown.add(piece);
             }
         }
-        (seen < enough).then_some(if on_ground { Why::Ground } else { Why::Paper })
+        let why = if on_ground { Why::Ground } else { Why::Paper };
+        let is_part = seen >= enough;
+        (!is_part || shown.longest_gap(asked.all) >= asked.long).then_some((why, is_part))
     }
 }
 
@@ -1804,7 +2322,8 @@ impl Parts {
             }
             Item::Text(run) => {
                 if !run.text.chars().all(char::is_whitespace) {
-                    let size = ink_area(run, ts).cut(all).size();
+                    let Area { from, to } = ink_area(run);
+                    let size = Area::of(from, to, ts).cut(all).size();
                     self.paint(&run.fill, each * size, depth);
                     if let Some(stroke) = &run.stroke {
                         self.paint(&stroke.paint, each * size, depth);

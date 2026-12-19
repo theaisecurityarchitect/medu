@@ -535,9 +535,6 @@ fn first_page(file: &Revision<'_>, root: u32) -> Option<u32> {
 /// Puts a field that nobody sees on the first page.
 fn add_field(file: &mut Revision<'_>, root: u32, form: u32) -> Option<u32> {
     let page = first_page(file, root)?;
-    if !file.is_plain(page) {
-        return None;
-    }
     let taken: HashSet<&[u8]> = list(get(file.part(form)?, "Fields")?)
         .into_iter()
         .filter_map(|id| get(file.part(id)?, "T"))
@@ -604,13 +601,8 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
     }
     let mut file = Revision::read_strictly(pdf).ok_or(FOREIGN)?;
     let root = file.catalog().ok_or(FOREIGN)?;
-    if !file.is_plain(root) {
-        return Err(FOREIGN.into());
-    }
     let form = match file.part(root).and_then(|part| get(part, "AcroForm")) {
-        Some(form) => named(form)
-            .filter(|form| file.is_plain(*form))
-            .ok_or(FOREIGN)?,
+        Some(form) => named(form).ok_or(FOREIGN)?,
         None => {
             let form = file.add(b"<</Fields[]>>".to_vec());
             file.set(root, "AcroForm", &format!("{form} 0 R"))
@@ -648,9 +640,6 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
             }
         },
     };
-    if !file.is_plain(field) {
-        return Err(FOREIGN.into());
-    }
     // It has signatures, and may only be added to.
     file.set(form, "SigFlags", "3").ok_or(FOREIGN)?;
 

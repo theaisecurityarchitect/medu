@@ -1848,7 +1848,7 @@ impl Flow<'_, '_, '_> {
                     self.engine.nested(|e| layout_table(e, t, &st, regions))?
                 };
                 if !t.grid {
-                    let tags = self.engine.tag(Role::Table);
+                    let tags = self.engine.tag(Role::Table { rtl: st.rtl() });
                     tag_all(&mut frames, &tags);
                 }
                 // Links to the label of the table lead to where it starts.
@@ -1885,6 +1885,7 @@ impl Flow<'_, '_, '_> {
                 let mut frames = self.broken(&|e, regions| layout_list(e, node, &st, regions))?;
                 let tags = self.engine.tag(Role::List {
                     numbered: matches!(node, Node::Enum(_)),
+                    rtl: st.rtl(),
                 });
                 tag_all(&mut frames, &tags);
                 self.multi(frames, &st, below, false, idx)?;
@@ -2548,7 +2549,10 @@ impl Flow<'_, '_, '_> {
         {
             first.prepend(Point::ZERO, Item::Anchor(target.anchor.clone()));
         }
-        let tags = self.engine.tag(Role::List { numbered });
+        let tags = self.engine.tag(Role::List {
+            numbered,
+            rtl: st.rtl(),
+        });
         tag_all(&mut frames, &tags);
         self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx)
     }
@@ -3022,9 +3026,13 @@ fn describe(nodes: &[Node]) -> Drawing {
             picture(Some(alt));
             charts.extend(Some(alt.to_owned()).filter(|w| !w.is_empty()));
         }
-        Node::Line(_) | Node::Rect(_) | Node::Ellipse(_) | Node::Polygon(_) | Node::Curve(_) => {
+        Node::Rect(_) | Node::Ellipse(_) => {
             picture(None);
+            // What is written in it is a part of what it shows.
+            let said = super::pages::plain_text(std::slice::from_ref(n), None);
+            charts.extend(Some(said.trim().to_owned()).filter(|w| !w.is_empty()));
         }
+        Node::Line(_) | Node::Polygon(_) | Node::Curve(_) => picture(None),
         Node::Table(t) if !t.grid => table = true,
         _ => {}
     });

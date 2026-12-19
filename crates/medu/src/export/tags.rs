@@ -351,7 +351,7 @@ fn kind(role: Role) -> TagKind {
             Some(title.to_string()),
         )
         .into(),
-        Role::List { numbered } => KTag::L(if numbered {
+        Role::List { numbered, .. } => KTag::L(if numbered {
             ListNumbering::Decimal
         } else {
             ListNumbering::Disc
@@ -360,7 +360,7 @@ fn kind(role: Role) -> TagKind {
         Role::Item => KTag::LI.into(),
         Role::Label => KTag::Lbl.into(),
         Role::Body => KTag::LBody.into(),
-        Role::Table => KTag::Table.into(),
+        Role::Table { .. } => KTag::Table.into(),
         Role::Head => KTag::THead.into(),
         Role::Rows => KTag::TBody.into(),
         Role::Foot => KTag::TFoot.into(),

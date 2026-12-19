@@ -465,6 +465,8 @@ pub enum Role {
     List {
         /// Whether its items are numbered.
         numbered: bool,
+        /// Whether it runs from right to left.
+        rtl: bool,
     },
     /// An item of a list.
     Item,
@@ -473,7 +475,10 @@ pub enum Role {
     /// The content of an item.
     Body,
     /// A table.
-    Table,
+    Table {
+        /// Whether its first column is the rightmost one.
+        rtl: bool,
+    },
     /// The header rows of a table.
     Head,
     /// The rows of a table.

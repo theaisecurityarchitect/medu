@@ -1684,16 +1684,20 @@ the end, with links there and back.
 
 A web page has no pages, so some things are not there or differ:
 
-- Headers, footers, page numbers, watermarks and line numbers are left out, also
-  the page numbers in a table of contents. "See page 3" still names the page
-  of the PDF.
+- Of headers and footers, what they say that is nowhere else, such as a bank
+  account, stands once at the top and at the end; it is taken from the first
+  page where they say something. Page numbers, watermarks and line numbers are
+  left out, also the page numbers in a table of contents. "See page 3" still
+  names the page of the PDF.
 - Columns, grids for layout and things placed freely follow each other in the
   order of the document. Turned, scaled and slanted text stands upright.
 - Boxes, cells and shapes that hold text keep their ground, blocks and boxes
   also their border; shapes without text are left out unless they stand in a
   `figure`. Tables get thin lines of their own instead of those you chose.
-- Text in the colour of what is behind it becomes black or white, so that
-  everything that is in the file is also seen.
+- The paper is that of most of the text. Text in the colour of what is behind
+  it, or from pages with another paper, becomes black or white where it would
+  be hard to read, and tiny text gets larger, so that everything that is in the
+  file is also seen.
 - Fonts are named, not included: whoever has not got them sees a similar one.
   Gradients in text become one colour.
 - Fields can be filled in, but nothing is sent or kept; a field for a
