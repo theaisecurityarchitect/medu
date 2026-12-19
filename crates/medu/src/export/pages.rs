@@ -46,6 +46,20 @@ impl Default for PageOptions {
 pub const PPI: std::ops::RangeInclusive<f64> = 1.0..=2400.0;
 
 impl PageOptions {
+    /// Whether the options make sense for any document.
+    pub fn check(&self) -> Result<(), String> {
+        if let PageFormat::Png { ppi } = self.format
+            && !PPI.contains(&ppi)
+        {
+            return Err(format!(
+                "the resolution has to be between {} and {} pixels per inch",
+                PPI.start(),
+                PPI.end()
+            ));
+        }
+        Ok(())
+    }
+
     /// The numbers of the wanted pages among so many, in order.
     pub fn chosen(&self, count: usize) -> Result<Vec<usize>, String> {
         if self.pages.is_empty() {
@@ -76,15 +90,6 @@ pub fn export_pages(
     max_time: Option<Duration>,
     take: &mut dyn FnMut(usize, Vec<u8>) -> Result<(), String>,
 ) -> Result<(), String> {
-    if let PageFormat::Png { ppi } = options.format
-        && !PPI.contains(&ppi)
-    {
-        return Err(format!(
-            "the resolution has to be between {} and {} pixels per inch",
-            PPI.start(),
-            PPI.end()
-        ));
-    }
     let chosen = options.chosen(layout.pages.len())?;
     let clock = Clock {
         until: max_time.and_then(|t| Instant::now().checked_add(t)),
@@ -96,6 +101,7 @@ pub fn export_pages(
         let Some(page) = layout.pages.get(number - 1) else {
             continue;
         };
+        clock.check()?;
         let file = match options.format {
             PageFormat::Svg => svg::write_page(
                 page,

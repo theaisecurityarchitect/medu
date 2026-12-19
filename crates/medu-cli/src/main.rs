@@ -95,13 +95,20 @@ impl Format {
     }
 
     /// The format of an output: what was asked for, or what its ending says.
-    /// Other endings are PDF.
-    fn of(args: &Args, output: &str) -> Self {
-        let ending = std::path::Path::new(output)
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(Self::named);
-        args.format.or(ending).unwrap_or(Self::Pdf)
+    /// Without an ending it is PDF.
+    fn of(args: &Args, output: &str) -> Result<Self, String> {
+        if let Some(format) = args.format {
+            return Ok(format);
+        }
+        let ending = std::path::Path::new(output).extension();
+        match ending.map(|e| e.to_string_lossy()) {
+            None => Ok(Self::Pdf),
+            Some(e) => Self::named(&e).ok_or_else(|| {
+                format!(
+                    "{output} ends with neither .pdf, .svg nor .png; say with --format what it is"
+                )
+            }),
+        }
     }
 }
 
@@ -353,7 +360,9 @@ fn render_pictures(
     let result = medu::render_pages(input, &options, &mut |number, count, file| {
         let several = options.chosen(count)?.len() > 1;
         if output == "-" && several {
-            return Err("standard output holds one page only; choose it with --pages".into());
+            let e = "standard output holds one page only; choose it with --pages".to_owned();
+            broken = Some(e.clone());
+            return Err(e);
         }
         let name = if output == "-" {
             output.to_owned()
@@ -385,7 +394,8 @@ fn render_pictures(
         }
         Err(e) => {
             report(&e, args.json);
-            Ok(ExitCode::from(1))
+            let options = matches!(e, medu::Error::Options(_));
+            Ok(ExitCode::from(if options { 2 } else { 1 }))
         }
     }
 }
@@ -489,7 +499,7 @@ fn run() -> Result<ExitCode, String> {
                 files: &files,
                 limits: &limits,
             };
-            let format = Format::of(&args, output);
+            let format = Format::of(&args, output)?;
             if format != Format::Pdf {
                 return render_pictures(&args, &input, output, format);
             }

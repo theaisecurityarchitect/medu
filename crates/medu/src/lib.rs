@@ -102,6 +102,8 @@ pub enum Error {
     Layout(layout::Error),
     /// The output could not be written.
     Output(String),
+    /// The options do not fit the document; nothing is wrong with it.
+    Options(String),
 }
 
 impl std::fmt::Display for Error {
@@ -123,7 +125,7 @@ impl std::fmt::Display for Error {
                 Ok(())
             }
             Self::Layout(e) => write!(f, "{e}"),
-            Self::Output(e) => write!(f, "{e}"),
+            Self::Output(e) | Self::Options(e) => write!(f, "{e}"),
         }
     }
 }
@@ -149,6 +151,7 @@ impl Error {
             }),
             Self::Layout(e) => serde_json::json!({ "error": "layout", "message": e.to_string() }),
             Self::Output(e) => serde_json::json!({ "error": "output", "message": e }),
+            Self::Options(e) => serde_json::json!({ "error": "options", "message": e }),
         }
     }
 }
@@ -358,7 +361,21 @@ pub fn expand(
         },
     }
     if medu_template::is_template(&value) || data.is_some() {
-        return medu_template::expand(&value, data, &limits.template).map_err(Error::Invalid);
+        let mut bounds = limits.template.clone();
+        // The sources of a bibliography have kinds of their own.
+        bounds.typed.push("sources".into());
+        if bounds.deadline.is_none() {
+            bounds.deadline = limits
+                .max_time
+                .and_then(|t| std::time::Instant::now().checked_add(t));
+        }
+        return medu_template::expand_with(&value, data, &bounds, &|at| {
+            Ok(match at.key {
+                "tex" if !at.whole => math::plain(at.before, at.text),
+                _ => at.text.into(),
+            })
+        })
+        .map_err(Error::Invalid);
     }
     Ok(value)
 }
@@ -443,10 +460,12 @@ pub fn render_pages(
     options: &PageOptions,
     take: &mut (dyn FnMut(usize, usize, Vec<u8>) -> Result<(), String> + Send),
 ) -> Result<RenderedPages, Error> {
+    options.check().map_err(Error::Options)?;
     roomy(|| {
         let doc = parse_with_data(input.json, input.data, input.limits)?;
         let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
         let count = layout.pages.len();
+        options.chosen(count).map_err(Error::Options)?;
         export::pages::export_pages(
             &layout,
             &doc.info,

@@ -32,6 +32,18 @@ pub enum Paint {
     Pattern(Arc<Pattern>, Option<Area>),
 }
 
+impl Paint {
+    /// Whether what is below can be seen through any part of it.
+    pub fn is_see_through(&self) -> bool {
+        let clear = |c: &Color| c.alpha() < 1.0;
+        match self {
+            Self::Solid(c) => clear(c),
+            Self::Gradient(g, _) => g.stops.iter().any(|s| clear(&s.1)),
+            Self::Pattern(p, _) => clear(&p.color) || p.background.as_ref().is_none_or(clear),
+        }
+    }
+}
+
 impl Default for Paint {
     fn default() -> Self {
         Self::Solid(Color::BLACK)

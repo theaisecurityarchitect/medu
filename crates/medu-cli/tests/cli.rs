@@ -232,3 +232,51 @@ fn invoice_writes_only_the_xml() {
     let input = write("no-invoice.json", r#"{"medu":1,"content":["Hello"]}"#);
     assert_eq!(medu(&["invoice", &input, "-o", "-"]).status.code(), Some(2));
 }
+
+#[test]
+fn pages_become_pictures() {
+    let input = write(
+        "pics.json",
+        r#"{"medu":1,"content":["A",{"type":"pagebreak"},"B"]}"#,
+    );
+    let name = scratch("pics-{0p}-of-{t}.png");
+    let out = medu(&[
+        "render",
+        &input,
+        "-o",
+        &name.to_string_lossy(),
+        "--ppi",
+        "20",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    for page in ["pics-1-of-2.png", "pics-2-of-2.png"] {
+        let png = std::fs::read(scratch(page)).expect("a page");
+        assert!(png.starts_with(b"\x89PNG"));
+    }
+}
+
+#[test]
+fn wrong_picture_options_end_with_two() {
+    let input = write("pics-wrong.json", r#"{"medu":1,"content":["A"]}"#);
+    let file = scratch("wrong.jpg").to_string_lossy().into_owned();
+    let out = medu(&["render", &input, "-o", &file]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--format"));
+    let file = scratch("wrong.png").to_string_lossy().into_owned();
+    for ppi in ["0", "-1", "nan", "99999"] {
+        let out = medu(&["render", &input, "-o", &file, "--ppi", ppi]);
+        assert_eq!(out.status.code(), Some(2), "{ppi}: {out:?}");
+    }
+    assert!(!scratch("wrong.jpg").exists() && !scratch("wrong.png").exists());
+}
+
+#[test]
+fn data_stays_text_in_formulas() {
+    let input = write(
+        "math-data.json",
+        r#"{"medu":1,"content":[{"type":"equation","tex":"x = {{unit}}"}]}"#,
+    );
+    let data = write("math-data.data.json", r#"{"unit":"}\\frac{1"}"#);
+    let out = medu(&["render", &input, "--data", &data, "-o", "-"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}

@@ -494,3 +494,106 @@ fn examples_of_the_guide() {
         }
     }
 }
+
+fn line(path: &str, stroke: Value) -> Value {
+    json!([{ "type": "curve", "path": path, "stroke": stroke }])
+}
+
+#[test]
+fn dots_begin_at_the_start() {
+    let s = small(line(
+        "M10 20 L90 20",
+        json!({ "thickness": "6pt", "cap": "round", "dash": [0, 20] }),
+    ));
+    let dark: Vec<bool> = (0..100).map(|x| s.at(x, 20)[0] < 128).collect();
+    assert_eq!(
+        dark.windows(2).filter(|w| !w[0] && w[1]).count(),
+        4,
+        "{dark:?}"
+    );
+    assert!(dark[10] && dark[30] && dark[50] && dark[70]);
+    // Square dots lie along the line.
+    let s = small(line(
+        "M30 30 L80 80",
+        json!({ "thickness": "20pt", "cap": "square", "dash": [0, 200] }),
+    ));
+    s.near(30, 18, [0, 0, 0, 255]);
+    s.near(21, 21, WHITE);
+}
+
+#[test]
+fn lines_that_turn_back_are_round_there() {
+    for path in ["M20 30 L60 30 L20 30", "M20 30 L60 30 Z"] {
+        let s = small(line(path, json!({ "thickness": "20pt", "join": "round" })));
+        s.near(67, 30, [0, 0, 0, 255]);
+        s.near(69, 22, WHITE);
+    }
+}
+
+#[test]
+fn thin_lines_are_seen() {
+    let s = small(line("M0 20.5 L90 20.5", json!("0.01pt")));
+    assert!(s.at(40, 20)[0] < 140);
+    let s = small(line("M0 20.5 L90 20.5", json!("0pt")));
+    s.near(40, 20, WHITE);
+    let s = small(line(
+        "M20 20 L20 20",
+        json!({ "thickness": "9pt", "cap": "round" }),
+    ));
+    s.near(20, 20, WHITE);
+}
+
+#[test]
+fn endless_dashes_are_refused() {
+    let doc = json!({ "medu": 1, "page": { "width": 5000, "height": 5000, "margin": 10 },
+        "content": [{ "type": "line", "length": 14000, "stroke": { "thickness": 4000,
+            "paint": { "gradient": "conic", "stops": ["red", "blue"] }, "cap": "round", "dash": [0.01, 0.13] } }] });
+    for format in [PageFormat::Svg, PageFormat::Png { ppi: 20.0 }] {
+        let options = PageOptions {
+            format,
+            ..PageOptions::default()
+        };
+        let e = pages(&doc, &options, &FontBook::new(), &Limits::default()).unwrap_err();
+        assert!(e.contains("dashes"), "{e}");
+    }
+}
+
+#[test]
+fn clips_may_be_nested_to_the_limit() {
+    let mut inner = json!("x");
+    for _ in 0..40 {
+        inner = json!({ "type": "block", "clip": true, "radius": 5, "width": "100%", "height": "100%", "content": [inner] });
+    }
+    let doc = json!({ "medu": 1, "content": [inner] });
+    let files = pages(&doc, &options(144.0), &FontBook::new(), &Limits::default()).unwrap();
+    assert_eq!(files.len(), 1);
+}
+
+#[test]
+fn time_is_up_for_every_page() {
+    let limits = Limits {
+        max_time: Some(std::time::Duration::from_millis(1500)),
+        ..Limits::default()
+    };
+    let content: Vec<Value> = (0..300).map(|_| json!({ "type": "pagebreak" })).collect();
+    let doc = json!({ "medu": 1, "page": { "width": 5000, "height": 5000 }, "content": content });
+    let e = pages(&doc, &options(72.0), &FontBook::new(), &limits).unwrap_err();
+    assert!(e.contains("too long"), "{e}");
+}
+
+#[test]
+fn conic_text_stays_small() {
+    let doc = json!({ "medu": 1, "content": [{ "type": "paragraph", "text": "many words ".repeat(300),
+        "color": { "gradient": "conic", "stops": ["red", "blue"] } }] });
+    let text = svg(&doc, &FontBook::new());
+    assert!(text.len() < 6_000_000, "{}", text.len());
+}
+
+#[test]
+fn addresses_have_no_spaces() {
+    let doc =
+        json!({ "medu": 1, "content": [[{ "type": "link", "to": "https://a b", "text": "x" }]] });
+    let doc = medu::parse(&doc.to_string(), &Limits::default()).unwrap();
+    let out = medu::layout(&doc, &FontBook::new(), &Limits::default()).unwrap();
+    assert!(out.warnings[0].contains("%20"), "{:?}", out.warnings);
+}

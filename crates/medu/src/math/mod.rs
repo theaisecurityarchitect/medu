@@ -4,7 +4,7 @@
 mod parse;
 mod symbols;
 
-pub use parse::parse;
+pub use parse::{parse, plain};
 
 use crate::geom::Color;
 

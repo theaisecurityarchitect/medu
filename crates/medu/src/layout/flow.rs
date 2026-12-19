@@ -237,7 +237,7 @@ pub fn invisible(node: &Node) -> bool {
 }
 
 /// The anchors of a node that shows nothing, the last one first.
-fn anchors_of(info: &super::pages::DocInfo, node: &Node, out: &mut Vec<Arc<str>>) {
+pub fn anchors_of(info: &super::pages::DocInfo, node: &Node, out: &mut Vec<Arc<str>>) {
     match node {
         Node::Mark(m) => out.extend(info.mark_anchors.get(&m.serial.0).cloned()),
         Node::Counter(c) if c.label.is_some() => out.extend(

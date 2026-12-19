@@ -345,17 +345,31 @@ impl Exporter {
             own: (Point::new(0.0, -size), Size::new(run.width(), size)),
         };
         let fill = fill_of(surface, &run.fill, false, &canvas);
-        let stroke = run.stroke.as_ref().map(|s| stroke_of(surface, s, &canvas));
+        let stroke = run
+            .stroke
+            .as_ref()
+            .filter(|s| s.thickness > 0.0)
+            .map(|s| stroke_of(surface, s, &canvas));
+        let at = KPoint::from_xy(pos.x as f32, pos.y as f32);
         surface.set_fill(Some(fill));
-        surface.set_stroke(stroke);
-        surface.draw_glyphs(
-            KPoint::from_xy(pos.x as f32, pos.y as f32),
-            &glyphs,
-            font,
-            &run.text,
-            size as f32,
-            false,
-        );
+        surface.set_stroke(None);
+        // With both at once krilla paints a see-through fill twice.
+        if let Some(stroke) = stroke {
+            let see_through = run.fill.is_see_through()
+                || run
+                    .stroke
+                    .as_ref()
+                    .is_some_and(|s| s.paint.is_see_through());
+            if see_through {
+                surface.draw_glyphs(at, &glyphs, font.clone(), &run.text, size as f32, false);
+                surface.set_fill(None);
+                surface.set_stroke(Some(stroke));
+                surface.draw_glyphs(at, &glyphs, font, &run.text, size as f32, true);
+                return Ok(());
+            }
+            surface.set_stroke(Some(stroke));
+        }
+        surface.draw_glyphs(at, &glyphs, font, &run.text, size as f32, false);
         Ok(())
     }
 
@@ -377,7 +391,8 @@ impl Exporter {
             origin: Point::ZERO,
             own: Canvas::of_path(&shape.path, around),
         };
-        if shape.fill.is_none() && shape.stroke.is_none() {
+        let line = shape.stroke.as_ref().filter(|s| s.thickness > 0.0);
+        if shape.fill.is_none() && line.is_none() {
             return;
         }
         self.structure.drawing(surface, place);
@@ -388,15 +403,10 @@ impl Exporter {
             .fill
             .as_ref()
             .map(|p| fill_of(surface, p, shape.even_odd, &canvas(0.0)));
-        let stroke = shape
-            .stroke
-            .as_ref()
-            .map(|s| stroke_of(surface, s, &canvas(s.thickness / 2.0)));
+        let stroke = line.map(|s| stroke_of(surface, s, &canvas(s.thickness / 2.0)));
         surface.set_fill(fill);
         surface.set_stroke(stroke);
-        if shape.fill.is_some() || shape.stroke.is_some() {
-            surface.draw_path(&path);
-        }
+        surface.draw_path(&path);
         if translate {
             surface.pop();
         }
@@ -428,7 +438,13 @@ impl Exporter {
                         .and_then(|png| krilla::image::Image::from_png(png.into(), smooth)),
                     ImageFormat::WebP => krilla::image::Image::from_webp(data, smooth),
                 }
-                .map_err(|e| PdfError(format!("a picture cannot be read: {e}")))?;
+                .map_err(|e| {
+                    PdfError(if e.starts_with("the picture") {
+                        e
+                    } else {
+                        format!("the picture \"{}\" cannot be read: {e}", item.picture.name)
+                    })
+                })?;
                 self.images.insert(key, made.clone());
                 made
             }

@@ -23,8 +23,10 @@ use crate::paint::{Area, Gradient, GradientShape, Paint, PaintBase, Pattern, Pat
 const MAX_GLYPH_STEPS: usize = 4096;
 /// The most pieces its outlines may have together.
 const MAX_GLYPH_PIECES: usize = 200_000;
-/// The most glyphs remembered at once.
+/// The most glyphs remembered at once, and the most pieces they may have
+/// together.
 const MAX_GLYPHS: usize = 20_000;
+const MAX_KEPT_PIECES: usize = 2_000_000;
 
 /// Where something is painted: what is needed to fit a gradient or pattern.
 pub struct Canvas {
@@ -604,11 +606,29 @@ impl PaintSink for Recorder<'_> {
     }
 }
 
+impl Art {
+    /// How many pieces it is made of.
+    fn pieces(&self) -> usize {
+        match self {
+            Self::Outline(path) => path.len(),
+            Self::Steps(steps) => steps
+                .iter()
+                .map(|s| match s {
+                    Step::Fill { path, clips, .. } => 4 + path.len() + clips.len(),
+                    _ => 1,
+                })
+                .sum(),
+            Self::Picture(..) => 1,
+        }
+    }
+}
+
 /// The glyphs drawn so far, by font, number and, if they are coloured, the
 /// colour of the text.
 #[derive(Default)]
 pub struct Glyphs {
     known: HashMap<(usize, u16, [u8; 4]), Arc<Art>>,
+    pieces: usize,
 }
 
 impl Glyphs {
@@ -631,9 +651,12 @@ impl Glyphs {
                 .or_else(|| bitmap(font, gid))
                 .unwrap_or_else(|| Art::Outline(outline(font, gid).unwrap_or_default())),
         );
-        if self.known.len() >= MAX_GLYPHS {
+        let pieces = art.pieces();
+        if self.known.len() >= MAX_GLYPHS || self.pieces + pieces > MAX_KEPT_PIECES {
             self.known.clear();
+            self.pieces = 0;
         }
+        self.pieces += pieces;
         self.known.insert(key(tint), art.clone());
         art
     }
@@ -689,6 +712,7 @@ fn bitmap(font: &Font, id: GlyphId) -> Option<Art> {
     at.is_drawable().then(|| {
         Art::Picture(
             Arc::new(Picture {
+                name: "a letter".into(),
                 data: Arc::new(data.to_vec()),
                 format: ImageFormat::Png,
                 width,
@@ -751,7 +775,9 @@ impl Clock {
     /// An error if the time is up.
     pub fn check(self) -> Result<(), String> {
         if self.until.is_some_and(|t| Instant::now() > t) {
-            return Err("drawing the pages took too long".into());
+            return Err(
+                "drawing the pages took too long; choose fewer pages or pixels at once".into(),
+            );
         }
         Ok(())
     }
@@ -795,9 +821,12 @@ impl Walker<'_> {
             own: Canvas::of_path(&shape.path, around),
         };
         let fill = shape.fill.as_ref().map(|p| brush_of(p, &canvas(0.0)));
+        // A line that goes nowhere is not drawn, as in the PDF.
+        let goes = curve::bounds(&shape.path).is_some_and(|(a, b)| a != b);
         let stroke = shape
             .stroke
             .as_ref()
+            .filter(|s| goes && s.thickness > 0.0)
             .map(|s| (s, brush_of(&s.paint, &canvas(s.thickness / 2.0))));
         self.surface.path(
             &shape.path,

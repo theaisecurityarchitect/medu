@@ -29,9 +29,19 @@ meaning.
 such as `order.customer.name` or `items.0.price` leads into objects and
 lists. A string that is nothing but one placeholder keeps the kind of the
 value: `"columns": "{{cols}}"` may give a list, `"colspan": "{{n}}"` a
-number. Write `\\{{` for two braces that are meant as text. A value that
+number. Write `\\{{` for two braces that are meant as text; after an even
+number of backslashes, such as the `\\\\` that ends a line of a formula, the
+placeholder counts. A value that
 does not exist is an error, unless a default stands in: `{{ note |
-default:'' }}`. What the data contains is never read as a placeholder.
+default:'' }}`. What the data contains is never read as a placeholder,
+and it brings no elements: where an object with a `type` from the data would
+become part of the document, filling stops with an error. Elements are
+written in the document; it may also hand them to a component by `with`.
+
+In a place with a language of its own, such as a formula, a text from the data
+stays a text: each program sees to that for its own places. In Medu's formulas
+signs like `\` and `_` in the data are shown as they are. Only where the
+placeholder is the whole formula (`"tex": "{{formula}}"`) is the data read as one.
 
 **Calculating.** `+ - * /`, brackets, comparisons (`== != < <= > >=`), `and`,
 `or`, `not`. Numbers are decimal: `0.1 + 0.2` is `0.3`, and rounding is
@@ -48,7 +58,7 @@ a value that does not exist, and dividing by zero is an error.
 | `{{ 1234.5 \| number:2 }}` | 1,234.50 | 1.234,50 |
 | `{{ 1234.5 \| currency:EUR }}` | €1,234.50 | 1.234,50 € |
 | `{{ 0.19 \| percent }}` | 19% | 19 % |
-| `{{ d \| date }}` (also `date:short`, `medium`, `full`, `iso`, `date:'DD.MM.YYYY'`) | December 18, 2026 | 18. Dezember 2026 |
+| `{{ d \| date }}` (the same as `date:long`; also `date:short`, `medium`, `full`, `iso`, `date:'DD.MM.YYYY'`) | December 18, 2026 | 18. Dezember 2026 |
 | `upper`, `lower`, `default:value` | | |
 
 A pattern for dates is made of `D` `DD`, `M` `MM` `MMM` `MMMM`, `YY` `YYYY` and
@@ -103,7 +113,7 @@ themselves.
 A template cannot run away: there is no loop without a list and no recursion.
 `medu_template::Limits` bounds the values (2 million) and the text (64 MB) of
 the filled document, the steps of calculation (50 million) and the nesting
-(160); the caller may change them. An expression has at most 1000 bytes, a
+(160); the caller may change them and set a deadline. An expression has at most 1000 bytes, a
 `let` at most 100 names.
 
 ## For programs
@@ -112,9 +122,18 @@ the filled document, the steps of calculation (50 million) and the nesting
 medu_template::expand(&document, Some(&data), &Limits::default())
     -> Result<serde_json::Value, Vec<Problem>>
 
+// The same, but each text from the data is shown to a function first, which
+// knows the property, what stands in front, and whether the placeholder is the
+// whole text. It may change the text or refuse it:
+medu_template::expand_with(&document, Some(&data), &Limits::default(), &|at| ...)
+
 // Single texts, for documents that are not JSON:
 let mut filler = Filler::new(&words, Some(&data), &Limits::default())?;
 filler.text("{{ total }}", "/Sheet1/B2") -> Result<Value, Vec<Problem>>
+// Names for one round of a loop; `text_guarded` takes a function as above:
+filler.text_with("{{n}}. {{it.name}}", "/Sheet1/B2", &[("it", &row), ("n", &number)])
+// The value of an expression, as `in` reads it:
+filler.value("order.items", "/Sheet1/B2", &[]) -> Result<Value, Vec<Problem>>
 
 // What a text asks for, without any data:
 placeholders("For {{ customer.name }}") -> Vec<Placeholder>

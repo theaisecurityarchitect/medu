@@ -1416,30 +1416,50 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     let run_count = runs.len();
     // Marks between two breaks, the second of them weak: they make no page
     // of their own but go with what follows.
-    let mut carried: Vec<Node> = Vec::new();
+    let mut carried: Vec<&[Node]> = Vec::new();
     for (ri, (run, brk)) in runs.into_iter().enumerate() {
+        engine.tick()?;
         let is_last = ri + 1 == run_count;
-        let joined;
-        let run = if carried.is_empty() {
-            run
-        } else {
-            let mut all = std::mem::take(&mut carried);
-            all.extend_from_slice(run);
-            joined = all;
-            joined.as_slice()
-        };
-        let empty = run.is_empty();
-        let carry = !empty
-            && !is_last
-            && brk.is_some_and(|b| b.weak)
-            && run.iter().all(super::flow::invisible);
-        if carry {
-            carried = run.to_vec();
+        let weak = brk.is_some_and(|b| b.weak);
+        let empty = run.is_empty() && carried.is_empty();
+        let unseen = !empty && run.iter().all(super::flow::invisible);
+        let carry = unseen && weak;
+        // Marks at the very end belong to the last page.
+        let trailing = unseen && is_last && !page_columns.is_empty();
+        if !run.is_empty() {
+            carried.push(run);
         }
         // The run after the last break and runs ended by a weak break make
         // no page when they are empty.
-        let skip = carry
-            || empty && (brk.is_some_and(|b| b.weak) || (is_last && !page_columns.is_empty()));
+        let skip = carry || trailing || empty && (weak || (is_last && !page_columns.is_empty()));
+        let joined;
+        let run: &[Node] = if carry {
+            &[]
+        } else {
+            match std::mem::take(&mut carried).as_slice() {
+                [] => &[],
+                [one] => one,
+                parts => {
+                    joined = parts.concat();
+                    joined.as_slice()
+                }
+            }
+        };
+        if trailing {
+            let mut found = Vec::new();
+            for node in run {
+                super::flow::anchors_of(engine.info, node, &mut found);
+            }
+            let last = page_columns
+                .iter_mut()
+                .rev()
+                .find_map(|sheet| sheet.columns.last_mut());
+            if let Some(frame) = last {
+                for anchor in found {
+                    frame.push(Point::ZERO, Item::Anchor(anchor));
+                }
+            }
+        }
         if !skip {
             let g = &geometry;
             let regions = Regions {

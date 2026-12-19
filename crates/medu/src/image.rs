@@ -98,6 +98,8 @@ pub enum ImageFormat {
 /// A picture ready to be placed.
 #[derive(Debug, Clone)]
 pub struct Picture {
+    /// What the document calls it, shortened, for messages.
+    pub name: String,
     /// The file.
     pub data: FileBytes,
     /// Its kind.
@@ -114,6 +116,35 @@ impl PartialEq for Picture {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.data, &other.data) || self.data == other.data
     }
+}
+
+impl Picture {
+    /// Whether the file can go into a web page as it is: one picture that
+    /// stands still, in colours every program reads the same way.
+    pub fn is_plain(&self) -> bool {
+        let d: &[u8] = &self.data;
+        match self.format {
+            ImageFormat::Png => !png_moves(d),
+            ImageFormat::Jpeg => jpeg_colors(d).is_some_and(|n| n <= 3),
+            ImageFormat::Gif | ImageFormat::WebP => false,
+        }
+    }
+}
+
+/// Whether a PNG file holds several pictures.
+fn png_moves(d: &[u8]) -> bool {
+    let mut at = 8_usize;
+    while let (Some(len), Some(kind)) = (
+        be32(d, at),
+        d.get(at.saturating_add(4)..at.saturating_add(8)),
+    ) {
+        match kind {
+            b"acTL" => return true,
+            b"IDAT" => return false,
+            _ => at = at.saturating_add(12).saturating_add(len as usize),
+        }
+    }
+    false
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u32> {
@@ -173,6 +204,15 @@ fn probe_png(d: &[u8]) -> Option<(u32, u32, f64)> {
 }
 
 fn probe_jpeg(d: &[u8]) -> Option<(u32, u32, f64)> {
+    jpeg_frame(d).map(|(w, h, dpi, _)| (w, h, dpi))
+}
+
+/// How many colours a JPEG file mixes: four are those of a printer.
+fn jpeg_colors(d: &[u8]) -> Option<u8> {
+    jpeg_frame(d).map(|f| f.3)
+}
+
+fn jpeg_frame(d: &[u8]) -> Option<(u32, u32, f64, u8)> {
     let mut dpi = 72.0;
     let mut at = 2;
     // A JPEG file is a row of segments; the size is in a "start of frame".
@@ -198,7 +238,7 @@ fn probe_jpeg(d: &[u8]) -> Option<(u32, u32, f64)> {
             0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
                 let height = be16(d, body + 1)?;
                 let width = be16(d, body + 3)?;
-                return Some((width, height, dpi));
+                return Some((width, height, dpi, *d.get(body + 5)?));
             }
             0xe0 if d.get(body..body + 5) == Some(b"JFIF\0") => {
                 let unit = *d.get(body + 7)?;

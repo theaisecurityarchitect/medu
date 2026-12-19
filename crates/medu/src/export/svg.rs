@@ -149,6 +149,8 @@ struct Writer<'a> {
     prefix: String,
     /// Areas of links, by the number of the link.
     links: BTreeMap<u64, (Destination, Vec<[Point; 4]>)>,
+    /// Pictures named by their address, held so that it stays theirs.
+    held: Vec<Arc<Picture>>,
     clock: Clock,
 }
 
@@ -297,7 +299,7 @@ impl Writer<'_> {
             start,
             end,
             stops,
-            ..
+            spread,
         } = brush
         else {
             return;
@@ -319,7 +321,15 @@ impl Writer<'_> {
             transform(*ts)
         );
         let mut places: Vec<(f64, Rgba)> = Vec::new();
-        if let (Some(first), Some(last)) = (stops.first(), stops.last()) {
+        if *spread != Spread::Pad {
+            // Colours that begin again: each slice gets the one in its middle.
+            let n = 2.0 * SLICES;
+            for i in 0..n as u32 {
+                let (a, b) = (f64::from(i) / n, f64::from(i + 1) / n);
+                let c = raster::conic_at((a + b) / 2.0, *start, *end, stops, *spread);
+                places.extend([(a, c), (b, c)]);
+            }
+        } else if let (Some(first), Some(last)) = (stops.first(), stops.last()) {
             let turn = |t: f64| start + (end - start) * t;
             places.push((0.0, first.1));
             places.extend(stops.iter().map(|(t, c)| (turn(*t), *c)));
@@ -443,13 +453,13 @@ impl Writer<'_> {
             let _ = writeln!(self.body, "<path d=\"{data}\"{attributes}/>");
         }
         if let Some(line) = rest {
-            let outline = raster::stroke_outline(path, at, line.0);
+            let outline = raster::stroke_outline(path, at, line.0, self.clock)?;
             if let Some(reach) = crate::curve::bounds(&outline) {
                 let data = path_data(&outline, Transform::IDENTITY, 4);
                 self.conic(&data, false, reach, &line.1);
             }
         }
-        Ok(())
+        self.check()
     }
 
     fn steps(&mut self, steps: &[Step], at: Transform, key: String) -> Result<(), String> {
@@ -544,6 +554,10 @@ impl draw::Surface for Writer<'_> {
         let text = solid.unwrap_or_else(|| run.fill.color().to_rgba());
         let size = run.size / UNITS;
         let mut open = false;
+        // A conic gradient is written once for the whole line.
+        let conic = |b: &Brush| matches!(b, Brush::Conic { .. });
+        let joined = conic(fill) || stroke.is_some_and(|s| conic(&s.1));
+        let mut line: Vec<PathItem> = Vec::new();
         for (id, pen) in draw::pens(run) {
             let art = self.glyphs.art(&run.font, id, text);
             let place = Transform::translate(at.x + pen.x, at.y + pen.y)
@@ -559,6 +573,7 @@ impl draw::Surface for Writer<'_> {
                     let _ = write!(self.body, "<g transform=\"{}\"{paint}>", transform(ts));
                     open = true;
                 }
+                self.check()?;
                 let name = self.define(format!("glyph {} {id}", run.font.id()), |name| {
                     let data = path_data(path, Transform::scale(UNITS, UNITS), 1);
                     format!("<path id=\"{name}\" d=\"{data}\"/>\n")
@@ -578,6 +593,15 @@ impl draw::Surface for Writer<'_> {
             }
             match &*art {
                 Art::Outline(path) if path.is_empty() => {}
+                Art::Outline(path) if joined => {
+                    let from = line.len();
+                    line.extend_from_slice(path);
+                    draw::map(&mut line[from..], place);
+                    if line.len() > 1_000_000 {
+                        let part = std::mem::take(&mut line);
+                        self.outline(&part, Transform::IDENTITY, false, Some(fill), stroke)?;
+                    }
+                }
                 Art::Outline(path) => self.outline(path, place, false, Some(fill), stroke)?,
                 Art::Steps(steps) => {
                     let key = format!("drawing {} {id} {}", run.font.id(), color(text));
@@ -591,6 +615,9 @@ impl draw::Surface for Writer<'_> {
         }
         if open {
             self.body.push_str("</g>\n");
+        }
+        if !line.is_empty() {
+            self.outline(&line, Transform::IDENTITY, false, Some(fill), stroke)?;
         }
         Ok(())
     }
@@ -611,16 +638,20 @@ impl draw::Surface for Writer<'_> {
         let name = match self.known.get(&key) {
             Some(name) => name.clone(),
             None => {
-                // Files that may move are shown by their first frame.
+                // Files that may move are shown by their first frame, and colours
+                // for print as they look on a screen.
                 let still;
-                let (kind, bytes): (_, &[u8]) = match picture.format {
-                    ImageFormat::Png => ("png", &picture.data),
-                    ImageFormat::Jpeg => ("jpeg", &picture.data),
-                    ImageFormat::Gif | ImageFormat::WebP => {
-                        still = Pixels::read(picture)?.to_png(None)?;
-                        ("png", &still)
-                    }
+                let (kind, bytes): (_, &[u8]) = if picture.is_plain() {
+                    let kind = match picture.format {
+                        ImageFormat::Jpeg => "jpeg",
+                        _ => "png",
+                    };
+                    (kind, &picture.data)
+                } else {
+                    still = Pixels::read(picture)?.to_png(None)?;
+                    ("png", &still)
                 };
+                self.held.push(picture.clone());
                 let mut data = String::new();
                 encode_base64(bytes, &mut data);
                 let (w, h) = (picture.width, picture.height);
@@ -691,6 +722,7 @@ pub fn write_page(
         glyphs,
         prefix: format!("p{}", setup.number),
         links: BTreeMap::new(),
+        held: Vec::new(),
         clock,
     };
     if setup.white {

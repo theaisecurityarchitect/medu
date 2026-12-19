@@ -1087,11 +1087,20 @@ ask for `"a-3u"` or `"a-3a"` instead of `"a-3b"`.
 `medu render in.json -o page.svg` or `-o page.png` draws each page as a
 picture. These settings belong to the command, not to the document: `--pages
 1,3-5` chooses pages, `--ppi` says how many pixels of a PNG make an inch (144
-if not given), and `--transparent` leaves out the white ground. In an SVG,
-letters are outlines: it looks the same everywhere and needs no font, but its
-text cannot be selected. Links work in it, those inside the document only
-within the page. Attachments, bookmarks and the structure for reading aloud
-exist only in the PDF, as do colour profiles of pictures.
+if not given, at most 2400), and `--transparent` leaves out the white ground.
+
+Each page is a file of its own. One page gets the name as it is; several
+become `page-1.png`, `page-2.png` and so on. Or the name says where the number
+goes: `{p}` is the number of the page, `{0p}` the same with zeros in front and
+`{t}` the number of all pages. Files of an earlier run are not removed.
+
+In an SVG, letters are outlines: it looks the same everywhere and needs no
+font, but its text cannot be selected. Links work in it, those inside the
+document only within the page. Attachments, bookmarks and the structure for
+reading aloud exist only in the PDF. Colours for print (`cmyk`) are turned into
+screen colours by a simple rule and look brighter than in a PDF viewer;
+colour profiles of pictures are not used. Lines thinner than half a pixel are
+drawn half a pixel wide in a PNG.
 
 ## Errors
 
@@ -1114,9 +1123,10 @@ the library: 16 MB of input, 48 elements inside one another, 2000 pages,
 whole document together. A citation style may do only so much work for the
 sources it is given. A document has at most 20 000 works and 1000 in one
 citation.
-A page drawn as a PNG has at most 100 million pixels.
+A page drawn as a PNG has at most 100 million pixels, one
+written as SVG at most 256 MB.
 Reaching one is an error. Page numbers that refer to each other are settled
 in at most 5 layout rounds; if they still move then, the document is written
 as it stands and a warning says so. Writing the PDF may take another 30
 seconds, and so may drawing the pages as pictures. Reading the JSON is not timed; its work grows with the size of the
-input.
+input. Filling in data may take 30 seconds too.

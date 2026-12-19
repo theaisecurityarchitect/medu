@@ -1,6 +1,7 @@
 //! Reads the pixels of picture files.
 
 use std::io::Cursor;
+use std::num::NonZeroU64;
 
 use crate::image::{ImageFormat, Picture};
 
@@ -34,7 +35,7 @@ fn decode(picture: &Picture) -> Result<(u32, u32, Vec<[u8; 4]>), String> {
     match picture.format {
         ImageFormat::Png => png_pixels(data),
         ImageFormat::Jpeg => jpeg_pixels(data),
-        ImageFormat::Gif => gif_pixels(data),
+        ImageFormat::Gif => gif_pixels(data, u64::from(picture.width) * u64::from(picture.height)),
         ImageFormat::WebP => webp_pixels(data),
     }
 }
@@ -93,8 +94,11 @@ fn jpeg_pixels(data: &[u8]) -> Decoded {
     Ok((size(w)?, size(h)?, opaque(&pixels)))
 }
 
-fn gif_pixels(data: &[u8]) -> Decoded {
+/// `pixels` is the size of the picture, which was held to the limits before.
+fn gif_pixels(data: &[u8], pixels: u64) -> Decoded {
     let mut options = gif::DecodeOptions::new();
+    let room = NonZeroU64::MIN.saturating_add((pixels * 4).max(50_000_000));
+    options.set_memory_limit(gif::MemoryLimit::Bytes(room));
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut decoder = options
         .read_info(Cursor::new(data))
@@ -145,7 +149,7 @@ impl Pixels {
     /// Reads a picture. Its size has been checked against the limits before
     /// it was placed; a file that turns out to have another is refused.
     pub fn read(picture: &Picture) -> Result<Self, String> {
-        let bad = |e: String| format!("a picture cannot be read: {e}");
+        let bad = |e: String| format!("the picture \"{}\" cannot be read: {e}", picture.name);
         // What a file says about its size must hold before room is made.
         let (_, w, h, _) = crate::image::probe(&picture.data).map_err(bad)?;
         if (w, h) != (picture.width, picture.height) {

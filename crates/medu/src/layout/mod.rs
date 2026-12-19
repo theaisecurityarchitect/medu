@@ -518,6 +518,7 @@ impl<'a> Engine<'a> {
             )));
         }
         let picture = std::sync::Arc::new(crate::image::Picture {
+            name: src.chars().take(60).collect(),
             data,
             format,
             width,
@@ -559,10 +560,18 @@ impl<'a> Engine<'a> {
         let allowed = ["http://", "https://", "mailto:", "tel:"]
             .iter()
             .any(|s| lower.starts_with(s));
+        let odd = |c: char| c.is_whitespace() || c.is_control();
+        if allowed && to.trim().contains(odd) {
+            self.warn(format!(
+                "the link target \"{}\" has a space or a control character in it, so it is no address; a space is written as %20",
+                to.trim().replace(odd, " ")
+            ));
+            return Destination::Label(Arc::from(to));
+        }
         if allowed {
             return Destination::Url(Arc::from(to.trim()));
         }
-        if !lower.contains(':') && lower.contains('.') && !lower.contains(' ') {
+        if !lower.contains(':') && lower.contains('.') && !lower.contains(odd) {
             // "example.com/page" is meant as a web address.
             return Destination::Url(Arc::from(format!("https://{}", to.trim())));
         }

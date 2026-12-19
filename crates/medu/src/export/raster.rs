@@ -27,9 +27,16 @@ const FLAT: f64 = 0.05;
 const MAX_DASHES: f64 = 200_000.0;
 /// The most pixels of decoded pictures kept for later.
 const KEPT_PIXELS: usize = 64_000_000;
-/// The most pixels of all masks and layers in use at once, as a multiple of
-/// the page.
+/// The most points an outline may come to once its curves, dashes and corners
+/// are lines.
+const MAX_POINTS: usize = 4_000_000;
+/// The bytes masks and layers may take at once: so many for each pixel of the
+/// page, and at least enough for small pages with many of them.
 const SPARE: usize = 16;
+const LEAST_SPARE: usize = 512 << 20;
+/// The thinnest line that is drawn, in pixels. Programs that show PDF files
+/// also draw finer ones so that they can be seen.
+const THINNEST: f64 = 0.5;
 
 /// An area in whole pixels; the right and lower edges are outside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +63,16 @@ impl Area {
             y0,
             x1: self.x1.min(o.x1).max(x0),
             y1: self.y1.min(o.y1).max(y0),
+        }
+    }
+
+    /// The smallest area that holds both.
+    fn or(self, o: Self) -> Self {
+        Self {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
         }
     }
 
@@ -239,6 +256,7 @@ fn flatten(path: &[PathItem], ts: Transform, tolerance: f64) -> Vec<(Vec<Point>,
     let mut out: Vec<(Vec<Point>, bool)> = Vec::new();
     let mut now: Vec<Point> = Vec::new();
     let mut start = Point::ZERO;
+    let mut room = MAX_POINTS;
     for item in path {
         match item {
             PathItem::Move(p) => {
@@ -266,7 +284,9 @@ fn flatten(path: &[PathItem], ts: Transform, tolerance: f64) -> Vec<(Vec<Point>,
                 // How far a curve is from lines shrinks with the square of
                 // their number.
                 let most = bend(p0, p1, p2).max(bend(p1, p2, p3));
-                let n = (0.75 * most / tolerance).sqrt().ceil().clamp(1.0, 512.0) as u32;
+                let n = (0.75 * most / tolerance).sqrt().ceil().clamp(1.0, 512.0) as usize;
+                let n = n.min(room).max(1) as u32;
+                room -= room.min(n as usize);
                 for i in 1..n {
                     let t = f64::from(i) / f64::from(n);
                     let u = 1.0 - t;
@@ -358,7 +378,8 @@ impl Stroker<'_> {
         let side = if cross > 0.0 { -1.0 } else { 1.0 };
         let na = Point::new(-a.y * h * side, a.x * h * side);
         let nb = Point::new(-b.y * h * side, b.x * h * side);
-        let turn = cross.atan2(dot);
+        // A line that turns back goes around its end, not through itself.
+        let turn = cross.abs().atan2(dot) * -side;
         match self.stroke.join {
             LineJoin::Round => self.fan(p, na.y.atan2(na.x), turn),
             LineJoin::Miter => {
@@ -380,8 +401,9 @@ impl Stroker<'_> {
         }
     }
 
-    /// Draws along points.
-    fn run(&mut self, points: &[Point], closed: bool) {
+    /// Draws along points. Where they are all the same, `dir` says in which
+    /// direction the ends are laid.
+    fn run(&mut self, points: &[Point], closed: bool, dir: Point) {
         let mut way: Vec<Point> = Vec::with_capacity(points.len());
         for p in points {
             if way
@@ -403,9 +425,8 @@ impl Stroker<'_> {
         };
         if way.len() == 1 {
             // A point: seen only with ends that reach beyond it.
-            let d = Point::new(1.0, 0.0);
-            self.cap(first, d);
-            self.cap(first, Point::new(-1.0, 0.0));
+            self.cap(first, dir);
+            self.cap(first, Point::new(-dir.x, -dir.y));
             return;
         }
         if closed {
@@ -439,8 +460,11 @@ impl Stroker<'_> {
     }
 }
 
+/// A dash: its points, and the direction of the line where it ends.
+type Dash = (Vec<Point>, Point);
+
 /// Cuts a line into dashes. Gives the pieces that are drawn.
-fn dashes(points: &[Point], closed: bool, array: &[f64], offset: f64) -> Vec<Vec<Point>> {
+fn dashes(points: &[Point], closed: bool, array: &[f64], offset: f64) -> Vec<Dash> {
     let mut way = points.to_vec();
     if closed && let Some(first) = points.first() {
         way.push(*first);
@@ -448,8 +472,14 @@ fn dashes(points: &[Point], closed: bool, array: &[f64], offset: f64) -> Vec<Vec
     let period: f64 = array.iter().sum::<f64>() * if array.len() % 2 == 1 { 2.0 } else { 1.0 };
     let mut rest = offset.rem_euclid(period);
     let mut i = 0_usize;
-    while rest >= array[i % array.len()] {
-        rest -= array[i % array.len()];
+    loop {
+        let len = array[i % array.len()];
+        // A dash without length is a dot, which is drawn too.
+        let dot = len == 0.0 && rest == 0.0 && i.is_multiple_of(2);
+        if rest < len || dot {
+            break;
+        }
+        rest -= len;
         i += 1;
         if i > 2 * array.len() {
             break;
@@ -457,7 +487,8 @@ fn dashes(points: &[Point], closed: bool, array: &[f64], offset: f64) -> Vec<Vec
     }
     let starts_on = i.is_multiple_of(2);
     let mut left = (array[i % array.len()] - rest).max(0.0);
-    let mut out: Vec<Vec<Point>> = Vec::new();
+    let mut out: Vec<Dash> = Vec::new();
+    let mut dir = Point::new(1.0, 0.0);
     let mut now: Vec<Point> = Vec::new();
     if starts_on && let Some(p) = way.first() {
         now.push(*p);
@@ -468,13 +499,14 @@ fn dashes(points: &[Point], closed: bool, array: &[f64], offset: f64) -> Vec<Vec
         if len <= 0.0 {
             continue;
         }
+        dir = Point::new(d.x / len, d.y / len);
         let mut at = 0.0;
         while len - at > left {
             at += left;
             let p = Point::new(w[0].x + d.x * at / len, w[0].y + d.y * at / len);
             if i.is_multiple_of(2) {
                 now.push(p);
-                out.push(std::mem::take(&mut now));
+                out.push((std::mem::take(&mut now), dir));
             } else {
                 now = vec![p];
             }
@@ -492,11 +524,10 @@ fn dashes(points: &[Point], closed: bool, array: &[f64], offset: f64) -> Vec<Vec
     if ends_on {
         if closed && starts_on && !out.is_empty() {
             // The last dash runs on into the first.
-            let first = std::mem::take(&mut out[0]);
-            now.extend(first.into_iter().skip(1));
-            out[0] = now;
+            now.extend(out[0].0.iter().copied().skip(1));
+            out[0].0 = now;
         } else {
-            out.push(now);
+            out.push((now, dir));
         }
     }
     out
@@ -508,10 +539,11 @@ fn stroke_pieces(
     at: Transform,
     s: &Stroke,
     ts: Transform,
+    clock: Clock,
     out: &mut dyn FnMut(&[Point]),
-) {
+) -> Result<(), String> {
     if !(s.thickness.is_finite() && s.thickness > 0.0) {
-        return;
+        return Ok(());
     }
     let scale = stretch(ts).max(1.0e-9);
     let half = s.thickness / 2.0;
@@ -522,43 +554,73 @@ fn stroke_pieces(
     } else {
         std::f64::consts::FRAC_PI_2
     };
+    let parts = flatten(path, at, FLAT / scale);
+    let length = |points: &[Point]| -> f64 {
+        points
+            .windows(2)
+            .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+            .sum()
+    };
+    let dash = s.dash.as_ref().filter(|(array, offset)| {
+        let sum: f64 = array.iter().sum();
+        let all: f64 = parts.iter().map(|(points, _)| length(points)).sum();
+        array.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && offset.is_finite()
+            && sum > 0.0
+            && all / sum * array.len() as f64 <= MAX_DASHES
+    });
+    let mut points_made = 0_usize;
+    let mut count = |ring: &[Point]| {
+        points_made += ring.len();
+        // What is left out is never seen: an error follows.
+        if points_made <= MAX_POINTS {
+            out(ring);
+        }
+    };
     let mut stroker = Stroker {
-        out,
+        out: &mut count,
         ts,
         half,
         stroke: s,
         arc: arc.clamp(0.02, std::f64::consts::FRAC_PI_2),
     };
-    for (points, closed) in flatten(path, at, FLAT / scale) {
-        let dash = s.dash.as_ref().filter(|(array, offset)| {
-            let sum: f64 = array.iter().sum();
-            let length: f64 = points
-                .windows(2)
-                .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
-                .sum();
-            array.iter().all(|v| v.is_finite() && *v >= 0.0)
-                && offset.is_finite()
-                && sum > 0.0
-                && length / sum * array.len() as f64 <= MAX_DASHES
-        });
+    let flat = Point::new(1.0, 0.0);
+    for (points, closed) in parts {
+        clock.check()?;
         match dash {
             Some((array, offset)) => {
-                for piece in dashes(&points, closed, array, *offset) {
-                    stroker.run(&piece, false);
+                for (i, (piece, dir)) in dashes(&points, closed, array, *offset).iter().enumerate()
+                {
+                    if i % 1024 == 1023 {
+                        clock.check()?;
+                    }
+                    stroker.run(piece, false, *dir);
                 }
             }
-            None => stroker.run(&points, closed),
+            None => stroker.run(&points, closed, flat),
         }
     }
+    if points_made > MAX_POINTS {
+        return Err(
+            "a line has too many dashes and corners to draw; use longer dashes or a thinner line"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// The outline of a stroked path, to be filled where it winds at all.
-pub fn stroke_outline(path: &[PathItem], at: Transform, stroke: &Stroke) -> Vec<PathItem> {
+pub fn stroke_outline(
+    path: &[PathItem],
+    at: Transform,
+    stroke: &Stroke,
+    clock: Clock,
+) -> Result<Vec<PathItem>, String> {
     let mut out = Vec::new();
-    stroke_pieces(path, at, stroke, Transform::IDENTITY, &mut |ring| {
+    stroke_pieces(path, at, stroke, Transform::IDENTITY, clock, &mut |ring| {
         out.extend(crate::curve::closed(ring.iter().copied()));
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// How much a transformation enlarges at most.
@@ -647,6 +709,19 @@ fn on_pattern(p: &Pattern, side: f64, at: Point) -> bool {
     }
 }
 
+/// The colour of a conic gradient at a share of the whole turn.
+pub fn conic_at(turn: f64, start: f64, end: f64, stops: &[(f64, Rgba)], spread: Spread) -> Rgba {
+    let len = end - start;
+    let t = if len.abs() > 1.0e-9 {
+        (turn - start) / len
+    } else if turn < start {
+        0.0
+    } else {
+        1.0
+    };
+    color_at(stops, spread_of(t, spread, stops))
+}
+
 /// Gives the colour at a pixel, multiplied by its opacity.
 type Shade<'a> = Box<dyn Fn(i32, i32) -> Rgba + 'a>;
 
@@ -703,15 +778,7 @@ fn shade(brush: &Brush, ts: Transform) -> Option<Shade<'_>> {
             Box::new(move |x, y| {
                 let p = back.apply(middle(x, y));
                 let turn = (p.y.atan2(p.x) / std::f64::consts::TAU).rem_euclid(1.0);
-                let len = end - start;
-                let t = if len.abs() > 1.0e-9 {
-                    (turn - start) / len
-                } else if turn < *start {
-                    0.0
-                } else {
-                    1.0
-                };
-                multiplied(color_at(stops, spread_of(t, *spread, stops)))
+                multiplied(conic_at(turn, *start, *end, stops, *spread))
             })
         }
         Brush::Tile { ts, pattern } => {
@@ -758,14 +825,14 @@ fn bytes(v: Rgba) -> Pixel {
 #[derive(Clone)]
 struct Clip {
     area: Area,
-    mask: Option<Rc<Vec<u8>>>,
+    /// How much of each pixel, for an area that holds the one above.
+    mask: Option<(Area, Rc<Vec<u8>>)>,
 }
 
 impl Clip {
     fn cover(&self, x: i32, y: i32) -> f32 {
-        self.mask.as_ref().map_or(1.0, |m| {
-            m.get(self.area.at(x, y))
-                .map_or(0.0, |v| f32::from(*v) / 255.0)
+        self.mask.as_ref().map_or(1.0, |(area, m)| {
+            m.get(area.at(x, y)).map_or(0.0, |v| f32::from(*v) / 255.0)
         })
     }
 }
@@ -777,7 +844,7 @@ pub struct Raster<'a> {
     transforms: Vec<Transform>,
     store: &'a mut Store,
     clock: Clock,
-    /// The pixels masks and layers may still take.
+    /// The bytes masks and layers may still take.
     spare: usize,
 }
 
@@ -877,7 +944,7 @@ impl<'a> Raster<'a> {
             transforms: vec![ts],
             store,
             clock,
-            spare: area.len().max(1_000_000).saturating_mul(SPARE),
+            spare: area.len().saturating_mul(SPARE).max(LEAST_SPARE),
         }
     }
 
@@ -900,11 +967,12 @@ impl<'a> Raster<'a> {
         })
     }
 
-    fn take(&mut self, pixels: usize) -> Result<(), String> {
-        self.spare = self
-            .spare
-            .checked_sub(pixels)
-            .ok_or("too many clipped areas are inside one another")?;
+    fn take(&mut self, bytes: usize) -> Result<(), String> {
+        self.clock.check()?;
+        self.spare = self.spare.checked_sub(bytes).ok_or(
+            "clipped areas or coloured letters with many layers take too much memory; \
+             use fewer pixels per inch",
+        )?;
         Ok(())
     }
 
@@ -933,7 +1001,11 @@ impl<'a> Raster<'a> {
         };
         let clip = self.clip();
         let mut edges = Edges::new(clip.area);
-        stroke_pieces(path, at, line.0, ts, &mut |ring| edges.ring(ring));
+        let mut pen = line.0.clone();
+        if pen.thickness > 0.0 {
+            pen.thickness = pen.thickness.max(THINNEST / stretch(ts).max(1.0e-9));
+        }
+        stroke_pieces(path, at, &pen, ts, self.clock, &mut |ring| edges.ring(ring))?;
         let sheet = self.sheets.last_mut();
         paint(sheet, &clip, self.clock, edges, false, &shade)
     }
@@ -941,7 +1013,7 @@ impl<'a> Raster<'a> {
     /// Starts a layer that is later mixed with what is below as one.
     fn begin_layer(&mut self, mode: CompositeMode) -> Result<(), String> {
         let area = self.clip().area;
-        self.take(area.len())?;
+        self.take(area.len() * size_of::<Pixel>())?;
         self.sheets.push((
             Sheet {
                 area,
@@ -952,19 +1024,22 @@ impl<'a> Raster<'a> {
         Ok(())
     }
 
-    fn end_layer(&mut self) {
+    fn end_layer(&mut self) -> Result<(), String> {
         if self.sheets.len() < 2 {
-            return;
+            return Ok(());
         }
         let Some((top, mode)) = self.sheets.pop() else {
-            return;
+            return Ok(());
         };
-        self.spare += top.area.len();
+        self.spare += top.area.len() * size_of::<Pixel>();
         let clip = self.clip();
         let Some((below, _)) = self.sheets.last_mut() else {
-            return;
+            return Ok(());
         };
         for y in top.area.y0..top.area.y1 {
+            if y % 64 == 0 {
+                self.clock.check()?;
+            }
             for x in top.area.x0..top.area.x1 {
                 let k = clip.cover(x, y);
                 let Some(s) = top.data.get(top.area.at(x, y)) else {
@@ -979,10 +1054,24 @@ impl<'a> Raster<'a> {
                 *to = bytes(std::array::from_fn(|i| new[i] * k + old[i] * (1.0 - k)));
             }
         }
+        Ok(())
     }
 
     fn steps(&mut self, steps: &[Step], at: Transform) -> Result<(), String> {
+        self.clock.check()?;
         self.begin(at, None)?;
+        // Layers need no more room than the glyph.
+        let mut around: Option<Area> = None;
+        for step in steps {
+            if let Step::Fill { path, .. } = step
+                && let Some(part) = reached(path, self.ts())
+            {
+                around = Some(around.map_or(part, |a| a.or(part)));
+            }
+        }
+        if let (Some(around), Some(clip)) = (around, self.clips.last_mut()) {
+            clip.area = clip.area.and(around);
+        }
         for step in steps {
             match step {
                 Step::Fill { clips, path, brush } => {
@@ -995,7 +1084,7 @@ impl<'a> Raster<'a> {
                     }
                 }
                 Step::Begin(mode) => self.begin_layer(*mode)?,
-                Step::End => self.end_layer(),
+                Step::End => self.end_layer()?,
             }
         }
         self.end();
@@ -1115,10 +1204,10 @@ impl Surface for Raster<'_> {
         let next = match clip {
             None => now,
             Some(path) => {
-                if let (Some(area), None) = (whole_rect(path, ts), &now.mask) {
+                if let Some(area) = whole_rect(path, ts) {
                     Clip {
                         area: now.area.and(area),
-                        mask: None,
+                        mask: now.mask,
                     }
                 } else {
                     self.clock.check()?;
@@ -1126,13 +1215,8 @@ impl Surface for Raster<'_> {
                     edges.path(path, ts);
                     // Only the rows and columns the outline reaches.
                     let mut area = now.area;
-                    if let Some((a, b)) = reach(path, ts) {
-                        area = area.and(Area {
-                            x0: a.x.floor().clamp(-1.0e9, 1.0e9) as i32,
-                            y0: a.y.floor().clamp(-1.0e9, 1.0e9) as i32,
-                            x1: b.x.ceil().clamp(-1.0e9, 1.0e9) as i32,
-                            y1: b.y.ceil().clamp(-1.0e9, 1.0e9) as i32,
-                        });
+                    if let Some(part) = reached(path, ts) {
+                        area = area.and(part);
                     } else {
                         area.x1 = area.x0;
                         area.y1 = area.y0;
@@ -1154,7 +1238,7 @@ impl Surface for Raster<'_> {
                     })?;
                     Clip {
                         area,
-                        mask: Some(Rc::new(mask)),
+                        mask: Some((area, Rc::new(mask))),
                     }
                 }
             }
@@ -1166,7 +1250,8 @@ impl Surface for Raster<'_> {
     fn end(&mut self) {
         self.transforms.pop();
         if let Some(Clip {
-            mask: Some(mask), ..
+            mask: Some((_, mask)),
+            ..
         }) = self.clips.pop()
             && let Ok(mask) = Rc::try_unwrap(mask)
         {
@@ -1301,12 +1386,21 @@ impl Surface for Raster<'_> {
     }
 }
 
-/// The corners of an outline on the page.
-fn reach(path: &[PathItem], ts: Transform) -> Option<(Point, Point)> {
+/// The pixels an outline reaches.
+fn reached(path: &[PathItem], ts: Transform) -> Option<Area> {
     let mut path = path.to_vec();
     draw::map(&mut path, ts);
-    crate::curve::bounds(&path)
-        .filter(|(a, b)| a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite())
+    let (a, b) = crate::curve::bounds(&path)?;
+    if ![a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let whole = |v: f64| v.clamp(-1.0e9, 1.0e9) as i32;
+    Some(Area {
+        x0: whole(a.x.floor()),
+        y0: whole(a.y.floor()),
+        x1: whole(b.x.ceil()),
+        y1: whole(b.y.ceil()),
+    })
 }
 
 /// Draws a page with so many pixels for each inch.

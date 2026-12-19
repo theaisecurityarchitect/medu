@@ -439,3 +439,36 @@ fn codes_say_what_the_bars_say() {
         "{t}"
     );
 }
+
+#[test]
+fn marks_at_the_end_belong_to_the_last_page() {
+    let mark = json!({ "type": "mark", "name": "m", "text": "X" });
+    for weak in [true, false] {
+        let end = json!({ "type": "pagebreak", "weak": weak });
+        for content in [
+            json!(["a", end, mark]),
+            json!(["a", end, mark, { "type": "pagebreak", "weak": true }]),
+        ] {
+            let mut doc = document(content);
+            doc["page"]["header"] =
+                json!([["H", { "type": "running", "name": "m", "pick": "last" }]]);
+            let (pages, _) = pages(&doc);
+            assert_eq!(pages.len(), 1, "{pages:?}");
+            assert!(pages[0].contains("HX"), "{pages:?}");
+        }
+    }
+}
+
+#[test]
+fn many_marks_between_breaks_are_fast() {
+    let mut content = Vec::new();
+    for _ in 0..20_000 {
+        content.push(json!({ "type": "mark", "name": "a", "text": "b" }));
+        content.push(json!({ "type": "pagebreak", "weak": true }));
+    }
+    content.push(json!("x"));
+    let started = std::time::Instant::now();
+    let (pages, _) = pages(&document(json!(content)));
+    assert_eq!(pages.len(), 1);
+    assert!(started.elapsed().as_secs() < 15);
+}
