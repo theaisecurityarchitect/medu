@@ -820,9 +820,10 @@ caller handed over:
 It stays a drawing, sharp at every size, and its letters stay text that can be
 searched and copied, as far as the file says which letters they are. Nothing
 is copied from the file as it is; what the page shows is drawn anew. So links,
-forms, notes, scripts, hidden layers and words that cannot be seen (such as
-those a scanner puts under its picture) are left behind; the last with a
-warning. Their description for people who cannot see it is gone as well:
+the fields of forms, notes, scripts, hidden layers and words that cannot be seen
+(such as those a scanner puts under its picture) are left behind; the last with
+a warning. Words in patterns, and signs without a meaning of their own, become
+outlines. Their description for people who cannot see it is gone as well:
 `alt` has to say what matters. Shown is the part of the page a reader shows,
 turned as it turns it. Fonts that the file does not bring along are replaced
 by similar ones. Encrypted files are refused, even those that open without a
@@ -841,7 +842,8 @@ have 32 MB (unpacked), a million nodes, 500 000 drawn things, 10 million
 pieces of outlines and 5000 rules of style. With many or large filters they are
 drawn coarser and in the end left out, with a warning. A PDF may have 512 MB
 once it is unpacked, and a page may draw 32 MB, 500 000 things and 10 million
-pieces of outlines; pictures in it count like others. All different drawings
+pieces of outlines. Parts that are used several times count each time, up to
+256 MB for a page. Pictures in it count like others. All different drawings
 of a PDF together may have 3 million parts.
 
 ## Figures, references and contents

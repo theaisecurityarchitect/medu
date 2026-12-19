@@ -6,7 +6,8 @@
 //! whatever else is in the file stay behind. Letters stay text where the file
 //! brings a font that can be embedded again, and become outlines elsewhere.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex};
@@ -16,16 +17,20 @@ use hayro_interpret::font::{Glyph as PdfGlyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::gradient::SvgGradientKind;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::Pdf;
-use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, Stream};
-use hayro_interpret::kurbo::{self, Affine, BezPath, PathEl, Rect};
+use hayro_interpret::hayro_syntax::object::{
+    Array, Dict, FromBytes, MaybeRef, Name, Object, Stream,
+};
+use hayro_interpret::kurbo::{self, Affine, BezPath, PathEl, Rect, Shape as _};
 use hayro_interpret::pattern::{Pattern, ShadingPattern, TilingPattern};
 use hayro_interpret::shading::ShadingType;
 use hayro_interpret::{
     BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image,
     ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, InterpreterWarning, LumaData,
-    MaskType, Paint as PdfPaint, SoftMask, StrokeProps, TransformExt, interpret_page,
+    MaskType, Paint as PdfPaint, RenderContent, SoftMask, StrokeProps, TransformExt,
+    interpret_page,
 };
 
+use super::weigh::{Layers, Weigher};
 use super::{MAX_DEPTH, MAX_DRAWN, MAX_PIECES, put};
 use crate::font::Font;
 use crate::frame::{
@@ -39,18 +44,22 @@ use crate::paint::{Paint, PaintBase, Placed, PlacedKind, Spread, Tile};
 /// The most bytes all parts of a file may have once they are unpacked.
 const MAX_UNPACKED: usize = 512 << 20;
 /// The most bytes a part may have that is no picture.
-const MAX_PART: usize = 32 << 20;
+pub const MAX_PART: usize = 32 << 20;
 /// Parts packed in ways whose result is not measured may be this large; they
 /// grow to a thousand times their size at most.
 const MAX_ODD: usize = 256 << 10;
 /// The most bytes of a program that computes colours. It runs once for each
 /// pixel of a gradient.
-const MAX_PROGRAM: usize = 16 << 10;
+pub const MAX_PROGRAM: usize = 16 << 10;
 /// The most pixels of a gradient that has to be drawn as a picture.
 const MAX_SHADE: f64 = 4.0e6;
+/// How often the pieces of a pattern may lie over each other.
+const MAX_OVERLAPS: f64 = 1024.0;
 /// The most corners of patches and triangles in such a gradient.
 const MAX_MESH: usize = 50_000;
 
+const UNSEEN: &str = "has words that cannot be seen, which are left out";
+const UNREADABLE: &str = "has a picture that cannot be read";
 const TOO_MANY: &str = "has a picture with too many pixels, which is left out";
 
 /// How a part of a file is packed.
@@ -272,18 +281,27 @@ fn inner_pixels(stream: &Stream<'_>, data: &[u8], filter: Filter) -> (u64, u64) 
 
 /// What a part becomes.
 #[derive(Debug, Clone, Copy, Default)]
-struct Unpacked {
-    bytes: usize,
+pub struct Unpacked {
+    pub bytes: usize,
     /// The pixels of a picture that was packed as one.
     pixels: u64,
 }
 
 /// How large a part is once it is unpacked, up to a limit.
-fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
-    let data = stream.raw_data();
-    let filters = filters(stream);
+pub fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
+    grown(&stream.raw_data(), &filters(stream), Some(stream), limit)
+}
+
+/// How large something gets by some filters, up to a limit. Pictures are
+/// measured if it is known what is said about them.
+fn grown(
+    data: &[u8],
+    filters: &[Filter],
+    stream: Option<&Stream<'_>>,
+    limit: usize,
+) -> Option<Unpacked> {
     let bytes = |bytes| (bytes <= limit).then_some(Unpacked { bytes, pixels: 0 });
-    let mut now = data;
+    let mut now = Cow::Borrowed(data);
     for (i, filter) in filters.iter().enumerate() {
         let last = i + 1 == filters.len();
         match filter {
@@ -294,16 +312,9 @@ fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
                 now = keep.into();
             }
             Filter::Lzw if last => {
-                let mut early: Vec<bool> = settings(stream, "EarlyChange")
-                    .into_iter()
-                    .map(|e| e != 0)
-                    .collect();
-                early.push(true);
-                early.dedup();
-                let mut most = 0;
-                for early in early {
-                    most = most.max(lzw_length(&now, early, limit)?);
-                }
+                // There are two ways to read it, and either may be meant.
+                let most = lzw_length(&now, true, limit)?;
+                let most = most.max(lzw_length(&now, false, limit)?);
                 return bytes(most);
             }
             // Two bytes become 128 at most.
@@ -311,6 +322,10 @@ fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
             Filter::Hex => now = from_letters(&now, false).into(),
             Filter::Ascii85 => now = from_letters(&now, true).into(),
             Filter::Fax | Filter::Jbig2 | Filter::Jpeg | Filter::Jpeg2000 => {
+                // What is no picture cannot be read as one.
+                let Some(stream) = stream else {
+                    return bytes(0);
+                };
                 let (pixels, each) = inner_pixels(stream, &now, *filter);
                 let bytes = usize::try_from(pixels.saturating_mul(each)).ok()?;
                 return (bytes <= limit).then_some(Unpacked { bytes, pixels });
@@ -320,6 +335,20 @@ fn unpacked(stream: &Stream<'_>, limit: usize) -> Option<Unpacked> {
         }
     }
     bytes(now.len())
+}
+
+/// Whether what a picture shares with others is of a sound size.
+fn shared_fits(picture: &Stream<'_>) -> bool {
+    ["DP", "DecodeParms"].iter().all(|key| {
+        let dict = picture.dict();
+        let one = dict.get::<Dict<'_>>(key);
+        let all = dict.get::<Array<'_>>(key);
+        let all = all.iter().flat_map(|a| a.iter::<Object<'_>>());
+        one.into_iter()
+            .chain(all.filter_map(Object::into_dict))
+            .filter_map(|d| d.get::<Stream<'_>>("JBIG2Globals"))
+            .all(|shared| unpacked(&shared, MAX_PART).is_some())
+    })
 }
 
 /// How many bytes come out of a deflated part, up to a limit.
@@ -350,24 +379,128 @@ fn inflated(data: &[u8], limit: usize, mut keep: Option<&mut Vec<u8>>) -> Option
     Some(all)
 }
 
-/// Opens a file after looking whether it can be unpacked without harm.
-pub fn open(data: &FileBytes) -> std::result::Result<Source, String> {
-    if find(data, b"/Encrypt", 0).is_some() {
-        return Err("it is encrypted; save it without protection first".into());
+/// The filters that a dictionary names. `None` if they cannot be known without
+/// the rest of the file.
+fn named(dict: &Dict<'_>) -> Option<Vec<Filter>> {
+    let one = |name: &Name<'_>| match &**name {
+        b"FlateDecode" | b"Fl" => Filter::Flate,
+        b"RunLengthDecode" | b"RL" => Filter::RunLength,
+        b"LZWDecode" | b"LZW" => Filter::Lzw,
+        b"ASCIIHexDecode" | b"AHx" => Filter::Hex,
+        b"ASCII85Decode" | b"A85" => Filter::Ascii85,
+        b"DCTDecode" | b"DCT" => Filter::Jpeg,
+        b"JPXDecode" => Filter::Jpeg2000,
+        b"CCITTFaxDecode" | b"CCF" => Filter::Fax,
+        b"JBIG2Decode" => Filter::Jbig2,
+        _ => Filter::Other,
+    };
+    let mut all = Vec::new();
+    for key in ["F", "Filter"] {
+        match dict.get_raw::<Object<'_>>(key) {
+            None => {}
+            Some(MaybeRef::NotRef(Object::Name(name))) => all.push(one(&name)),
+            Some(MaybeRef::NotRef(Object::Array(names))) => {
+                for name in names.raw_iter() {
+                    match name {
+                        MaybeRef::NotRef(Object::Name(name)) => all.push(one(&name)),
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
     }
-    let large = || "its parts are too large once they are unpacked".to_owned();
-    // The parts that hold other parts are unpacked as soon as it is opened.
-    // They are found without the reader, in one go from front to back.
-    let (mut at, mut end, mut all, mut searched) = (0, 0, 0_usize, 0_usize);
-    let mut limit = None;
+    Some(all)
+}
+
+/// Where the blanks and remarks end that begin at some place.
+fn after_blanks(data: &[u8], mut at: usize) -> usize {
+    while let Some(b) = data.get(at) {
+        match b {
+            b'%' => {
+                let line = data[at..].iter();
+                at += line.take_while(|b| !matches!(b, b'\r' | b'\n')).count();
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | 0 => at += 1,
+            _ => break,
+        }
+    }
+    at.min(data.len())
+}
+
+/// The number of an object from what stands in front of the word "obj".
+fn object_number(before: &[u8]) -> Option<u32> {
+    let text = before.get(before.len().saturating_sub(32)..)?;
+    let mut words = text
+        .rsplit(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | 0))
+        .filter(|w| !w.is_empty());
+    let generation = words.next()?;
+    let number = words.next()?;
+    if !generation.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(number).ok()?.parse().ok()
+}
+
+/// Adds the numbers of the parts that hold other parts, as a table of all
+/// parts names them.
+fn holders(table: &[u8], widths: [u8; 3], into: &mut HashSet<u32>) {
+    let [kind, number, rest] = widths.map(usize::from);
+    if kind == 0 || number == 0 {
+        return;
+    }
+    // The reader takes one byte for the kind, whatever the table says.
+    for entry in table.chunks_exact(1 + number + rest) {
+        if entry[0] == 2 {
+            let number = entry[1..=number].iter();
+            into.insert(number.fold(0_u32, |n, b| n << 8 | u32::from(*b)));
+        }
+    }
+}
+
+/// A part of a file as it was found without the reader.
+struct Found<'a> {
+    number: Option<u32>,
+    dict: Dict<'a>,
+    /// Where its data begins.
+    at: usize,
+}
+
+/// Looks at the parts that hold other parts, which the reader unpacks as soon
+/// as it is asked for one of them. Gives how large they are together.
+fn looked_through(data: &[u8]) -> std::result::Result<usize, String> {
+    let damaged = || Err("it is damaged".to_owned());
+    let mut found: Vec<Found<'_>> = Vec::new();
+    let (mut at, mut end, mut searched) = (0, 0, 0_usize);
     while let Some(b) = data.get(at) {
         let rest = &data[at..];
         at += 1;
         match b {
-            b'O' if rest.starts_with(b"ObjStm") => limit = Some(MAX_PART),
-            b'X' if rest.starts_with(b"XRef") => limit = Some(MAX_PART),
-            // A name may be written so that it cannot be recognised.
-            b'#' if limit.is_none() => limit = Some(MAX_UNPACKED),
+            b'o' if rest.starts_with(b"obj") && !data[..at - 1].ends_with(b"end") => {
+                let from = after_blanks(data, at + 2);
+                searched += from - at;
+                if data.get(from..from + 2) == Some(b"<<") {
+                    if let Some(dict) = Dict::from_bytes(&data[from..]) {
+                        // With or without its brackets.
+                        let long = dict.data().len();
+                        let end = dict.data().as_ptr() as usize - data.as_ptr() as usize + long;
+                        let mut then = after_blanks(data, end);
+                        if data[then..].starts_with(b">>") {
+                            then = after_blanks(data, then + 2);
+                        }
+                        searched += then - from;
+                        if data[then..].starts_with(b"stream") {
+                            found.push(Found {
+                                number: object_number(&data[..at - 1]),
+                                dict,
+                                at: then + 6,
+                            });
+                        }
+                    } else {
+                        searched += data.len() - from;
+                    }
+                }
+            }
             b's' if rest.starts_with(b"stream") && !data[..at - 1].ends_with(b"end") => {
                 at += 5;
                 if end < at {
@@ -375,23 +508,72 @@ pub fn open(data: &FileBytes) -> std::result::Result<Source, String> {
                 }
                 // The reader looks for the end of each part anew.
                 searched = searched.saturating_add(end.saturating_sub(at));
-                if searched / 64 > data.len() {
-                    return Err("it is damaged".into());
-                }
-                let Some(limit) = limit.take() else {
-                    continue;
-                };
-                let blank = |b: &&u8| matches!(b, b'\r' | b'\n' | b' ' | b'\t');
-                let skip = data[at..].iter().take(16).take_while(blank).count();
-                let packed = data.get(at + skip..end).unwrap_or_default();
-                all += inflated(packed, limit, None).ok_or_else(large)?;
-                if all > MAX_UNPACKED {
-                    return Err(large());
-                }
             }
             _ => {}
         }
+        if searched / 64 > data.len() {
+            return damaged();
+        }
     }
+    let mut all = 0;
+    let mut keep = |part: &Found<'_>, keep: Option<&mut Vec<u8>>| {
+        let blank = |b: &&u8| matches!(b, b'\r' | b'\n' | b' ' | b'\t');
+        let packed = data.get(part.at..).unwrap_or_default();
+        let skip = packed.iter().take(16).take_while(blank).count();
+        let packed = &packed[skip..];
+        let Some(filters) = named(&part.dict) else {
+            return Err("it is packed in an unusual way".to_owned());
+        };
+        // The reader believes the length that is given if it fits, and looks
+        // for the end otherwise.
+        let end = find(packed, b"endstream", 0).unwrap_or(packed.len());
+        let end = match part.dict.get_raw::<u32>("Length") {
+            Some(MaybeRef::NotRef(long)) => end.max(long as usize),
+            Some(MaybeRef::Ref(_)) => packed.len(),
+            None => end,
+        };
+        let packed = &packed[..end.min(packed.len())];
+        let size = match (filters.as_slice(), keep) {
+            ([], Some(keep)) => {
+                keep.extend_from_slice(&packed[..packed.len().min(MAX_PART)]);
+                Some(packed.len())
+            }
+            ([Filter::Flate], Some(keep)) => inflated(packed, MAX_PART, Some(keep)),
+            _ => grown(packed, &filters, None, MAX_PART).map(|n| n.bytes),
+        };
+        all += size.unwrap_or(MAX_UNPACKED + 1);
+        (all <= MAX_UNPACKED).then_some(()).ok_or_else(large)
+    };
+    // The tables come first: only they say which parts hold others.
+    let mut holding = HashSet::new();
+    for part in &found {
+        if let Some(widths) = part.dict.get::<[u8; 3]>("W") {
+            let mut table = Vec::new();
+            keep(part, Some(&mut table))?;
+            holders(&table, widths, &mut holding);
+        }
+    }
+    for part in &found {
+        let says = part.dict.get::<Name<'_>>("Type");
+        if says.is_some_and(|t| *t == *b"ObjStm")
+            || part.number.is_none_or(|n| holding.contains(&n))
+        {
+            keep(part, None)?;
+        }
+    }
+    Ok(all)
+}
+
+fn large() -> String {
+    "its parts are too large once they are unpacked".to_owned()
+}
+
+/// Opens a file after looking whether it can be unpacked without harm.
+pub fn open(data: &FileBytes) -> std::result::Result<Source, String> {
+    if find(data, b"/Encrypt", 0).is_some() {
+        return Err("it is encrypted; save it without protection first".into());
+    }
+    let mut all = looked_through(data)?;
     // A mistake within the reader must not take the program with it.
     let pdf = catch_unwind(AssertUnwindSafe(|| {
         let pdf = Pdf::new(data.clone()).ok()?;
@@ -437,11 +619,13 @@ fn is_picture(stream: &Stream<'_>) -> bool {
 
 /// Draws a page, counted from 1. `name` is what messages call the file.
 pub fn read(engine: &mut Engine, source: &Source, number: u32, name: &str) -> Result<Drawing> {
-    let mut ways = HashMap::new();
-    let mut drawn = draw(engine, source, number, name, &mut ways)?;
+    let mut known = Known::default();
+    let mut drawn = draw(engine, source, number, name, &mut known)?;
     // Fonts that turn out to be damaged are used in another way.
     while drawn.again {
-        drawn = draw(engine, source, number, name, &mut ways)?;
+        let notes = drawn.notes;
+        drawn = draw(engine, source, number, name, &mut known)?;
+        drawn.notes.extend(notes);
     }
     for note in drawn.notes {
         engine.warn(format!("page {number} of the PDF \"{name}\" {note}"));
@@ -457,14 +641,27 @@ struct Drawn {
     again: bool,
 }
 
-/// Draws a page, with each font in the way that `ways` says. It puts the
-/// next way there if one does not work.
+/// A picture of a page, and how much larger it is drawn than it is.
+type Shown = Option<(Arc<Picture>, (f64, f64))>;
+
+/// What is known of a page from drawing it before.
+#[derive(Default)]
+struct Known {
+    /// Whether it cuts things to letters. `None` before it was weighed.
+    weighed: Option<bool>,
+    ways: HashMap<u128, Way>,
+    /// Its pictures, and stencils with their colours.
+    pictures: HashMap<(u128, [u8; 4]), Shown>,
+}
+
+/// Draws a page, with each font in the way that is known to work. It puts the
+/// next way there if one does not.
 fn draw(
     engine: &mut Engine,
     source: &Source,
     number: u32,
     name: &str,
-    ways: &mut HashMap<u128, Way>,
+    known: &mut Known,
 ) -> Result<Drawn> {
     let bad = |e: String| Error::Image(format!("the PDF \"{name}\" cannot be shown: {e}"));
     let pages = source.0.pages();
@@ -478,15 +675,16 @@ fn draw(
     if !(size.w >= 1.0 && size.h >= 1.0 && size.w <= 100_000.0 && size.h <= 100_000.0) {
         return Err(bad("its page has no usable size".into()));
     }
-    // The same part may be named many times.
-    let parts = page.raw().get::<Array<'_>>(b"Contents");
-    let mut all = 0_usize;
-    for part in parts.iter().flat_map(|p| p.iter::<Stream<'_>>()) {
-        let n = unpacked(&part, MAX_PART).map_or(usize::MAX, |n| n.bytes);
-        all = all.saturating_add(n).saturating_add(1);
-        if all > MAX_PART {
-            return Err(bad("what it draws is too large".into()));
-        }
+    if known.weighed.is_none() {
+        // A mistake within the reader must not take the program with it.
+        let weighed = catch_unwind(AssertUnwindSafe(|| {
+            Weigher::weigh(page, &Layers::of(page.xref())).map(|w| w.cuts)
+        }));
+        let cuts = weighed
+            .unwrap_or(Err("it is damaged"))
+            .map_err(|e| bad(e.into()))?;
+        known.weighed = Some(cuts);
+        engine.ticks(64)?;
     }
     let told: Arc<Mutex<BTreeSet<&'static str>>> = Arc::default();
     let sink = told.clone();
@@ -494,13 +692,15 @@ fn draw(
         warning_sink: Arc::new(move |w| {
             let note = match w {
                 InterpreterWarning::UnsupportedFont => "has letters of a font that cannot be read",
-                InterpreterWarning::ImageDecodeFailure => "has a picture that cannot be read",
+                InterpreterWarning::ImageDecodeFailure => UNREADABLE,
                 _ => return,
             };
             if let Ok(mut told) = sink.lock() {
                 told.insert(note);
             }
         }),
+        // Notes and the fields of forms are no part of what it shows.
+        render_content: RenderContent::PAGE,
         ..InterpreterSettings::default()
     };
     let cache = InterpreterCache::new();
@@ -521,10 +721,15 @@ fn draw(
         pieces: 0,
         fonts: Vec::new(),
         known: HashMap::new(),
-        ways: ways.clone(),
+        ways: known.ways.clone(),
         masks: HashMap::new(),
         tiles: HashMap::new(),
-        pictures: HashMap::new(),
+        pictures: std::mem::take(&mut known.pictures),
+        stencils: HashMap::new(),
+        layers_shown: Layers::of(page.xref()),
+        hidden: Vec::new(),
+        shaping: 0,
+        cuts: known.weighed == Some(true),
     };
     let done = catch_unwind(AssertUnwindSafe(|| {
         interpret_page(page, &mut context, &mut painter);
@@ -539,6 +744,7 @@ fn draw(
         painter.close();
     }
     let frame = painter.layers.pop().map(|l| l.frame).unwrap_or_default();
+    known.pictures = std::mem::take(&mut painter.pictures);
     let (mut notes, drawn) = (painter.notes, painter.drawn);
     let mut fonts = HashMap::new();
     let mut again = false;
@@ -548,7 +754,7 @@ fn draw(
         let font = finished.unwrap_or(made.font);
         if !is_usable(&font, made.widths.keys().copied()) {
             let next = if is_built { Way::Outlines } else { Way::Built };
-            ways.insert(made.key, next);
+            known.ways.insert(made.key, next);
             again = true;
         }
         if is_built {
@@ -556,12 +762,30 @@ fn draw(
         }
     }
     let mut inner = frame;
-    set_fonts(&mut inner, &fonts);
-    let mut frame = Frame::new(size);
+    if !fonts.is_empty() {
+        Finish {
+            fonts,
+            tiles: HashMap::new(),
+            masks: HashMap::new(),
+        }
+        .frame(&mut inner);
+    }
+    // A page may count in units that are larger than a point.
+    let unit = page.raw().get::<f32>("UserUnit").map_or(1.0, f64::from);
+    let unit = if (1e-3..=1e4).contains(&unit) {
+        unit
+    } else {
+        1.0
+    };
+    let whole = Size::new(size.w * unit, size.h * unit);
+    if whole.w.max(whole.h) > 100_000.0 {
+        return Err(bad("its page has no usable size".into()));
+    }
+    let mut frame = Frame::new(whole);
     put(
         &mut frame,
         inner,
-        Transform::IDENTITY,
+        Transform::scale(unit, unit),
         Some(rect_path(size)),
         None,
     );
@@ -579,24 +803,75 @@ fn draw(
 }
 
 /// Gives text the fonts that were finished last.
-fn set_fonts(frame: &mut Frame, fonts: &HashMap<usize, Font>) {
-    if fonts.is_empty() {
-        return;
+struct Finish {
+    fonts: HashMap<usize, Font>,
+    /// What was finished already, with what it was made from, by where that
+    /// lies in memory.
+    tiles: HashMap<usize, (Arc<Tile>, Arc<Tile>)>,
+    masks: HashMap<usize, (Arc<Frame>, Arc<Frame>)>,
+}
+
+impl Finish {
+    fn paint(&mut self, paint: &mut Paint) {
+        let Paint::Placed(placed) = paint else {
+            return;
+        };
+        let PlacedKind::Tile(tile) = &placed.kind else {
+            return;
+        };
+        let at = Arc::as_ptr(tile) as usize;
+        let new = if let Some((_, new)) = self.tiles.get(&at) {
+            new.clone()
+        } else {
+            let mut new = (**tile).clone();
+            if let Some(frame) = &mut new.frame {
+                self.frame(frame);
+            }
+            let new = Arc::new(new);
+            self.tiles.insert(at, (tile.clone(), new.clone()));
+            new
+        };
+        *placed = Arc::new(Placed {
+            ts: placed.ts,
+            kind: PlacedKind::Tile(new),
+        });
     }
-    for (_, item) in &mut frame.items {
-        match item {
-            Item::Text(run) => {
-                if let Some(font) = fonts.get(&run.font.id()) {
-                    run.font = font.clone();
+
+    fn frame(&mut self, frame: &mut Frame) {
+        for (_, item) in &mut frame.items {
+            match item {
+                Item::Text(run) => {
+                    if let Some(font) = self.fonts.get(&run.font.id()) {
+                        run.font = font.clone();
+                    }
+                    self.paint(&mut run.fill);
                 }
-            }
-            Item::Group(g) => {
-                set_fonts(&mut g.frame, fonts);
-                if let Some(mask) = g.effect.as_mut().and_then(|e| e.mask.as_mut()) {
-                    set_fonts(Arc::make_mut(&mut mask.frame), fonts);
+                Item::Shape(shape) => {
+                    if let Some(fill) = &mut shape.fill {
+                        self.paint(fill);
+                    }
+                    if let Some(stroke) = &mut shape.stroke {
+                        self.paint(&mut stroke.paint);
+                    }
                 }
+                Item::Group(g) => {
+                    self.frame(&mut g.frame);
+                    let Some(mask) = g.effect.as_mut().and_then(|e| e.mask.as_mut()) else {
+                        continue;
+                    };
+                    let at = Arc::as_ptr(&mask.frame) as usize;
+                    if let Some((_, new)) = self.masks.get(&at) {
+                        mask.frame = new.clone();
+                        continue;
+                    }
+                    let old = mask.frame.clone();
+                    let mut new = (*old).clone();
+                    self.frame(&mut new);
+                    mask.frame = Arc::new(new);
+                    self.masks.insert(at, (old, mask.frame.clone()));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -642,6 +917,9 @@ struct Made {
     built: Option<Glyphs>,
     /// The widths of all glyphs that were used.
     widths: BTreeMap<u16, f32>,
+    /// The boxes around the glyphs of the file. `None` for one without an
+    /// outline.
+    boxes: HashMap<u32, Option<Rect>>,
 }
 
 impl Made {
@@ -680,7 +958,7 @@ fn is_usable(font: &Font, used: impl Iterator<Item = u16>) -> bool {
     catch_unwind(|| subsetter::subset(data, 0, &glyphs).is_ok()).unwrap_or(false)
 }
 
-struct Painter<'e, 'f> {
+struct Painter<'e, 'f, 'p> {
     engine: &'e mut Engine<'f>,
     size: Size,
     layers: Vec<Layer>,
@@ -693,7 +971,16 @@ struct Painter<'e, 'f> {
     ways: HashMap<u128, Way>,
     masks: HashMap<u128, Arc<Frame>>,
     tiles: HashMap<u128, Arc<Tile>>,
-    pictures: HashMap<u128, Option<Arc<Picture>>>,
+    pictures: HashMap<(u128, [u8; 4]), Shown>,
+    /// Whether a stencil can be read without harm.
+    stencils: HashMap<u128, bool>,
+    layers_shown: Layers<'p>,
+    /// For each marked part that is open, whether a layer hides it.
+    hidden: Vec<bool>,
+    /// How many masks and patterns are being drawn within each other.
+    shaping: usize,
+    /// Whether letters are used to cut other things.
+    cuts: bool,
 }
 
 fn point(p: kurbo::Point) -> Point {
@@ -779,7 +1066,15 @@ fn even_scale(a: Affine) -> Option<f64> {
     ((x - y).abs() <= 1e-3 * x.max(y) && (a * c + b * d).abs() <= 1e-3 * x * y).then_some(x)
 }
 
-fn stroke(props: &StrokeProps, scale: f64, paint: Paint) -> Stroke {
+/// How much longer something can become at most.
+fn most_scale(a: Affine) -> f64 {
+    let [a, b, c, d, ..] = a.as_coeffs();
+    a.hypot(b).hypot(c.hypot(d))
+}
+
+/// A line whose measures are multiplied by `scale`. `later` says how much
+/// larger it gets on the page after that.
+fn stroke(props: &StrokeProps, scale: f64, later: f64, paint: Paint) -> Stroke {
     let sound = |v: f32| f64::from(if v.is_finite() { v } else { 0.0 });
     let dash: Vec<f64> = props
         .dash_array
@@ -790,7 +1085,7 @@ fn stroke(props: &StrokeProps, scale: f64, paint: Paint) -> Stroke {
     Stroke {
         paint,
         // A line without width is as thin as can be.
-        thickness: (sound(props.line_width).abs() * scale).max(0.05),
+        thickness: (sound(props.line_width).abs() * scale).max(0.05 / later.max(1e-6)),
         cap: match props.line_cap {
             kurbo::Cap::Butt => LineCap::Butt,
             kurbo::Cap::Round => LineCap::Round,
@@ -801,12 +1096,13 @@ fn stroke(props: &StrokeProps, scale: f64, paint: Paint) -> Stroke {
             kurbo::Join::Round => LineJoin::Round,
             kurbo::Join::Bevel => LineJoin::Bevel,
         },
-        dash: (dash.iter().sum::<f64>() > 1e-3).then(|| (dash, sound(props.dash_offset) * scale)),
+        dash: (dash.iter().sum::<f64>() * later > 1e-3)
+            .then(|| (dash, sound(props.dash_offset) * scale)),
         miter_limit: sound(props.miter_limit).clamp(1.0, 1000.0),
     }
 }
 
-impl<'a> Painter<'_, '_> {
+impl<'a> Painter<'_, '_, '_> {
     /// Ends the reading of the page. The reader of PDF files cannot be told
     /// to stop, so that the way out is that of a panic, without its message.
     fn stop(&mut self, e: Error) -> ! {
@@ -898,6 +1194,7 @@ impl<'a> Painter<'_, '_> {
             Some(frame) => frame.clone(),
             None => {
                 let size = self.size;
+                self.shaping += 1;
                 let frame = Arc::new(self.apart(size, |this| {
                     let ground = rgba(mask.background_color().to_rgba().components());
                     if !alpha && ground != Color::Rgb(0.0, 0.0, 0.0, 1.0) {
@@ -906,6 +1203,7 @@ impl<'a> Painter<'_, '_> {
                     }
                     mask.interpret(this);
                 }));
+                self.shaping -= 1;
                 self.masks.insert(key, frame.clone());
                 frame
             }
@@ -946,6 +1244,7 @@ impl<'a> Painter<'_, '_> {
         if pattern.shading.clip_path.is_some() {
             return None;
         }
+        self.look_at_clock();
         let encoded = pattern.encode();
         let EncodedShadingType::RadialAxial(shading) = &encoded.shading_type else {
             return None;
@@ -1006,12 +1305,27 @@ impl<'a> Painter<'_, '_> {
         let tile = match self.tiles.get(&key) {
             Some(tile) => tile.clone(),
             None => {
+                self.shaping += 1;
                 let inner = self.apart(step, |this| {
                     pattern.interpret(this, Affine::translate((-bbox.x0, -bbox.y0)));
                 });
+                self.shaping -= 1;
                 // A drawing larger than the step runs into its neighbours.
-                let times = |whole: f64, step: f64| ((whole / step) - 0.01).ceil().clamp(1.0, 4.0);
-                let (nx, ny) = (times(bbox.width(), step.w), times(bbox.height(), step.h));
+                let times = |whole: f64, step: f64| ((whole / step) - 0.01).ceil().max(1.0);
+                let (mut nx, mut ny) = (times(bbox.width(), step.w), times(bbox.height(), step.h));
+                if nx * ny > MAX_OVERLAPS {
+                    self.notes.insert(
+                        "has a pattern whose pieces overlap too often, which is not drawn in full",
+                    );
+                    nx = nx.min(MAX_OVERLAPS.sqrt());
+                    ny = ny.min(MAX_OVERLAPS.sqrt());
+                }
+                if let Err(e) = self
+                    .engine
+                    .spend(inner.weight().saturating_mul((nx * ny) as usize))
+                {
+                    self.stop(e);
+                }
                 let mut frame = Frame::new(step);
                 for j in 0..ny as usize {
                     for i in 0..nx as usize {
@@ -1030,10 +1344,6 @@ impl<'a> Painter<'_, '_> {
                             effect,
                         );
                     }
-                }
-                let weight = frame.weight();
-                if let Err(e) = self.engine.spend(weight) {
-                    self.stop(e);
                 }
                 let tile = Arc::new(Tile {
                     content: crate::model::Content(Vec::new()),
@@ -1149,7 +1459,7 @@ impl<'a> Painter<'_, '_> {
             return;
         };
         let wide = line.map_or(0.0, |s| {
-            f64::from(s.line_width) * by.determinant().abs().sqrt() * 2.0 + 1.0
+            f64::from(s.line_width).abs() * most_scale(by) * 2.0 + 1.0
         });
         // What lies beside the page does not come along.
         if to.x < -wide
@@ -1180,7 +1490,7 @@ impl<'a> Painter<'_, '_> {
             return;
         };
         if let Some(scale) = even_scale(by) {
-            let stroke = stroke(line, scale, ready.clone().unwrap_or_else(middle));
+            let stroke = stroke(line, scale, 1.0, ready.clone().unwrap_or_else(middle));
             self.top().push(
                 Point::ZERO,
                 Item::Shape(Shape {
@@ -1209,7 +1519,12 @@ impl<'a> Painter<'_, '_> {
                 path: outline(path, Affine::IDENTITY),
                 fill: ready.clone().filter(|_| fill.is_some()),
                 even_odd,
-                stroke: Some(stroke(line, 1.0, ready.unwrap_or_else(middle))),
+                stroke: Some(stroke(
+                    line,
+                    1.0,
+                    most_scale(by),
+                    ready.unwrap_or_else(middle),
+                )),
             }),
         );
         put(self.top(), inner, transform(by), None, None);
@@ -1236,7 +1551,7 @@ impl<'a> Painter<'_, '_> {
     }
 
     /// Looks whether a picture and its masks can be read without harm.
-    fn fits(&mut self, stream: &Stream<'_>, w: u32, h: u32, new: bool) -> bool {
+    fn fits(&mut self, stream: &Stream<'_>, w: u32, h: u32) -> bool {
         let masks = ["SMask", "Mask"].map(|name| stream.dict().get::<Stream<'_>>(name));
         let masks = masks.iter().flatten().map(|m| {
             let pixels = side(m, "Width", "W").saturating_mul(side(m, "Height", "H"));
@@ -1244,13 +1559,12 @@ impl<'a> Painter<'_, '_> {
         });
         let all = std::iter::once((stream, u64::from(w) * u64::from(h))).chain(masks);
         for (part, mut pixels) in all {
-            if new {
-                let Some(inner) = unpacked(part, MAX_UNPACKED) else {
-                    self.notes.insert(TOO_MANY);
-                    return false;
-                };
-                pixels = pixels.max(inner.pixels);
-            }
+            let inner = unpacked(part, MAX_UNPACKED).filter(|_| shared_fits(part));
+            let Some(inner) = inner else {
+                self.notes.insert(TOO_MANY);
+                return false;
+            };
+            pixels = pixels.max(inner.pixels);
             if !self.pixels(pixels) {
                 return false;
             }
@@ -1272,6 +1586,47 @@ impl<'a> Painter<'_, '_> {
             )));
         }
         true
+    }
+
+    /// A picture of one colour that is let through in some places.
+    fn stencil(&mut self, stencil: &hayro_interpret::StencilImage<'_, '_>, key: u128) -> Shown {
+        self.look_at_clock();
+        let mut found = None;
+        stencil.with_stencil(
+            |mask, paint| {
+                let color = match paint {
+                    PdfPaint::Color(c) => Some(c.to_rgba().to_rgba8()),
+                    PdfPaint::Pattern(_) => None,
+                };
+                found = Some((mask, color));
+            },
+            None,
+        );
+        let Some((mask, color)) = found else {
+            self.notes.insert(UNREADABLE);
+            return None;
+        };
+        let [r, g, b, a] = color.unwrap_or_else(|| {
+            self.notes
+                .insert("has a stencil filled with a pattern, which is drawn in grey");
+            [128, 128, 128, 255]
+        });
+        if let Some(known) = self.pictures.get(&(key, [r, g, b, a])) {
+            return known.clone();
+        }
+        let data = mask
+            .data
+            .iter()
+            .flat_map(|m| [r, g, b, (u16::from(*m) * u16::from(a) / 255) as u8])
+            .collect();
+        let scale = (
+            f64::from(mask.scale_factors.0),
+            f64::from(mask.scale_factors.1),
+        );
+        let made = self.picture(data, 4, mask.width, mask.height);
+        let made = made.map(|p| (p, scale));
+        self.pictures.insert((key, [r, g, b, a]), made.clone());
+        made
     }
 
     fn raster(
@@ -1305,6 +1660,10 @@ impl<'a> Painter<'_, '_> {
     /// which of them were not written.
     fn letters(&mut self, run: &GlyphRun<'_, 'a>, by: Affine, paint: &Paint) -> Vec<bool> {
         let mut left = vec![true; run.glyphs().len()];
+        // Words in a mask or a pattern are only a shape.
+        if self.shaping > 0 {
+            return left;
+        }
         // The text that is being written: its font, the way from its
         // coordinates to the page, and where its last glyph stands.
         let mut open: Option<(usize, Affine, f64, TextRun)> = None;
@@ -1318,7 +1677,7 @@ impl<'a> Painter<'_, '_> {
             }) else {
                 continue;
             };
-            if text.is_empty() || text.len() > 64 || text.contains(['\0', '\u{fffd}']) {
+            if text.is_empty() || text.len() > 64 || text.contains(has_no_place) {
                 continue;
             }
             let Some(font) = self.made(glyph) else {
@@ -1334,14 +1693,44 @@ impl<'a> Painter<'_, '_> {
             }
             let wide = glyph.advance_width().filter(|w| w.is_finite());
             let wide = wide.unwrap_or(500.0);
-            let Some(id) = self.fonts[font].glyph(glyph, wide) else {
+            let made = &mut self.fonts[font];
+            let number = glyph.glyph_id().to_u32();
+            // The first glyph of a font stands for those that are missing. It
+            // is no letter, whatever the file says.
+            if number == 0 && made.built.is_none() {
+                continue;
+            }
+            let Some(id) = made.glyph(glyph, wide) else {
                 continue;
             };
+            let around = *made.boxes.entry(number).or_insert_with(|| {
+                let path = glyph.outline();
+                (!path.elements().is_empty()).then(|| path.bounding_box())
+            });
             let wide = f64::from(wide);
             left[i] = false;
+            let blank = text.chars().all(char::is_whitespace);
+            let Some(around) = around.or_else(|| blank.then_some(Rect::ZERO)) else {
+                // Nobody can see it, so it must not stay as a word. Signs that
+                // only say where a line may end are no words.
+                if !text
+                    .chars()
+                    .all(|c| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'))
+                {
+                    self.notes.insert(UNSEEN);
+                }
+                continue;
+            };
             // What lies beside the page does not come along.
-            let reach = size * 2.0 + wide.abs() * a.hypot(b);
-            if x < -reach || y < -reach || x > self.size.w + reach || y > self.size.h + reach {
+            let around = at.transform_rect_bbox(around);
+            if !blank
+                && (around.x1 < 0.0
+                    || around.y1 < 0.0
+                    || around.x0 > self.size.w
+                    || around.y0 > self.size.h)
+                || blank && !(-size..=self.size.w + size).contains(&x)
+                || blank && !(-size..=self.size.h + size).contains(&y)
+            {
                 continue;
             }
             self.count(1);
@@ -1463,8 +1852,20 @@ impl<'a> Painter<'_, '_> {
             key,
             built,
             widths,
+            boxes: HashMap::new(),
         })
     }
+}
+
+/// Letters that cannot stand in a document as what they are: they have no
+/// meaning that others know, or turn or hide those around them. They are
+/// drawn as outlines.
+fn has_no_place(c: char) -> bool {
+    c.is_control() && !c.is_whitespace()
+        || matches!(u32::from(c),
+            0xe000..=0xf8ff | 0xf_0000.. | 0xfeff | 0xfff9..=0xfffd | 0x202a..=0x202e
+            | 0x2066..=0x2069 | 0xe_0000..=0xe_007f)
+        || u32::from(c) & 0xfffe == 0xfffe
 }
 
 fn is_sound(item: &PathItem) -> bool {
@@ -1766,8 +2167,20 @@ fn built(glyphs: &[Vec<u8>], widths: &BTreeMap<u16, f32>, id: usize) -> Option<V
     )
 }
 
-impl<'a> Device<'a> for Painter<'_, '_> {
+impl<'a> Device<'a> for Painter<'_, '_, '_> {
+    fn begin_marked_content(&mut self, _: &[u8], properties: Option<&Dict<'_>>) {
+        let hidden = properties.is_some_and(|p| self.layers_shown.hides(p));
+        self.hidden.push(hidden);
+    }
+
+    fn end_marked_content(&mut self) {
+        self.hidden.pop();
+    }
+
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        if self.is_hidden() {
+            return;
+        }
         self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
             this.shape(path, props.transform, &props.paint, mode);
         });
@@ -1813,9 +2226,19 @@ impl<'a> Device<'a> for Painter<'_, '_> {
     }
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if self.cuts {
+            // The outlines of these letters are kept to cut other things.
+            for positioned in run.glyphs() {
+                if let PdfGlyph::Outline(glyph) = &**positioned {
+                    self.count(glyph.outline().elements().len());
+                }
+            }
+        }
         if matches!(mode, DrawMode::Invisible) {
-            self.notes
-                .insert("has words that cannot be seen, which are left out");
+            self.notes.insert(UNSEEN);
+            return;
+        }
+        if self.is_hidden() {
             return;
         }
         self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
@@ -1853,62 +2276,41 @@ impl<'a> Device<'a> for Painter<'_, '_> {
 
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
         self.count(0);
-        let key = image.cache_key();
-        let (w, h) = (image.width(), image.height());
-        let stream = match &image {
-            Image::Stencil(s) => s.stream(),
-            Image::Raster(r) => r.stream(),
-        };
-        if !self.fits(stream, w, h, !self.pictures.contains_key(&key)) {
+        if self.is_hidden() {
             return;
         }
-        self.look_at_clock();
-        let mut scale = (1.0, 1.0);
-        let picture = match &image {
-            Image::Raster(raster) => match self.pictures.get(&key) {
-                Some(known) => known.clone().inspect(|p| {
-                    scale = (
-                        f64::from(w) / f64::from(p.width),
-                        f64::from(h) / f64::from(p.height),
-                    );
-                }),
-                None => {
-                    let made = self.raster(raster).map(|(p, sx, sy)| {
-                        scale = (sx, sy);
-                        p
-                    });
-                    self.pictures.insert(key, made.clone());
+        let (w, h) = (image.width(), image.height());
+        let key = image.cache_key();
+        let shown = match &image {
+            Image::Stencil(stencil) => {
+                let looked = self.stencils.get(&key).copied();
+                let fits = match looked {
+                    // To learn its colour it has to be read each time.
+                    Some(true) => self.pixels(u64::from(w) * u64::from(h) / 16),
+                    Some(false) => false,
+                    None => self.fits(stencil.stream(), w, h),
+                };
+                self.stencils.insert(key, fits);
+                fits.then(|| self.stencil(stencil, key)).flatten()
+            }
+            Image::Raster(raster) => {
+                if let Some(known) = self.pictures.get(&(key, [0; 4])) {
+                    known.clone()
+                } else {
+                    let mut made = None;
+                    if self.fits(raster.stream(), w, h) {
+                        self.look_at_clock();
+                        made = self.raster(raster).map(|(p, x, y)| (p, (x, y)));
+                        if made.is_none() {
+                            self.notes.insert(UNREADABLE);
+                        }
+                    }
+                    self.pictures.insert((key, [0; 4]), made.clone());
                     made
                 }
-            },
-            Image::Stencil(stencil) => {
-                let mut found = None;
-                stencil.with_stencil(|mask, paint| found = Some((mask, paint.clone())), None);
-                found.and_then(|(mask, paint)| {
-                    scale = (
-                        f64::from(mask.scale_factors.0),
-                        f64::from(mask.scale_factors.1),
-                    );
-                    let [r, g, b, a] = match &paint {
-                        PdfPaint::Color(c) => c.to_rgba().to_rgba8(),
-                        PdfPaint::Pattern(_) => {
-                            self.notes.insert(
-                                "has a stencil filled with a pattern, which is drawn in grey",
-                            );
-                            [128, 128, 128, 255]
-                        }
-                    };
-                    let data = mask
-                        .data
-                        .iter()
-                        .flat_map(|m| [r, g, b, (u16::from(*m) * u16::from(a) / 255) as u8])
-                        .collect();
-                    self.picture(data, 4, mask.width, mask.height)
-                })
             }
         };
-        let Some(picture) = picture else {
-            self.notes.insert("has a picture that cannot be read");
+        let Some((picture, scale)) = shown else {
             return;
         };
         let at = transform(props.transform * Affine::scale_non_uniform(scale.0, scale.1));
@@ -1940,7 +2342,11 @@ impl<'a> Device<'a> for Painter<'_, '_> {
     }
 }
 
-impl<'a> Painter<'_, '_> {
+impl<'a> Painter<'_, '_, '_> {
+    fn is_hidden(&self) -> bool {
+        self.hidden.contains(&true)
+    }
+
     /// Draws a glyph by its outline. The width of a line around it is that of
     /// the text, not of the glyph.
     fn outline_glyph(

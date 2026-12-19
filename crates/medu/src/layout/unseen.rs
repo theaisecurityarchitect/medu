@@ -5,7 +5,7 @@
 //! somebody puts words into a document that people do not notice and programs
 //! that read the file do.
 
-use crate::frame::{Frame, Item, Page, TextRun};
+use crate::frame::{Frame, Item, Page, PathItem, TextRun};
 use crate::geom::{Color, Point, Size, Transform};
 use crate::paint::Paint;
 
@@ -17,6 +17,8 @@ const NOTES: usize = 4;
 const COMPARISONS: usize = 3_000_000;
 /// The most things in drawings that are looked at, in a whole document.
 const DRAWN: usize = 2_000_000;
+/// The most lines an outline is looked at with that cuts something off.
+const LINES: usize = 20_000;
 /// How deep groups are followed.
 const DEPTH: usize = 256;
 
@@ -56,6 +58,125 @@ impl Area {
     fn touches(self, other: Self) -> bool {
         !self.cut(other).is_empty()
     }
+
+    fn holds(self, other: Self) -> bool {
+        let Self { from, to } = other;
+        self.from.x <= from.x && self.from.y <= from.y && self.to.x >= to.x && self.to.y >= to.y
+    }
+
+    /// Whether a straight line goes through it.
+    fn is_crossed(self, a: Point, b: Point) -> bool {
+        let (mut first, mut last) = (0.0_f64, 1.0_f64);
+        for (at, way, from, to) in [
+            (a.x, b.x - a.x, self.from.x, self.to.x),
+            (a.y, b.y - a.y, self.from.y, self.to.y),
+        ] {
+            if way.abs() < 1e-12 {
+                if at < from || at > to {
+                    return false;
+                }
+                continue;
+            }
+            let (s, t) = ((from - at) / way, (to - at) / way);
+            first = first.max(s.min(t));
+            last = last.min(s.max(t));
+        }
+        first <= last
+    }
+}
+
+/// What lets only a part through, beyond a box.
+enum Window {
+    /// An outline made of straight lines.
+    Outline(Vec<(Point, Point)>, bool),
+    /// The places where a mask lets something through.
+    Mask(Vec<Area>),
+}
+
+impl Window {
+    /// Whether something of a box may be seen through it.
+    fn shows(&self, area: Area) -> bool {
+        let (lines, even_odd) = match self {
+            Self::Mask(places) => return places.iter().any(|p| p.touches(area)),
+            Self::Outline(lines, even_odd) => (lines, *even_odd),
+        };
+        if lines.iter().any(|(a, b)| area.is_crossed(*a, *b)) {
+            return true;
+        }
+        // No line goes through it, so that all of it is inside or none.
+        let Point { x, y } = area.from;
+        let mut turns = 0;
+        for (a, b) in lines {
+            if (a.y <= y) != (b.y <= y) && a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x) > x {
+                turns += if b.y > a.y { 1 } else { -1 };
+            }
+        }
+        if even_odd { turns % 2 != 0 } else { turns != 0 }
+    }
+
+    fn weight(&self) -> usize {
+        match self {
+            Self::Mask(places) => places.len(),
+            Self::Outline(lines, _) => lines.len(),
+        }
+    }
+}
+
+/// What can be seen of something.
+#[derive(Clone, Copy)]
+struct View<'v> {
+    page: Area,
+    /// The box in which it can be seen.
+    seen: Area,
+    opacity: f64,
+    window: Option<&'v (Window, View<'v>)>,
+}
+
+/// An outline as straight lines on the page, if it is more than a box there.
+fn lines(path: &[PathItem], ts: Transform) -> Option<Vec<(Point, Point)>> {
+    let mut out = Vec::new();
+    let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+    for item in path {
+        match item {
+            PathItem::Move(p) => {
+                out.push((last, start));
+                (start, last) = (ts.apply(*p), ts.apply(*p));
+            }
+            PathItem::Line(p) => {
+                let p = ts.apply(*p);
+                out.push((last, p));
+                last = p;
+            }
+            PathItem::Cubic(a, b, c) => {
+                let [a, b, c] = [a, b, c].map(|p| ts.apply(*p));
+                let from = last;
+                for i in 1..=8 {
+                    let t = f64::from(i) / 8.0;
+                    let u = 1.0 - t;
+                    let on = |v: [f64; 4]| {
+                        u * u * u * v[0]
+                            + 3.0 * u * u * t * v[1]
+                            + 3.0 * u * t * t * v[2]
+                            + t * t * t * v[3]
+                    };
+                    let p = Point::new(on([from.x, a.x, b.x, c.x]), on([from.y, a.y, b.y, c.y]));
+                    out.push((last, p));
+                    last = p;
+                }
+            }
+            PathItem::Close => {
+                out.push((last, start));
+                last = start;
+            }
+        }
+        if out.len() > LINES {
+            return None;
+        }
+    }
+    out.push((last, start));
+    out.retain(|(a, b)| a != b);
+    let straight = |(a, b): &(Point, Point)| (a.x - b.x).abs() < 1e-6 || (a.y - b.y).abs() < 1e-6;
+    (out.len() != 4 || !out.iter().all(straight)).then_some(out)
 }
 
 /// Why a text is not seen.
@@ -97,6 +218,8 @@ struct Search {
     left: usize,
     /// How many more things in drawings are looked at.
     drawn: usize,
+    /// Whether there was too much to look at all of it.
+    unchecked: bool,
     /// What was found: the reason, the first page, the first words, and how
     /// many pieces there are.
     found: Vec<(Why, usize, String)>,
@@ -111,6 +234,7 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
         painted: Vec::new(),
         left: COMPARISONS,
         drawn: DRAWN,
+        unchecked: false,
         found: Vec::new(),
         counts: [0; Why::ALL.len()],
     };
@@ -127,7 +251,13 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
             from: Point::ZERO,
             to: Point::new(size.w, size.h),
         };
-        search.frame(&page.frame, Transform::IDENTITY, all, all, 0);
+        let view = View {
+            page: all,
+            seen: all,
+            opacity: 1.0,
+            window: None,
+        };
+        search.frame(&page.frame, Transform::IDENTITY, view, 0);
     }
     let mut notes: Vec<String> = Vec::new();
     for why in Why::ALL {
@@ -141,6 +271,12 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
         if more > 0 {
             notes.push(format!("{more} more texts: each {}", why.says()));
         }
+    }
+    if search.unchecked {
+        notes.push(
+            "the document has so many parts that not all text was checked for whether it can be seen"
+                .into(),
+        );
     }
     notes
 }
@@ -179,9 +315,20 @@ pub fn signs(text: &str) -> Option<String> {
     None
 }
 
+/// The box around a text on the page.
+fn text_area(run: &TextRun, ts: Transform) -> Area {
+    // Letters reach about this far above and below their line.
+    Area::of(
+        Point::new(0.0, -0.8 * run.size),
+        Point::new(run.width().max(0.01), 0.25 * run.size),
+        ts,
+    )
+}
+
 impl Search {
-    fn frame(&mut self, frame: &Frame, ts: Transform, page: Area, seen: Area, depth: usize) {
+    fn frame(&mut self, frame: &Frame, ts: Transform, view: View<'_>, depth: usize) {
         if depth > DEPTH {
+            self.unchecked = true;
             return;
         }
         for (at, item) in &frame.items {
@@ -189,19 +336,35 @@ impl Search {
             match item {
                 Item::Group(group) => {
                     let ts = ts.pre_concat(group.transform);
-                    let mut seen = seen;
+                    let mut view = view;
+                    let effect = group.effect.as_deref();
+                    let mut cut = None;
                     if let Some(clip) = &group.clip {
-                        seen = match crate::curve::bounds(clip) {
-                            Some((from, to)) => seen.cut(Area::of(from, to, ts)),
+                        view.seen = match crate::curve::bounds(clip) {
+                            Some((from, to)) => view.seen.cut(Area::of(from, to, ts)),
                             None => Area {
                                 from: Point::ZERO,
                                 to: Point::ZERO,
                             },
                         };
+                        let odd = effect.is_some_and(|e| e.even_odd);
+                        cut = lines(clip, ts).map(|lines| (Window::Outline(lines, odd), view));
                     }
-                    self.frame(&group.frame, ts, page, seen, depth + 1);
+                    if cut.is_some() {
+                        view.window = cut.as_ref();
+                    }
+                    view.opacity *= effect.map_or(1.0, |e| e.opacity);
+                    let mask = effect.and_then(|e| e.mask.as_ref()).map(|mask| {
+                        let mut places = Vec::new();
+                        self.lit(&mask.frame, ts, view.seen, mask.alpha, &mut places, depth);
+                        (Window::Mask(places), view)
+                    });
+                    if mask.is_some() {
+                        view.window = mask.as_ref();
+                    }
+                    self.frame(&group.frame, ts, view, depth + 1);
                 }
-                Item::Text(run) => self.text(run, ts, page, seen),
+                Item::Text(run) => self.text(run, ts, view),
                 Item::Shape(shape) => {
                     let filled = shape.fill.as_ref().is_some_and(|fill| !self.is_paper(fill));
                     if filled && let Some((from, to)) = crate::curve::bounds(&shape.path) {
@@ -213,20 +376,120 @@ impl Search {
                     let area = Area::of(Point::ZERO, Point::new(w, h), ts);
                     // The letters of a drawing are text like any other.
                     match &image.picture.drawing {
-                        Some(drawing) if self.drawn >= drawing.items => {
+                        Some(drawing) if self.drawn < drawing.items => self.unchecked = true,
+                        Some(drawing) => {
                             self.drawn -= drawing.items;
                             let own = drawing.frame.size;
                             if own.w > 0.0 && own.h > 0.0 {
                                 let ts = ts.pre_concat(Transform::scale(w / own.w, h / own.h));
-                                self.frame(&drawing.frame, ts, page, seen.cut(area), depth + 1);
+                                let view = View {
+                                    seen: view.seen.cut(area),
+                                    ..view
+                                };
+                                self.frame(&drawing.frame, ts, view, depth + 1);
                             }
                         }
-                        _ => self.painted.push(area),
+                        None => self.painted.push(area),
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    /// The places where a mask lets something through.
+    fn lit(
+        &mut self,
+        mask: &Frame,
+        ts: Transform,
+        seen: Area,
+        alpha: bool,
+        out: &mut Vec<Area>,
+        depth: usize,
+    ) {
+        if depth > DEPTH || self.drawn < mask.items.len() {
+            self.unchecked = true;
+            out.push(seen);
+            return;
+        }
+        self.drawn -= mask.items.len();
+        // Whether something is let through where a paint is.
+        let bright = |paint: &Paint| match paint {
+            Paint::Solid(color) => {
+                let [r, g, b, a] = color.to_rgba();
+                a > 0.01 && (alpha || 0.3 * r + 0.59 * g + 0.11 * b > 0.02)
+            }
+            _ => true,
+        };
+        for (at, item) in &mask.items {
+            let ts = ts.pre_concat(Transform::translate(at.x, at.y));
+            match item {
+                Item::Group(group) => {
+                    let ts = ts.pre_concat(group.transform);
+                    let mut seen = seen;
+                    if let Some(clip) = &group.clip {
+                        match crate::curve::bounds(clip) {
+                            Some((from, to)) => seen = seen.cut(Area::of(from, to, ts)),
+                            None => continue,
+                        }
+                    }
+                    if group.effect.as_ref().is_none_or(|e| e.opacity > 0.01) && !seen.is_empty() {
+                        self.lit(&group.frame, ts, seen, alpha, out, depth + 1);
+                    }
+                }
+                Item::Text(run) => {
+                    if bright(&run.fill) || run.stroke.is_some() {
+                        out.push(text_area(run, ts).cut(seen));
+                    }
+                }
+                Item::Shape(shape) => {
+                    let Some((from, to)) = crate::curve::bounds(&shape.path) else {
+                        continue;
+                    };
+                    let wide = shape.stroke.as_ref().filter(|s| bright(&s.paint));
+                    let area = Area::of(from, to, ts);
+                    if shape.fill.as_ref().is_some_and(&bright) || wide.is_some() {
+                        let more = wide.map_or(0.0, |s| s.thickness);
+                        let (from, to) = (
+                            Point::new(from.x - more, from.y - more),
+                            Point::new(to.x + more, to.y + more),
+                        );
+                        out.push(Area::of(from, to, ts).cut(seen));
+                    } else if let Some(Paint::Solid(black)) = &shape.fill
+                        && !alpha
+                        && black.alpha() >= 1.0
+                        && lines(&shape.path, ts).is_none()
+                    {
+                        // What was let through before is covered again.
+                        let area = area.cut(seen);
+                        out.retain(|a| !area.holds(*a));
+                    }
+                }
+                Item::Image(image) => {
+                    let Size { w, h } = image.size;
+                    out.push(Area::of(Point::ZERO, Point::new(w, h), ts).cut(seen));
+                }
+                _ => {}
+            }
+        }
+        out.retain(|a| !a.is_empty());
+    }
+
+    /// Whether something of a box is let through by all that is around it.
+    fn is_shown(&mut self, area: Area, view: View<'_>) -> bool {
+        let mut next = view.window;
+        while let Some((window, outer)) = next {
+            if self.left < window.weight() {
+                self.unchecked = true;
+                return true;
+            }
+            self.left -= window.weight();
+            if !window.shows(area) {
+                return false;
+            }
+            next = outer.window;
+        }
+        true
     }
 
     /// Whether a paint is the colour of the paper, or none at all.
@@ -241,28 +504,26 @@ impl Search {
         color.alpha() <= 0.01 || self.paper.is_some_and(|paper| near(*color, paper))
     }
 
-    fn text(&mut self, run: &TextRun, ts: Transform, page: Area, seen: Area) {
+    fn text(&mut self, run: &TextRun, ts: Transform, view: View<'_>) {
         if run.text.chars().all(char::is_whitespace) {
             return;
         }
-        // Letters reach about this far above and below their line.
-        let area = Area::of(
-            Point::new(0.0, -0.8 * run.size),
-            Point::new(run.width().max(0.01), 0.25 * run.size),
-            ts,
-        );
+        let area = text_area(run, ts);
         let scale = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
         let outlined = run
             .stroke
             .as_ref()
             .is_some_and(|s| !self.is_paper(&s.paint));
         let clear = matches!(&run.fill, Paint::Solid(color) if color.alpha() <= 0.01);
-        let why = if !area.touches(page) {
+        let faded = view.opacity <= 0.01;
+        let why = if !area.touches(view.page) {
             Why::Outside
-        } else if !area.touches(seen) {
+        } else if !area.touches(view.seen) || !self.is_shown(area, view) {
             Why::CutOff
         } else if run.size * scale < SMALLEST {
             Why::Small
+        } else if faded {
+            Why::SeeThrough
         } else if outlined {
             return;
         } else if clear {
@@ -283,9 +544,10 @@ impl Search {
     }
 
     /// Whether something was painted where a text stands. Once that was asked
-    /// too often the answer is yes.
+    /// too often the answer is yes, and a note says so.
     fn lies_on_something(&mut self, area: Area) -> bool {
         if self.left < self.painted.len() {
+            self.unchecked = true;
             return true;
         }
         self.left -= self.painted.len();

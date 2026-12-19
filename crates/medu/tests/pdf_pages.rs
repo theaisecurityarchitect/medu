@@ -402,7 +402,7 @@ fn content_that_repeats_itself_ends() {
         })
         .collect();
     let e = refused(page("/X Do", "/XObject<</X 5 0 R>>", &forms));
-    assert!(e.contains("draws more than"), "{e}");
+    assert!(e.contains("too large"), "{e}");
 
     // One part of 20 MB is drawn a thousand times.
     let e = refused(file(&[
@@ -518,4 +518,359 @@ fn changed_files_never_crash() {
             assert!(!e.contains("panic"), "{e}");
         }
     }
+}
+
+/// Parts that are used again and again are counted before they are drawn.
+#[test]
+fn what_a_page_costs_is_known_before() {
+    let start = Instant::now();
+    let large = packed(&vec![b' '; 30 << 20]);
+    let flate = |about: &str| part(&format!("/Filter/FlateDecode{about}"), &large);
+    let form = "/Subtype/Form/BBox[0 0 9 9]";
+    let group = "/Subtype/Form/BBox[0 0 9 9]/Group<</S/Transparency/CS/DeviceGray>>";
+    let mask = "/ExtGState<</G<</SMask<</S/Luminosity/G 5 0 R>>>>>>";
+    let letters = "/Font<</F<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]\
+        /FirstChar 65/LastChar 65/Widths[1]/Encoding<</Differences[65/a]>>/CharProcs<</a 5 0 R>>>>>>";
+    for (content, resources, object) in [
+        ("/X Do ".repeat(50), "/XObject<</X 5 0 R>>", flate(form)),
+        ("/G gs ".repeat(50), mask, flate(group)),
+        (
+            format!("BT /F 9 Tf ({}) Tj ET", "A".repeat(50)),
+            letters,
+            flate(""),
+        ),
+        // What calls itself a picture is measured as what it is used for.
+        (
+            "/X Do".into(),
+            "/XObject<</X 5 0 R>>",
+            part(
+                &format!("{form}/Filter/FlateDecode"),
+                &packed(&vec![b' '; 40 << 20]),
+            ),
+        ),
+    ] {
+        let e = refused(page(&content, resources, &[object]));
+        assert!(e.contains("too large"), "{resources}: {e}");
+    }
+    // Functions that name each other twice, 30 deep.
+    let chain: Vec<_> = (0..30)
+        .map(|i| {
+            let n = 6 + i;
+            format!(
+                "<</FunctionType 3/Domain[0 1]/Bounds[.5]/Encode[0 1 0 1]/Functions[{n} 0 R {n} 0 R]>>"
+            )
+            .into_bytes()
+        })
+        .chain([b"<</FunctionType 2/Domain[0 1]/N 1/C0[0 0 0]/C1[1 1 1]>>".to_vec()])
+        .collect();
+    let gradient =
+        "/Shading<</S<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 9 0]/Function 5 0 R>>>>";
+    let e = refused(page("/S sh", gradient, &chain));
+    assert!(e.contains("too large"), "{e}");
+    // All letters of a text are held at once.
+    let long = format!("BT /F 9 Tf ({}) Tj ET", "A".repeat(2 << 20));
+    let e = refused(page(&long, HELVETICA, &[]));
+    assert!(e.contains("too many letters"), "{e}");
+    let cut = format!("BT 7 Tr /F 9 Tf ({}) Tj ET", "A".repeat(5000));
+    let e = refused(page(&cut, HELVETICA, &[]));
+    assert!(e.contains("shape of letters"), "{e}");
+    // A form with the names of the page around it.
+    let own = part("/Subtype/Form/BBox[0 0 9 9]", b"/X Do");
+    let e = refused(page("/X Do", "/XObject<</X 5 0 R>>", &[own]));
+    assert!(e.contains("draws itself"), "{e}");
+    // The same small parts many times are no harm.
+    let dot = part(form, b"1 0 0 rg 0 0 5 5 re f");
+    let many = "q 1 0 0 1 90 40 cm /X Do Q ".repeat(5000);
+    let (seen, _) = pixels(page(&many, "/XObject<</X 5 0 R>>", &[dot]));
+    assert_eq!(at(&seen, 92, 57), [255, 0, 0]);
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+/// Parts that hold other parts are unpacked by the reader as soon as it is
+/// asked for one of them, whatever they say about themselves.
+#[test]
+fn parts_that_hold_others_are_measured_first() {
+    let bomb = packed(&packed(&vec![b' '; 100 << 20]));
+    let hex: String = bomb.iter().map(|b| format!("{b:02x}")).collect();
+    for (about, data) in [
+        (
+            "/Type/ObjStm/Filter[/FlateDecode/FlateDecode]",
+            bomb.clone(),
+        ),
+        (
+            "/Type/Obj#53tm/Filter[/FlateDecode/FlateDecode]",
+            bomb.clone(),
+        ),
+        (
+            "/Type/ObjStm/Filter[/AHx/Fl/Fl]",
+            format!("{hex}>").into_bytes(),
+        ),
+    ] {
+        let holder = part(&format!("{about}/N 1/First 4"), &data);
+        let e = refused(page("", "", &[holder]));
+        assert!(e.contains("too large"), "{about}: {e}");
+    }
+    // Only the table of all parts says what this one is.
+    let mut data = b"%PDF-1.7\n".to_vec();
+    let mut places = Vec::new();
+    for object in [
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        part(
+            "/Subtype/Image/Width 9/Height 9/Filter[/FlateDecode/FlateDecode]/N 1/First 4",
+            &bomb,
+        ),
+    ] {
+        places.push(data.len() as u32);
+        data.extend(format!("{} 0 obj", [1, 4][places.len() - 1]).bytes());
+        data.extend(object);
+        data.extend(b"endobj\n");
+    }
+    let start = data.len();
+    let mut table = vec![0; 7];
+    for (kind, a, b) in [(1, places[0], 0), (2, 4, 0), (2, 4, 1), (1, places[1], 0)] {
+        table.push(kind);
+        table.extend(u32::to_be_bytes(a));
+        table.extend(u16::to_be_bytes(b));
+    }
+    data.extend(b"5 0 obj");
+    data.extend(part("/W[1 4 2]/Size 5/Root 1 0 R", &table));
+    data.extend(format!("endobj\nstartxref\n{start}\n%%EOF").bytes());
+    let e = refused(data);
+    assert!(e.contains("too large"), "{e}");
+}
+
+/// A font whose letters say something else than they show.
+fn says(text: &str) -> (String, Vec<u8>) {
+    let hex: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+    let map = format!(
+        "/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <00> <ff> \
+         endcodespacerange 2 beginbfchar <20> <{hex}> <41> <{hex}> endbfchar endcmap end"
+    );
+    (
+        "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode 5 0 R>>>>".into(),
+        part("", map.as_bytes()),
+    )
+}
+
+/// All that the streams of a PDF say, unpacked, in small letters.
+fn streams(pdf: &[u8]) -> String {
+    use std::io::Read;
+    let mut all = String::new();
+    let mut rest = pdf;
+    while let Some(i) = rest.windows(7).position(|w| w == b"stream\n") {
+        rest = &rest[i + 7..];
+        let mut out = Vec::new();
+        let _ = flate2::read::ZlibDecoder::new(rest).read_to_end(&mut out);
+        all.push_str(&String::from_utf8_lossy(&out).to_lowercase());
+    }
+    all
+}
+
+#[test]
+fn words_that_nobody_sees_stay_behind() {
+    let shows = |content: &str, text: &str| -> bool {
+        let (font, map) = says(text);
+        let out = pdf(&doc(1), page(content, &font, &[map]));
+        // The names of all letters are in the tables of the fonts.
+        let found = streams(&out);
+        found.contains(
+            &text
+                .encode_utf16()
+                .map(|u| format!("{u:04x}"))
+                .collect::<String>(),
+        )
+    };
+    assert!(shows("BT /F 20 Tf 10 40 Td (A) Tj ET", "SECRET"));
+    for (content, text) in [
+        // A blank that says something.
+        ("BT /F 20 Tf 10 40 Td ( ) Tj ET", "SECRET"),
+        // A letter just beside the page, in a text that begins on it.
+        ("BT /F 20 Tf 10 40 Td [(B) -11000 (A)] TJ ET", "SECRET"),
+        // Signs that turn others, or that have no meaning.
+        ("BT /F 20 Tf 10 40 Td (A) Tj ET", "\u{202e}ab"),
+        ("BT /F 20 Tf 10 40 Td (A) Tj ET", "\u{e0041}"),
+        ("BT /F 20 Tf 10 40 Td (A) Tj ET", "\u{feff}"),
+        ("BT /F 20 Tf 10 40 Td (A) Tj ET", "\u{e000}"),
+    ] {
+        assert!(!shows(content, text), "{content} {text:?}");
+    }
+    let (font, map) = says("SECRET");
+    let data = page("BT /F 20 Tf 10 40 Td ( ) Tj ET", &font, &[map]);
+    let (_, warnings) = draw(&doc(1), data, PageFormat::Svg).unwrap();
+    assert!(warnings[0].contains("cannot be seen"), "{warnings:?}");
+}
+
+#[test]
+fn words_behind_something_are_reported() {
+    let text = "BT /F 14 Tf 10 50 Td (Pay twice) Tj ET";
+    let form = part(
+        &format!(
+            "/Subtype/Form/BBox[0 0 200 100]/Group<</S/Transparency>>/Resources<<{HELVETICA}>>"
+        ),
+        text.as_bytes(),
+    );
+    let black = |inner: &[u8]| {
+        part(
+            "/Subtype/Form/BBox[0 0 200 100]/Group<</S/Transparency/CS/DeviceGray>>",
+            inner,
+        )
+    };
+    let object = "/XObject<</X 5 0 R>>/ExtGState<</G<</ca 0>>>>";
+    let masked = format!("{HELVETICA}/ExtGState<</G<</SMask<</S/Luminosity/G 5 0 R>>>>>>");
+    let corner = "q 0 0 m 200 0 l 200 5 l 0 5 l 0 100 l -1 100 l h W n";
+    for (content, resources, objects, expected) in [
+        (
+            "/G gs /X Do".to_owned(),
+            object,
+            vec![form.clone()],
+            "see-through",
+        ),
+        ("/X Do".into(), object, vec![form], ""),
+        (
+            format!("/G gs {text}"),
+            &masked,
+            vec![black(b"")],
+            "cut off",
+        ),
+        (
+            format!("/G gs {text}"),
+            &masked,
+            vec![black(b"1 g 0 0 200 100 re f 0 g 0 0 200 100 re f")],
+            "cut off",
+        ),
+        (
+            format!("/G gs {text}"),
+            &masked,
+            vec![black(b"1 g 0 40 99 30 re f")],
+            "",
+        ),
+        (format!("{corner} {text} Q"), HELVETICA, vec![], "cut off"),
+        (
+            format!("q 0 0 m 200 0 l 100 100 l h W n {text} Q"),
+            HELVETICA,
+            vec![],
+            "",
+        ),
+    ] {
+        let (_, warnings) = draw(
+            &doc(1),
+            page(&content, resources, &objects),
+            PageFormat::Svg,
+        )
+        .unwrap();
+        let found = warnings.iter().any(|w| w.contains(expected));
+        assert!(
+            if expected.is_empty() {
+                warnings.is_empty()
+            } else {
+                found
+            },
+            "{content}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn notes_and_hidden_layers_stay_behind() {
+    let red = b"1 0 0 rg 0 0 200 100 re f";
+    let note = "/Annots[<</Type/Annot/Subtype/Stamp/Rect[0 0 200 100]/AP<</N 5 0 R>>>>]";
+    let look = part("/Subtype/Form/BBox[0 0 200 100]", red);
+    let data = page_with(b"", "", note, &[look]);
+    assert_eq!(at(&pixels(data).0, 100, 50), [255; 3]);
+
+    let layered = |rule: &str, content: &str| {
+        file(&[
+            b"<</Type/Catalog/Pages 2 0 R/OCProperties<</OCGs[5 0 R]/D<</OFF[5 0 R]>>>>>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents 4 0 R\
+              /Resources<</Properties<</L 6 0 R>>/XObject<</X 7 0 R>>>>>>"
+                .to_vec(),
+            part("", content.as_bytes()),
+            b"<</Type/OCG/Name(Off)>>".to_vec(),
+            format!("<</Type/OCMD/VE{rule}>>").into_bytes(),
+            part("/Subtype/Form/BBox[0 0 200 100]/OC 6 0 R", red),
+        ])
+    };
+    let marked = "/OC /L BDC 1 0 0 rg 0 0 200 100 re f EMC";
+    for (rule, shown) in [
+        ("[/Not 5 0 R]", true),
+        ("[/Not[/Not 5 0 R]]", false),
+        ("[/And 5 0 R[/Not 5 0 R]]", false),
+        ("[/Or 5 0 R[/Not 5 0 R]]", true),
+    ] {
+        let color = if shown { [255, 0, 0] } else { [255; 3] };
+        assert_eq!(
+            at(&pixels(layered(rule, marked)).0, 100, 50),
+            color,
+            "{rule}"
+        );
+        let form = draw(&doc(1), layered(rule, "/X Do"), PageFormat::Svg);
+        assert_eq!(form.is_ok(), shown, "{rule}");
+    }
+}
+
+#[test]
+fn lines_patterns_and_sizes_are_those_of_the_file() {
+    // A line that is wide in one direction only, and begins beside the page.
+    let (wide, _) = pixels(page(
+        "q 100 0 0 .01 0 0 cm 10 w -1 0 m -1 20000 l S Q",
+        "",
+        &[],
+    ));
+    assert_eq!(at(&wide, 100, 50), [0; 3]);
+    // Thin lines stay thin where the units are large.
+    let (thin, _) = pixels(page(
+        "q 1000 0 0 500 0 0 cm .001 w 0 .1 m .2 .1 l S Q",
+        "",
+        &[],
+    ));
+    assert!(at(&thin, 100, 48)[0] > 200, "{:?}", at(&thin, 100, 48));
+    // So do dashes: half of it is empty.
+    let dashes = "q 1000 0 0 900 0 0 cm .05 w [.02 .02] 0 d 0 .05 m .2 .05 l S Q";
+    let (dashed, _) = pixels(page(dashes, "", &[]));
+    assert_eq!(
+        (at(&dashed, 10, 50), at(&dashed, 30, 50)),
+        ([0; 3], [255; 3])
+    );
+    // Ten pieces of a pattern lie over each other.
+    let tile = part(
+        "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 100 100]/XStep 10/YStep 100/Resources<<>>",
+        b"1 0 0 rg 90 0 5 100 re f",
+    );
+    let fill = "/Pattern cs /P scn 0 0 200 100 re f";
+    let (tiled, _) = pixels(page(fill, "/Pattern<</P 5 0 R>>", &[tile]));
+    assert_eq!(
+        (at(&tiled, 92, 50), at(&tiled, 97, 50)),
+        ([255, 0, 0], [255; 3])
+    );
+    // Words in a pattern.
+    let words = part(
+        &format!(
+            "/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50\
+             /Resources<<{HELVETICA}>>"
+        ),
+        b"BT /F 10 Tf 5 5 Td (Word) Tj ET",
+    );
+    let data = page(fill, "/Pattern<</P 5 0 R>>", &[words]);
+    assert!(pdf(&doc(1), data).starts_with(b"%PDF"));
+    // Units of two points.
+    let natural = json!({ "medu": 1, "page": { "width": 500, "height": 500, "margin": 0 },
+        "content": [{ "type": "image", "src": "a.pdf", "alt": "A page" }] });
+    let data = page_with(b"0 0 200 100 re f", "", "/UserUnit 2", &[]);
+    let (svg, _) = draw(&natural, data, PageFormat::Svg).unwrap();
+    let svg = String::from_utf8(svg).unwrap();
+    assert!(svg.contains("400"), "{svg}");
+}
+
+/// A picture that is shown often is read once, and counts once.
+#[test]
+fn pictures_count_once() {
+    let picture = part(
+        "/Subtype/Image/Width 2000/Height 2000/ColorSpace/DeviceGray/BitsPerComponent 1\
+         /Filter/FlateDecode",
+        &packed(&vec![0; 250 * 2000]),
+    );
+    let content = "q 10 0 0 10 95 45 cm /I Do Q ".repeat(100);
+    let (seen, warnings) = pixels(page(&content, "/XObject<</I 5 0 R>>", &[picture]));
+    assert_eq!((at(&seen, 100, 50), warnings.len()), ([0; 3], 0));
 }

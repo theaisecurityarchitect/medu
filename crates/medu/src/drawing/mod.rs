@@ -11,6 +11,8 @@ mod paint;
 #[cfg(feature = "pdf-pages")]
 pub mod pdf;
 mod text;
+#[cfg(feature = "pdf-pages")]
+mod weigh;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
