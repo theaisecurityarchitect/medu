@@ -476,6 +476,78 @@ fn files_that_can_be_read_in_two_ways_are_not_signed() {
 }
 
 #[test]
+fn files_that_programs_show_in_different_ways_are_not_signed() {
+    let all = signers();
+    let sign = |parts: &[&str]| sign(&file(parts, ""), &all[1].0, &about(None));
+    let parts = [
+        "<</Type/Catalog/Pages 2 0 R/AcroForm 4 0 R>>",
+        "<</Type/Pages/Count 2/Kids[3 0 R 8 0 R]>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 90.5 90]/Annots[5 0 R 6 0 R]\
+         /Resources<</XObject<</x 7 0 R>>>>>>",
+        "<</Fields[5 0 R]>>",
+        "<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(1)/Rect[0 0 9 9]/F 4/AP<</N 7 0 R>>>>",
+        "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4\
+         /A<</S/URI/URI(https://example.com)>>>>",
+        "<</Subtype/Form/BBox[0 0 9 9]/Length 1>>\nstream\nq\nendstream",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 90 90]>>",
+        "<</X 9 0 R>>",
+    ];
+    let good = &parts[..8];
+    sign(good).unwrap();
+    for (i, from, to) in [
+        // What a part says of itself is not what leads to it.
+        (0, "/Type/Catalog", "/URI<</Base(http://example.com/)>>"),
+        (0, "/Type/Catalog", "/Type/Catalog/PageMode/FullScreen"),
+        (
+            0,
+            "/Type/Catalog",
+            "/Type/Catalog/Names<</JavaScript 4 0 R>>",
+        ),
+        (7, "/Type/Page", "/Rotate 90"),
+        (7, "/Type/Page", "/Type/Page/CropBox[0 0 9 9]"),
+        (5, "/Type/Annot/Subtype/Link", "/Subtype/Movie"),
+        (5, "/Subtype/Link", "/Subtype/Link/PA<</S/URI>>"),
+        // A tree of pages that does not fit together.
+        (1, "/Count 2", "/Count 1"),
+        (1, "/Count 2", "/Count 9"),
+        (1, "8 0 R]", "8 0 R 3 0 R]"),
+        (1, "8 0 R]", "null]"),
+        (7, "/Parent 2 0 R", "/Parent 3 0 R"),
+        // Numbers and words that programs read in their own ways.
+        (7, "90 90]", "90 90-40]"),
+        (7, "90 90]", "90 --40]"),
+        (7, "90 90]", "90 4e2]"),
+        (7, "90 90]", "90 foo]"),
+        (7, "90 90]", "+90 90]"),
+        (3, "[5 0 R]", "[+5 0 R]"),
+        (3, "[5 0 R]", "[05 0 R]"),
+        // Fields and notes that the program draws, hides or does not list.
+        (4, "/AP<</N 7 0 R>>", ""),
+        (4, "/N 7 0 R", "/D 7 0 R"),
+        (4, "/F 4", "/F 36"),
+        (4, "/F 4", "/F 2"),
+        (5, "/Subtype/Link", "/Subtype/FreeText/DA(x)/Contents(x)"),
+        (3, "[5 0 R]", "[]"),
+        // Addresses that open something here.
+        (5, "https://example.com", "javascript:app.alert\\(1\\)"),
+        (5, "https://example.com", "file:///x"),
+        (5, "/S/URI/URI(https://example.com)", "/S/Launch/F(x)"),
+        (6, "/Subtype/Form", "/Subtype/PS"),
+    ] {
+        let mut parts = good.to_vec();
+        let changed = parts[i].replace(from, to);
+        assert_ne!(changed, parts[i], "{from}");
+        parts[i] = &changed;
+        assert!(sign(&parts).is_err(), "{from} -> {to}");
+    }
+    // The word that says what it does is kept somewhere else.
+    let mut more = parts.to_vec();
+    more[5] = "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4/A<</S 9 0 R/F(x)>>>>";
+    more[8] = "/Launch";
+    assert!(sign(&more).is_err());
+}
+
+#[test]
 fn a_second_signature_does_not_repeat_the_first_field() {
     let field = |name: &str| json!({ "type": "field", "name": name, "kind": "signature" });
     let start = render(json!({}), json!([field("buyer"), field("seller")]));

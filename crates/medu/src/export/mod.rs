@@ -11,5 +11,7 @@ pub mod pdf;
 pub(crate) mod pixels;
 pub(crate) mod raster;
 pub(crate) mod revise;
+#[cfg(feature = "signatures")]
+mod sound;
 mod svg;
 mod tags;

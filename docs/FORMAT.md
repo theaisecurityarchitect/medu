@@ -1706,11 +1706,14 @@ A web page has no pages, so some things are not there or differ:
 
 - Of headers and footers, what they say that is nowhere else, such as a bank
   account, stands once at the top and at the end; it is taken from the first
-  page where they say something. Page numbers, watermarks and line numbers are
-  left out, also the page numbers in a table of contents. "See page 3" still
+  page where they say something. The elements for page numbers with up to two
+  words beside them, watermarks and line numbers are
+  left out, also the pages in a table of contents. "See page 3" still
   names the page of the PDF.
 - Columns, grids for layout and things placed freely follow each other in the
   order of the document. Turned, scaled and slanted text stands upright.
+- In a `figure` with a drawing the text beside it is drawn as well; it is also
+  a part of what the drawing says in words, and its links follow below.
 - Boxes, cells and shapes that hold text keep their ground, blocks and boxes
   also their border; shapes without text are left out unless they stand in a
   `figure`. Tables get thin lines of their own instead of those you chose.

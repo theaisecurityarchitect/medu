@@ -10,14 +10,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::export::draw::Clock;
-use crate::export::raster::{composite, mode_of, stroke_outline};
+use crate::export::draw::{Brush, Canvas, Clock, brush_of};
+use crate::export::raster::{colors_in, composite, mode_of, stroke_outline};
 use crate::frame::{Effect, Frame, Group, Item, Mix, Page, PathItem, Shape, TextRun};
 use crate::geom::{Color, LineCap, Point, Size, Stroke, Transform};
 use crate::paint::{Paint, Pattern, PatternKind, PlacedKind, Tile};
 
 /// Text below this size, in points, is not read by anybody.
 const SMALLEST: f64 = 1.0;
+/// Lines that are thinner are not seen.
+const THIN: f64 = 0.02;
 /// The most notes of one kind.
 const NOTES: usize = 4;
 /// How often text is compared with what lies under it, in a whole document.
@@ -45,6 +47,8 @@ const FORMS: usize = 8;
 const SAMPLES: u8 = 20;
 /// The most outlines that lie around a ground and are all looked at.
 const WINDOWS: usize = 4;
+/// How much of a place thin lines fill at least to count as a ground.
+const DENSE: f64 = 0.4;
 /// How opaque something is at least that is seen, and how much colours differ
 /// that can be told apart.
 const FAINT: f64 = 0.02;
@@ -171,6 +175,16 @@ struct Place {
     within: Overlap,
     /// What was covered again.
     without: Vec<Overlap>,
+    light: Level,
+}
+
+/// How much a mask lets through: one value, and a gradient if it is one.
+#[derive(Clone)]
+struct Level {
+    most: f32,
+    /// In the coordinates of the mask. Whether how opaque it is counts, not how
+    /// bright.
+    brush: Option<(Arc<Brush>, bool)>,
 }
 
 /// Where a mask lets something through.
@@ -288,12 +302,42 @@ const COLUMNS: usize = 24;
 const ROWS: usize = 4;
 const EVERY: Cells = (1 << (COLUMNS * ROWS)) - 1;
 
+/// How much of each cell is covered, from 0 to 1.
+type Shares = [f64; COLUMNS * ROWS];
+
+/// The cells of which at least half is covered.
+fn half(shares: &Shares) -> Cells {
+    // What ends in the middle of a cell covers it.
+    let all = shares.iter().enumerate();
+    all.filter(|(_, share)| **share >= 0.5 * (1.0 - 1e-9))
+        .fold(0, |cells, (i, _)| cells | 1 << i)
+}
+
+/// How much each row of a text counts. Few letters are as high as the topmost,
+/// and nobody can read them by that.
+const WEIGHTS: [f64; ROWS] = [0.4, 1.2, 1.2, 1.2];
+
 /// Where the edge of a cell is, counted from the left or from the top.
 fn edge(from: f64, to: f64, i: usize, n: usize) -> f64 {
     from + (to - from) * i as f64 / n as f64
 }
 
 impl Area {
+    /// The size of a part of it, where each row counts as much as it says.
+    fn weight(self, part: Self) -> f64 {
+        let rows = (0..ROWS).zip(WEIGHTS);
+        rows.map(|(row, weight)| weight * self.cells(row, 0, COLUMNS).cut(part).size())
+            .sum()
+    }
+
+    /// The way from it to a grid whose cells are one wide and high.
+    fn grid(self) -> Transform {
+        let Self { from, to } = self;
+        let wide = COLUMNS as f64 / (to.x - from.x).max(1e-9);
+        let high = ROWS as f64 / (to.y - from.y).max(1e-9);
+        Transform::scale(wide, high).pre_concat(Transform::translate(-from.x, -from.y))
+    }
+
     /// Some cells next to each other in one row.
     fn cells(self, row: usize, first: usize, end: usize) -> Self {
         let Self { from, to } = self;
@@ -347,28 +391,20 @@ impl Covered {
         }
     }
 
-    /// The cells of which at least half is covered.
-    fn cells(&self) -> Cells {
-        let half = 0.5 * self.area.size() / (COLUMNS * ROWS) as f64;
-        let mut cells = 0;
-        for (i, size) in self.all.iter().enumerate() {
-            // What ends in the middle of a cell covers it.
-            if *size >= half * (1.0 - 1e-9) {
-                cells |= 1 << i;
-            }
-        }
-        cells
+    fn shares(&self) -> Shares {
+        let each = self.area.size() / (COLUMNS * ROWS) as f64;
+        self.all.map(|size| (size / each).min(1.0))
     }
 }
 
-/// The cells of which at least half is inside an outline that lies on the page
-/// or is brought there. `None` if that takes longer than what is `left`.
+/// How much of each cell is inside an outline that lies on the page or is
+/// brought there. `None` if that takes longer than what is `left`.
 fn cells_inside(
     area: Area,
     (lines, even_odd): &Outline,
     ts: Transform,
     left: &mut usize,
-) -> Option<Cells> {
+) -> Option<Shares> {
     let mut pay = |cost: usize| {
         let rest = left.checked_sub(cost);
         *left = rest.unwrap_or(0);
@@ -443,7 +479,7 @@ fn cells_inside(
             }
         }
     }
-    Some(covered.cells())
+    Some(covered.shares())
 }
 
 /// The cells of which at least half is in a box that is brought to the text.
@@ -452,7 +488,7 @@ fn cells_boxed(area: Area, there: Area, ts: Transform, is_straight: bool) -> Cel
         let Area { from, to } = there;
         let corners = [from, Point::new(to.x, from.y), to, Point::new(from.x, to.y)];
         let lines = (0..4).map(|i| (corners[i], corners[(i + 1) % 4])).collect();
-        return cells_inside(area, &(lines, false), ts, &mut 1000).unwrap_or(EVERY);
+        return cells_inside(area, &(lines, false), ts, &mut 1000).map_or(EVERY, |s| half(&s));
     }
     let there = Area::of(there.from, there.to, ts);
     if there.holds(area) {
@@ -463,7 +499,7 @@ fn cells_boxed(area: Area, there: Area, ts: Transform, is_straight: bool) -> Cel
         let one = area.cells(row, 0, COLUMNS).cut(there);
         covered.add(row, one.from.x, one.to.x, (one.to.y - one.from.y).max(0.0));
     }
-    covered.cells()
+    half(&covered.shares())
 }
 
 /// The parts of a text that are seen, column by column.
@@ -492,7 +528,7 @@ impl Shown {
                     part.to.y,
                 ),
             };
-            *size += column.cut(part).size();
+            *size += self.area.weight(column.cut(part));
         }
     }
 
@@ -512,6 +548,33 @@ impl Shown {
         }
         longest.max(gap + all.to.x - self.area.to.x)
     }
+}
+
+/// Adds what something covers to what others of its colour do. Gives the cells
+/// that they fill together, which are counted anew from there on.
+fn fill_up(small: &mut Vec<(Rgba, Shares)>, color: Rgba, shares: &Shares) -> Cells {
+    if half(shares) == EVERY || shares.iter().all(|s| *s < 0.01) {
+        return 0;
+    }
+    let at = small.iter().position(|(c, _)| alike(*c, color));
+    let at = at.unwrap_or_else(|| {
+        // Others than these colours are rather a picture than a ground.
+        small.truncate(COLORS);
+        small.push((color, [0.0; COLUMNS * ROWS]));
+        small.len() - 1
+    });
+    let all = &mut small[at].1;
+    for (known, share) in all.iter_mut().zip(shares) {
+        // They may lie on each other in part.
+        *known += share * (1.0 - *known);
+    }
+    let filled = half(all);
+    for (i, known) in all.iter_mut().enumerate() {
+        if filled & (1 << i) != 0 {
+            *known = 0.0;
+        }
+    }
+    filled
 }
 
 /// Cuts a part of the box into what is in some cells and what is not.
@@ -618,23 +681,48 @@ struct Light {
     is_full: bool,
     /// Whether the mask goes by how opaque something is, not by how bright.
     alpha: bool,
+    /// How opaque the groups around it are together.
+    opacity: f32,
+}
+
+/// How much a mask lets through where it has a colour that is multiplied by its
+/// opacity.
+fn level([r, g, b, a]: Rgba, alpha: bool) -> f32 {
+    if alpha {
+        a
+    } else {
+        0.3 * r + 0.59 * g + 0.11 * b
+    }
 }
 
 impl Light {
-    /// Whether something is let through where a paint is, or nothing any more.
-    /// `None` if the paint changes nothing.
-    fn is_bright(&self, paint: &Paint) -> Option<bool> {
+    /// What is let through where a paint is, and how much it hides of what is
+    /// below. `None` if the paint changes nothing.
+    fn of(&self, paint: &Paint, canvas: &Canvas) -> Option<(Level, f32)> {
         let parts = Parts::of(paint);
-        let bright = parts.share(|color| {
-            let [r, g, b, a] = color.to_rgba();
-            a > 0.01 && (self.alpha || 0.3 * r + 0.59 * g + 0.11 * b > 0.02)
-        });
-        let opaque = parts.share(|color| color.alpha() >= OPAQUE);
-        if bright > 0.0 {
-            Some(true)
+        let most = parts
+            .all
+            .iter()
+            .map(|(_, color)| color.map_or(1.0, |c| level(multiplied(c.to_rgba()), self.alpha)));
+        let most = self.opacity * most.fold(0.0, f32::max);
+        let opaque = parts.all.iter().map(|(_, c)| c.map_or(0.0, |c| c.alpha()));
+        let is_whole = parts.all.iter().map(|p| p.0).sum::<f64>() > 0.99;
+        let covers = if self.is_full && !self.alpha && is_whole {
+            opaque.fold(1.0, f32::min)
         } else {
-            (self.is_full && !self.alpha && opaque > 0.99).then_some(false)
-        }
+            0.0
+        };
+        let is_gradient = match paint {
+            Paint::Gradient(..) => true,
+            Paint::Placed(p) => !matches!(p.kind, PlacedKind::Tile(_)),
+            _ => false,
+        };
+        let brush = is_gradient.then(|| {
+            let brush = brush_of(paint, canvas).under(canvas.to_page);
+            (Arc::new(brush), self.alpha)
+        });
+        let light = Level { most, brush };
+        (covers > 0.0 || f64::from(most) > FAINT).then_some((light, covers))
     }
 }
 
@@ -806,6 +894,10 @@ struct Search<'p> {
     is_exact: bool,
     /// How many groups there were that are drawn on their own.
     layers: usize,
+    /// The last thin line and its colour.
+    thin: Option<(Area, Rgba)>,
+    /// The size of the page.
+    size: Size,
     left: usize,
     /// How many more things in drawings are looked at.
     drawn: usize,
@@ -943,6 +1035,8 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
         masks: HashMap::new(),
         is_exact: true,
         layers: 0,
+        thin: None,
+        size: Size::ZERO,
         left: COMPARISONS,
         drawn: DRAWN,
         unchecked: false,
@@ -970,6 +1064,7 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
             paper => Some(paper.all().into_iter().map(|c| c.1).collect()),
         };
         let size = page.frame.size;
+        (search.size, search.thin) = (size, None);
         let all = Area {
             from: Point::ZERO,
             to: Point::new(size.w, size.h),
@@ -1007,64 +1102,6 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
     notes
 }
 
-/// A note on signs in a text that are not shown, but make people and programs
-/// read different things.
-pub fn signs(text: &str) -> Option<String> {
-    // All of them begin with one of these.
-    if !text.bytes().any(|b| matches!(b, 0xe2 | 0xef | 0xf3)) {
-        return None;
-    }
-    let near = |at: usize| -> String {
-        let shown = |c: &char| {
-            !c.is_control()
-                && !matches!(u32::from(*c), 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0xfe00..=0xfe0f | 0xfeff | 0xe0000..=0xe01ef)
-        };
-        text[at..].chars().filter(shown).take(30).collect()
-    };
-    if let Some(at) = text.find(['\u{202d}', '\u{202e}']) {
-        return Some(format!(
-            "a sign before \"{}\" turns the order of the letters, so people read another text there than programs do (U+202D or U+202E); languages from right to left do not need it",
-            near(at)
-        ));
-    }
-    // Letters that only say the language or a region of a flag.
-    let tag = |c: char| matches!(u32::from(c), 0xe0000..=0xe007f);
-    let mut flag = false;
-    for (at, c) in text.char_indices() {
-        if tag(c) && !flag {
-            return Some(format!(
-                "there are letters before \"{}\" that are never shown, but that programs read (U+E0000 to U+E007F)",
-                near(at)
-            ));
-        }
-        flag = c == '\u{1f3f4}' || flag && tag(c);
-    }
-    // One sign that chooses how the letter before it looks is usual, after
-    // letters that have several looks. The others say nothing, and neither do
-    // many signs without a width one after the other.
-    let chooses = |c: char| matches!(u32::from(c), 0xfe00..=0xfe0f | 0xe0100..=0xe01ef);
-    let is_empty =
-        |c: char| chooses(c) || matches!(u32::from(c), 0x200b..=0x200d | 0x2060..=0x2064 | 0xfeff);
-    let (mut last, mut run) = (' ', 0);
-    for (at, c) in text.char_indices() {
-        run = if is_empty(c) { run + 1 } else { 0 };
-        let is_odd = chooses(c)
-            && (chooses(last)
-                || last.is_ascii_alphabetic()
-                || last.is_whitespace()
-                || u32::from(c) >= 0xe0100 && u32::from(last) < 0x2e80);
-        if is_odd || run > 3 {
-            return Some(format!(
-                "there are signs before \"{}\" that are never shown, but that can hold words for programs (U+{:04X})",
-                near(at + c.len_utf8()),
-                u32::from(c)
-            ));
-        }
-        last = c;
-    }
-    None
-}
-
 /// The box that most of the ink of a text is in. A ground that is cut close
 /// around the letters fills it.
 fn ink_area(run: &TextRun) -> Area {
@@ -1083,11 +1120,35 @@ fn text_area(run: &TextRun) -> Area {
     }
 }
 
-/// Which part of a line its dashes draw.
-fn drawn_share(stroke: &Stroke) -> f64 {
-    let Some((all, _)) = &stroke.dash else {
+/// How long the outline of a letter is about, in font sizes.
+const AROUND: f64 = 2.5;
+
+/// Which part of a line its dashes draw if it is so long.
+fn drawn_share(stroke: &Stroke, long: f64) -> f64 {
+    let Some((all, phase)) = &stroke.dash else {
         return 1.0;
     };
+    let whole: f64 = all.iter().sum::<f64>() * if all.len() % 2 == 0 { 1.0 } else { 2.0 };
+    if whole.is_finite() && whole > 0.0 && 4.0 * whole > long {
+        // Each line begins at the same place of the dashes.
+        let mut at = -phase.rem_euclid(whole);
+        let mut drawn = 0.0;
+        for (i, part) in all.iter().cycle().enumerate().take(1000) {
+            if at >= long {
+                break;
+            }
+            if i % 2 == 0 {
+                drawn += ((at + part).min(long) - at.max(0.0)).max(0.0);
+            }
+            at += part;
+        }
+        let ends = if drawn > 0.0 && stroke.cap != LineCap::Butt {
+            stroke.thickness
+        } else {
+            0.0
+        };
+        return ((drawn + ends) / long).clamp(0.0, 1.0);
+    }
     // Ends that stick out make dashes longer.
     let more = match stroke.cap {
         LineCap::Butt => 0.0,
@@ -1273,12 +1334,9 @@ impl<'p> Search<'p> {
         (!matches!(tint, Tint::Unknown) || self.tells(&parts, view, paper)).then_some(tint)
     }
 
-    /// The cells of a text that are inside of something. `None` if there is too
-    /// much to look at.
-    fn cells(&mut self, cut: &Cut<'_>, area: Area, own: Own) -> Option<Cells> {
-        if let Cut::Mask(places, ts) = cut {
-            return self.cells_lit(area, places, own.back.pre_concat(*ts));
-        }
+    /// How much of each cell of a text is inside of something that is no mask.
+    /// `None` if there is too much to look at.
+    fn shares(&mut self, cut: &Cut<'_>, area: Area, own: Own) -> Option<Shares> {
         let cost = cut.cost();
         if !self.may(cost) {
             return None;
@@ -1295,52 +1353,120 @@ impl<'p> Search<'p> {
         self.inside(area, outline, own.back)
     }
 
-    fn inside(&mut self, area: Area, outline: &Outline, ts: Transform) -> Option<Cells> {
+    fn inside(&mut self, area: Area, outline: &Outline, ts: Transform) -> Option<Shares> {
         let cells = cells_inside(area, outline, ts, &mut self.left);
         self.unchecked |= cells.is_none();
         cells
     }
 
-    /// The cells that a mask lets something through in.
-    fn cells_lit(&mut self, area: Area, places: &Places, ts: Transform) -> Option<Cells> {
+    /// The cells that a mask lets something through in, and how much.
+    fn cells_lit(&mut self, area: Area, places: &Places, ts: Transform) -> Option<(Cells, f32)> {
         if !self.may(places.all.len()) {
             return None;
         }
         let is_straight = Own::new(ts).is_some_and(|o| o.is_straight);
-        let mut cells = 0;
+        let mut levels = [0.0_f32; COLUMNS * ROWS];
         for place in &places.all {
             let Area { from, to } = place.area;
-            if cells == EVERY || !Area::of(from, to, ts).touches(area) {
+            if !Area::of(from, to, ts).touches(area) {
                 continue;
             }
             let mut lit = cells_boxed(area, place.area, ts, is_straight);
             for outline in &place.within {
-                lit &= self.inside(area, outline, ts)?;
+                lit &= half(&self.inside(area, outline, ts)?);
             }
             for overlap in &place.without {
                 let mut dark = EVERY;
                 for outline in overlap {
-                    dark &= self.inside(area, outline, ts)?;
+                    dark &= half(&self.inside(area, outline, ts)?);
                 }
                 lit &= !dark;
             }
-            cells |= lit;
+            let each = match &place.light.brush {
+                Some((brush, alpha)) if lit != 0 && self.may(COLUMNS * ROWS) => {
+                    let colors = colors_in(brush, area.grid().pre_concat(ts), COLUMNS, ROWS);
+                    colors.map(|all| (all, *alpha))
+                }
+                _ => None,
+            };
+            for (i, known) in levels.iter_mut().enumerate() {
+                if lit & (1 << i) != 0 {
+                    let one = each.as_ref().map_or(place.light.most, |(all, alpha)| {
+                        level(all[i], *alpha).min(place.light.most)
+                    });
+                    *known = known.max(one);
+                }
+            }
         }
-        Some(cells)
+        let cells = levels.iter().enumerate();
+        let cells = cells.filter(|(_, l)| f64::from(**l) > FAINT);
+        let cells = cells.fold(0, |cells, (i, _)| cells | 1 << i);
+        // What a fair part of them gets.
+        levels.sort_by(|a, b| b.total_cmp(a));
+        let fair = (FAIR * f64::from(Cells::count_ones(cells))) as usize;
+        Some((cells, levels[fair]))
     }
 
-    /// The cells of a text that all that is around something lets through.
-    fn cells_within(&mut self, windows: &Windows<'_>, area: Area, own: Own) -> Option<Cells> {
-        let mut cells = EVERY;
+    /// The cells of a text that all that is around something lets through, and
+    /// how much of it masks let through there, but for those in `shared`, which
+    /// are around the text as well.
+    fn cells_within(
+        &mut self,
+        windows: &Windows<'_>,
+        shared: &Windows<'_>,
+        area: Area,
+        own: Own,
+    ) -> Option<(Cells, f32)> {
+        let (mut cells, mut light) = (EVERY, 1.0);
         let mut next = windows.as_deref();
         while let Some(window) = next {
             if cells == 0 {
                 break;
             }
-            cells &= self.cells(&window.cut, area, own)?;
+            if let Cut::Mask(places, ts) = &window.cut {
+                let (lit, one) = self.cells_lit(area, places, own.back.pre_concat(*ts))?;
+                cells &= lit;
+                let mut also = std::iter::successors(shared.as_deref(), |w| w.outer.as_deref());
+                if !also.any(|w| std::ptr::addr_eq(w, window)) {
+                    light *= one;
+                }
+            } else {
+                cells &= half(&self.shares(&window.cut, area, own)?);
+            }
             next = window.outer.as_deref();
         }
-        Some(cells)
+        Some((cells, light))
+    }
+
+    /// Whether a thin line is one of many next to each other, such that they
+    /// fill what they are in.
+    fn is_dense(&mut self, shape: &Shape, stroke: &Stroke, area: Area, tint: &Tint) -> bool {
+        let Tint::One(color) = tint else {
+            return true;
+        };
+        let size = area.size();
+        if shape.path.len() > 3 && self.may(shape.path.len()) {
+            let Some(all) = lines(&shape.path, Transform::IDENTITY) else {
+                return true;
+            };
+            let long: f64 = all.iter().map(|(a, b)| (a.x - b.x).hypot(a.y - b.y)).sum();
+            let Some((a, b)) = crate::curve::bounds(&shape.path) else {
+                return false;
+            };
+            let wide = stroke.thickness;
+            return long * wide >= DENSE * (b.x - a.x + wide) * (b.y - a.y + wide);
+        }
+        let least = |a: Area| (a.to.x - a.from.x).min(a.to.y - a.from.y);
+        let last = self.thin.replace((area, *color));
+        last.is_some_and(|(last, other)| {
+            let both = Area {
+                from: Point::new(area.from.x.min(last.from.x), area.from.y.min(last.from.y)),
+                to: Point::new(area.to.x.max(last.to.x), area.to.y.max(last.to.y)),
+            };
+            alike(other, *color)
+                && least(both) >= 1.5 * least(area).max(least(last))
+                && size + last.size() >= DENSE * both.size()
+        })
     }
 
     fn shape(&mut self, shape: &'p Shape, ts: Transform, view: &View<'p>) {
@@ -1357,7 +1483,7 @@ impl<'p> Search<'p> {
         }
         // Text may stand on a thick line, such as the head of a table.
         if let Some(stroke) = &shape.stroke
-            && stroke.thickness * least_scale(ts) >= SMALLEST
+            && stroke.thickness * least_scale(ts) >= THIN
             && self.may(1)
             && let Some(tint) = self.tint(&stroke.paint, view)
         {
@@ -1393,6 +1519,12 @@ impl<'p> Search<'p> {
                 ts,
                 made: OnceCell::new(),
             });
+            // One thin line alone changes little: a table has many of them.
+            if stroke.thickness * least_scale(ts) < SMALLEST
+                && !self.is_dense(shape, stroke, area, &tint)
+            {
+                return;
+            }
             self.paints(area, form, tint, view);
         }
     }
@@ -1410,6 +1542,7 @@ impl<'p> Search<'p> {
             within: Vec::new(),
             is_full: true,
             alpha: mask.alpha,
+            opacity: 1.0,
         };
         let all = self.lit(&mask.frame, Transform::IDENTITY, &light, &mut out, depth);
         if all.is_none() {
@@ -1478,6 +1611,7 @@ impl<'p> Search<'p> {
                             continue;
                         }
                         light.is_full &= !effect.is_layer();
+                        light.opacity *= effect.opacity as f32;
                         // A mask for a mask is too much to tell, unless it
                         // lets everything through.
                         if let Some(inner) = &effect.mask {
@@ -1500,18 +1634,25 @@ impl<'p> Search<'p> {
                     let Some((from, to)) = crate::curve::bounds(&shape.path) else {
                         continue;
                     };
+                    let page = self.size;
+                    let canvas = |around: f64| Canvas {
+                        to_page: ts,
+                        page,
+                        origin: Point::ZERO,
+                        own: Canvas::of_path(&shape.path, around),
+                    };
                     if let Some(fill) = &shape.fill
-                        && let Some(is_bright) = light.is_bright(fill)
+                        && let Some(is) = light.of(fill, &canvas(0.0))
                     {
                         let mut within = light.within.clone();
                         if !is_box(&shape.path, ts) {
                             within.push(self.outline(&shape.path, shape.even_odd, ts)?);
                         }
                         let area = Area::of(from, to, ts).cut(light.seen);
-                        self.place(area, within, is_bright, out)?;
+                        self.place(area, within, is, out)?;
                     }
                     if let Some(stroke) = &shape.stroke
-                        && let Some(is_bright) = light.is_bright(&stroke.paint)
+                        && let Some(is) = light.of(&stroke.paint, &canvas(stroke.thickness / 2.0))
                         && stroke.thickness > 0.0
                     {
                         if !self.may(64 * shape.path.len()) {
@@ -1526,13 +1667,17 @@ impl<'p> Search<'p> {
                         let mut within = light.within.clone();
                         within.push(self.outline(&path, false, ts)?);
                         let area = Area::of(from, to, ts).cut(light.seen);
-                        self.place(area, within, is_bright, out)?;
+                        self.place(area, within, is, out)?;
                     }
                 }
                 Item::Image(image) => {
                     let Size { w, h } = image.size;
                     let area = Area::of(Point::ZERO, Point::new(w, h), ts).cut(light.seen);
-                    self.place(area, light.within.clone(), true, out)?;
+                    let is = Level {
+                        most: light.opacity,
+                        brush: None,
+                    };
+                    self.place(area, light.within.clone(), (is, 0.0), out)?;
                 }
                 _ => {}
             }
@@ -1549,12 +1694,12 @@ impl<'p> Search<'p> {
     }
 
     /// Adds a place to those where a mask lets something through, or takes it
-    /// away from them.
+    /// away from them if it covers what is below.
     fn place(
         &mut self,
         area: Area,
         within: Overlap,
-        is_bright: bool,
+        (light, covers): (Level, f32),
         out: &mut Vec<Place>,
     ) -> Option<()> {
         if area.is_empty() {
@@ -1563,39 +1708,48 @@ impl<'p> Search<'p> {
         if out.len() >= PLACES || within.len() > FORMS {
             return None;
         }
+        let is_bright = f64::from(light.most) > FAINT;
+        // What lets through as much as anything can needs no look below.
+        if covers >= OPAQUE && (light.brush.is_some() || light.most < OPAQUE) && !out.is_empty() {
+            if !self.may(4 * out.len()) {
+                return None;
+            }
+            // What was let through before is covered again.
+            let mut next = Vec::with_capacity(out.len());
+            for mut place in out.drain(..) {
+                let covered = place.area.cut(area);
+                if covered.is_empty() {
+                    next.push(place);
+                    continue;
+                }
+                next.extend(place.area.without(area).map(|area| Place {
+                    area,
+                    ..place.clone()
+                }));
+                if !within.is_empty() {
+                    if place.without.len() >= FORMS {
+                        return None;
+                    }
+                    place.area = covered;
+                    place.without.push(within.clone());
+                    next.push(place);
+                }
+            }
+            *out = next;
+        }
+        if covers > 0.0 && covers < OPAQUE && within.is_empty() && self.may(out.len()) {
+            for place in out.iter_mut().filter(|p| area.holds(p.area)) {
+                place.light.most *= 1.0 - covers;
+            }
+        }
         if is_bright {
             out.push(Place {
                 area,
                 within,
                 without: Vec::new(),
+                light,
             });
-            return Some(());
         }
-        if !self.may(4 * out.len()) {
-            return None;
-        }
-        // What was let through before is covered again.
-        let mut next = Vec::with_capacity(out.len());
-        for mut place in out.drain(..) {
-            let covered = place.area.cut(area);
-            if covered.is_empty() {
-                next.push(place);
-                continue;
-            }
-            next.extend(place.area.without(area).map(|area| Place {
-                area,
-                ..place.clone()
-            }));
-            if !within.is_empty() {
-                if place.without.len() >= FORMS {
-                    return None;
-                }
-                place.area = covered;
-                place.without.push(within.clone());
-                next.push(place);
-            }
-        }
-        *out = next;
         Some(())
     }
 
@@ -1629,10 +1783,13 @@ impl<'p> Search<'p> {
         let on_page = Area::of(whole.from, whole.to, ts);
         let scale = least_scale(ts);
         let stroke = run.stroke.as_ref();
-        let stroke = stroke.filter(|s| s.thickness * scale * drawn_share(s) >= OUTLINED);
+        let stroke = stroke.filter(|s| {
+            let drawn = drawn_share(s, AROUND * run.size);
+            s.thickness * scale * drawn >= OUTLINED
+        });
         let paints: Vec<Parts> = std::iter::once(&run.fill)
             .chain(stroke.map(|s| &s.paint))
-            .map(Parts::of)
+            .map(|paint| Parts::on(paint, run, ts, self.size))
             .collect();
         if !self.may(paints.iter().map(Parts::cost).sum()) {
             return;
@@ -1707,11 +1864,28 @@ impl<'p> Search<'p> {
             ink
         };
         // If that cannot be told all of it counts as seen.
-        let mut lit = self.cells_within(&view.windows, area, own).unwrap_or(EVERY);
+        let (mut lit, light) = self
+            .cells_within(&view.windows, &None, area, own)
+            .unwrap_or((EVERY, 1.0));
+        // What a mask lets through only a little is as good as see-through.
+        let mut dimmed = None;
+        if light < OPAQUE {
+            let mut view = view.clone();
+            view.opacity *= f64::from(light);
+            let mut layers = view.layers.to_vec();
+            if let Some(last) = layers.last_mut() {
+                last.opacity *= f64::from(light);
+            }
+            view.layers = layers.into();
+            dimmed = Some(view);
+        }
+        let view = dimmed.as_ref().unwrap_or(view);
         if !own.is_straight {
             lit &= cells_boxed(area, view.seen, own.back, false);
         }
-        if f64::from(lit.count_ones()) < FAIR * (COLUMNS * ROWS) as f64 {
+        let lit_parts = split(area, area, lit).0;
+        let lit_size: f64 = lit_parts.iter().map(|p| area.weight(*p)).sum();
+        if lit == 0 || lit_size < FAIR * area.weight(area) {
             return Some((Why::CutOff, false));
         }
         // Whether it changes no colour at all. If it is mixed, something else in
@@ -1829,6 +2003,7 @@ impl<'p> Search<'p> {
         &mut self,
         painted: &[Ground<'_>],
         behind: &[usize],
+        lights: &HashMap<usize, f32>,
         paints: &[Parts],
         view: &View<'_>,
     ) -> (bool, bool) {
@@ -1880,6 +2055,7 @@ impl<'p> Search<'p> {
                     continue;
                 };
                 a *= more.iter().map(|l| l.opacity as f32).product::<f32>();
+                a *= behind.get(i).and_then(|i| lights.get(i)).unwrap_or(&1.0);
                 let mode = mode_of(more.first().map_or(Mix::Normal, |l| l.mix));
                 grounds[*shared] = composite(mode, multiplied([r, g, b, a]), grounds[*shared]);
             }
@@ -1922,7 +2098,11 @@ impl<'p> Search<'p> {
             .into_iter()
             .map(|a| (a, Vec::new()))
             .collect();
-        let enough = FAIR * rest.iter().map(|p| p.0.size()).sum::<f64>();
+        let enough = FAIR * rest.iter().map(|p| area.weight(p.0)).sum::<f64>();
+        // What small things of one colour cover together.
+        let mut small: Vec<(Rgba, Shares)> = Vec::new();
+        // How much of what is painted masks let through.
+        let mut lights: HashMap<usize, f32> = HashMap::new();
         let (mut seen, mut on_ground) = (0.0, false);
         let mut shown = Shown::new(area);
         // What was painted last lies on top.
@@ -1937,75 +2117,94 @@ impl<'p> Search<'p> {
             if !there.touches(area) {
                 continue;
             }
-            let mut cells = self.cells_within(&ground.windows, area, own)?;
+            let (mut cells, light) =
+                self.cells_within(&ground.windows, &view.windows, area, own)?;
+            if light < OPAQUE {
+                lights.insert(i, light);
+            }
             if cells != 0 && !own.is_straight {
                 cells &= cells_boxed(area, ground.area, own.back, false);
             }
+            // The cells that it fills together with others.
+            let mut filled = 0;
             if cells != 0
                 && let Some(form) = &ground.form
             {
-                cells &= self.cells(form, area, own)?;
+                let shares = self.shares(form, area, own)?;
+                if ground.is_opaque
+                    && let Tint::One(color) = ground.tint
+                {
+                    filled = cells & fill_up(&mut small, color, &shares);
+                }
+                cells &= half(&shares);
+                filled &= !cells;
             }
-            if cells == 0 {
+            if cells | filled == 0 {
                 continue;
             }
             if !self.may(4 * rest.len()) {
                 return None;
             }
-            let mut next: Vec<Piece> = Vec::with_capacity(rest.len() + 4);
             // Pieces with the same things above them look the same.
             let mut known: Option<(Vec<usize>, bool)> = None;
-            for (piece, mut behind) in rest {
-                let covered = piece.cut(there);
-                if covered.is_empty() {
-                    next.push((piece, behind));
+            for (there, cells) in [(there, cells), (area, filled)] {
+                if cells == 0 {
                     continue;
                 }
-                let (inside, outside) = if cells == EVERY {
-                    (vec![covered], Vec::new())
-                } else {
-                    split(area, covered, cells)
-                };
-                if inside.is_empty() {
-                    next.push((piece, behind));
-                    continue;
-                }
-                next.extend(
-                    piece
-                        .without(there)
-                        .chain(outside)
-                        .map(|a| (a, behind.clone())),
-                );
-                let size: f64 = inside.iter().map(|a| a.size()).sum();
-                if matches!(ground.tint, Tint::Unknown) {
-                    seen += size;
-                    inside.iter().for_each(|a| shown.add(*a));
-                    continue;
-                }
-                if behind.len() >= LAYERS {
-                    self.unchecked = true;
-                    return None;
-                }
-                behind.push(i);
-                if !ground.is_opaque {
-                    next.extend(inside.into_iter().map(|a| (a, behind.clone())));
-                    continue;
-                }
-                let tells = match &known {
-                    Some((same, tells)) if *same == behind => *tells,
-                    _ => {
-                        let (tells, other) = self.piece_tells(painted, &behind, paints, view);
-                        on_ground |= other && !tells;
-                        known = Some((behind, tells));
-                        tells
+                let mut next: Vec<Piece> = Vec::with_capacity(rest.len() + 4);
+                for (piece, mut behind) in std::mem::take(&mut rest) {
+                    let covered = piece.cut(there);
+                    if covered.is_empty() {
+                        next.push((piece, behind));
+                        continue;
                     }
-                };
-                if tells {
-                    seen += size;
-                    inside.iter().for_each(|a| shown.add(*a));
+                    let (inside, outside) = if cells == EVERY {
+                        (vec![covered], Vec::new())
+                    } else {
+                        split(area, covered, cells)
+                    };
+                    if inside.is_empty() {
+                        next.push((piece, behind));
+                        continue;
+                    }
+                    next.extend(
+                        piece
+                            .without(there)
+                            .chain(outside)
+                            .map(|a| (a, behind.clone())),
+                    );
+                    let size: f64 = inside.iter().map(|a| area.weight(*a)).sum();
+                    if matches!(ground.tint, Tint::Unknown) {
+                        seen += size;
+                        inside.iter().for_each(|a| shown.add(*a));
+                        continue;
+                    }
+                    if behind.len() >= LAYERS {
+                        self.unchecked = true;
+                        return None;
+                    }
+                    behind.push(i);
+                    if !ground.is_opaque {
+                        next.extend(inside.into_iter().map(|a| (a, behind.clone())));
+                        continue;
+                    }
+                    let tells = match &known {
+                        Some((same, tells)) if *same == behind => *tells,
+                        _ => {
+                            let (tells, other) =
+                                self.piece_tells(painted, &behind, &lights, paints, view);
+                            on_ground |= other && !tells;
+                            known = Some((behind, tells));
+                            tells
+                        }
+                    };
+                    if tells {
+                        seen += size;
+                        inside.iter().for_each(|a| shown.add(*a));
+                    }
                 }
+                rest = next;
             }
-            rest = next;
             if seen >= enough && shown.longest_gap(asked.all) < asked.long {
                 return None;
             }
@@ -2022,14 +2221,14 @@ impl<'p> Search<'p> {
             let tells = match &known {
                 Some((same, tells)) if *same == behind => *tells,
                 _ => {
-                    let (tells, other) = self.piece_tells(painted, &behind, paints, view);
+                    let (tells, other) = self.piece_tells(painted, &behind, &lights, paints, view);
                     on_ground |= other && !tells;
                     known = Some((behind, tells));
                     tells
                 }
             };
             if tells {
-                seen += piece.size();
+                seen += area.weight(piece);
                 shown.add(piece);
             }
         }
@@ -2195,6 +2394,72 @@ impl Parts {
             left: Self::THINGS,
         };
         parts.paint(paint, 1.0, 0);
+        parts
+    }
+
+    /// Those that are on the letters of a text, as far as that can be told.
+    fn on(paint: &Paint, run: &TextRun, ts: Transform, page: Size) -> Self {
+        let mut parts = Self {
+            all: Vec::new(),
+            left: Self::THINGS,
+        };
+        if matches!(paint, Paint::Solid(_) | Paint::Pattern(..)) {
+            parts.paint(paint, 1.0, 0);
+            return parts;
+        }
+        let canvas = Canvas {
+            to_page: ts,
+            page,
+            origin: Point::ZERO,
+            own: (Point::new(0.0, -run.size), Size::new(run.width(), run.size)),
+        };
+        let area = ink_area(run);
+        let brush = brush_of(paint, &canvas);
+        match &brush {
+            Brush::Own { ts, tile } => {
+                let found = ts.invert().zip(tile.frame.as_ref());
+                let there = found.map(|(back, _)| Area::of(area.from, area.to, back));
+                let all = there.zip(tile.frame.as_ref()).and_then(|(there, frame)| {
+                    let Size { w, h } = frame.size;
+                    let one = |v: f64, by: f64| (v / by).floor();
+                    let (x0, x1) = (one(there.from.x, w), one(there.to.x, w));
+                    let (y0, y1) = (one(there.from.y, h), one(there.to.y, h));
+                    (w > 0.0 && h > 0.0 && x1 - x0 <= 1.0 && y1 - y0 <= 1.0).then_some((
+                        there,
+                        frame,
+                        [x0, x1],
+                        [y0, y1],
+                    ))
+                });
+                let Some((there, frame, columns, rows)) = all else {
+                    parts.paint(paint, 1.0, 0);
+                    return parts;
+                };
+                let Size { w, h } = frame.size;
+                for y in &rows[..if rows[0] == rows[1] { 1 } else { 2 }] {
+                    for x in &columns[..if columns[0] == columns[1] { 1 } else { 2 }] {
+                        let cell = Area {
+                            from: Point::new(x * w, y * h),
+                            to: Point::new((x + 1.0) * w, (y + 1.0) * h),
+                        };
+                        let ts = Transform::translate(x * w, y * h);
+                        parts.frame(frame, ts, there.cut(cell), 1.0 / there.size(), 1);
+                    }
+                }
+            }
+            _ => match colors_in(&brush, area.grid(), COLUMNS, ROWS) {
+                Some(colors) => {
+                    let each = 1.0 / colors.len() as f64;
+                    for [r, g, b, a] in colors {
+                        let [r, g, b] = [r, g, b].map(|v| if a > 0.0 { v / a } else { 0.0 });
+                        // Few that are told apart, as there are not many.
+                        let [r, g, b, a] = [r, g, b, a].map(|v| (v * 40.0).round() / 40.0);
+                        parts.put(each, Some(Color::Rgb(r, g, b, a)));
+                    }
+                }
+                None => parts.paint(paint, 1.0, 0),
+            },
+        }
         parts
     }
 

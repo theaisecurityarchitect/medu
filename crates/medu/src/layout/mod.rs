@@ -9,6 +9,7 @@ pub mod grid;
 pub mod inline;
 pub mod math;
 pub mod pages;
+mod signs;
 pub mod unseen;
 mod words;
 

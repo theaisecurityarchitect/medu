@@ -289,6 +289,8 @@ pub struct Words {
     pub look: Look,
     /// Whether the paragraph ends with it.
     pub ends: bool,
+    /// Whether it is the number of a page, or how many there are.
+    pub counts: bool,
 }
 
 /// What text looks like, in words that do not depend on a font file.

@@ -183,7 +183,8 @@ fn rgba(color: Color) -> Rgba {
     })
 }
 
-fn brush_of(paint: &Paint, canvas: &Canvas) -> Brush {
+/// What a paint is at its place.
+pub fn brush_of(paint: &Paint, canvas: &Canvas) -> Brush {
     let varied = match paint {
         Paint::Solid(_) => None,
         Paint::Gradient(g, area) => canvas

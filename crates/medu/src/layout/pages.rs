@@ -511,6 +511,45 @@ pub fn plain_text(nodes: &[Node], literature: Option<&Literature>) -> String {
     plain_text_with(nodes, literature, &HashMap::new())
 }
 
+/// The text of each paragraph, without any styling.
+pub fn phrases(nodes: &[Node]) -> Vec<String> {
+    fn add(nodes: &[Node], out: &mut Vec<String>, left: &mut usize) {
+        let mut start = 0;
+        for (i, node) in nodes.iter().enumerate() {
+            if node.is_inline() {
+                continue;
+            }
+            line(&nodes[start..i], out, left);
+            start = i + 1;
+            if !matches!(node, Node::Hide(_)) {
+                inside!(node, |nodes: &Vec<Node>| add(nodes, out, left), iter);
+            }
+        }
+        line(&nodes[start..], out, left);
+    }
+    fn line(nodes: &[Node], out: &mut Vec<String>, left: &mut usize) {
+        let mut text = String::new();
+        for node in nodes {
+            match node {
+                Node::InlineBox(b) => {
+                    let mut inner = Vec::new();
+                    add(&b.content.0, &mut inner, left);
+                    text.push_str(&inner.join(" "));
+                }
+                _ => text.push_str(&plain_text(std::slice::from_ref(node), None)),
+            }
+        }
+        let text = text.trim();
+        if !text.is_empty() && *left > 0 {
+            *left = left.saturating_sub(text.len());
+            out.push(text.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    add(nodes, &mut out, &mut 4096);
+    out
+}
+
 /// The same with the numbers of counters.
 pub fn plain_text_with(
     nodes: &[Node],

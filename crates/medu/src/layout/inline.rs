@@ -171,9 +171,18 @@ pub(super) struct Collector {
     after_formula: bool,
     /// Whether a forced break was the last thing added.
     after_break: bool,
+    /// Where the numbers of pages are.
+    counts: Vec<Range<usize>>,
 }
 
 impl Collector {
+    /// Adds the number of a page, or how many there are.
+    fn push_count(&mut self, s: &str, style: &Rc<Style>) {
+        let start = self.text.len();
+        self.push_text(s, style);
+        self.counts.push(start..self.text.len());
+    }
+
     pub(super) fn push_text(&mut self, s: &str, style: &Rc<Style>) {
         let mut s = s;
         if self.after_break {
@@ -533,11 +542,11 @@ fn collect(
                     push_anchor(&anchor, style, out);
                     engine.page_number_at(&anchor, p.numbering.as_deref())
                 };
-                out.push_text(&text, style);
+                out.push_count(&text, style);
             }
             Node::PageCount(p) => {
                 let text = engine.page_count_text(p.numbering.as_deref());
-                out.push_text(&text, style);
+                out.push_count(&text, style);
             }
             Node::Space(space) => {
                 let width = match space.amount {
@@ -1195,6 +1204,8 @@ struct Prepared {
     any_rtl: bool,
     /// Where web addresses are.
     addresses: Vec<Range<usize>>,
+    /// Where the numbers of pages are.
+    counts: Vec<Range<usize>>,
     /// For every byte offset, the item and the glyph that end at or span
     /// over it (`u32::MAX` if none).
     cover: Vec<(u32, u32)>,
@@ -2232,17 +2243,19 @@ impl Prepared {
         mut objects: Vec<(usize, (Point, Item))>,
         frame: &mut Frame,
     ) {
-        let words = |text: &str, style: &Style, ends: bool| {
+        let words_as = |text: &str, style: &Style, ends: bool, counts: bool| {
             let words = crate::frame::Words {
                 text: text.to_owned(),
                 look: look(style, &self.style),
                 ends,
+                counts,
             };
             (
                 Point::new(0.0, top),
                 Item::Words(std::sync::Arc::new(words)),
             )
         };
+        let words = |text: &str, style: &Style, ends: bool| words_as(text, style, ends, false);
         let mut items: Vec<&LItem> = line.items.iter().collect();
         items.sort_by_key(|item| match item {
             LItem::Text { range, .. } => range.start,
@@ -2256,8 +2269,22 @@ impl Prepared {
             match item {
                 LItem::Text { range, style, .. } => {
                     last = style;
-                    if !range.is_empty() {
-                        said.push(words(&self.text[range.clone()], style, false));
+                    // The numbers of pages are told apart from the rest.
+                    let mut from = range.start;
+                    let counts = self.counts.iter().filter(|_| !range.is_empty());
+                    for count in counts {
+                        let (a, b) = (count.start.max(from), count.end.min(range.end));
+                        if a >= b {
+                            continue;
+                        }
+                        if a > from {
+                            said.push(words(&self.text[from..a], style, false));
+                        }
+                        said.push(words_as(&self.text[a..b], style, false, true));
+                        from = b;
+                    }
+                    if from < range.end {
+                        said.push(words(&self.text[from..range.end], style, false));
                     }
                 }
                 LItem::Space { width, fr, .. } if *width > 0.0 || *fr > 0.0 => {
@@ -2781,6 +2808,7 @@ pub fn layout_par(
         quoter: crate::quotes::Quoter::new(),
         after_formula: false,
         after_break: false,
+        counts: Vec::new(),
     };
     let hang = style.abs(style.hanging_indent).max(0.0);
     if hang > 0.0 {
@@ -2799,7 +2827,7 @@ pub fn layout_par(
         )));
     }
 
-    if let Some(note) = super::unseen::signs(&col.text) {
+    if let Some(note) = super::signs::signs(&col.text) {
         engine.warn(note);
     }
 
@@ -3035,6 +3063,7 @@ pub fn layout_par(
     let found = engine.word_breaks(&text)?;
     let p = Prepared {
         addresses: addresses(&text),
+        counts: std::mem::take(&mut col.counts),
         text,
         items,
         style: style.clone(),

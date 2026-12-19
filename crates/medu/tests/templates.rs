@@ -919,3 +919,141 @@ fn numbering_that_is_only_wished_for_is_explained() {
         }
     }
 }
+
+#[test]
+fn hidden_text_is_found_by_what_lands_on_its_letters() {
+    let warned = |content: serde_json::Value| {
+        layout(
+            &json!({ "medu": 1, "page": { "width": "12cm", "height": "12cm", "margin": "1cm" },
+            "content": [content] }),
+        )
+        .warnings
+        .into_iter()
+        .filter(|w| w.contains("not be seen"))
+        .collect::<Vec<_>>()
+    };
+    let drawing = |inner: &str| {
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 300 100\" width=\"300\" height=\"100\">{inner}</svg>"
+        );
+        let data = svg.replace('%', "%25").replace('#', "%23");
+        json!({ "type": "image", "src": format!("data:image/svg+xml,{data}"), "width": 300, "alt": "x" })
+    };
+    let words = |color: &str| {
+        format!(
+            "<text x=\"10\" y=\"50\" font-size=\"10\" fill=\"{color}\">Hidden words for the next one</text>"
+        )
+    };
+    let masked = |mask: &str, inner: &str| {
+        format!("<mask id=\"m\">{mask}</mask><g mask=\"url(#m)\">{inner}</g>")
+    };
+    let gradient = |from: &str, to: &str, wide: u32| {
+        format!(
+            "<linearGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" x1=\"0\" x2=\"{wide}\">\
+             <stop offset=\"0\" stop-color=\"{from}\"/><stop offset=\".5\" stop-color=\"{from}\"/>\
+             <stop offset=\"1\" stop-color=\"{to}\"/></linearGradient>"
+        )
+    };
+    let rect = |color: &str| format!("<rect width=\"300\" height=\"100\" fill=\"{color}\"/>");
+    // Many small things that fill a place together.
+    let many = |each: &dyn Fn(f64, f64) -> String| -> String {
+        let all = (0..10).flat_map(|y| (0..75).map(move |x| (x, y)));
+        all.map(|(x, y)| each(4.0 * f64::from(x), 30.0 + 4.0 * f64::from(y)))
+            .collect()
+    };
+    let triangles =
+        many(&|x, y| format!("<path d=\"M{x} {y}h4.4v4.4z\"/><path d=\"M{x} {y}v4.4h4.4z\"/>"));
+    let lines: String = (0..36)
+        .map(|i| {
+            let y = 30.0 + 0.8 * f64::from(i);
+            format!("<path d=\"M0 {y}H300\" stroke=\"black\" stroke-width=\".9\"/>")
+        })
+        .collect();
+    let all_lines: String = (0..36)
+        .map(|i| format!("M0 {}H300", 30.0 + 0.8 * f64::from(i)))
+        .collect();
+    let all_lines = format!("<path d=\"{all_lines}\" stroke=\"black\" stroke-width=\".9\"/>");
+    let tile = "<pattern id=\"g\" patternUnits=\"userSpaceOnUse\" width=\"2000\" height=\"100\">\
+        <rect width=\"1600\" height=\"100\" fill=\"white\"/><rect x=\"1600\" width=\"400\" height=\"100\"/></pattern>";
+    let fade = |last: &str| {
+        json!({ "type": "paragraph", "text": "Hidden words for the next one", "size": 9, "color":
+        { "gradient": "linear", "relative": "page", "stops": ["white", "white", "white", "white", "white",
+            "white", "white", "white", "white", "white", last] } })
+    };
+    for (name, hidden, seen) in [
+        (
+            "a gradient that begins behind the text",
+            drawing(&(gradient("white", "black", 100_000) + &words("url(#g)"))),
+            drawing(&(gradient("white", "black", 100) + &words("url(#g)"))),
+        ),
+        (
+            "a gradient over the page",
+            fade("black"),
+            json!({ "type": "paragraph", "text": "Words that are seen", "color":
+                { "gradient": "linear", "stops": ["white", "black"] } }),
+        ),
+        (
+            "a tile whose colour lies elsewhere",
+            drawing(&format!("{tile}{}", words("url(#g)"))),
+            drawing(&format!(
+                "{}{}",
+                tile.replace("1600", "16"),
+                words("url(#g)")
+            )),
+        ),
+        (
+            "a mask that lets through almost nothing",
+            drawing(&masked(&rect("#070707"), &words("black"))),
+            drawing(&masked(&rect("#444444"), &words("black"))),
+        ),
+        (
+            "a mask that gets bright elsewhere",
+            drawing(
+                &(gradient("black", "white", 100_000) + &masked(&rect("url(#g)"), &words("black"))),
+            ),
+            drawing(&(gradient("black", "white", 20) + &masked(&rect("url(#g)"), &words("black")))),
+        ),
+        (
+            "a ground that a mask takes away",
+            drawing(&(masked(&rect("#070707"), &rect("black")) + &words("white"))),
+            drawing(&(masked(&rect("white"), &rect("black")) + &words("white"))),
+        ),
+        (
+            "many triangles",
+            drawing(&format!("{triangles}{}", words("black"))),
+            drawing(&format!("{triangles}{}", words("white"))),
+        ),
+        (
+            "many thin lines",
+            drawing(&format!("{lines}{}", words("black"))),
+            drawing(&format!("{lines}{}", words("white"))),
+        ),
+        (
+            "many thin lines at once",
+            drawing(&format!("{all_lines}{}", words("black"))),
+            drawing(&format!("{all_lines}{}", words("white"))),
+        ),
+        (
+            "only the tips of high letters",
+            drawing(&format!(
+                "<rect y=\"43\" width=\"300\" height=\"1.9\"/>{}",
+                words("white")
+            )),
+            drawing(&format!(
+                "<rect y=\"43\" width=\"300\" height=\"7\"/>{}",
+                words("white")
+            )),
+        ),
+        (
+            "dashes that begin with a gap",
+            json!({ "type": "paragraph", "text": "Hidden words for the next one", "color": "white",
+                "text-stroke": { "thickness": 1, "paint": "black", "dash": { "array": [500, 400], "phase": 500 } } }),
+            json!({ "type": "paragraph", "text": "Words that are seen", "color": "white",
+                "text-stroke": { "thickness": 1, "paint": "black", "dash": { "array": [500, 400] } } }),
+        ),
+    ] {
+        assert_eq!(warned(hidden).len(), 1, "{name}");
+        let found = warned(seen);
+        assert!(found.is_empty(), "{name}: {found:?}");
+    }
+}

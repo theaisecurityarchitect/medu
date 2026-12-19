@@ -871,7 +871,7 @@ impl<'a> Pieces<'a> {
         // Links within drawings that lead out of the document.
         for (to, areas) in std::mem::take(&mut w.links).into_values() {
             let Destination::Url(url) = to else { continue };
-            let _ = write!(w.body, "<a href=\"{}\">", escape(&url));
+            let _ = write!(w.body, "<a href=\"{0}\" aria-label=\"{0}\">", escape(&url));
             for area in areas {
                 let data = path_data(
                     &crate::curve::closed(area.into_iter()),

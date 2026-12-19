@@ -257,6 +257,7 @@ fn boxes_in_a_line_keep_their_text_apart() {
     let html = body(json!([
         ["In ", { "type": "box", "content": ["100", "200"] }, " end"],
         ["100", { "type": "box", "width": "1cm" }, "200"],
+        ["due ", { "type": "box", "content": ["5 EUR"] }, " now"],
         ["Sum ", { "type": "box", "content": [{ "type": "grid", "columns": 2, "rows": [["3", "4"]] }] }],
         ["q", { "type": "box", "content": [{ "type": "code", "text": "a b" }] }],
         { "type": "heading", "text": ["Head ", { "type": "box", "content": ["p1", { "type": "list", "items": ["a"] },
@@ -269,7 +270,7 @@ fn boxes_in_a_line_keep_their_text_apart() {
         let parts = html.split('<').filter_map(|t| t.split_once('>'));
         parts.map(|p| p.1).collect()
     };
-    for what in ["In 100|200 end", "100 200", "3|4"] {
+    for what in ["In 100|200 end", "100 200", "3|4", "due 5 EUR now"] {
         assert!(text.contains(what), "{what} in {text}");
     }
     assert!(html.contains("role=\"listitem\""), "{html}");
@@ -283,8 +284,15 @@ fn what_shapes_in_figures_hold_is_there() {
             { "type": "rect", "fill": "#eeeeee", "content": ["Terms apply", { "type": "field", "name": "y" },
                 ["n", { "type": "footnote", "content": "inside" }]] }] },
         { "type": "figure", "caption": "Mixed", "content": [{ "type": "circle" },
-            { "type": "rect", "content": ["Said", { "type": "field", "name": "z" }] }] }
+            { "type": "rect", "content": ["Said", { "type": "field", "name": "z" }] }] },
+        { "type": "figure", "content": [{ "type": "circle" }, ["Source: ",
+            { "type": "link", "to": "https://a.example", "text": "the office" }], { "type": "list", "items": ["x", "y"] }] }
     ]));
+    assert!(
+        html.contains("aria-label=\"Source: the office; x; y\""),
+        "{html}"
+    );
+    assert!(html.contains("<a href=\"https://a.example\">the office</a>"));
     assert!(html.contains("Terms apply</p>"), "{html}");
     assert_eq!(html.matches("<input").count(), 2);
     assert_eq!(html.matches("role=\"doc-noteref\"").count(), 2);
@@ -327,7 +335,30 @@ fn what_stands_on_every_page_is_there_once() {
     );
     assert!(footer(json!(["Page ", number, ", IBAN DE02"])).contains("IBAN DE02"));
     assert!(!footer(json!(["Page ", number])).contains("<footer>"));
-    assert!(!footer(json!("Nowhere Ltd")).contains("<footer>"));
+    assert!(!footer(json!("One")).contains("<footer>"));
+    // What is only a part of something else is not said there, and only the
+    // number of a page counts pages.
+    for text in ["Nowhere", "Two", "Version 1", "030 1234"] {
+        assert!(footer(json!(text)).contains(text), "{text}");
+    }
+    let html = body_of(&json!({ "medu": 1, "page": {
+        "header": [["ACME Ltd ", { "type": "box", "stroke": "1pt", "content": ["ISO 9001"] }, " Main Street 5"]],
+        "footer": ["IBAN DE02 1203", "IBAN DE89 3704", { "type": "grid", "columns": 2, "rows": [["HRB 1",
+            [["Page ", number, " of ", { "type": "page_count" }]]]] }] },
+        "content": ["One"] }));
+    for what in [
+        "<p>ACME Ltd <span class=\"s0\">ISO 9001</span> Main Street 5</p>",
+        "<p>IBAN DE02 1203</p>\n<p>IBAN DE89 3704</p>",
+        "<p>HRB 1</p>",
+    ] {
+        assert!(html.contains(what), "{what} in {html}");
+    }
+    assert!(!html.contains("Page"), "{html}");
+    // A heading that runs along is the one that is there with its number.
+    let html = body_of(&json!({ "medu": 1, "page": { "header": ["First part"] },
+        "styles": { "heading": { "numbering": "1.1" } },
+        "content": [{ "type": "heading", "text": "First part" }] }));
+    assert!(!html.contains("<header>"), "{html}");
 }
 
 #[test]

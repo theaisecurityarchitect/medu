@@ -3028,15 +3028,19 @@ fn describe(nodes: &[Node]) -> Drawing {
         }
         Node::Rect(_) | Node::Ellipse(_) => {
             picture(None);
-            // What is written in it is a part of what it shows.
-            let said = super::pages::plain_text(std::slice::from_ref(n), None);
-            charts.extend(Some(said.trim().to_owned()).filter(|w| !w.is_empty()));
         }
         Node::Line(_) | Node::Polygon(_) | Node::Curve(_) => picture(None),
         Node::Table(t) if !t.grid => table = true,
         _ => {}
     });
     words.extend(charts.iter().map(String::as_str));
+    // What is written in it or beside it is a part of what it shows.
+    let texts = if drawn {
+        super::pages::phrases(nodes)
+    } else {
+        Vec::new()
+    };
+    words.extend(texts.iter().map(String::as_str));
     match (table, drawn, decoration) {
         (false, true, _) => Drawing::Shown((!words.is_empty()).then(|| words.join("; "))),
         (false, false, true) => Drawing::Decoration,

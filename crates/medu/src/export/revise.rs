@@ -17,7 +17,7 @@ const MAX_ID: u32 = 10_000_000;
 const MAX_CHANGES: usize = 1000;
 /// What the end of a file that Medu wrote may say of it.
 #[cfg(feature = "signatures")]
-const KNOWN: [&[u8]; 6] = [b"Size", b"Root", b"Info", b"ID", b"Prev", b"Encrypt"];
+const KNOWN: [&[u8]; 5] = [b"Size", b"Root", b"Info", b"ID", b"Prev"];
 
 /// A PDF taken apart.
 pub struct Revision<'a> {
@@ -34,7 +34,7 @@ pub struct Revision<'a> {
     changed: BTreeSet<u32>,
 }
 
-fn blank(b: u8) -> bool {
+pub fn blank(b: u8) -> bool {
     matches!(b, b' ' | b'\n' | b'\r' | b'\t' | 0 | 12)
 }
 
@@ -42,7 +42,7 @@ fn special(b: u8) -> bool {
     blank(b) || b"()<>[]{}/%".contains(&b)
 }
 
-fn after_blanks(data: &[u8], mut at: usize) -> usize {
+pub fn after_blanks(data: &[u8], mut at: usize) -> usize {
     while data.get(at).is_some_and(|b| blank(*b)) {
         at += 1;
     }
@@ -158,222 +158,10 @@ fn entries(part: &[u8]) -> Vec<(usize, usize, usize, usize)> {
     }
 }
 
-/// Goes through a value as every program reads it.
-#[cfg(feature = "signatures")]
-struct Sound {
-    /// The parts that it names.
-    named: Vec<u32>,
-}
-
-/// What a dictionary is, as far as it matters what it may say.
-#[cfg(feature = "signatures")]
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Other,
-    Stream,
-    /// How a field looks. Its names are what the document calls its states.
-    Looks,
-}
-
-#[cfg(feature = "signatures")]
-impl Sound {
-    /// What Medu says in those that decide what a program does with a file.
-    const CATALOG: &[&str] = &[
-        "AF",
-        "AcroForm",
-        "Lang",
-        "MarkInfo",
-        "Metadata",
-        "Names",
-        "Outlines",
-        "OutputIntents",
-        "PageLabels",
-        "Pages",
-        "StructTreeRoot",
-        "Type",
-        "Version",
-        "ViewerPreferences",
-    ];
-    const PAGE: &[&str] = &[
-        "Annots",
-        "Contents",
-        "Group",
-        "MediaBox",
-        "Parent",
-        "Resources",
-        "StructParents",
-        "Tabs",
-        "Type",
-    ];
-    const PAGES: &[&str] = &["Count", "Kids", "Parent", "Type"];
-    const FIELD: &[&str] = &[
-        "A",
-        "AF",
-        "AP",
-        "AS",
-        "BS",
-        "Border",
-        "Contents",
-        "DA",
-        "DV",
-        "Dest",
-        "F",
-        "FT",
-        "Ff",
-        "H",
-        "I",
-        "Kids",
-        "MK",
-        "MaxLen",
-        "Opt",
-        "P",
-        "Parent",
-        "Q",
-        "QuadPoints",
-        "Rect",
-        "StructParent",
-        "Subtype",
-        "T",
-        "TU",
-        "Type",
-        "V",
-    ];
-    const FORM: &[&str] = &["DA", "DR", "Fields", "SigFlags"];
-    /// What runs, loads or changes something, wherever it stands.
-    const NEVER: &[&str] = &[
-        "AA",
-        "Alternates",
-        "FS",
-        "JS",
-        "OC",
-        "OCGs",
-        "OCMD",
-        "OCProperties",
-        "OPI",
-        "OpenAction",
-        "PieceInfo",
-        "Ref",
-        "RichMediaContent",
-        "XFA",
-    ];
-    const ACTIONS: &[&[u8]] = &[
-        b"/GoTo3DView",
-        b"/GoToDp",
-        b"/GoToE",
-        b"/GoToR",
-        b"/Hide",
-        b"/ImportData",
-        b"/JavaScript",
-        b"/Launch",
-        b"/Movie",
-        b"/Named",
-        b"/Rendition",
-        b"/ResetForm",
-        b"/RichMediaExecute",
-        b"/SetOCGState",
-        b"/Sound",
-        b"/SubmitForm",
-        b"/Thread",
-        b"/Trans",
-    ];
-
-    /// Reads the value at `at`, and gives where it ends. `None` if programs
-    /// may read it in different ways, or if it is nothing that Medu writes.
-    fn value(&mut self, data: &[u8], at: usize, kind: Kind, depth: usize) -> Option<usize> {
-        if depth > 64 {
-            return None;
-        }
-        let rest = data.get(at..)?;
-        if rest.starts_with(b"<<") {
-            return self.dictionary(data, at, kind, depth);
-        }
-        match rest.first()? {
-            b'[' => {
-                let mut at = after_blanks(data, at + 1);
-                while data.get(at)? != &b']' {
-                    at = self.value(data, at, Kind::Other, depth + 1)?;
-                    at = after_blanks(data, at);
-                }
-                Some(at + 1)
-            }
-            b'<' => {
-                let end = after_value(data, at)?;
-                let plain = |b: &u8| b.is_ascii_hexdigit() || *b == b' ';
-                data[at + 1..end - 1].iter().all(plain).then_some(end)
-            }
-            b'(' => after_value(data, at),
-            b'/' => {
-                let end = after_value(data, at)?;
-                plain_name(&data[at + 1..end]).map(|_| end)
-            }
-            b if b.is_ascii_alphanumeric() || b"+-.".contains(b) => {
-                let end = after_value(data, at)?;
-                if data[at..end].ends_with(b"R") {
-                    let id = named(&data[at..end])?;
-                    // Written as it always is, without room or zeros.
-                    if data[at..end] != *format!("{id} 0 R").as_bytes() {
-                        return None;
-                    }
-                    self.named.push(id);
-                }
-                Some(end)
-            }
-            _ => None,
-        }
-    }
-
-    fn dictionary(&mut self, data: &[u8], at: usize, kind: Kind, depth: usize) -> Option<usize> {
-        let mut here: BTreeMap<Vec<u8>, &[u8]> = BTreeMap::new();
-        let mut is_plain = true;
-        let mut at = after_blanks(data, at + 2);
-        while !data.get(at..)?.starts_with(b">>") {
-            if data.get(at)? != &b'/' {
-                return None;
-            }
-            let end = after_value(data, at)?;
-            let name = plain_name(&data[at + 1..end])?;
-            is_plain &= !data[at..end].contains(&b'#');
-            let from = after_blanks(data, end);
-            let inner = match (&name[..], kind) {
-                (b"AP", _) | (b"N" | b"D" | b"R", Kind::Looks) => Kind::Looks,
-                _ => Kind::Other,
-            };
-            at = self.value(data, from, inner, depth + 1)?;
-            if here.insert(name, &data[from..at]).is_some() {
-                return None;
-            }
-            at = after_blanks(data, at);
-        }
-        let is = |name: &str, value: &[u8]| here.get(name.as_bytes()) == Some(&value);
-        let has = |name: &str| here.contains_key(name.as_bytes());
-        let only = |names: &[&str]| {
-            is_plain
-                && here
-                    .keys()
-                    .all(|k| names.iter().any(|n| n.as_bytes() == &k[..]))
-        };
-        let is_fine = match kind {
-            // Only names of states, which may be anything.
-            Kind::Looks => true,
-            _ if Self::NEVER.iter().any(|n| has(n)) => false,
-            Kind::Stream if has("F") || has("FFilter") || has("FDecodeParms") => false,
-            _ if is("Type", b"/Catalog") => only(Self::CATALOG),
-            _ if is("Type", b"/Page") => only(Self::PAGE),
-            _ if is("Type", b"/Pages") => only(Self::PAGES),
-            _ if has("Fields") => only(Self::FORM),
-            _ if is("Type", b"/Annot") || has("FT") => only(Self::FIELD),
-            _ => here
-                .get(&b"S"[..])
-                .is_none_or(|s| !Self::ACTIONS.contains(s)),
-        };
-        is_fine.then_some(at + 2)
-    }
-}
-
 /// A name without its `/`, with what is written as numbers in it. `None` if
 /// that is not done as it should be.
 #[cfg(feature = "signatures")]
-fn plain_name(name: &[u8]) -> Option<Vec<u8>> {
+pub fn plain_name(name: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(name.len());
     let mut at = 0;
     while let Some(b) = name.get(at) {
@@ -391,33 +179,6 @@ fn plain_name(name: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-/// The parts that one names, if it holds one value, with the bytes of a stream
-/// if it is one, and nothing else. `whole` goes from its number to the next
-/// part.
-#[cfg(feature = "signatures")]
-fn names_in(whole: &[u8], id: u32) -> Option<Vec<u32>> {
-    let rest = whole.strip_prefix(format!("{id} 0 obj").as_bytes())?;
-    let from = after_blanks(rest, 0);
-    let end = after_value(rest, from)?;
-    let mut after = rest[end..].trim_ascii_start();
-    let mut kind = Kind::Other;
-    if let Some(stream) = after.strip_prefix(b"stream") {
-        kind = Kind::Stream;
-        let stream = stream.strip_prefix(b"\r").unwrap_or(stream);
-        let stream = stream.strip_prefix(b"\n")?;
-        let len: usize = std::str::from_utf8(get(&rest[from..end], "Length")?)
-            .ok()?
-            .parse()
-            .ok()?;
-        after = stream.get(len..)?.trim_ascii_start();
-        after = after.strip_prefix(b"endstream")?.trim_ascii_start();
-    }
-    let mut sound = Sound { named: Vec::new() };
-    let read = sound.value(rest, from, kind, 0)?;
-    let is_all = after.strip_prefix(b"endobj")?.trim_ascii().is_empty();
-    (read == end && is_all).then_some(sound.named)
 }
 
 /// What the dictionary at the beginning of a part says about a name, which is
@@ -616,8 +377,7 @@ impl<'a> Revision<'a> {
                 let (size, _) = number(get(about, "Size")?, 0)?;
                 let is_known =
                     |e: &(usize, usize, usize, usize)| KNOWN.contains(&&about[e.0 + 1..e.1]);
-                if (Sound { named: Vec::new() }).value(about, 0, Kind::Other, 0)
-                    != Some(about.len())
+                if super::sound::value(about, 0, 0).map(|v| v.1) != Some(about.len())
                     || !entries(about).iter().all(is_known)
                     || here.iter().any(|id| *id as usize >= size)
                 {
@@ -660,29 +420,14 @@ impl<'a> Revision<'a> {
             spots.sort_unstable();
             spots.dedup();
             // Two numbers for one place would be refused here as well.
-            let mut names = BTreeMap::new();
+            let mut read = BTreeMap::new();
             for (place, id) in &spots {
-                let all = names_in(pdf.get(*place..end_of(*place))?, *id)?;
+                let part = super::sound::part(pdf.get(*place..end_of(*place))?, *id)?;
                 if known.get(id) == Some(&Some(*place)) {
-                    names.insert(*id, all);
+                    read.insert(*id, part);
                 }
             }
-            // Everything is used, and nothing is named that is not there. It
-            // could be added later and change what is seen.
-            let about = trailer?;
-            let mut look = Sound { named: Vec::new() };
-            look.value(about, 0, Kind::Other, 0)?;
-            let mut look = look.named;
-            while let Some(id) = look.pop() {
-                if let Some(all) = names.remove(&id) {
-                    look.extend(all);
-                } else if !known.get(&id).is_some_and(Option::is_some) {
-                    return None;
-                }
-            }
-            if !names.is_empty() {
-                return None;
-            }
+            super::sound::check(&read, trailer?)?;
             let close = |(table, end): &(usize, usize)| {
                 let said = format!("startxref\n{table}\n%%EOF");
                 let rest = pdf.get(*end..end_of(*table));

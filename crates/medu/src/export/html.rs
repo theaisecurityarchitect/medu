@@ -133,13 +133,31 @@ impl Reader<'_> {
             return Err("frames are nested too deeply".into());
         }
         self.clock.check()?;
+        // Whether a line has begun that goes on after what is in it.
+        let mut is_within = false;
         for (at, item) in &frame.items {
             match item {
+                Item::Group(group) if is_within => {
+                    let place = self.place(node);
+                    let before = (self.loose, self.elements[place].children.len());
+                    self.group(group, *at, line, place, depth)?;
+                    self.loose = before.0;
+                    // The end of a text in it is not the end of the line.
+                    let inner = &mut self.elements[place].children[before.1..];
+                    let last = inner.iter_mut().rev().find_map(|c| match c {
+                        Child::Words(w) if w.ends => Some(w),
+                        _ => None,
+                    });
+                    if let Some(last) = last {
+                        Arc::make_mut(last).ends = false;
+                    }
+                }
                 Item::Group(group) => {
                     self.group(group, *at, line, node, depth)?;
                 }
                 Item::Words(words) => {
                     line = Some(at.y);
+                    is_within = !words.ends;
                     let place = self.place(node);
                     let words = self.legible(words);
                     self.put(place, Child::Words(words.clone()));
@@ -244,43 +262,18 @@ impl Reader<'_> {
         pages: &[Page],
         kind: ArtifactKind,
         node: usize,
+        body: &HashSet<String>,
         own: impl Fn(&Page) -> bool,
     ) -> Result<(), String> {
-        // What differs from page to page only in its numbers counts them.
-        let bare = |text: &str| -> String {
-            let kept = text.chars().filter(|c| !c.is_numeric());
-            kept.filter(|c| !c.is_whitespace()).collect()
-        };
-        let mut body: Option<String> = None;
-        let mut all: HashMap<String, (String, bool)> = HashMap::new();
-        for page in pages {
-            for text in margin_of(page, kind).into_iter().flat_map(paragraphs) {
-                self.clock.check()?;
-                let known = all.entry(bare(&text)).or_insert((text.clone(), false));
-                known.1 |= known.0 != text;
-            }
-        }
+        let mut seen: HashSet<String> = HashSet::new();
         for page in pages {
             let Some(group) = margin_of(page, kind) else {
                 continue;
             };
-            let texts = paragraphs(group);
-            let body = body.get_or_insert_with(|| {
-                let all = pages.iter().map(|p| said(&p.frame));
-                all.collect::<Vec<_>>().join("\n")
-            });
-            let is_new = |text: &String| {
-                // "Page 1 of 4" says nothing here, but "Page 1, IBAN ..." does.
-                let words = text.split(|c: char| !c.is_alphabetic());
-                let is_short = words.filter(|w| !w.is_empty()).count() <= 2;
-                let mut numbers = text.split(|c: char| !c.is_numeric());
-                let is_one = text.contains('1') && numbers.all(|n| matches!(n, "" | "1"));
-                let differs = all.get(&bare(text)).is_some_and(|a| a.1);
-                let counts = is_short && (differs || pages.len() == 1 && is_one);
-                text.contains(char::is_alphabetic) && !counts && !body.contains(text.as_str())
-            };
-            let kept: HashSet<String> = texts.into_iter().filter(is_new).collect();
-            if kept.is_empty() {
+            // Most pages have the same as the one before.
+            let all = said(&group.frame, false);
+            let is_new = |line: &str| !line.is_empty() && !body.contains(line);
+            if !all.lines().map(plain).any(|l| is_new(&l)) || !seen.insert(all) {
                 continue;
             }
             let first = self.elements.len();
@@ -288,30 +281,96 @@ impl Reader<'_> {
             (self.ground, self.is_own) = (self.paper, own(page));
             self.frame(&group.frame, None, node, 0)?;
             self.loose = None;
-            for element in &mut self.elements[first..] {
-                let mut out: Vec<Child> = Vec::new();
-                let (mut start, mut text) = (0, String::new());
-                for child in std::mem::take(&mut element.children) {
-                    let mut ends = false;
-                    if let Child::Words(w) = &child {
-                        text.push_str(&w.text.replace('\n', " "));
-                        ends = w.ends;
-                    }
-                    out.push(child);
-                    if ends {
-                        if !kept.contains(text.trim()) {
-                            let rest = out.split_off(start);
-                            let is_words = |c: &Child| matches!(c, Child::Words(_));
-                            out.extend(rest.into_iter().filter(|c| !is_words(c)));
-                        }
-                        (start, text) = (out.len(), String::new());
-                    }
-                }
-                element.children = out;
+            let mut is_said = false;
+            // What is within others comes after them.
+            let inner = self.elements[node].children.iter().filter_map(|c| match c {
+                Child::Element(e) if *e >= first => Some(*e),
+                _ => None,
+            });
+            for element in inner.collect::<Vec<_>>() {
+                is_said |= self.keep(element, body, 0);
             }
-            break;
+            if is_said {
+                return Ok(());
+            }
+            self.elements[node].children.clear();
+            self.known.retain(|_, at| *at < first);
         }
         Ok(())
+    }
+
+    /// Takes the paragraphs out of an element that say nothing new. Whether
+    /// any are left.
+    fn keep(&mut self, at: usize, body: &HashSet<String>, depth: usize) -> bool {
+        if depth > DEPTH {
+            return false;
+        }
+        let mut out: Vec<Child> = Vec::new();
+        let mut is_said = false;
+        let mut rest = std::mem::take(&mut self.elements[at].children).into_iter();
+        loop {
+            // One paragraph, with the boxes that stand in it.
+            let mut part: Vec<Child> = Vec::new();
+            for child in rest.by_ref() {
+                let ends = matches!(&child, Child::Words(w) if w.ends);
+                part.push(child);
+                if ends {
+                    break;
+                }
+            }
+            if part.is_empty() {
+                break;
+            }
+            let is_text = |c: &Child| matches!(c, Child::Words(w) if !w.text.trim().is_empty());
+            if !part.iter().any(is_text) {
+                for child in &part {
+                    if let Child::Element(e) = child {
+                        is_said |= self.keep(*e, body, depth + 1);
+                    }
+                }
+                out.append(&mut part);
+                continue;
+            }
+            let (mut text, mut counts) = (String::new(), false);
+            for child in &part {
+                counts |= self.say(child, &mut text, depth);
+            }
+            let text = plain(&text);
+            // "Page 1 of 4" says nothing here, but "Page 1, IBAN ..." does.
+            let words = text.split(|c: char| !c.is_alphanumeric());
+            let is_count = counts && words.filter(|w| !w.is_empty()).count() <= 2;
+            let is_new = text.contains(char::is_alphanumeric) && !body.contains(&text);
+            if is_new && !is_count {
+                is_said = true;
+            } else {
+                part.retain(|c| !matches!(c, Child::Words(_) | Child::Element(_)));
+            }
+            out.append(&mut part);
+        }
+        self.elements[at].children = out;
+        is_said
+    }
+
+    /// Adds what is said without the numbers of pages. Whether there were any.
+    fn say(&self, child: &Child, out: &mut String, depth: usize) -> bool {
+        match child {
+            Child::Words(w) => {
+                if !w.counts {
+                    out.push_str(&w.text);
+                }
+                w.counts
+            }
+            Child::Element(e) if depth < DEPTH => {
+                out.push(' ');
+                let mut counts = false;
+                for child in &self.elements[*e].children {
+                    counts |= self.say(child, out, depth + 1);
+                }
+                out.push(' ');
+                counts
+            }
+            _ => false,
+        }
     }
 
     /// Something that is drawn. Its caption is text.
@@ -471,7 +530,7 @@ fn split(
             Item::Anchor(label) => labels.push(label.clone()),
             Item::Field(field) => live.push(Child::Field(field.clone())),
             Item::Words(words) => {
-                if let Some((Destination::Label(_), _)) = &words.look.link {
+                if words.look.link.is_some() {
                     live.push(Child::Words(words.clone()));
                 }
             }
@@ -1007,13 +1066,14 @@ impl<'a> Writer<'a> {
         let mut i = 0;
         while let Some(child) = children.get(i) {
             i += 1;
+            // What is not seen needs no link.
+            let is_seen = |c: char| !c.is_whitespace() && !matches!(c, '\u{2060}' | '\u{fffc}');
             let now = match child {
+                Child::Words(w) if w.ends && link.is_none() && !w.text.contains(is_seen) => None,
                 Child::Words(w) => w.look.link.as_ref().map(|l| l.1),
                 Child::Anchor(_) => link,
                 _ => None,
             };
-            // What is not seen needs no link.
-            let is_seen = |c: char| !c.is_whitespace() && !matches!(c, '\u{2060}' | '\u{fffc}');
             if matches!(child, Child::Words(w) if !w.ends && !w.text.contains(is_seen)
                 && now != link && now.is_some())
             {
@@ -1031,6 +1091,7 @@ impl<'a> Writer<'a> {
                     self.out.push_str("</a>");
                 }
                 if let Child::Words(w) = child
+                    && now.is_some()
                     && let Some((to, id)) = &w.look.link
                     && let Some(address) = self.address(to)
                 {
@@ -1792,11 +1853,22 @@ pub fn export_html(
         reader.is_own = own(page);
         reader.frame(&page.frame, None, ROOT, 0)?;
     }
+    let mut body: HashSet<String> = HashSet::new();
+    for page in &layout.pages {
+        for line in said(&page.frame, true).lines().map(plain) {
+            // A heading is the same without its number.
+            let rest = line
+                .split_once(' ')
+                .filter(|(n, _)| n.contains(char::is_numeric) && n.len() <= 12);
+            body.extend(rest.map(|(_, rest)| rest.to_owned()));
+            body.insert(line);
+        }
+    }
     for (kind, node) in [
         (ArtifactKind::Header, HEADER),
         (ArtifactKind::Footer, FOOTER),
     ] {
-        reader.margin(&layout.pages, kind, node, own)?;
+        reader.margin(&layout.pages, kind, node, &body, own)?;
     }
     let elements = reader.elements;
 
@@ -1921,20 +1993,22 @@ fn margin_of(page: &Page, kind: ArtifactKind) -> Option<&Group> {
 }
 
 /// The text of all paragraphs, each on a line of its own, without what stands
-/// above and below the text of the page.
-fn said(frame: &Frame) -> String {
-    fn add(frame: &Frame, out: &mut String, depth: usize) {
+/// above and below the text of the page, or without the numbers of pages.
+fn said(frame: &Frame, is_body: bool) -> String {
+    fn add(frame: &Frame, is_body: bool, out: &mut String, depth: usize) {
         for (_, item) in &frame.items {
             match item {
                 Item::Group(g)
                     if depth < DEPTH
                         && !g.tags.iter().any(|t| matches!(t.role, Role::Artifact(_))) =>
                 {
-                    add(&g.frame, out, depth + 1);
+                    add(&g.frame, is_body, out, depth + 1);
                 }
                 Item::Words(w) => {
                     // Lines of one paragraph belong together.
-                    out.push_str(&w.text.replace('\n', " "));
+                    if is_body || !w.counts {
+                        out.push_str(&w.text.replace('\n', " "));
+                    }
                     if w.ends {
                         out.push('\n');
                     }
@@ -1944,15 +2018,14 @@ fn said(frame: &Frame) -> String {
         }
     }
     let mut out = String::new();
-    add(frame, &mut out, 0);
+    add(frame, is_body, &mut out, 0);
     out
 }
 
-/// The paragraphs in a group that say something.
-fn paragraphs(group: &Group) -> Vec<String> {
-    let all = said(&group.frame);
-    let all = all.lines().map(str::trim).filter(|l| !l.is_empty());
-    all.map(str::to_owned).collect()
+/// A text with one space between words, and without signs nobody sees.
+fn plain(text: &str) -> String {
+    let seen = text.replace(['\u{2060}', '\u{200b}', '\u{ad}', '\u{fffc}'], "");
+    seen.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// How much text a page has.
