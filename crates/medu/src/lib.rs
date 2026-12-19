@@ -34,6 +34,8 @@ pub mod numbering;
 pub mod paint;
 pub(crate) mod profile;
 pub mod quotes;
+#[cfg(feature = "signatures")]
+pub mod sign;
 pub mod style;
 pub mod templates;
 pub mod theme;

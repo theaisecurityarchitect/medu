@@ -9,6 +9,6 @@ pub mod pages;
 pub mod pdf;
 pub(crate) mod pixels;
 pub(crate) mod raster;
-mod revise;
+pub(crate) mod revise;
 mod svg;
 mod tags;

@@ -1,9 +1,15 @@
 //! Changes a PDF that was just written: parts are read, replaced and added,
-//! and the table of all parts is written anew. It reads only what Medu
-//! writes itself: one table and no parts within others.
+//! and the table of all parts is written anew, or the changes are put behind
+//! the file. It reads only what Medu writes itself: tables as text, and no
+//! parts within others.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The largest number a part may have.
+const MAX_ID: u32 = 10_000_000;
+/// How often a file may have been changed.
+const MAX_CHANGES: usize = 1000;
 
 /// A PDF taken apart.
 pub struct Revision<'a> {
@@ -13,6 +19,10 @@ pub struct Revision<'a> {
     parts: BTreeMap<u32, Cow<'a, [u8]>>,
     /// What is known of the whole file.
     pub trailer: Vec<u8>,
+    /// Where the last table begins.
+    table: usize,
+    /// The parts that are no longer what the file says.
+    changed: BTreeSet<u32>,
 }
 
 fn blank(b: u8) -> bool {
@@ -117,7 +127,11 @@ pub fn after_value(data: &[u8], at: usize) -> Option<usize> {
 /// and its value begins and ends.
 fn entries(part: &[u8]) -> Vec<(usize, usize, usize, usize)> {
     let mut out = Vec::new();
-    let mut at = after_blanks(part, 0) + 2;
+    let mut at = after_blanks(part, 0);
+    if !part[at..].starts_with(b"<<") {
+        return out;
+    }
+    at += 2;
     loop {
         at = after_blanks(part, at);
         if part.get(at) != Some(&b'/') {
@@ -154,6 +168,9 @@ pub fn named(value: &[u8]) -> Option<u32> {
 pub fn set(part: &[u8], name: &str, value: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::with_capacity(part.len() + name.len() + value.map_or(0, <[u8]>::len) + 8);
     let begin = after_blanks(part, 0) + 2;
+    if part.len() < begin {
+        return part.to_vec();
+    }
     let old = entries(part)
         .into_iter()
         .find(|(from, to, ..)| &part[from + 1..*to] == name.as_bytes())
@@ -234,53 +251,80 @@ impl<'a> Revision<'a> {
     /// Takes a file apart.
     pub fn read(pdf: &'a [u8]) -> Option<Self> {
         let start = find_last(pdf, b"startxref")?;
-        let (table, _) = number(pdf, start + 9)?;
-        let mut at = table.checked_add(4)?;
-        if pdf.get(table..at)? != b"xref" {
-            return None;
-        }
-        let mut places = Vec::new();
-        loop {
-            at = after_blanks(pdf, at);
-            if pdf.get(at..)?.starts_with(b"trailer") {
-                break;
+        let (last, _) = number(pdf, start + 9)?;
+        // The newest table comes first, and what it says counts.
+        let mut tables = Vec::new();
+        let mut known = BTreeMap::new();
+        let mut trailer = None;
+        let mut next = Some(last);
+        while let Some(table) = next {
+            if tables.contains(&table) || tables.len() >= MAX_CHANGES {
+                return None;
             }
-            let (first, next) = number(pdf, at)?;
-            let (count, next) = number(pdf, next)?;
-            at = next;
-            for i in 0..count {
-                let (place, next) = number(pdf, at)?;
-                let (_, next) = number(pdf, next)?;
-                let kind = after_blanks(pdf, next);
-                if pdf.get(kind)? == &b'n' {
-                    places.push((place, u32::try_from(first + i).ok()?));
+            tables.push(table);
+            let mut at = table.checked_add(4)?;
+            if pdf.get(table..at)? != b"xref" {
+                return None;
+            }
+            loop {
+                at = after_blanks(pdf, at);
+                if pdf.get(at..)?.starts_with(b"trailer") {
+                    break;
                 }
-                at = kind + 1;
+                let (first, next) = number(pdf, at)?;
+                let (count, next) = number(pdf, next)?;
+                at = next;
+                for i in 0..count {
+                    let (place, next) = number(pdf, at)?;
+                    let (_, next) = number(pdf, next)?;
+                    let kind = after_blanks(pdf, next);
+                    let id = u32::try_from(first.checked_add(i)?).ok()?;
+                    if id > MAX_ID {
+                        return None;
+                    }
+                    known
+                        .entry(id)
+                        .or_insert((pdf.get(kind)? == &b'n').then_some(place));
+                    at = kind + 1;
+                }
             }
+            let from = after_blanks(pdf, at + 7);
+            let about = pdf.get(from..after_value(pdf, from)?)?;
+            next = match get(about, "Prev") {
+                Some(before) => Some(number(before, 0)?.0),
+                None => None,
+            };
+            trailer.get_or_insert(about);
         }
-        let from = after_blanks(pdf, at + 7);
-        let trailer = pdf.get(from..after_value(pdf, from)?)?.to_vec();
-        places.sort_unstable();
-        let header = pdf.get(..places.first()?.0)?;
+        // A part ends before the next part or table.
+        let mut ends: Vec<usize> = known.values().flatten().copied().collect();
+        ends.extend(&tables);
+        ends.sort_unstable();
+        let header = pdf.get(..*ends.first()?)?;
         let mut parts = BTreeMap::new();
-        for (i, (place, id)) in places.iter().enumerate() {
-            let end = places.get(i + 1).map_or(table, |p| p.0);
-            let whole = pdf.get(*place..end)?;
+        for (id, place) in known {
+            let Some(place) = place else {
+                continue;
+            };
+            let end = ends.get(ends.partition_point(|e| *e <= place));
+            let whole = pdf.get(place..end.copied().unwrap_or(pdf.len()))?;
             let (n, at) = number(whole, 0)?;
             let (_, at) = number(whole, at)?;
             let at = after_blanks(whole, at);
-            if n != *id as usize || !whole.get(at..)?.starts_with(b"obj") {
+            if n != id as usize || !whole.get(at..)?.starts_with(b"obj") {
                 return None;
             }
             let from = after_blanks(whole, at + 3);
             let to = find_last(whole, b"endobj")?;
             let to = whole[..to].iter().rposition(|b| !blank(*b))? + 1;
-            parts.insert(*id, Cow::Borrowed(whole.get(from..to)?));
+            parts.insert(id, Cow::Borrowed(whole.get(from..to)?));
         }
         Some(Self {
             header,
             parts,
-            trailer,
+            trailer: trailer?.to_vec(),
+            table: last,
+            changed: BTreeSet::new(),
         })
     }
 
@@ -307,6 +351,7 @@ impl<'a> Revision<'a> {
 
     /// Puts a part in the place of another.
     pub fn replace(&mut self, id: u32, part: Vec<u8>) {
+        self.changed.insert(id);
         self.parts.insert(id, Cow::Owned(part));
     }
 
@@ -327,6 +372,39 @@ impl<'a> Revision<'a> {
     /// Takes a part away.
     pub fn remove(&mut self, id: u32) {
         self.parts.remove(&id);
+    }
+
+    /// The file as it was read, `pdf`, with what was changed or added behind
+    /// it, and where each of these parts begins in it.
+    #[cfg(feature = "signatures")]
+    pub fn behind(&self, pdf: &[u8]) -> (Vec<u8>, BTreeMap<u32, usize>) {
+        let mut out = pdf.to_vec();
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        let mut places = BTreeMap::new();
+        for id in &self.changed {
+            let Some(part) = self.part(*id) else {
+                continue;
+            };
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            places.insert(*id, out.len());
+            out.extend_from_slice(part);
+            out.extend_from_slice(b"\nendobj\n\n");
+        }
+        let table = out.len();
+        out.extend_from_slice(b"xref\n");
+        for (id, place) in &places {
+            let place = place - format!("{id} 0 obj\n").len();
+            out.extend_from_slice(format!("{id} 1\n{place:010} 00000 n \n").as_bytes());
+        }
+        let count = self.parts.keys().next_back().map_or(1, |n| n + 1);
+        let trailer = set(&self.trailer, "Size", Some(count.to_string().as_bytes()));
+        let trailer = set(&trailer, "Prev", Some(self.table.to_string().as_bytes()));
+        out.extend_from_slice(b"trailer\n");
+        out.extend_from_slice(&trailer);
+        out.extend_from_slice(format!("\nstartxref\n{table}\n%%EOF\n").as_bytes());
+        (out, places)
     }
 
     /// Writes the file.
@@ -361,6 +439,7 @@ impl<'a> Revision<'a> {
             out.extend_from_slice(row.as_bytes());
         }
         let trailer = set(&self.trailer, "Size", Some(count.to_string().as_bytes()));
+        let trailer = set(&trailer, "Prev", None);
         out.extend_from_slice(b"trailer\n");
         out.extend_from_slice(&trailer);
         out.extend_from_slice(format!("\nstartxref\n{table}\n%%EOF").as_bytes());

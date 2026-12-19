@@ -1,0 +1,328 @@
+//! Digital signatures.
+#![cfg(all(feature = "bundled-fonts", feature = "signatures"))]
+
+use medu::sign::{Signer, Signing, sign};
+use medu::{FontBook, Limits};
+use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256, Sha384};
+
+/// A value of a kind, as certificates write it.
+fn der(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let inner = parts.concat();
+    let mut out = vec![kind, 0x82];
+    out.extend((inner.len() as u16).to_be_bytes());
+    out.extend(inner);
+    out
+}
+
+/// A certificate for a key, which nobody vouches for.
+fn certificate(key: &[u8]) -> String {
+    let name = der(0x0c, &["Erika Müster".as_bytes()]);
+    let name = der(0x30, &[b"\x06\x03\x55\x04\x03", &name]);
+    let name = der(0x30, &[&der(0x31, &[&name])]);
+    let time = der(
+        0x30,
+        &[
+            &der(0x17, &[b"250101000000Z"]),
+            &der(0x18, &[b"20510101000000Z"]),
+        ],
+    );
+    let kind = der(0x30, &[b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"]);
+    let inner = der(
+        0x30,
+        &[
+            b"\xa0\x03\x02\x01\x02",
+            b"\x02\x01\x07",
+            &kind,
+            &name,
+            &time,
+            &name,
+            key,
+        ],
+    );
+    let all = der(0x30, &[&inner, &kind, &der(0x03, &[b"\0nothing"])]);
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        base64(&all)
+    )
+}
+
+fn base64(data: &[u8]) -> String {
+    const SIGNS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for three in data.chunks(3) {
+        let at = |i: usize| u32::from(three.get(i).copied().unwrap_or(0));
+        let all = at(0) << 16 | at(1) << 8 | at(2);
+        for i in 0..4 {
+            out.push(if i <= three.len() {
+                char::from(SIGNS[(all >> (18 - 6 * i) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+enum Public {
+    Rsa(rsa::PublicKey),
+    P256(p256::ecdsa::VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
+}
+
+/// Two primes of no worth to anybody.
+const FIRST: &str = "dc5e96ce53ccfddc882365697c0496d9d483fb93f3d25aaa88f5cd02657c886425ec2a6ae097\
+     18976b721fde7dfde162329843d333886e1fc8c31bd179939164bb03a149617e3e87363ca50f\
+     cb59ea789976f3e358035b6931697d9bd210421366a79416f038c2dde74bac02095ca3ee32c3\
+     074487e00703ba45439150764cb1";
+const SECOND: &str = "c536af0f0a0fb545493d4cf98dcd98d22c5b6f216a48a962b6b0df37bb2c0df231a1eebea60b\
+     b9141cc4ccabffd0a96c2c2f600d498222eb7617f19fe8767a54e11755f76691e460a42629df\
+     d909a8016b9ef1f1042d021c8c86a75a885dda81174e10cf167936a65618d6edbf8251949ad3\
+     2c09fc01bf6e35ef2e021cae3f5f";
+
+fn signers() -> Vec<(Signer, Public)> {
+    let number = |hex: &str| {
+        let bytes: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap())
+            .collect();
+        rsa::BoxedUint::from_be_slice(&bytes, 1024).unwrap()
+    };
+    let e = rsa::BoxedUint::from(65537_u64);
+    let rsa = rsa::PrivateKey::from_p_q(number(FIRST), number(SECOND), e).unwrap();
+    let p256 = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+    let p384 = p384::SecretKey::from_slice(&[9; 48]).unwrap();
+    let made = |key: &str, public: &[u8]| Signer::from_pem(key, &certificate(public)).unwrap();
+    vec![
+        (
+            made(
+                &rsa.to_pkcs8_pem(LineEnding::LF).unwrap(),
+                rsa.to_public_key().to_public_key_der().unwrap().as_bytes(),
+            ),
+            Public::Rsa(rsa.to_public_key()),
+        ),
+        (
+            made(
+                &p256.to_pkcs8_pem(LineEnding::LF).unwrap(),
+                p256.public_key().to_public_key_der().unwrap().as_bytes(),
+            ),
+            Public::P256(p256.public_key().into()),
+        ),
+        (
+            made(
+                &p384.to_pkcs8_pem(LineEnding::LF).unwrap(),
+                p384.public_key().to_public_key_der().unwrap().as_bytes(),
+            ),
+            Public::P384(p384.public_key().into()),
+        ),
+    ]
+}
+
+fn render(pdf: Value, content: Value) -> Vec<u8> {
+    let doc = json!({ "medu": 1, "pdf": pdf, "content": content });
+    medu::render_pdf(&doc.to_string(), &FontBook::new(), &Limits::default())
+        .unwrap()
+        .pdf
+}
+
+fn find(data: &[u8], what: &[u8]) -> Option<usize> {
+    data.windows(what.len()).position(|w| w == what)
+}
+
+/// The kind of a value, its content and what follows.
+fn value(data: &[u8]) -> (u8, &[u8], &[u8]) {
+    let (head, len) = match data[1] {
+        n @ 0..=0x7f => (2, usize::from(n)),
+        n => {
+            let n = usize::from(n & 0x7f);
+            let all = data[2..2 + n].iter();
+            (2 + n, all.fold(0, |a, b| a << 8 | usize::from(*b)))
+        }
+    };
+    (data[0], &data[head..head + len], &data[head + len..])
+}
+
+/// Whether the first signature after `from` is good, and where what it covers
+/// ends.
+fn checked(file: &[u8], from: usize, key: &Public) -> (bool, usize) {
+    let range = from + find(&file[from..], b"/ByteRange[").unwrap() + 11;
+    let end = range + find(&file[range..], b"]").unwrap();
+    let numbers: Vec<usize> = std::str::from_utf8(&file[range..end])
+        .unwrap()
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let [0, before, after, rest] = numbers[..] else {
+        panic!("{numbers:?}");
+    };
+    assert_eq!(&file[before - 9..before + 1], b"/Contents<");
+    assert_eq!(file[after - 1], b'>');
+    let digits = std::str::from_utf8(&file[before + 1..after - 1]).unwrap();
+    let message: Vec<u8> = (0..digits.len() / 2)
+        .map(|i| u8::from_str_radix(&digits[2 * i..][..2], 16).unwrap())
+        .collect();
+    let covered = [&file[..before], &file[after..after + rest]].concat();
+    // Down to the one who signed, which is the last entry.
+    let (_, all, _) = value(&message);
+    let (_, _, all) = value(all);
+    let (_, all, _) = value(value(all).1);
+    let mut last = all;
+    while !value(last).2.is_empty() {
+        last = value(last).2;
+    }
+    let (_, signer, _) = value(value(last).1);
+    let (_, _, signer) = value(signer);
+    let (_, _, signer) = value(signer);
+    let (_, _, signer) = value(signer);
+    let (kind, said, rest_of) = value(signer);
+    assert_eq!(kind, 0xa0);
+    let (_, signature, _) = value(value(rest_of).2);
+    // What is signed is a set.
+    let mut signed = signer[..signer.len() - rest_of.len()].to_vec();
+    signed[0] = 0x31;
+    let (sum, good) = match key {
+        Public::Rsa(key) => (
+            Sha256::digest(&covered).to_vec(),
+            key.verify(
+                rsa::Pkcs1v15Sign::new::<Sha256>(),
+                &Sha256::digest(&signed),
+                signature,
+            )
+            .is_ok(),
+        ),
+        Public::P256(key) => (Sha256::digest(&covered).to_vec(), {
+            use p256::ecdsa::signature::Verifier;
+            let signature = p256::ecdsa::Signature::from_der(signature).unwrap();
+            key.verify(&signed, &signature).is_ok()
+        }),
+        Public::P384(key) => (Sha384::digest(&covered).to_vec(), {
+            use p384::ecdsa::signature::Verifier;
+            let signature = p384::ecdsa::Signature::from_der(signature).unwrap();
+            key.verify(&signed, &signature).is_ok()
+        }),
+    };
+    (good && find(said, &sum).is_some(), after + rest)
+}
+
+fn about(field: Option<&str>) -> Signing {
+    Signing {
+        field: field.map(str::to_owned),
+        date: "2026-01-31T12:00:00+01:00".into(),
+        reason: Some("Read (and) agreed".into()),
+        location: Some("Köln".into()),
+        contact: None,
+    }
+}
+
+#[test]
+fn signatures_cover_the_whole_file() {
+    let field = |name: &str| json!({ "type": "field", "name": name, "kind": "signature" });
+    let plain = render(json!({}), json!(["Text"]));
+    let form = render(json!({}), json!([field("buyer"), field("seller")]));
+    for start in [plain, form] {
+        let mut file = start;
+        let mut ends = Vec::new();
+        let signers = signers();
+        for (signer, _) in &signers {
+            assert_eq!(signer.name(), Some("Erika Müster"));
+            let signed = sign(&file, signer, &about(None)).unwrap();
+            // What was there before is still there.
+            assert!(signed.starts_with(&file));
+            // The same once more.
+            assert_eq!(sign(&file, signer, &about(None)).unwrap(), signed);
+            ends.push((file.len(), signed.len()));
+            file = signed;
+        }
+        for ((_, key), (from, to)) in signers.iter().zip(&ends) {
+            assert_eq!(checked(&file, *from, key), (true, *to));
+        }
+        // Any change is noticed, also behind a signature that was not the last.
+        for at in [100, ends[0].0 + 3, ends[0].1 - 3] {
+            let mut changed = file.clone();
+            changed[at] ^= 1;
+            assert!(!checked(&changed, ends[0].0, &signers[0].1).0, "{at}");
+            assert!(!checked(&changed, ends[2].0, &signers[2].1).0, "{at}");
+        }
+        assert!(find(&file, b"(D:20260131120000+01'00)").is_some());
+        assert!(find(&file, b"(Read \\(and\\) agreed)").is_some());
+    }
+}
+
+#[test]
+fn signatures_that_cannot_be_are_refused() {
+    let content = json!([{ "type": "field", "name": "buyer", "kind": "signature" }]);
+    let file = render(json!({}), content.clone());
+    let all = signers();
+    let (signer, _) = &all[1];
+    let once = sign(&file, signer, &about(Some("buyer"))).unwrap();
+    let refused = |file: &[u8], about: &Signing| sign(file, signer, about).unwrap_err();
+    assert!(refused(&once, &about(Some("buyer"))).contains("signed already"));
+    assert!(refused(&file, &about(Some("other"))).contains("no signature field named"));
+    for (date, why) in [
+        ("2024-12-31T23:59:00Z", "not valid"),
+        ("2051-01-01T01:00:00Z", "not valid"),
+        ("2025-01-01T00:30:00+01:00", "not valid"),
+        ("2026-02-30", "written as"),
+        ("2026-13-01T00:00:00Z", "written as"),
+        ("2026-01-01T00:00:00", "written as"),
+        ("2026-01-01T00:00:00+99:00", "written as"),
+        ("", "written as"),
+        ("ä-é-üT1:2Z", "written as"),
+    ] {
+        let about = Signing {
+            date: date.into(),
+            ..about(None)
+        };
+        assert!(refused(&file, &about).contains(why), "{date}");
+    }
+    #[cfg(feature = "encryption")]
+    {
+        let locked = render(json!({ "encryption": { "password": "x" } }), content);
+        assert!(refused(&locked, &about(None)).contains("encrypted"));
+    }
+    // A key and a certificate of somebody else, and things that are neither.
+    let p256 = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+    let other = p256::SecretKey::from_slice(&[8; 32]).unwrap();
+    let key = p256.to_pkcs8_pem(LineEnding::LF).unwrap();
+    let own = certificate(p256.public_key().to_public_key_der().unwrap().as_bytes());
+    let foreign = certificate(other.public_key().to_public_key_der().unwrap().as_bytes());
+    for (key, certificates, why) in [
+        (&key[..], &foreign[..], "does not belong"),
+        (&key, "", "no certificate"),
+        ("", &own, "the key cannot be read"),
+        (&own, &own, "the key cannot be read"),
+    ] {
+        let message = Signer::from_pem(key, certificates).unwrap_err();
+        assert!(message.contains(why), "{message}");
+    }
+    assert!(!format!("{signer:?}").contains(", 7, 7, 7"));
+
+    // Files that were made to be a nuisance.
+    for bad in [
+        &b""[..],
+        b"startxref",
+        b"startxref 0",
+        b"xref 0 1 trailer<</Prev 0>>startxref 0",
+        b"xref 0 99999999999 0 0 n trailer<<>>startxref 0",
+        b"xref 4294967295 2 0 0 n 0 0 n trailer<<>>startxref 0",
+    ] {
+        refused(bad, &about(None));
+    }
+    let mut seed = 5_u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % n
+    };
+    for _ in 0..3000 {
+        let mut changed = once.clone();
+        for _ in 0..3 {
+            let at = next(changed.len());
+            match next(3) {
+                0 => changed[at] = next(256) as u8,
+                1 => changed[at] = b"<>[]()/ 0R"[next(10)],
+                _ => changed.truncate(at.max(1)),
+            }
+        }
+        let _ = sign(&changed, signer, &about(None));
+    }
+}

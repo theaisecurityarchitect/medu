@@ -1,5 +1,5 @@
-//! The `medu` command: `render`, `check`, `expand`, `invoice`, `template`,
-//! `schema` and `fonts`.
+//! The `medu` command: `render`, `check`, `expand`, `invoice`, `sign`,
+//! `template`, `schema` and `fonts`.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -14,6 +14,8 @@ Usage:
   medu check  <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
   medu expand <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu invoice <input.json> -o <invoice.xml> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
+  medu sign <input.pdf> -o <output.pdf> --key <key.pem> --certificates <chain.pem> [--field <name>]
+              [--reason <text>] [--location <text>] [--contact <text>] [--date <2026-01-31T12:00:00Z>]
   medu template [<name>] [--lang <de or en>] [-o <output.json>]
   medu schema
   medu fonts  [--font <file>]...
@@ -38,6 +40,9 @@ decimal places; without it, a column that could be read in two ways is an error.
 --csv-text <name>.<column> keeps a column as it is written, such as article numbers.
 expand prints the document with its data filled in, without setting it.
 invoice writes only the XML of an electronic invoice that the document has as data.
+sign puts a digital signature behind a PDF that medu wrote, in the signature field with
+the name given, in the first one that is free, or without a field if there is none. The
+key and the certificates, that of the signer first, are PEM files. --date is now if not given.
 --file hands over a picture or attachment the document may name, under its file
 name or under the name in front of \"=\". Medu reads no other files and never uses the network.
 --font adds a font file (TTF, OTF, TTC); it may be given several times.
@@ -85,6 +90,9 @@ struct Args {
     pages: Vec<(usize, usize)>,
     ppi: Option<f64>,
     transparent: bool,
+    key: Option<String>,
+    certificates: Option<String>,
+    signing: medu::sign::Signing,
 }
 
 /// What a document is written as.
@@ -171,6 +179,51 @@ fn page_name(output: &str, number: usize, count: usize, several: bool) -> String
     }
 }
 
+/// What time it is, as 2026-01-31T12:00:00Z.
+fn now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    time_of(seconds)
+}
+
+fn time_of(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let (mut year, mut day) = (1970, days);
+    while day >= 365 + u64::from(leap(year)) {
+        day -= 365 + u64::from(leap(year));
+        year += 1;
+    }
+    let lengths = [
+        31,
+        28 + u64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let mut month = 0;
+    while day >= lengths[month] {
+        day -= lengths[month];
+        month += 1;
+    }
+    format!(
+        "{year:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        month + 1,
+        day + 1,
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or("no command given")?;
@@ -192,6 +245,9 @@ fn parse_args() -> Result<Args, String> {
         pages: Vec::new(),
         ppi: None,
         transparent: false,
+        key: None,
+        certificates: None,
+        signing: medu::sign::Signing::default(),
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -254,6 +310,19 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--transparent" => out.transparent = true,
+            "--key" => out.key = Some(args.next().ok_or("--key needs a file name")?),
+            "--certificates" => {
+                out.certificates = Some(args.next().ok_or("--certificates needs a file name")?);
+            }
+            "--field" => out.signing.field = Some(args.next().ok_or("--field needs a name")?),
+            "--reason" => out.signing.reason = Some(args.next().ok_or("--reason needs a text")?),
+            "--location" => {
+                out.signing.location = Some(args.next().ok_or("--location needs a text")?);
+            }
+            "--contact" => {
+                out.signing.contact = Some(args.next().ok_or("--contact needs a text")?);
+            }
+            "--date" => out.signing.date = args.next().ok_or("--date needs a time")?,
             "-" => out.input = Some(arg),
             a if a.starts_with('-') => return Err(format!("unknown option {a}")),
             _ if out.input.is_none() => out.input = Some(arg),
@@ -641,6 +710,35 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
         }
+        "sign" => {
+            let need = |what: &Option<String>, name: &str| {
+                what.clone().ok_or_else(|| format!("sign needs {name}"))
+            };
+            let pdf = read_input(&need(&args.input, "a PDF")?)?;
+            let output = need(&args.output, "-o <output.pdf>")?;
+            let text = |path: String| {
+                String::from_utf8(read_input(&path)?)
+                    .map_err(|_| format!("{path} is not a PEM file"))
+            };
+            let key = text(need(&args.key, "--key <key.pem>")?)?;
+            let chain = text(need(&args.certificates, "--certificates <chain.pem>")?)?;
+            let mut about = args.signing;
+            if about.date.is_empty() {
+                about.date = now();
+            }
+            let signed = medu::sign::Signer::from_pem(&key, &chain)
+                .and_then(|signer| medu::sign::sign(&pdf, &signer, &about));
+            match signed {
+                Ok(pdf) => {
+                    write_output(&output, &pdf)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("not signed: {}", shown(&e));
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -672,6 +770,19 @@ mod tests {
         );
         for bad in ["", "0", "a", "5-3", "1,,2", "-", "+1", "1-2-3"] {
             assert!(parse_pages(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn times_are_written() {
+        for (seconds, text) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_399, "2000-02-28T23:59:59Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_767_225_599, "2025-12-31T23:59:59Z"),
+            (1_767_225_600, "2026-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(time_of(seconds), text);
         }
     }
 

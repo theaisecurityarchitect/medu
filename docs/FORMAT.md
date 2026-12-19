@@ -1524,6 +1524,32 @@ another one with each run, the only case in which the same input does not give
 the same bytes. Archives (`a-…`) must not be encrypted, `"ua-1"` may be. Pictures
 of the pages are not.
 
+### Signatures
+
+A signature says who signed a file and shows every change made since. It is put
+on the finished PDF, since its key does not belong into a document:
+
+```sh
+medu sign contract.pdf -o signed.pdf --key key.pem --certificates chain.pem \
+     --field buyer --reason "Agreed" --location Berlin
+```
+
+From Rust it is `medu::sign::sign`. The document only says where there is room
+for it, with a `field` of the kind `signature`; without one the signature is in
+the file, but nowhere on the page. Several people sign one after the other, each
+the file as they got it, and the earlier signatures stay good. Medu draws no
+picture of a signature: what stands in the field is what the document puts there,
+and programs show who signed in a list of their own.
+
+The key is RSA with at least 2048 bits, or one of the curves P-256 and P-384, as
+PEM without a password. The certificates are PEM too: that of the signer first,
+then those of the offices that vouch for it. Whether others trust them is for
+their programs to say. The signature follows PAdES (level B-B) and goes together
+with all standards for archives and with `"ua-1"`. Its time is that of the
+computer, or `--date`; a proof of the time from a trusted office is not part of
+it, for Medu never uses the network. Only files that Medu wrote can be signed,
+and none that are encrypted.
+
 ### Attachments
 
 `attachments` in `pdf` puts files into the PDF. `file` names a file handed
