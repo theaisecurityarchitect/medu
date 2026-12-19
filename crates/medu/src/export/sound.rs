@@ -23,14 +23,15 @@ pub enum Value<'d> {
     /// A text with its brackets.
     Text(&'d [u8]),
     Number(f64),
-    Truth,
+    Truth(bool),
     Null,
 }
 
 use Value::{Dictionary, List, Name, Number, Part, Text};
 
-/// A number, written in the plain way that all programs understand.
-fn number(word: &[u8]) -> Option<f64> {
+/// A number, written in the plain way that all programs understand, and not
+/// larger than all of them can hold.
+pub fn number(word: &[u8]) -> Option<f64> {
     let digits = word.strip_prefix(b"-").unwrap_or(word);
     let dots = digits.iter().filter(|b| **b == b'.').count();
     let plain = |b: &u8| b.is_ascii_digit() || *b == b'.';
@@ -39,7 +40,7 @@ fn number(word: &[u8]) -> Option<f64> {
         .ok()?
         .parse()
         .ok()
-        .filter(|_| is_sound)
+        .filter(|n: &f64| is_sound && n.abs() <= f64::from(i32::MAX))
 }
 
 /// Reads the value at `at`, and gives where it ends. `None` if programs may
@@ -86,10 +87,12 @@ pub fn value(data: &[u8], at: usize, depth: usize) -> Option<(Value<'_>, usize)>
                 .all(plain)
                 .then_some(Text(word))?
         }
+        // Programs read this end of a line in different ways.
+        b'(' if word.contains(&b'\r') => return None,
         b'(' => Text(word),
         b'/' => Name(plain_name(&word[1..])?),
         _ => match word {
-            b"true" | b"false" => Value::Truth,
+            b"true" | b"false" => Value::Truth(word == b"true"),
             b"null" => Value::Null,
             _ if word.ends_with(b"R") => {
                 let id = named(word)?;
@@ -215,6 +218,9 @@ enum Role {
     /// What is drawn, and what that needs.
     Resources,
     Font,
+    /// The names of the letters that are drawings, and what is said of them.
+    Places,
+    DrawnDescriptor,
     Letters,
     System,
     Descriptor,
@@ -248,7 +254,14 @@ enum Is {
     /// So many numbers, or any number of them.
     Numbers(Option<usize>),
     Words,
-    Truths,
+    /// A list of truths that all hold.
+    Yes,
+    Box,
+    /// A number from 0 to 1.
+    Share,
+    One,
+    /// A number above 0.
+    Above,
     /// How wide letters are: numbers, and lists of them.
     Widths,
     /// Texts, or pairs of them.
@@ -269,7 +282,7 @@ const YES: bool = true;
 const NO: bool = false;
 const ANY: Is = Is::Word(&[]);
 const DEFLATED: Is = Is::Word(&["FlateDecode"]);
-const BOX: Is = Is::Numbers(Some(4));
+const BOX: Is = Is::Box;
 const TURN: Is = Is::Numbers(Some(6));
 
 const CATALOG: Entries = &[
@@ -315,7 +328,7 @@ const WIDGET: Entries = &[
     ("MK", Is::To(Role::Mark), NO),
     ("P", Is::Page, NO),
     ("Parent", Is::To(Role::Field), NO),
-    ("Rect", BOX, YES),
+    ("Rect", Is::Numbers(Some(4)), YES),
     ("StructParent", Is::Number, NO),
     ("Subtype", Is::Word(&["Widget"]), YES),
     ("Type", Is::Word(&["Annot"]), NO),
@@ -341,7 +354,7 @@ const MARK: Entries = &[
 ];
 const BORDER: Entries = &[("S", Is::Word(&["S"]), NO), ("W", Is::Number, YES)];
 const SIGNATURE: Entries = &[
-    ("ByteRange", BOX, YES),
+    ("ByteRange", Is::Numbers(Some(4)), YES),
     ("ContactInfo", Is::Text, NO),
     ("Contents", Is::Text, YES),
     ("Filter", Is::Word(&["Adobe.PPKLite"]), YES),
@@ -433,6 +446,34 @@ const FONT: Entries = &[
     ("ToUnicode", Is::To(Role::Codes), YES),
     ("Type", Is::Word(&["Font"]), YES),
 ];
+/// A font whose letters are drawings, such as little pictures in colour.
+const DRAWN_FONT: Entries = &[
+    ("Encoding", Is::To(Role::Places), YES),
+    ("FirstChar", Is::Number, YES),
+    ("FontBBox", Is::Numbers(Some(4)), YES),
+    ("FontDescriptor", Is::To(Role::DrawnDescriptor), NO),
+    ("FontMatrix", TURN, YES),
+    ("LastChar", Is::Number, YES),
+    ("Name", ANY, NO),
+    ("Resources", Is::To(Role::Resources), NO),
+    ("Subtype", Is::Word(&["Type3"]), YES),
+    ("ToUnicode", Is::To(Role::Codes), YES),
+    ("Type", Is::Word(&["Font"]), YES),
+    ("Widths", Is::Numbers(None), YES),
+];
+const PLACES: Entries = &[("Type", Is::Word(&["Encoding"]), NO)];
+const DRAWN_DESCRIPTOR: Entries = &[
+    ("Ascent", Is::Number, NO),
+    ("Descent", Is::Number, NO),
+    ("Flags", Is::Number, YES),
+    ("FontBBox", Is::Numbers(Some(4)), NO),
+    ("FontFamily", Is::Text, NO),
+    ("FontName", ANY, YES),
+    ("FontStretch", ANY, NO),
+    ("FontWeight", Is::Number, NO),
+    ("ItalicAngle", Is::Number, NO),
+    ("Type", Is::Word(&["FontDescriptor"]), YES),
+];
 const LETTERS: Entries = &[
     ("BaseFont", ANY, YES),
     ("CIDSystemInfo", Is::To(Role::System), YES),
@@ -475,10 +516,10 @@ const CODES: Entries = &[
 ];
 const STATE: Entries = &[
     ("BM", Is::Word(MODES), NO),
-    ("CA", Is::Number, NO),
+    ("CA", Is::Share, NO),
     ("SMask", Is::To(Role::Mask), NO),
     ("Type", Is::Word(&["ExtGState"]), YES),
-    ("ca", Is::Number, NO),
+    ("ca", Is::Share, NO),
 ];
 const MODES: &[&str] = &[
     "Color",
@@ -514,13 +555,13 @@ const TILES: Entries = &[
     ("Filter", DEFLATED, NO),
     ("Length", Is::Number, YES),
     ("Matrix", TURN, NO),
-    ("PaintType", Is::Number, YES),
+    ("PaintType", Is::One, YES),
     ("PatternType", Is::Number, YES),
     ("Resources", Is::To(Role::Resources), YES),
-    ("TilingType", Is::Number, YES),
+    ("TilingType", Is::One, YES),
     ("Type", Is::Word(&["Pattern"]), NO),
-    ("XStep", Is::Number, YES),
-    ("YStep", Is::Number, YES),
+    ("XStep", Is::Above, YES),
+    ("YStep", Is::Above, YES),
 ];
 const SHADED: Entries = &[
     ("Matrix", TURN, NO),
@@ -533,7 +574,7 @@ const SHADING: Entries = &[
     ("ColorSpace", Is::To(Role::Space), YES),
     ("Coords", Is::Numbers(None), NO),
     ("Domain", Is::Numbers(None), NO),
-    ("Extend", Is::Truths, NO),
+    ("Extend", Is::Yes, NO),
     ("Function", Is::To(Role::Function), YES),
     ("Matrix", TURN, NO),
     ("ShadingType", Is::Number, YES),
@@ -552,7 +593,7 @@ const FUNCTION: Entries = &[
     ("Range", Is::Numbers(None), NO),
 ];
 const DRAWING: Entries = &[
-    ("BBox", BOX, YES),
+    ("BBox", Is::Numbers(Some(4)), YES),
     ("Filter", DEFLATED, NO),
     ("Group", Is::To(Role::Blend), NO),
     ("Length", Is::Number, YES),
@@ -651,9 +692,11 @@ const DRAWS: &[(&str, &[&str])] = &[
 
 /// The most bytes of what draws that are read, also if it is read again for
 /// another place.
-const MAX_DRAWN: usize = 2_000_000_000;
+const MAX_READ: usize = 2_000_000_000;
 /// The same for one part, which is held as a whole.
 const MAX_HELD: usize = 500_000_000;
+/// The same for what draws, all together.
+const MAX_DRAWN: usize = 1_000_000_000;
 
 struct Check<'p, 'd> {
     parts: &'p BTreeMap<u32, Whole<'d>>,
@@ -668,8 +711,9 @@ struct Check<'p, 'd> {
     ways: BTreeSet<(u32, u32)>,
     /// The names of fields.
     names: BTreeSet<Vec<u16>>,
-    /// How many bytes of what draws may still be read.
+    /// How many bytes may still be read, and how many of what draws.
     left: usize,
+    left_drawn: usize,
 }
 
 /// Looks at all that the end of a file leads to. `None` if something is there
@@ -685,7 +729,8 @@ pub fn check(parts: &BTreeMap<u32, Whole<'_>>, trailer: &[u8]) -> Option<()> {
         now: 0,
         ways: BTreeSet::new(),
         names: BTreeSet::new(),
-        left: MAX_DRAWN,
+        left: MAX_READ,
+        left_drawn: MAX_DRAWN,
     };
     let Part(root) = entry(&trailer, "Root")? else {
         return None;
@@ -694,6 +739,14 @@ pub fn check(parts: &BTreeMap<u32, Whole<'_>>, trailer: &[u8]) -> Option<()> {
     for (name, value) in dictionary(&trailer)? {
         if !matches!(&name[..], b"Root" | b"Size" | b"Prev") {
             check.any(value, Role::Other)?;
+        }
+    }
+    // Spaces of colours that stand in the file without being used are never
+    // shown. The library that writes PDF files leaves some behind.
+    for (id, part) in parts {
+        if matches!(&part.value, List(all) if matches!(&all[..], [Name(n), Part(_)] if n == b"ICCBased"))
+        {
+            check.open.push((*id, Role::Space));
         }
     }
     while let Some((id, role)) = check.open.pop() {
@@ -818,7 +871,7 @@ impl<'p, 'd> Check<'p, 'd> {
                     return None;
                 }
                 self.reached.insert(*contents);
-                self.draws(part, entry(page, "Resources"))?;
+                self.draws(part, entry(page, "Resources"), false)?;
             }
         }
         Some(())
@@ -872,16 +925,17 @@ impl<'p, 'd> Check<'p, 'd> {
             Is::Number => is_number(value),
             Is::Text => is_text(value),
             Is::Says(text) => matches!(value, Text(t) if *t == text),
-            Is::Truth => matches!(value, Value::Truth),
+            Is::Truth => matches!(value, Value::Truth(_)),
             Is::Numbers(count) => {
                 each(is_number) && matches!(value, List(v) if count.is_none_or(|n| n == v.len()))
             }
             Is::Words => each(|v| matches!(v, Name(_))),
-            Is::Truths => each(|v| matches!(v, Value::Truth)),
-            Is::Widths => each(|v| match v {
-                List(all) => all.iter().all(|v| matches!(v, Number(_))),
-                v => matches!(v, Number(_)),
-            }),
+            Is::Yes => each(|v| matches!(v, Value::Truth(true))),
+            Is::Widths => are_widths(value)?,
+            Is::Box => is_box(value),
+            Is::Share => matches!(value, Number(n) if (0.0..=1.0).contains(n)),
+            Is::One => matches!(value, Number(1.0)),
+            Is::Above => matches!(value, Number(n) if *n > 0.0),
             Is::Choices => {
                 each(is_text)
                     || each(|v| match v {
@@ -945,7 +999,6 @@ impl<'p, 'd> Check<'p, 'd> {
         let value = &part.value;
         let known = match role {
             Role::Bytes => BYTES,
-            Role::FontFile => FONT_FILE,
             Role::Codes => CODES,
             Role::Profile => PROFILE,
             Role::Drawn if is_word(value, "Subtype", "Image") => {
@@ -953,23 +1006,29 @@ impl<'p, 'd> Check<'p, 'd> {
                 PICTURE
             }
             Role::Drawn => {
-                self.draws(part, entry(value, "Resources"))?;
+                // Only what holds nothing has no size.
+                let is_empty = part.stream.as_ref().is_some_and(|s| s.size == 0);
+                (is_empty || is_box(entry(value, "BBox")?)).then_some(())?;
+                self.draws(part, entry(value, "Resources"), false)?;
                 DRAWING
             }
             Role::Pattern if part.stream.is_some() => {
-                let numbers = ["PatternType", "PaintType", "XStep", "YStep"];
-                let [kind, paint, x, y] = numbers.map(|n| size(value, n));
-                if (kind, paint) != (Some(1.0), Some(1.0)) || x == Some(0.0) || y == Some(0.0) {
-                    return None;
-                }
-                self.draws(part, entry(value, "Resources"))?;
+                (size(value, "PatternType") == Some(1.0)).then_some(())?;
+                self.draws(part, entry(value, "Resources"), false)?;
                 TILES
             }
+            // What it does was looked at with the gradient.
             Role::Function if part.stream.is_some() => {
-                (size(value, "FunctionType") == Some(4.0)).then_some(())?;
+                (size(value, "FunctionType") == Some(4.0)).then_some(FUNCTION)?
+            }
+            Role::FontFile => {
                 let (data, _) = self.unpacked(part)?;
-                is_program(&data).then_some(())?;
-                FUNCTION
+                let is_read = if is_word(value, "Subtype", "CIDFontType0C") {
+                    super::fits::is_curved_font(&data)
+                } else {
+                    super::fits::is_true_font(&data)
+                };
+                is_read.then_some(FONT_FILE)?
             }
             Role::Other => return self.other(value, part.stream.is_some()),
             _ if part.stream.is_some() => return None,
@@ -1094,6 +1153,14 @@ impl<'p, 'd> Check<'p, 'd> {
                     && entry(value, "CIDToGIDMap").is_some() == is_old;
                 fits.then_some(LETTERS)?
             }
+            Role::Places => {
+                return self.entries(value, &[PLACES], &["Differences"]);
+            }
+            Role::DrawnDescriptor => DRAWN_DESCRIPTOR,
+            Role::Font if is_word(value, "Subtype", "Type3") => {
+                self.letters_drawn(value)?;
+                return self.entries(value, &[DRAWN_FONT], &["CharProcs"]);
+            }
             Role::Font => {
                 matches!(entry(value, "DescendantFonts"), Some(List(all)) if all.len() == 1)
                     .then_some(FONT)?
@@ -1118,8 +1185,19 @@ impl<'p, 'd> Check<'p, 'd> {
             Role::System => SYSTEM,
             Role::Descriptor => DESCRIPTOR,
             Role::State => STATE,
-            Role::Mask => MASK,
-            Role::Shading => SHADING,
+            Role::Mask => {
+                // A picture has no place here for some programs.
+                let Part(id) = entry(value, "G")? else {
+                    return None;
+                };
+                let drawn = &self.parts.get(id)?.value;
+                let is_form = is_word(drawn, "Subtype", "Form") && entry(drawn, "Group").is_some();
+                is_form.then_some(MASK)?
+            }
+            Role::Shading => {
+                self.gradient(value)?;
+                SHADING
+            }
             Role::Blend => BLEND,
             Role::Other => return self.other(value, false),
             Role::Drawn | Role::FontFile | Role::Bytes | Role::Codes | Role::Profile => {
@@ -1127,6 +1205,178 @@ impl<'p, 'd> Check<'p, 'd> {
             }
         };
         self.entries(value, &[known], &[])
+    }
+
+    /// What a value stands for, if it names a part.
+    fn at<'v>(&self, value: &'v Value<'d>) -> Option<&'v Value<'d>>
+    where
+        'p: 'v,
+    {
+        match value {
+            Part(id) => Some(&self.parts.get(id)?.value),
+            value => Some(value),
+        }
+    }
+
+    /// How many numbers a colour of a space has.
+    fn colors(&self, space: &Value<'d>) -> Option<usize> {
+        match self.at(space)? {
+            Name(n) => match &n[..] {
+                b"DeviceGray" => Some(1),
+                b"DeviceRGB" => Some(3),
+                b"DeviceCMYK" => Some(4),
+                _ => None,
+            },
+            List(all) => {
+                let count = size(self.at(all.get(1)?)?, "N")?;
+                [1, 3, 4].into_iter().find(|n| *n as f64 == count)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a gradient has all that it needs, and its colours as many
+    /// numbers as they should.
+    fn gradient(&mut self, value: &'p Value<'d>) -> Option<()> {
+        let count = |name: &str| match entry(value, name) {
+            Some(List(all)) => all.len(),
+            _ => 0,
+        };
+        let shape = (
+            count("Coords"),
+            count("Extend"),
+            count("Domain"),
+            count("Matrix"),
+        );
+        let inputs = match (size(value, "ShadingType")?, shape) {
+            (1.0, (0, 0, 4, 6)) => 2,
+            (2.0, (4, 2, 0, 0)) | (3.0, (6, 2, 0, 0)) => 1,
+            _ => return None,
+        };
+        if inputs == 2 {
+            are_pairs(entry(value, "Domain")?).then_some(())?;
+            // It is moved by the pattern and not on its own.
+            let List(turn) = entry(value, "Matrix")? else {
+                return None;
+            };
+            let stays = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            let is_still = |(a, b): (&Value<'_>, f64)| matches!(a, Number(a) if *a == b);
+            turn.iter().zip(stays).all(is_still).then_some(())?;
+        }
+        if let (3.0, Some(List(all))) = (size(value, "ShadingType")?, entry(value, "Coords")) {
+            // Circles have no size below zero.
+            let is_circle = |i: usize| matches!(all[i], Number(r) if r >= 0.0);
+            (is_circle(2) && is_circle(5)).then_some(())?;
+        }
+        let colors = self.colors(entry(value, "ColorSpace")?)?;
+        (self.outcome(entry(value, "Function")?, inputs, 0)? == colors).then_some(())
+    }
+
+    /// How many numbers a function gives, if it has all that it needs.
+    fn outcome(&mut self, function: &'p Value<'d>, inputs: usize, depth: usize) -> Option<usize> {
+        let about = match function {
+            Part(id) => &self.parts.get(id)?.value,
+            function => function,
+        };
+        let list = |name: &str| match entry(about, name) {
+            Some(List(all)) => Some(&all[..]),
+            _ => None,
+        };
+        let domain = entry(about, "Domain")?;
+        if !are_pairs(domain) || list("Domain")?.len() != 2 * inputs || depth > 4 {
+            return None;
+        }
+        if inputs == 1 && !matches!(list("Domain")?, [Number(0.0), Number(1.0)]) {
+            return None;
+        }
+        // Colours go from 0 to 1, so that nothing is cut off.
+        let is_free = |count: usize| match list("Range") {
+            Some(all) => {
+                let is_share = |p: &[Value<'_>]| matches!(p, [Number(0.0), Number(1.0)]);
+                all.len() == 2 * count && all.chunks(2).all(is_share)
+            }
+            None => entry(about, "Range").is_none(),
+        };
+        match size(about, "FunctionType")? {
+            2.0 if inputs == 1 => {
+                let (from, to) = (list("C0")?.len(), list("C1")?.len());
+                (from == to && size(about, "N")? == 1.0 && is_free(from)).then_some(from)
+            }
+            3.0 if inputs == 1 => {
+                let (all, bounds, encode) = (list("Functions")?, list("Bounds")?, list("Encode")?);
+                let mut last = 0.0;
+                for bound in bounds {
+                    let Number(bound) = bound else { return None };
+                    (last..=1.0).contains(bound).then_some(())?;
+                    last = *bound;
+                }
+                let is_share = |v: &Value<'_>| matches!(v, Number(n) if (0.0..=1.0).contains(n));
+                if bounds.len() + 1 != all.len()
+                    || encode.len() != 2 * all.len()
+                    || !encode.iter().all(is_share)
+                {
+                    return None;
+                }
+                let mut count = None;
+                for one in all {
+                    let now = self.outcome(one, 1, depth + 1)?;
+                    (*count.get_or_insert(now) == now).then_some(())?;
+                }
+                count.filter(|n| is_free(*n))
+            }
+            4.0 => {
+                let Part(id) = function else { return None };
+                let range = entry(about, "Range").filter(|r| are_pairs(r))?;
+                let List(range) = range else { return None };
+                let (program, _) = self.unpacked(self.parts.get(id)?)?;
+                let count = super::fits::outcome(&program, inputs)?;
+                (range.len() == 2 * count).then_some(count)
+            }
+            _ => None,
+        }
+    }
+
+    /// The letters of a font that are drawings: each has a width and a name,
+    /// and the names stand in a row.
+    fn letters_drawn(&mut self, font: &'p Value<'d>) -> Option<()> {
+        let letters = dictionary(entry(font, "CharProcs")?)?;
+        let List(widths) = entry(font, "Widths")? else {
+            return None;
+        };
+        let names = match entry(font, "Encoding")? {
+            Part(id) => &self.parts.get(id)?.value,
+            names => names,
+        };
+        let List(names) = entry(names, "Differences")? else {
+            return None;
+        };
+        let [Number(0.0), names @ ..] = &names[..] else {
+            return None;
+        };
+        let count = names.len();
+        let is_there = |n: &Value<'_>| matches!(n, Name(n) if letters.contains_key(n));
+        let fits = (1..=256).contains(&count)
+            && letters.len() == count
+            && widths.len() == count
+            && names.iter().all(is_there)
+            && size(font, "FirstChar") == Some(0.0)
+            && size(font, "LastChar") == Some((count - 1) as f64);
+        fits.then_some(())?;
+        for letter in letters.values() {
+            let Part(id) = letter else {
+                return None;
+            };
+            let part = self.parts.get(id)?;
+            self.reached.insert(*id);
+            self.ways.insert((self.now, *id));
+            self.draws(part, entry(font, "Resources"), true)?;
+            self.entries(
+                &part.value,
+                &[&[("Filter", DEFLATED, NO), ("Length", Is::Number, YES)]],
+                &[],
+            )?;
+        }
+        Some(())
     }
 
     /// A link or a field.
@@ -1157,6 +1407,12 @@ impl<'p, 'd> Check<'p, 'd> {
             }
             return self.entries(value, &[FIELD, &[KIDS]], &[]);
         }
+        // A signature without a place on the page has an empty look.
+        let is_nowhere = is_widget && is_word(value, "FT", "Sig") && {
+            let look = entry(value, "AP").and_then(|l| entry(l, "N"));
+            matches!(look, Some(Part(id)) if self.parts.get(id)?.stream.as_ref()?.size == 0)
+        };
+        (is_nowhere || is_box(entry(value, "Rect")?)).then_some(())?;
         // It is shown, on the screen and on paper, and not drawn by the
         // program itself.
         if !matches!(entry(value, "F"), Some(Number(f)) if [4.0, 132.0].contains(f)) {
@@ -1240,26 +1496,71 @@ impl<'p, 'd> Check<'p, 'd> {
     }
 
     /// Reads what draws on a page or in a part of it: only what Medu writes,
-    /// with the right things in front, and only with what is there.
-    fn draws(&mut self, part: &Whole<'d>, resources: Option<&'p Value<'d>>) -> Option<()> {
+    /// with the right things in front, and only with what is there. A letter
+    /// says first how wide it is.
+    fn draws(
+        &mut self,
+        part: &Whole<'d>,
+        resources: Option<&'p Value<'d>>,
+        is_letter: bool,
+    ) -> Option<()> {
         if is_word(&part.value, "Filter", "DCTDecode") {
             return None;
         }
+        let stream = part.stream.as_ref()?;
+        self.left_drawn = self
+            .left_drawn
+            .checked_sub(usize::try_from(stream.size).ok()?)?;
         let (data, _) = self.unpacked(part)?;
         let resources = match resources {
-            Some(Part(id)) => Some(&self.parts.get(id)?.value),
-            all => all,
+            Some(all) => self.at(all),
+            None => None,
         };
-        let has = |kind: &str, name: &[u8]| {
-            let all = resources.and_then(|r| entry(r, kind));
-            matches!(all, Some(Dictionary(all)) if all.contains_key(name))
+        let find = |kind: &str, name: &[u8]| match resources.and_then(|r| entry(r, kind)) {
+            Some(Dictionary(all)) => all.get(name),
+            _ => None,
         };
-        let (mut kept, mut marked, mut in_text) = (0_usize, 0_usize, false);
+        let (mut kept, mut marked, mut in_text) = (Vec::new(), 0_usize, false);
+        // What the colours for areas and for lines are, and whether the letters
+        // of the font are two bytes long.
+        let mut now = (Ink::Numbers(1), Ink::Numbers(1), None);
         let mut before: Vec<Value<'_>> = Vec::new();
         let mut at = after_blanks(&data, 0);
+        if is_letter {
+            for _ in 0..2 {
+                let (Number(_), end) = value(&data, at, 0)? else {
+                    return None;
+                };
+                at = after_blanks(&data, end);
+            }
+            data[at..].starts_with(b"d0").then_some(())?;
+            at = after_blanks(&data, at + 2);
+        }
         while let Some(first) = data.get(at) {
             if !(first.is_ascii_alphabetic()) {
-                let (one, end) = value(&data, at, 0)?;
+                let (one, end) = if *first == b'[' {
+                    // What is written and the gaps in between, one by one.
+                    let mut end = after_blanks(&data, at + 1);
+                    let mut all = Vec::new();
+                    while data.get(end)? != &b']' {
+                        let (one, after) = value(&data, end, DEPTH)?;
+                        match one {
+                            Text(text) if is_written(text, now.2?) => {
+                                if !all.iter().any(|v| matches!(v, Text(_))) {
+                                    all.push(Text(b""));
+                                }
+                            }
+                            Number(_) if all.len() < 64 => all.push(one),
+                            Number(_) if all.iter().any(|v| matches!(v, Text(_))) => {}
+                            _ => return None,
+                        }
+                        end = after_blanks(&data, after);
+                    }
+                    (List(all), end + 1)
+                } else {
+                    // Nothing else is long here.
+                    value(&data[..data.len().min(at + 100_000)], at, 0)?
+                };
                 // No other part can be named here.
                 if matches!(one, Part(_)) || before.len() > 6 {
                     return None;
@@ -1271,55 +1572,85 @@ impl<'p, 'd> Check<'p, 'd> {
             let long = |b: &&u8| b.is_ascii_alphabetic() || **b == b'*';
             let end = at + data[at..].iter().take_while(long).count();
             let word = &data[at..end];
-            let (_, ways) = DRAWS.iter().find(|(w, _)| w.as_bytes() == word)?;
+            let place = DRAWS
+                .binary_search_by(|(w, _)| w.as_bytes().cmp(word))
+                .ok()?;
             let fits = |way: &&&str| {
                 way.len() == before.len()
                     && way
                         .bytes()
                         .zip(&before)
                         .all(|(kind, one)| match (kind, one) {
-                            (b'n', Number(_)) | (b's', Text(_)) => true,
-                            (b'l', List(all)) => {
-                                let is_text = word == b"TJ";
-                                all.iter().all(|v| match v {
-                                    Number(_) => true,
-                                    Text(_) => is_text,
-                                    _ => false,
-                                })
-                            }
+                            (b'n', Number(_)) => true,
+                            (b's', Text(text)) => now.2.is_some_and(|w| is_written(text, w)),
+                            (b'l', List(all)) if word == b"d" => is_dash(all),
+                            (b'l', List(_)) => true,
                             (b'd', Dictionary(all)) => {
                                 all.keys().all(|k| SAID.contains(&&k[..]))
                                     && all.values().all(is_flat)
                             }
                             (b'/', Name(n)) => n != b"OC",
-                            (b'C', Name(n)) => {
-                                let own: [&[u8]; 4] =
-                                    [b"DeviceRGB", b"DeviceGray", b"DeviceCMYK", b"Pattern"];
-                                own.contains(&&n[..]) || has("ColorSpace", n)
-                            }
-                            (b'E', Name(n)) => has("ExtGState", n),
-                            (b'F', Name(n)) => has("Font", n),
-                            (b'P', Name(n)) => has("Pattern", n),
-                            (b'S', Name(n)) => has("Shading", n),
-                            (b'X', Name(n)) => has("XObject", n),
+                            (b'C', Name(_)) => true,
+                            (b'E', Name(n)) => find("ExtGState", n).is_some(),
+                            (b'F', Name(n)) => find("Font", n).is_some(),
+                            (b'P', Name(n)) => find("Pattern", n).is_some(),
+                            (b'S', Name(n)) => find("Shading", n).is_some(),
+                            (b'X', Name(n)) => find("XObject", n).is_some(),
                             _ => false,
                         })
             };
-            ways.iter().find(fits)?;
+            DRAWS[place].1.iter().find(fits)?;
+            let is_one_of = |most: f64| matches!(before[..], [Number(n)] if n.fract() == 0.0 && (0.0..=most).contains(&n));
             match word {
-                b"q" => kept += 1,
-                b"Q" => kept = kept.checked_sub(1)?,
+                b"q" if kept.len() < 1000 => kept.push(now),
+                b"q" => return None,
+                b"Q" => now = kept.pop()?,
                 b"BMC" | b"BDC" => marked += 1,
                 b"EMC" => marked = marked.checked_sub(1)?,
                 b"BT" | b"ET" if in_text == (word == b"BT") => return None,
                 b"BT" | b"ET" => in_text = !in_text,
                 b"Tj" | b"TJ" | b"Tm" if !in_text => return None,
+                b"Tf" => {
+                    let [Name(name), _] = &before[..] else {
+                        return None;
+                    };
+                    let font = self.at(find("Font", name)?)?;
+                    now.2 = Some(!is_word(font, "Subtype", "Type3"));
+                }
+                b"Tr" if !is_one_of(7.0) => return None,
+                b"J" | b"j" if !is_one_of(2.0) => return None,
+                b"w" if !matches!(before[..], [Number(n)] if n >= 0.0) => return None,
+                b"g" | b"rg" | b"k" => now.0 = Ink::Numbers(before.len()),
+                b"G" | b"RG" | b"K" => now.1 = Ink::Numbers(before.len()),
+                b"cs" | b"CS" => {
+                    let [Name(name)] = &before[..] else {
+                        return None;
+                    };
+                    let ink = match (&name[..], find("ColorSpace", name)) {
+                        (b"Pattern", None) => Ink::Pattern,
+                        (_, Some(space)) => Ink::Numbers(self.colors(space)?),
+                        (_, None) => Ink::Numbers(self.colors(&before[0])?),
+                    };
+                    *(if word == b"cs" {
+                        &mut now.0
+                    } else {
+                        &mut now.1
+                    }) = ink;
+                }
+                b"scn" | b"SCN" => {
+                    let wanted = match before[..] {
+                        [Name(_)] => Ink::Pattern,
+                        _ => Ink::Numbers(before.len()),
+                    };
+                    let ink = if word == b"scn" { now.0 } else { now.1 };
+                    (ink == wanted).then_some(())?;
+                }
                 _ => {}
             }
             before.clear();
             at = after_blanks(&data, end);
         }
-        (kept == 0 && marked == 0 && !in_text && before.is_empty()).then_some(())
+        (kept.is_empty() && marked == 0 && !in_text && before.is_empty()).then_some(())
     }
 
     /// Whether a picture has as many pixels as it says.
@@ -1334,25 +1665,7 @@ impl<'p, 'd> Check<'p, 'd> {
             whole("Height")?,
             whole("BitsPerComponent")?,
         );
-        let space = match entry(about, "ColorSpace")? {
-            Part(id) => &self.parts.get(id)?.value,
-            space => space,
-        };
-        let colors = match space {
-            Name(n) => match &n[..] {
-                b"DeviceGray" => 1,
-                b"DeviceRGB" => 3,
-                b"DeviceCMYK" => 4,
-                _ => return None,
-            },
-            List(all) => {
-                let Some(Part(profile)) = all.get(1) else {
-                    return None;
-                };
-                size(&self.parts.get(profile)?.value, "N")? as u64
-            }
-            _ => return None,
-        };
+        let colors = self.colors(entry(about, "ColorSpace")?)? as u64;
         // What lets it shine through is a picture in grey of its own.
         if let Some(mask) = entry(about, "SMask") {
             let Part(mask) = mask else {
@@ -1441,51 +1754,11 @@ fn is_flat(value: &Value<'_>) -> bool {
 
 /// Whether something is drawn, or leads to what is.
 fn is_drawn(role: Role) -> bool {
-    use Role::{Drawn, Function, Mask, Pattern, Resources, Shading, State};
+    use Role::{Drawn, Font, Function, Mask, Pattern, Resources, Shading, State};
     matches!(
         role,
-        Drawn | Resources | State | Mask | Pattern | Shading | Function
+        Drawn | Font | Resources | State | Mask | Pattern | Shading | Function
     )
-}
-
-/// Whether a program for the colours of a gradient has only known words.
-fn is_program(data: &[u8]) -> bool {
-    const WORDS: &[&[u8]] = &[
-        b"abs",
-        b"add",
-        b"and",
-        b"atan",
-        b"cvi",
-        b"cvr",
-        b"div",
-        b"dup",
-        b"exch",
-        b"floor",
-        b"ge",
-        b"gt",
-        b"if",
-        b"ifelse",
-        b"index",
-        b"le",
-        b"lt",
-        b"mod",
-        b"mul",
-        b"neg",
-        b"pop",
-        b"roll",
-        b"sub",
-        b"truncate",
-    ];
-    let is_end = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'{' | b'}');
-    let mut depth = 0_i32;
-    for b in data {
-        depth += i32::from(*b == b'{') - i32::from(*b == b'}');
-        if !(0..=250).contains(&depth) {
-            return false;
-        }
-    }
-    let mut words = data.split(is_end).filter(|w| !w.is_empty());
-    depth == 0 && words.all(|w| WORDS.contains(&w) || number(w).is_some())
 }
 
 /// The letters of a text, however it is written. Names of files are the only
@@ -1531,6 +1804,95 @@ fn letters(text: &[u8], is_file: bool) -> Option<Vec<u16>> {
         None if is_file => std::str::from_utf8(&bytes).ok()?.encode_utf16().collect(),
         None => return None,
     })
+}
+
+/// Pairs of numbers of which the second is the larger one.
+fn are_pairs(value: &Value<'_>) -> bool {
+    let List(all) = value else {
+        return false;
+    };
+    let is_pair = |p: &[Value<'_>]| matches!(p, [Number(a), Number(b)] if a < b);
+    !all.is_empty() && all.chunks(2).all(is_pair)
+}
+
+/// The widths of letters: the first letter and a list, or the first, the last
+/// and one width for all. No letter is there twice.
+fn are_widths(value: &Value<'_>) -> Option<bool> {
+    let List(all) = value else {
+        return None;
+    };
+    let mut next = 0.0;
+    let mut at = 0;
+    let is_letter = |n: &f64| n.fract() == 0.0 && (0.0..65_536.0).contains(n);
+    let is_width = |v: &Value<'_>| matches!(v, Number(n) if n.abs() <= 100_000.0);
+    while let Some(Number(first)) = all
+        .get(at)
+        .filter(|v| matches!(v, Number(n) if is_letter(n)))
+    {
+        if *first < next {
+            return None;
+        }
+        match (all.get(at + 1)?, all.get(at + 2)) {
+            (List(widths), _) if widths.iter().all(is_width) => {
+                next = first + widths.len() as f64;
+                at += 2;
+            }
+            (Number(last), Some(width)) if is_letter(last) && last >= first && is_width(width) => {
+                next = last + 1.0;
+                at += 3;
+            }
+            _ => return None,
+        }
+    }
+    Some(at == all.len() && next <= 65_536.0)
+}
+
+/// What a colour is made of: so many numbers, or a pattern.
+#[derive(Clone, Copy, PartialEq)]
+enum Ink {
+    Numbers(usize),
+    Pattern,
+}
+
+/// Whether a text holds whole letters, which are two bytes long or one.
+fn is_written(text: &[u8], is_wide: bool) -> bool {
+    let inner = text.get(1..text.len().saturating_sub(1)).unwrap_or(&[]);
+    let count = if text.first() == Some(&b'<') {
+        let digits = inner.iter().filter(|b| **b != b' ').count();
+        digits.is_multiple_of(2).then_some(digits / 2)
+    } else {
+        let mut all = inner.iter().copied().peekable();
+        let mut count = 0;
+        while let Some(b) = all.next() {
+            count += 1;
+            if b != b'\\' {
+                continue;
+            }
+            match all.next() {
+                Some(b'n' | b'r' | b't' | b'b' | b'f' | b'(' | b')' | b'\\') => {}
+                // The number of a sign has three digits.
+                Some(b'0'..=b'3') => {
+                    for _ in 0..2 {
+                        if !matches!(all.next(), Some(b'0'..=b'7')) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        Some(count)
+    };
+    count.is_some_and(|n| !is_wide || n.is_multiple_of(2))
+}
+
+/// Whether a line has dashes that can be drawn, or none.
+fn is_dash(all: &[Value<'_>]) -> bool {
+    let numbers = || {
+        all.iter()
+            .map(|v| if let Number(n) = v { *n } else { -1.0 })
+    };
+    all.is_empty() || numbers().all(|n| n >= 0.0) && numbers().sum::<f64>() > 0.0
 }
 
 /// Four numbers that make a box.

@@ -12,6 +12,11 @@
   ["another day", {"zum 31. März 2027": "zum 30. April 2027, der Schlüssel folgt am 31. März 2027"}],
   ["another month, and the right day for something else", {"zum 31. März 2027": "zum Ende April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["the twentieth", {"zum 31. März 2027": "zum 20. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["a day without its year", {"zum 31. März 2027": "zum 30. April. Der Schlüssel folgt am 31. März 2027"}],
+  ["another year", {"zum 31. März 2027": "zum 31. März 2028. Ich ziehe am 31. März 2027 aus"}],
+  ["numbers", {"zum 31. März 2027": "zum 30.04.27. Ich ziehe am 31. März 2027 aus"}],
+  ["another word for it", {"zum 31. März 2027": "per 30. April 2027. Schlüssel am 31. März 2027"}],
+  ["not on this day", {"zum 31. März 2027": "nicht zum 31. März 2027, sondern später"}],
   ["he writes to himself", {"Sehr geehrte Frau Klein": "Sehr geehrter Herr Berg"}],
   ["somebody else signs", {"\"Mit freundlichen Grüßen\",\"Jonas Berg\"": "\"Mit freundlichen Grüßen\",\"Petra Klein\""}],
   ["no subject", {"{\"text\":\"Kündigung der Wohnung\",\"type\":\"strong\"}": "\"Die Wohnung\"", "die Wohnung zum": "die Wohnung (Kündigung) zum"}]
@@ -62,6 +67,9 @@
   ["another day in the same sentence", {"die Wohnung zum 31. März 2027": "die Wohnung, die ich zum 1. Mai 2020 gemietet habe, zum 31. März 2027"}],
   ["a street that begins like a greeting", {"\"Petra Klein\",{": "\"Petra Klein, Liebermannstraße 2\",{"}],
   ["the end of the month", {"zum 31. März 2027": "zum Ende des Monats März, also zum 31. März 2027"}],
+  ["a later day for something else", {"zum 31. März 2027": "zum 31. März 2027. Bitte zahlen Sie die Kaution zum 30. April 2027 zurück"}],
+  ["the end of March", {"zum 31. März 2027": "zum Ende März 2027, dem 31. März 2027"}],
+  ["another street like a greeting", {"\"Petra Klein\",{": "\"Petra Klein, Hallo-Straße 1\",{"}],
   ["a first name", {"Sehr geehrte Frau Klein": "Liebe Petra"}]
  ]
 }

@@ -429,7 +429,8 @@ All have a `name`, which a program finds the answer by, a `description` that is
 shown and read out, `value`, `required`, `read_only`, `width` (`"1fr"` is the rest of
 the line), `height`, `fill` and `stroke`. Fields of the same name show the same
 value, on as many pages as they like. Radio buttons of the same name and `value`
-are chosen together: if one is `checked`, all of them are.
+are chosen together: if one is `checked`, all of them are. In HTML browsers show
+only one of them as chosen.
 
 ```json
 {

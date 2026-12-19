@@ -836,6 +836,11 @@ impl<'a> Engine<'a> {
                 self.limits.max_total_image_pixels
             )));
         }
+        if crate::image::is_cut(&data, format) {
+            self.warn(format!(
+                "the file of the picture \"{shown}\" has no end, so a part of the picture may be missing"
+            ));
+        }
         let (turn, clean) = crate::image::cleaned(&data, format);
         let data = clean.map_or(data, std::sync::Arc::new);
         // Unpacking a profile takes up to some milliseconds.

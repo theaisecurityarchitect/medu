@@ -193,14 +193,25 @@ pub fn cleaned(d: &[u8], format: ImageFormat) -> (u8, Option<Vec<u8>>) {
         ImageFormat::Gif | ImageFormat::Svg => return (1, None),
     };
     let size: usize = parts.iter().map(ExactSizeIterator::len).sum();
-    if size == d.len() {
+    let is_cut = is_cut(d, format);
+    if size == d.len() && !is_cut {
         return (turn, None);
     }
-    let mut out = Vec::with_capacity(size);
+    let mut out = Vec::with_capacity(size + 2);
     for part in parts {
         out.extend_from_slice(d.get(part).unwrap_or(&[]));
     }
+    if is_cut {
+        out.extend([0xff, 0xd9]);
+    }
     (turn, Some(out))
+}
+
+/// Whether the end of a photo is missing, as after a download that broke off.
+pub fn is_cut(d: &[u8], format: ImageFormat) -> bool {
+    let has = |mark: u8| d.windows(2).rposition(|w| w == [0xff, mark]);
+    // Small copies within the file have ends of their own.
+    format == ImageFormat::Jpeg && has(0xda).is_some_and(|begun| has(0xd9) < Some(begun))
 }
 
 /// The parts of a JPEG file that are needed to show it.
@@ -649,6 +660,10 @@ mod tests {
             (6, Some(wanted.clone()))
         );
         assert_eq!(cleaned(&wanted, ImageFormat::Jpeg), (1, None));
+        // One that breaks off gets an end, as programs look for it.
+        let short = wanted.strip_suffix(&[0xff, 0xd9]).expect("an end");
+        assert!(is_cut(short, ImageFormat::Jpeg));
+        assert_eq!(cleaned(short, ImageFormat::Jpeg), (1, Some(wanted.clone())));
         // Nothing breaks it, wherever it ends.
         for n in 0..whole.len() {
             cleaned(&whole[..n], ImageFormat::Jpeg);

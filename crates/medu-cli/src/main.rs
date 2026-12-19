@@ -886,14 +886,22 @@ fn run() -> Result<ExitCode, String> {
                     // The question goes first: without it the signed file
                     // would wait for a time that nobody can ask for.
                     if let (Some(path), Some(request)) = (&args.time_request, request) {
+                        let is_new = !std::path::Path::new(path).exists();
                         write_output(path, &request)?;
-                    }
-                    if let Err(e) = write_output(&output, &pdf) {
-                        // Nothing is left to ask a time for.
-                        if let Some(path) = args.time_request.as_ref().filter(|p| *p != "-") {
+                        // Two names that differ for Medu can be one for the
+                        // computer, which is known once the file is there.
+                        let written = if is_same(path, &output) {
+                            Err("--time-request needs another file than -o".into())
+                        } else {
+                            write_output(&output, &pdf)
+                        };
+                        if written.is_err() && is_new && path != "-" {
+                            // Nothing is left to ask a time for.
                             let _ = std::fs::remove_file(path);
                         }
-                        return Err(e);
+                        written?;
+                    } else {
+                        write_output(&output, &pdf)?;
                     }
                     Ok(ExitCode::SUCCESS)
                 }

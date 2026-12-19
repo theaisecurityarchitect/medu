@@ -5,6 +5,8 @@ pub(crate) mod draw;
 pub mod einvoice;
 #[cfg(feature = "encryption")]
 pub(crate) mod encrypt;
+#[cfg(feature = "signatures")]
+mod fits;
 mod form;
 pub(crate) mod html;
 pub mod pages;

@@ -130,9 +130,12 @@ fn jpeg_pixels(data: &[u8]) -> Decoded {
 pub fn whole_jpeg(data: &[u8]) -> Option<(u64, u64, u64)> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
     let begun = data.windows(2).position(|w| w == [0xff, 0xda])?;
     data[begun..].windows(2).position(|w| w == [0xff, 0xd9])?;
-    let mut decoder = JpegDecoder::new(Cursor::new(data));
+    // Other decoders fill up what is missing, each in its own way.
+    let options = DecoderOptions::default().set_strict_mode(true);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(data), options);
     decoder.decode_headers().ok()?;
     let colors = match decoder.input_colorspace()? {
         ColorSpace::Luma => 1,

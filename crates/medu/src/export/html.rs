@@ -1736,7 +1736,7 @@ impl<'a> Writer<'a> {
                     self.out,
                     "<input type=\"{kind}\"{about} value=\"{}\"{}>",
                     escape(value),
-                    if placed.now == 1 { " checked" } else { "" }
+                    if placed.field.checked { " checked" } else { "" }
                 )
             }
             FieldKind::Text if field.lines > 1 => {

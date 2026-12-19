@@ -140,6 +140,22 @@ fn is_turned(text: &str, at: usize, c: char) -> bool {
     c == '\u{202e}' || !after.is_some_and(|a| a.chars().all(is_plain))
 }
 
+/// Whether a line may end beside a sign.
+fn is_stop(c: char) -> bool {
+    c.is_ascii_punctuation() || "–—…·•".contains(c)
+}
+
+/// Whether many fonts draw two letters as one.
+fn is_pair(a: char, b: char) -> bool {
+    match a.to_ascii_lowercase() {
+        'f' => "bfhijklt".contains(b),
+        't' => "tz".contains(b),
+        'c' => "hkt".contains(b),
+        's' => "ts".contains(b),
+        _ => false,
+    }
+}
+
 /// Whether a sign of Indian scripts that takes the vowel from a letter.
 fn is_virama(c: u32) -> bool {
     matches!(
@@ -177,7 +193,9 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
         // it after a hyphen.
         0xad => {
             let is_indic = matches!(a, 0x900..=0xdff);
-            let is_letter = before.is_alphabetic() || matches!(a, 0x300..=0x36f | 0x2d) || is_indic;
+            let is_part = before.is_ascii_digit() || "-/–—".contains(before);
+            let is_letter =
+                before.is_alphabetic() || matches!(a, 0x300..=0x36f) || is_part || is_indic;
             is_letter && after.is_alphabetic() && (since >= 2 || is_indic && since >= 1)
         }
         0x34f => matches!(b, 0x300..=0x36f | 0x591..=0x5bd | 0x610..=0x65f | 0x1ab0..=0x1aff),
@@ -190,8 +208,8 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
         0x200b => {
             near(
                 |c| matches!(c, 0xe00..=0x109f | 0x1780..=0x17ff | 0x1950..=0x1aad | 0x2e80..=0xffff | 0x20000..=0x3ffff),
-            ) || before.is_ascii_punctuation()
-                || after.is_ascii_punctuation()
+            ) || is_stop(before)
+                || is_stop(after)
                 || before.is_lowercase() && after.is_uppercase()
         }
         // They join and part letters, and make one picture of several.
@@ -204,6 +222,8 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
                 // Two letters that stand together are joined without it.
                 _ if is_arabic(before) && is_arabic(after) => c == '\u{200c}',
                 _ if is_arabic(before) || is_arabic(after) => true,
+                // It parts letters that would become one, as in "Auflage".
+                0..=0x24f => c == '\u{200c}' && is_pair(before, after),
                 // They say how a letter without its vowel is written.
                 0x900..=0xdff => near(is_virama),
                 0x2600..=0x27bf | 0x2b00..=0x2bff | 0x1f000..=0x1faff => c == '\u{200d}',
@@ -214,10 +234,14 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
         }
         // They say what stands beside each other in a formula: 2a, f(x), sin x.
         0x2061..=0x2064 => {
-            let is_part = |c: char| c.is_alphanumeric() || "()[]{}|√∑∏∫∂′".contains(c);
+            let is_part = |c: char| !c.is_whitespace() && !".,;:\"".contains(c);
             is_part(before) && is_part(after)
         }
-        0x2060 | 0xfeff => !before.is_alphanumeric() || !after.is_alphanumeric(),
+        // Lines do not end there. At a space there is another sign for it.
+        0x2060 | 0xfeff => {
+            let is_mark = |c: char| !c.is_alphanumeric() && !c.is_whitespace();
+            is_mark(before) || is_mark(after)
+        }
         0x1d173..=0x1d17a => near(|c| matches!(c, 0x1d100..=0x1d172 | 0x1d17b..=0x1d1ff)),
         _ => false,
     }
@@ -293,7 +317,7 @@ pub fn signs(text: &str) -> Option<String> {
     let (mut last, mut before, mut run) = (' ', ' ', 0);
     // How many letters there were since the last place where a word may part.
     let mut since = 2;
-    let (mut odd, mut turns, mut forms, mut marks) = (0, 0, 0, 0);
+    let (mut odd, mut turns, mut forms, mut marks, mut times) = (0, 0, 0, 0, 0);
     let ways = ways(text);
     let mut looks = [0_usize; 16];
     let mut kinds: Vec<char> = Vec::new();
@@ -385,8 +409,10 @@ pub fn signs(text: &str) -> Option<String> {
                 // A second one after the first changes nothing.
                 is_odd = !fits(c, before, next, since) || quiet(last) == Some(Quiet::Other);
                 if matches!(c, '\u{2061}'..='\u{2064}') {
-                    marks += 1;
-                    is_odd |= marks > MARKS;
+                    // In words there are many places for them, and beside
+                    // numbers and brackets few.
+                    times += usize::from(before.is_alphabetic() && next.is_alphabetic());
+                    is_odd |= times > 3 * MARKS;
                 }
                 if c == '\u{ad}' {
                     since = 0;
@@ -433,6 +459,10 @@ mod tests {
             "Kfz-\u{ad}Brief Kfz-\u{ad}Brief Kfz-\u{ad}Brief Kfz-\u{ad}Brief Kfz-\u{ad}Brief Kfz-\u{ad}Brief Kfz-\u{ad}Brief Kfz-\u{ad}Brief",
             "Great \u{fe0f} work",
             "f\u{2061}(x) = 2\u{2062}a\u{2062}b + sin\u{2061}x − 3\u{2062}(y + 1)\u{2062}z + log\u{2061}x",
+            "Auf\u{200c}lage Schiff\u{200c}fahrt Auf\u{200c}lage Schiff\u{200c}fahrt Auf\u{200c}lage Schiff\u{200c}fahrt Auf\u{200c}lage Schiff\u{200c}fahrt Auf\u{200c}lage",
+            "Kunden/\u{ad}innen A4\u{ad}Papier Kunden/\u{ad}innen A4\u{ad}Papier Kunden/\u{ad}innen A4\u{ad}Papier Kunden/\u{ad}innen A4\u{ad}Papier Kunden/\u{ad}innen",
+            "one–\u{200b}two—\u{200b}three–\u{200b}four—\u{200b}five–\u{200b}six—\u{200b}seven–\u{200b}eight—\u{200b}nine–\u{200b}ten",
+            "sin\u{2061}−x + n!\u{2062}m + ‖a‖\u{2062}b + ⟨c⟩\u{2062}d + ∇\u{2061}e + ⌊f⌋\u{2062}g + sin\u{2061}−x + n!\u{2062}m + ‖a‖\u{2062}b",
             "র\u{200d}্যাব ক্ষ ক\u{9cd}\u{200c}ষ",
             "هـ\u{200d} ه\u{200d}، ه\u{200d}، ه\u{200d}، ه\u{200d}، ه\u{200d}، ه\u{200d}، ه\u{200d}، ه\u{200d}، ه\u{200d}، ه\u{200d}",
             "🧑\u{200d}➡\u{fe0f} 🙂\u{200d}↔\u{fe0f} 🏳\u{fe0f}\u{200d}🌈 ⛹🏽\u{200d}♀\u{fe0f}",
@@ -505,6 +535,7 @@ mod tests {
             "One, \u{200b}\u{2060}\u{feff}two, \u{2060}\u{feff}\u{200b}three, \u{feff}\u{200b}\u{2060}four, \u{200b}\u{200b}\u{2060}five".into(),
             "א ".to_owned() + &words.replace(' ', "\u{200f}\u{61c} ") + " and some more words that say nothing at all",
             "One \u{fff9}two".into(),
+            words.replace(' ', "\u{2060} \u{feff}"),
             between(&['\u{fe04}', '\u{fe09}'], "12345"),
             between(&['\u{e0149}', '\u{e0167}', '\u{e0168}'], "日本語文章請求書"),
             between(&['\u{fe0e}', '\u{fe0f}'], "❤✂☎"),

@@ -461,10 +461,31 @@ fn measure(face: &harfrust::Font) -> Option<FontMetrics> {
     })
 }
 
+/// Whether the name that a font gets in a PDF can stand there. A PDF may not
+/// have a zero in a name.
+fn has_sound_name(data: &[u8], index: u32) -> bool {
+    use read_fonts::{FontRef, TableProvider, types::NameId};
+    let Ok(font) = FontRef::from_index(data, index) else {
+        return false;
+    };
+    let Ok(names) = font.name() else {
+        return true;
+    };
+    names
+        .name_record()
+        .iter()
+        .filter(|n| n.name_id.get() == NameId::POSTSCRIPT_NAME)
+        .filter_map(|n| n.string(names.string_data()).ok())
+        .all(|name| name.chars().all(|c| c != '\0'))
+}
+
 fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
     let face = harfrust::Font::new(data.clone(), index)?;
     // Only TrueType and OpenType files can be embedded.
     if !matches!(face.kind(), Kind::Sfnt(..)) {
+        return None;
+    }
+    if !has_sound_name((**data).as_ref(), index) {
         return None;
     }
     let metrics = measure(&face)?;
@@ -522,6 +543,9 @@ impl Font {
         let data: FontBytes = Arc::new(data);
         // Some fonts can be read but not be written again.
         krilla::text::Font::new(data.clone().into(), 0)?;
+        if !has_sound_name((*data).as_ref(), 0) {
+            return None;
+        }
         let parsed = harfrust::Font::new(data.clone(), 0)?;
         let metrics = measure(&parsed)?;
         Some(Self(Arc::new(FontInner {

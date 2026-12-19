@@ -642,11 +642,161 @@ fn files_that_programs_show_in_different_ways_are_not_signed() {
     more[2] = &page;
     more.push("<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>");
     assert!(sign(&more).is_err());
+    // Letters that are drawings, as in fonts with little pictures.
+    let drawn = |font: &str, letter: &str| {
+        let mut parts = good.to_vec();
+        let page = parts[2].replace("/XObject", "/Font<</f 9 0 R>>/XObject");
+        parts[2] = &page;
+        let len = letter.len();
+        let letter = format!("<</Length {len}>>\nstream\n{letter}\nendstream");
+        parts.extend([
+            font,
+            "<</Type/CMap/Length 1>>\nstream\n \nendstream",
+            &letter,
+        ]);
+        sign(&parts).is_ok()
+    };
+    let font = "<</Type/Font/Subtype/Type3/FontBBox[0 0 1 1]/FontMatrix[1 0 0 1 0 0]\
+         /FirstChar 0/LastChar 0/Widths[5]/ToUnicode 10 0 R/Resources<</XObject<</x 7 0 R>>>>\
+         /Encoding<</Differences[0/g0]>>/CharProcs<</g0 11 0 R>>>>";
+    assert!(drawn(font, "5 0 d0 /x Do"));
+    for letter in ["/x Do", "5 0 d1 /x Do", "5 0 d0 /y Do", "5 0 d0 q"] {
+        assert!(!drawn(font, letter), "{letter}");
+    }
+    for (from, to) in [
+        ("/LastChar 0", "/LastChar 1"),
+        ("[5]", "[5 5]"),
+        ("0/g0]", "0/g1]"),
+        ("0/g0]", "0/g0/g0]"),
+        ("0/g0]", "1/g0]"),
+        ("/Encoding", "/Encoding/WinAnsiEncoding/Old"),
+        // A letter that is drawn with itself.
+        ("/XObject", "/Font<</f 9 0 R>>/XObject"),
+    ] {
+        let changed = font.replace(from, to);
+        assert!(!drawn(&changed, "5 0 d0 /x Do"), "{to}");
+    }
     // The word that says what it does is kept somewhere else.
     let mut more = parts.to_vec();
     more[5] = "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4/Border[0 0 0]/A<</S 9 0 R/F(x)>>>>";
     more[8] = "/Launch";
     assert!(sign(&more).is_err());
+}
+
+/// Entries that are known, with values that programs read in their own ways.
+#[test]
+fn values_that_make_no_sense_are_not_signed() {
+    let all = signers();
+    let stream = |about: &str, text: &str| {
+        format!(
+            "<<{about}/Length {}>>\nstream\n{text}\nendstream",
+            text.len()
+        )
+    };
+    // A page with a content, resources and further parts.
+    let sign = |content: &str, resources: &str, more: &[String]| {
+        let content = stream("", content);
+        let page = format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 90 90]/Contents 4 0 R/Resources<<{resources}>>>>"
+        );
+        let mut parts = vec![
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Count 1/Kids[3 0 R]>>",
+            &page,
+            &content,
+        ];
+        parts.extend(more.iter().map(String::as_str));
+        sign(&file(&parts, ""), &all[1].0, &about(None)).is_ok()
+    };
+    let draws = |content: &str| sign(content, "", &[]);
+    for good in [
+        "1 0 0 1 5 5 cm",
+        "/DeviceRGB cs 1 0 0 scn 0.5 g",
+        "[3 1] 0 d [] 0 d 2 w 1 J",
+        "q /DeviceCMYK cs 1 0 0 0 scn Q",
+    ] {
+        assert!(draws(good), "{good}");
+    }
+    for bad in [
+        "1 0 0 1 4294967306 5 cm",
+        "/DeviceGray cs 1 0 0 scn",
+        "q /DeviceRGB cs Q 1 0 0 scn",
+        "/Other cs",
+        "BT 3.5 Tr ET",
+        "BT 9 Tr ET",
+        "[0 0] 0 d",
+        "[-5 5] 0 d",
+        "-1 w",
+        "5 J",
+        "BT (a) Tj ET",
+        "BT [5] ET",
+    ] {
+        assert!(!draws(bad), "{bad}");
+    }
+    // Gradients.
+    let two = "/FunctionType 2/Domain[0 1]/C0[1 1 1]/C1[0 0 0]/N 1";
+    let axis = "/ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 9 0]/Extend[true true]";
+    let shown = |gradient: &str| sign("/s sh", &format!("/Shading<</s<<{gradient}>>>>"), &[]);
+    assert!(shown(&format!("{axis}/Function<<{two}>>")));
+    let many = |bounds: &str, encode: &str| {
+        shown(&format!(
+            "{axis}/Function<</FunctionType 3/Domain[0 1]/Functions[<<{two}>><<{two}>>]\
+             /Bounds[{bounds}]/Encode[{encode}]>>"
+        ))
+    };
+    assert!(many("0.5", "0 1 0 1"));
+    for (bounds, encode) in [("", "0 1 0 1"), ("5", "0 1 0 1"), ("0.5", "0 1")] {
+        assert!(!many(bounds, encode), "{bounds} {encode}");
+    }
+    for (from, to) in [
+        ("[true true]", "[true false]"),
+        ("[true true]", "[true]"),
+        ("[0 0 9 0]", "[0 0]"),
+        ("[0 0 9 0]", "[0 0 9 0]/Domain[0 0]"),
+        ("DeviceRGB", "DeviceGray"),
+        ("/ShadingType 2", "/ShadingType 3"),
+        ("/C1[0 0 0]", ""),
+        ("/C1[0 0 0]", "/C1[0]"),
+        ("/N 1", "/N 1/Range[0 0 0 0 0 0]"),
+        ("/Domain[0 1]", "/Domain[]"),
+    ] {
+        let gradient = format!("{axis}/Function<<{two}>>").replace(from, to);
+        assert!(!shown(&gradient), "{to}");
+    }
+    let program = |text: &str, range: &str| {
+        let function = stream(
+            &format!("/FunctionType 4/Domain[0 9 0 9]/Range[{range}]"),
+            text,
+        );
+        let gradient = "/Shading<</s<</ShadingType 1/ColorSpace/DeviceRGB/Domain[0 9 0 9]\
+             /Matrix[1 0 0 1 0 0]/Function 5 0 R>>>>";
+        sign("/s sh", gradient, &[function])
+    };
+    let range = "0 1 0 1 0 1";
+    assert!(program("{pop 2 div dup dup}", range));
+    assert!(!program("{pop 2 div dup dup}", "0 1"));
+    assert!(!program("{pop 0 div dup dup}", range));
+    assert!(!program("{pop pop pop 1 1 1}", range));
+    // Tiles, and a mask that is a picture.
+    let tiles = |about: &str| {
+        let tile = stream(
+            &format!("/PatternType 1/PaintType 1{about}/Resources<<>>"),
+            "1 g",
+        );
+        sign("/Pattern cs /p scn", "/Pattern<</p 5 0 R>>", &[tile])
+    };
+    assert!(tiles("/TilingType 1/BBox[0 0 5 5]/XStep 5/YStep 5"));
+    assert!(!tiles("/TilingType 9/BBox[0 0 5 5]/XStep 5/YStep 5"));
+    assert!(!tiles("/TilingType 1/BBox[0 0 5 5]/XStep 0/YStep 5"));
+    let gray = "/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray";
+    let mask = "/ExtGState<</g<</Type/ExtGState/SMask<</Type/Mask/S/Alpha/G 5 0 R>>>>>>";
+    assert!(!sign("/g gs", mask, &[stream(gray, "a")]));
+    let form = "/Subtype/Form/BBox[0 0 9 9]/Group<</S/Transparency/CS/DeviceGray>>";
+    assert!(sign("/g gs", mask, &[stream(form, "1 g")]));
+    // A space of colours that nothing uses is left behind by the writer.
+    let left = ["[/ICCBased 6 0 R]".to_owned(), stream("/N 3", "abc")];
+    assert!(sign("", "", &left));
+    assert!(!sign("", "", &[stream("/N 3", "abc")]));
 }
 
 /// Buttons that stand for the same are chosen together.

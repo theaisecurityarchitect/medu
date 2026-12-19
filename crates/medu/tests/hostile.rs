@@ -119,3 +119,18 @@ fn damaged_fonts_never_crash() {
         "{used} used, {refused} refused, {fine} set"
     );
 }
+
+/// A PDF may not have a zero in a name, so a font with one is not taken.
+#[test]
+fn a_font_with_a_zero_in_its_name_is_not_taken() {
+    let font = include_bytes!("../fonts/DejaVuSansMono.ttf").to_vec();
+    assert_eq!(medu::FontBook::empty().add(font.clone()), 1);
+    let name: Vec<u8> = "DejaVuSansMono".bytes().flat_map(|b| [0, b]).collect();
+    let mut broken = font;
+    let at = broken
+        .windows(name.len())
+        .position(|part| part == name)
+        .expect("a name");
+    broken[at + 1] = 0;
+    assert_eq!(medu::FontBook::empty().add(broken), 0);
+}
