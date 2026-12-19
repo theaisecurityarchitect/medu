@@ -336,6 +336,8 @@ struct Exporter {
     /// Whether pictures may ask to be smoothed when enlarged. Standards for
     /// archives do not allow it, and viewers may do as they like anyway.
     may_smooth: bool,
+    /// The version of PDF that is written.
+    version: krilla::configure::PdfVersion,
     /// When writing has to be done, and how many items were written.
     deadline: Option<std::time::Instant>,
     written: u32,
@@ -791,6 +793,41 @@ impl Exporter {
         Ok(())
     }
 
+    /// Whether a picture can go into the file with its colours as they stand
+    /// there, and its file. Otherwise its pixels are turned into sRGB.
+    fn with_profile(&self, picture: &crate::image::Picture) -> (bool, crate::image::FileBytes) {
+        use crate::image::ImageFormat;
+        use krilla::configure::PdfVersion as V;
+        let data = picture.data.clone();
+        let Some(profile) = picture.profile else {
+            // One that cannot be used is still in a WebP file.
+            let bad = picture.format == ImageFormat::WebP
+                && crate::profile::find(&data, picture.format).is_some();
+            return (!bad, data);
+        };
+        // For archives, inks need a profile for the whole document.
+        if !self.may_smooth && crate::image::colors(&data, picture.format) == Some(4) {
+            return (false, data);
+        }
+        // What each version of PDF knows.
+        let (major, minor) = match self.version {
+            V::Pdf14 => (2, 2),
+            V::Pdf15 => (4, u8::MAX),
+            V::Pdf16 => (4, 1),
+            V::Pdf17 | V::Pdf20 => (4, 2),
+        };
+        if profile.major > major {
+            (false, data)
+        } else if profile.minor > minor {
+            match crate::profile::aged(&data, picture.format, minor) {
+                Some(aged) => (true, Arc::new(aged)),
+                None => (false, data),
+            }
+        } else {
+            (true, data)
+        }
+    }
+
     fn image(
         &mut self,
         surface: &mut Surface,
@@ -806,15 +843,21 @@ impl Exporter {
         let image = match self.images.get(&key) {
             Some(image) => image.clone(),
             None => {
-                let data: krilla::Data = item.picture.data.clone().into();
-                let made = match item.picture.format {
+                let picture = &item.picture;
+                let unpacked = || {
+                    Pixels::read(picture)
+                        .and_then(|p| p.to_png(None))
+                        .and_then(|png| krilla::image::Image::from_png(png.into(), smooth))
+                };
+                let (as_it_is, data) = self.with_profile(picture);
+                let data: krilla::Data = data.into();
+                let made = match picture.format {
+                    _ if !as_it_is => unpacked(),
                     ImageFormat::Png => krilla::image::Image::from_png(data, smooth),
                     ImageFormat::Jpeg => krilla::image::Image::from_jpeg(data, smooth),
                     // The first frame may be smaller than the picture, which
                     // krilla does not expect.
-                    ImageFormat::Gif => Pixels::read(&item.picture)
-                        .and_then(|p| p.to_png(None))
-                        .and_then(|png| krilla::image::Image::from_png(png.into(), smooth)),
+                    ImageFormat::Gif => unpacked(),
                     ImageFormat::WebP => krilla::image::Image::from_webp(data, smooth),
                     // Drawn elsewhere.
                     ImageFormat::Svg => Err("it is a drawing".to_owned()),
@@ -1374,6 +1417,7 @@ pub fn export_pdf(
         page: Size::ZERO,
         may_smooth: setup.e_invoice.is_none()
             && setup.standard.0.iter().all(|s| *s == PdfStandard::Ua1),
+        version: configuration.version(),
         deadline: max_time.and_then(|t| std::time::Instant::now().checked_add(t)),
         written: 0,
     };

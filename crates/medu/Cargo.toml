@@ -33,6 +33,9 @@ zune-jpeg = "0.5.5"
 flate2 = "1.1.11"
 gif = "0.14.2"
 image-webp = "0.2.1"
+# Reads the colour profiles of pictures. Pure Rust; the reader of PDF pages
+# brings it along as well.
+moxcms = "0.8.2"
 hypher = "0.1.8"
 unicode-linebreak = "0.1.5"
 # Finds the words of Thai, Lao, Khmer and Burmese, which are written without

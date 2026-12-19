@@ -55,7 +55,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 ## 5. Drawing and pictures
 - [x] PNG, JPEG, GIF, WebP and SVG as pictures; fit, scaling, alternative text
 - [x] Pages of PDF files as pictures, drawn anew, with their letters as text; 280 files of many programs were compared with their originals, and the results pass veraPDF
-- [ ] Colour profiles of pictures
+- [x] Colour profiles of pictures, also those of printing colours: kept in the PDF, turned into sRGB elsewhere
 - [x] Line, rectangle, square, circle, ellipse, polygon, curves
 - [x] Strokes: dashes, caps, joins
 - [x] Colours: RGB, CMYK, grey, Oklab, Oklch, HSL, HSV, linear RGB

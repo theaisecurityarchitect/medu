@@ -569,6 +569,7 @@ dependencies = [
  "iteru",
  "krilla",
  "medu-template",
+ "moxcms",
  "png",
  "read-fonts 0.47.0",
  "roxmltree",

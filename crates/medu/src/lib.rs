@@ -31,6 +31,7 @@ pub mod math;
 pub mod model;
 pub mod numbering;
 pub mod paint;
+pub(crate) mod profile;
 pub mod quotes;
 pub mod style;
 pub mod templates;

@@ -781,6 +781,15 @@ pixels does not get into the document: the place and time of a photo, the
 camera, comments, and small copies of the picture. Only its resolution and its
 colours are kept. Files in `attachments` stay as they are.
 
+The **colour profile** of a PNG, JPEG or WebP file counts: a photo in Adobe RGB
+or Display P3, or one in printing colours, looks as it was meant to. The
+profile goes into the PDF with the picture; in pages as PNG the pixels are
+turned into sRGB, the colours of the web, and so they are in a PDF that could
+not hold it, such as PDF 1.4 for newer profiles or PDF/A for printing colours.
+A profile that is damaged or made for another kind of colours is left out with
+a warning. Without a profile, pixels count as sRGB, also where a PNG file only
+names a gamma value.
+
 An **SVG** stays a drawing: it is sharp at every size, and its letters are text
 in the PDF. Read are shapes, strokes and markers, groups and `use`, gradients
 and patterns, clipping and masks, opacity and the mixing of colours, text with
@@ -1509,8 +1518,8 @@ In an SVG, letters are outlines: it looks the same everywhere and needs no
 font, but its text cannot be selected. Links work in it, those inside the
 document only within the page. Attachments, bookmarks and the structure for
 reading aloud exist only in the PDF. Colours for print (`cmyk`) are turned into
-screen colours by a simple rule and look brighter than in a PDF viewer;
-colour profiles of pictures are not used. Lines thinner than half a pixel are
+screen colours by a simple rule and look brighter than in a PDF viewer, except
+in a picture that brings a profile. Lines thinner than half a pixel are
 drawn half a pixel wide in a PNG.
 
 ## Errors

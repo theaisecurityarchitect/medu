@@ -470,6 +470,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
             height: area.h as u32,
             dpi: 72.0,
             turn: 1,
+            profile: None,
             drawing: None,
         });
         let mut frame = Frame::new(inner.size);

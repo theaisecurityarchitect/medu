@@ -4,6 +4,7 @@ use std::io::Cursor;
 use std::num::NonZeroU64;
 
 use crate::image::{ImageFormat, Picture};
+use crate::profile::Reader;
 
 /// A pixel: red, green, blue and opacity, the colours multiplied by it.
 pub type Pixel = [u8; 4];
@@ -29,17 +30,44 @@ fn premultiplied(c: [u8; 4]) -> Pixel {
 }
 
 /// Plain pixels with the colours not multiplied, from a PNG, GIF or WebP, or
-/// a JPEG file.
-fn decode(picture: &Picture) -> Result<(u32, u32, Vec<[u8; 4]>), String> {
+/// a JPEG file, in sRGB.
+fn decode(picture: &Picture) -> Decoded {
     let data: &[u8] = &picture.data;
-    match picture.format {
-        ImageFormat::Png => png_pixels(data),
-        ImageFormat::Jpeg => jpeg_pixels(data),
-        ImageFormat::Gif => gif_pixels(data, u64::from(picture.width) * u64::from(picture.height)),
-        ImageFormat::WebP => webp_pixels(data),
+    let profile = match picture.profile {
+        Some(_) => crate::profile::find(data, picture.format)
+            .transpose()
+            .map_err(str::to_owned)?,
+        None => None,
+    };
+    let (w, h, mut pixels) = match picture.format {
+        ImageFormat::Png => png_pixels(data)?,
+        ImageFormat::Jpeg => {
+            if let (Some(profile), Some(4)) = (&profile, crate::image::jpeg_colors(data)) {
+                return printed_pixels(data, profile);
+            }
+            jpeg_pixels(data)?
+        }
+        ImageFormat::Gif => gif_pixels(data, u64::from(picture.width) * u64::from(picture.height))?,
+        ImageFormat::WebP => webp_pixels(data)?,
         // Drawn elsewhere.
-        ImageFormat::Svg => Err("it is a drawing".into()),
+        ImageFormat::Svg => return Err("it is a drawing".into()),
+    };
+    if let Some(profile) = profile {
+        let colors = crate::image::colors(data, picture.format).unwrap_or(3);
+        let reader = Reader::new(&profile, colors)?;
+        // Piece by piece, so that the pixels are not held twice.
+        for piece in pixels.chunks_mut(1 << 16) {
+            let plain: Vec<u8> = piece
+                .iter()
+                .flat_map(|c| c.iter().take(usize::from(colors)).copied())
+                .collect();
+            let new = reader.to_srgb(&plain)?;
+            for (c, new) in piece.iter_mut().zip(new.as_chunks::<3>().0) {
+                c[..3].copy_from_slice(new);
+            }
+        }
     }
+    Ok((w, h, pixels))
 }
 
 fn opaque(rgb: &[u8]) -> Vec<[u8; 4]> {
@@ -94,6 +122,29 @@ fn jpeg_pixels(data: &[u8]) -> Decoded {
     let (w, h) = decoder.dimensions().ok_or("it has no size")?;
     let size = |v: usize| u32::try_from(v).map_err(|_| "it is too large".to_owned());
     Ok((size(w)?, size(h)?, opaque(&pixels)))
+}
+
+/// The pixels of a photo in the colours of a printing machine, by its
+/// profile.
+fn printed_pixels(data: &[u8], profile: &[u8]) -> Decoded {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    let reader = Reader::new(profile, 4)?;
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::CMYK);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(data), options);
+    let mut raw = decoder.decode().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions().ok_or("it has no size")?;
+    let size = |v: usize| u32::try_from(v).map_err(|_| "it is too large".to_owned());
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    for piece in raw.chunks_mut(1 << 18) {
+        // The file says how much paper is left, the profile wants the ink.
+        for v in &mut *piece {
+            *v = 255 - *v;
+        }
+        out.extend(opaque(&reader.to_srgb(piece)?));
+    }
+    Ok((size(w)?, size(h)?, out))
 }
 
 /// `pixels` is the size of the picture, which was held to the limits before.

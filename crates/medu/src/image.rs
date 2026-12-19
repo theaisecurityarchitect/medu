@@ -121,6 +121,8 @@ pub struct Picture {
     pub dpi: f64,
     /// How the camera was held: 1 for upright, up to 8 as in Exif.
     pub turn: u8,
+    /// The version of its colour profile, if it brings one that can be used.
+    pub(crate) profile: Option<crate::profile::Version>,
     /// What a file of lines and areas draws.
     pub drawing: Option<Drawing>,
 }
@@ -165,6 +167,16 @@ impl Picture {
             ImageFormat::Jpeg => jpeg_colors(d).is_some_and(|n| n <= 3),
             ImageFormat::Gif | ImageFormat::WebP | ImageFormat::Svg => false,
         }
+    }
+}
+
+/// How many colours each pixel of a file has, without how opaque it is.
+pub(crate) fn colors(d: &[u8], format: ImageFormat) -> Option<u8> {
+    match format {
+        ImageFormat::Png => Some(if matches!(d.get(25)?, 0 | 4) { 1 } else { 3 }),
+        ImageFormat::Jpeg => jpeg_colors(d),
+        ImageFormat::WebP => Some(3),
+        ImageFormat::Gif | ImageFormat::Svg => None,
     }
 }
 

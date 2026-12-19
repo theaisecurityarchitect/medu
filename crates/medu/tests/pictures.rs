@@ -816,3 +816,218 @@ fn photos_stand_upright() {
         }
     }
 }
+
+/// A PNG file of one row, with a profile if there is one.
+fn with_profile(profile: Option<&[u8]>, kind: png::ColorType, bytes: &[u8]) -> Vec<u8> {
+    let mut file = Vec::new();
+    let width = bytes.len() / kind.samples();
+    let mut info = png::Info::with_size(width as u32, 1);
+    info.color_type = kind;
+    info.bit_depth = png::BitDepth::Eight;
+    info.icc_profile = profile.map(|p| p.to_vec().into());
+    let mut writer = png::Encoder::with_info(&mut file, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    writer.write_image_data(bytes).unwrap();
+    writer.finish().unwrap();
+    file
+}
+
+fn picture_doc(pdf: &Value) -> String {
+    json!({ "medu": 1, "pdf": pdf, "info": { "title": "x", "date": "2026-01-01" }, "lang": "en",
+        "page": { "width": "20pt", "height": "10pt", "margin": "0pt" },
+        "content": [{ "type": "image", "alt": "x", "scaling": "pixelated", "width": "100%",
+            "src": "a" }] })
+    .to_string()
+}
+
+/// What comes out for a picture: pixels, and the warnings.
+fn drawn(picture: &[u8]) -> (Shot, Vec<String>) {
+    let mut files = Files::new();
+    files.insert("a", picture.to_vec());
+    let (json, fonts) = (picture_doc(&json!({})), FontBook::new());
+    let limits = Limits::default();
+    let input = Input {
+        json: &json,
+        data: None,
+        fonts: &fonts,
+        files: &files,
+        limits: &limits,
+    };
+    let mut out = Vec::new();
+    let done = medu::render_pages(&input, &options(72.0), &mut |_, _, file| {
+        out.push(file);
+        Ok(())
+    });
+    (shot(&out[0]), done.unwrap().warnings)
+}
+
+fn as_pdf(picture: &[u8], pdf: &Value) -> Vec<u8> {
+    let mut files = Files::new();
+    files.insert("a", picture.to_vec());
+    let (json, fonts, limits) = (picture_doc(pdf), FontBook::new(), Limits::default());
+    medu::render(&Input {
+        json: &json,
+        data: None,
+        fonts: &fonts,
+        files: &files,
+        limits: &limits,
+    })
+    .unwrap()
+    .pdf
+}
+
+fn holds(file: &[u8], part: &str) -> bool {
+    file.windows(part.len()).any(|w| w == part.as_bytes())
+}
+
+/// A colour of Display P3 in sRGB, by the rules of both.
+fn p3_in_srgb(c: [u8; 3]) -> [u8; 4] {
+    let light = c.map(|v| {
+        let v = f64::from(v) / 255.0;
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let matrix = [
+        [1.224_94, -0.224_94, 0.0],
+        [-0.042_06, 1.042_06, 0.0],
+        [-0.019_64, -0.078_64, 1.098_28],
+    ];
+    let [r, g, b] = matrix.map(|row: [f64; 3]| {
+        let v: f64 = row.iter().zip(light).map(|(a, b)| a * b).sum();
+        let v = v.clamp(0.0, 1.0);
+        let v = if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (v * 255.0).round() as u8
+    });
+    [r, g, b, 255]
+}
+
+#[test]
+fn colours_follow_the_profile_of_a_picture() {
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let colors = [[200, 120, 60], [60, 160, 220]];
+    let file = with_profile(Some(&p3), png::ColorType::Rgb, &colors.concat());
+    let (shot, warnings) = drawn(&file);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (x, c) in [(5, colors[0]), (15, colors[1])] {
+        assert!(p3_in_srgb(c)[2].abs_diff(c[2]) > 4);
+        shot.near(x, 5, p3_in_srgb(c));
+    }
+    // A grey one, whose middle is darker than that of the web.
+    let grey = moxcms::ColorProfile::new_gray_with_gamma(3.0)
+        .encode()
+        .unwrap();
+    let file = with_profile(Some(&grey), png::ColorType::Grayscale, &[0, 128]);
+    let (shot, warnings) = drawn(&file);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let light = (128.0_f64 / 255.0).powi(3);
+    let v = ((1.055 * light.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8;
+    shot.near(5, 5, [0, 0, 0, 255]);
+    shot.near(15, 5, [v, v, v, 255]);
+}
+
+#[test]
+fn a_profile_that_is_no_good_is_left_out() {
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let grey = moxcms::ColorProfile::new_gray_with_gamma(2.2)
+        .encode()
+        .unwrap();
+    let c = [200, 120, 60];
+    let huge = vec![0; 5_000_000];
+    let mut future = p3.clone();
+    future[8] = 5;
+    for (profile, why) in [
+        (&p3[..200], "it cannot be read"),
+        (&grey[..], "it is for other colours than the picture has"),
+        (&huge[..], "it is too large"),
+        (&future[..], "its version is not known"),
+    ] {
+        let file = with_profile(Some(profile), png::ColorType::Rgb, &c);
+        let (shot, warnings) = drawn(&file);
+        assert_eq!(
+            warnings,
+            [format!(
+                "the colour profile of the picture \"a\" is left out: {why}"
+            )]
+        );
+        shot.near(5, 5, [c[0], c[1], c[2], 255]);
+        // Nothing of it is left in the PDF either.
+        let plain = with_profile(None, png::ColorType::Rgb, &c);
+        assert_eq!(as_pdf(&file, &json!({})), as_pdf(&plain, &json!({})));
+    }
+}
+
+#[test]
+fn profiles_go_into_a_pdf_that_knows_them() {
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let mut newer = p3.clone();
+    newer[9] = 0x40;
+    for profile in [p3, newer] {
+        let file = with_profile(Some(&profile), png::ColorType::Rgb, &[200, 120, 60]);
+        for version in ["1.5", "1.6", "1.7", "2.0"] {
+            let pdf = as_pdf(&file, &json!({ "version": version }));
+            assert!(holds(&pdf, "/ICCBased"), "{version}");
+        }
+        // This one is older than the profile: the pixels are changed.
+        let old = as_pdf(&file, &json!({ "version": "1.4" }));
+        assert!(!holds(&old, "/ICCBased"));
+        let [r, g, b, _] = p3_in_srgb([200, 120, 60]);
+        let plain = with_profile(None, png::ColorType::Rgb, &[r, g, b]);
+        assert_eq!(
+            old.len(),
+            as_pdf(&plain, &json!({ "version": "1.4" })).len()
+        );
+    }
+}
+
+#[test]
+fn webp_files_have_profiles_too() {
+    let webp = |profile: &[u8]| {
+        let mut file = Vec::new();
+        let mut encoder = image_webp::WebPEncoder::new(&mut file);
+        encoder.set_icc_profile(profile.to_vec());
+        encoder
+            .encode(&[200, 120, 60], 1, 1, image_webp::ColorType::Rgb8)
+            .unwrap();
+        file
+    };
+    let mut p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    p3[9] = 0x40;
+    let (shot, warnings) = drawn(&webp(&p3));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    shot.near(5, 5, p3_in_srgb([200, 120, 60]));
+    assert!(holds(&as_pdf(&webp(&p3), &json!({})), "/ICCBased"));
+    let broken = webp(&p3[..200]);
+    let (shot, warnings) = drawn(&broken);
+    assert_eq!(warnings.len(), 1);
+    shot.near(5, 5, [200, 120, 60, 255]);
+    assert!(!holds(&as_pdf(&broken, &json!({})), "/ICCBased"));
+}
+
+#[test]
+fn damaged_profiles_never_crash() {
+    let mut seed = 7_u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % n
+    };
+    let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    for _ in 0..300 {
+        let mut profile = p3.clone();
+        for _ in 0..4 {
+            let at = next(profile.len());
+            profile[at] = next(256) as u8;
+        }
+        let file = with_profile(Some(&profile), png::ColorType::Rgb, &[200, 120, 60]);
+        drawn(&file);
+        as_pdf(&file, &json!({ "standard": "a-2b" }));
+    }
+}

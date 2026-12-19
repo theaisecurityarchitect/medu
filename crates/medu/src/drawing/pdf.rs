@@ -1886,6 +1886,7 @@ fn file(data: Vec<u8>, format: ImageFormat, width: u32, height: u32) -> Arc<Pict
         height,
         dpi: 72.0,
         turn: 1,
+        profile: None,
         drawing: None,
     })
 }

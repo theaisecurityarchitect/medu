@@ -737,6 +737,7 @@ impl<'a> Engine<'a> {
             height: size.h.round().max(1.0) as u32,
             dpi: 72.0,
             turn: 1,
+            profile: None,
             drawing: Some(drawing),
         })
     }
@@ -771,6 +772,7 @@ impl<'a> Engine<'a> {
             height: size.h.round().max(1.0) as u32,
             dpi: 96.0,
             turn: 1,
+            profile: None,
             drawing: Some(drawing),
         });
         self.pictures.insert(key, picture.clone());
@@ -829,7 +831,22 @@ impl<'a> Engine<'a> {
             )));
         }
         let (turn, clean) = crate::image::cleaned(&data, format);
-        let data = clean.map_or(data, std::sync::Arc::new);
+        let mut data = clean.map_or(data, std::sync::Arc::new);
+        // Unpacking a profile takes up to some milliseconds.
+        self.ticks(500)?;
+        let profile = match crate::profile::of(&data, format) {
+            None => None,
+            Some(Ok(version)) => Some(version),
+            Some(Err(why)) => {
+                self.warn(format!(
+                    "the colour profile of the picture \"{shown}\" is left out: {why}"
+                ));
+                if let Some(without) = crate::profile::removed(&data, format) {
+                    data = std::sync::Arc::new(without);
+                }
+                None
+            }
+        };
         let picture = std::sync::Arc::new(crate::image::Picture {
             name: src.chars().take(60).collect(),
             data,
@@ -838,6 +855,7 @@ impl<'a> Engine<'a> {
             height,
             dpi,
             turn,
+            profile,
             drawing: None,
         });
         self.pictures.insert(src.to_owned(), picture.clone());
