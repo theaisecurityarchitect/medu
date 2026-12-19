@@ -6,7 +6,7 @@ Decisions that hold until there is a good reason to change them.
    over supplied data are bounded. This keeps documents safe to render and
    errors easy to explain to the program that wrote them.
 2. **One pipeline.** JSON, checked model, styled tree, layout into frames,
-   output. Frames know nothing of PDF; PDF, SVG and PNG are three ways to
+   output. Frames know nothing of PDF; PDF, SVG, PNG and HTML are ways to
    draw the same frames.
 3. **The layout is ours.** Line breaking, pages, columns, tables, floats,
    footnotes, charts and mathematics live here. Writing the PDF format, shaping

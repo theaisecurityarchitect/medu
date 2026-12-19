@@ -342,7 +342,7 @@ impl Structure {
 
 fn kind(role: Role) -> TagKind {
     match role {
-        Role::Part | Role::Artifact(_) => KTag::Div.into(),
+        Role::Part | Role::Panel(_) | Role::Artifact(_) => KTag::Div.into(),
         Role::Paragraph => KTag::P.into(),
         Role::Title => KTag::Title.into(),
         Role::Code => KTag::Code.into(),
@@ -369,6 +369,7 @@ fn kind(role: Role) -> TagKind {
             heads,
             columns,
             rows,
+            ..
         } => {
             let span = |n: u32| NonZeroU32::new(n).filter(|n| n.get() > 1);
             let scope = match heads {
@@ -394,7 +395,7 @@ fn kind(role: Role) -> TagKind {
         Role::Caption => KTag::Caption.into(),
         Role::Quote => KTag::BlockQuote.into(),
         Role::Contents => KTag::TOC.into(),
-        Role::Entry => KTag::TOCI.into(),
+        Role::Entry(_) => KTag::TOCI.into(),
         Role::Note => KTag::Note.into(),
         Role::Link => KTag::Link.into(),
         Role::Field => KTag::Form.into(),

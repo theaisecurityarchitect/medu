@@ -1661,6 +1661,36 @@ screen colours by a simple rule and look brighter than in a PDF viewer, except
 in a picture that brings a profile. Lines thinner than half a pixel are
 drawn half a pixel wide in a PNG.
 
+## As a web page
+
+`medu render in.json -o page.html` writes one HTML file whose text finds its
+own lines, also on a small screen. It holds everything it needs, loads nothing
+and has no scripts; a rule within it tells the browser to keep it so.
+
+What is a heading, a list, a table, a quote or a figure stays one, and so do
+languages, the direction of writing, links, and what pictures say in words.
+Numbers, references and literature are those of the PDF. Pictures, charts,
+diagrams, codes and formulas are drawings within the file. Footnotes stand at
+the end, with links there and back.
+
+A web page has no pages, so some things are not there or differ:
+
+- Headers, footers, page numbers, watermarks and line numbers are left out, also
+  the page numbers in a table of contents. "See page 3" still names the page
+  of the PDF.
+- Columns, grids for layout and things placed freely follow each other in the
+  order of the document. Turned, scaled and slanted text stands upright.
+- Boxes, cells and shapes that hold text keep their ground, blocks and boxes
+  also their border; shapes without text are left out unless they stand in a
+  `figure`. Tables get thin lines of their own instead of those you chose.
+- Text in the colour of what is behind it becomes black or white, so that
+  everything that is in the file is also seen.
+- Fonts are named, not included: whoever has not got them sees a similar one.
+  Gradients in text become one colour.
+- Fields can be filled in, but nothing is sent or kept; a field for a
+  signature is an empty line.
+- Attachments, passwords and signatures exist only in the PDF.
+
 ## Errors
 
 A document that is not valid is not rendered. Every problem is reported at
@@ -1691,7 +1721,7 @@ whole document together. A citation style may do only so much work for the
 sources it is given. A document has at most 20 000 works and 1000 in one
 citation.
 A page drawn as a PNG has at most 100 million pixels, one
-written as SVG at most 256 MB.
+written as SVG at most 256 MB, as has a web page.
 Reaching one is an error. Page numbers that refer to each other are settled
 in at most 5 layout rounds; if they still move then, the document is written
 as it stands and a warning says so. Writing the PDF may take another 30

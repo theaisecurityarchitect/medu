@@ -273,6 +273,53 @@ pub enum Item {
     Field(Arc<crate::field::Placed>),
     /// A line of text that gets a number at the margin, at its baseline.
     Line(Arc<crate::model::LineNumbers>, Abs),
+    /// A piece of a paragraph as it was written, for output that breaks the
+    /// lines itself. It stands on the baseline and is only there if the
+    /// document was laid out for that.
+    Words(Arc<Words>),
+}
+
+/// A piece of a paragraph. All pieces after each other are its whole text,
+/// also what is not seen at the ends of lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Words {
+    /// The text.
+    pub text: String,
+    /// What it looks like.
+    pub look: Look,
+    /// Whether the paragraph ends with it.
+    pub ends: bool,
+}
+
+/// What text looks like, in words that do not depend on a font file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Look {
+    /// Font families in order of preference.
+    pub fonts: Arc<[String]>,
+    /// The font size in points.
+    pub size: Abs,
+    /// The weight, from 100 to 900.
+    pub weight: u16,
+    /// Italic.
+    pub italic: bool,
+    /// The colour.
+    pub color: crate::geom::Color,
+    /// The language.
+    pub lang: Arc<str>,
+    /// Where it leads, and the number of the link.
+    pub link: Option<(Destination, u64)>,
+    /// Lines under, through and over the text.
+    pub lines: [bool; 3],
+    /// The colour behind it.
+    pub ground: Option<crate::geom::Color>,
+    /// Small capitals.
+    pub smallcaps: bool,
+    /// How far it is raised, or lowered if negative.
+    pub up: Abs,
+    /// Whether the paragraph runs from right to left.
+    pub rtl: bool,
+    /// Where the lines of the paragraph stand.
+    pub align: crate::geom::HAlign,
 }
 
 /// A placed picture.
@@ -443,7 +490,12 @@ pub enum Role {
         columns: u32,
         /// The rows it covers.
         rows: u32,
+        /// The colour behind it.
+        ground: Option<crate::geom::Color>,
     },
+    /// Content on a ground or within a border. It is only there if the
+    /// document was laid out for output that draws them itself.
+    Panel(Arc<Panel>),
     /// A picture or drawing, and what it shows in words.
     Figure(Option<Arc<str>>),
     /// A formula, in plain characters or words.
@@ -454,8 +506,8 @@ pub enum Role {
     Quote,
     /// A table of contents.
     Contents,
-    /// An entry of a table of contents.
-    Entry,
+    /// An entry of a table of contents with its level, from 1.
+    Entry(u8),
     /// A footnote.
     Note,
     /// A link.
@@ -464,6 +516,49 @@ pub enum Role {
     Field,
     /// Nothing that is part of the text.
     Artifact(ArtifactKind),
+}
+
+/// The ground and the border of some content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Panel {
+    /// The colour behind it.
+    pub ground: Option<crate::geom::Color>,
+    /// The lines around it.
+    pub border: Sides<Option<(Abs, crate::geom::Color)>>,
+    /// How round the corners are.
+    pub radius: Corners<Abs>,
+    /// The space within it.
+    pub inset: Sides<Abs>,
+    /// The size, where it does not follow from the content.
+    pub size: (Option<Abs>, Option<Abs>),
+}
+
+impl Panel {
+    /// The panel these words describe, or `None` if nothing of it is seen.
+    pub fn new(
+        fill: Option<&Paint>,
+        stroke: &Sides<Option<Stroke>>,
+        radius: Corners<Abs>,
+        inset: Sides<Abs>,
+        size: (Option<Abs>, Option<Abs>),
+    ) -> Option<Self> {
+        let line = |s: &Option<Stroke>| s.as_ref().map(|s| (s.thickness, s.paint.color()));
+        let border = Sides {
+            left: line(&stroke.left),
+            top: line(&stroke.top),
+            right: line(&stroke.right),
+            bottom: line(&stroke.bottom),
+        };
+        let ground = fill.map(Paint::color);
+        let is_seen = ground.is_some() || border != Sides::splat(None);
+        is_seen.then_some(Self {
+            ground,
+            border,
+            radius,
+            inset,
+            size,
+        })
+    }
 }
 
 /// The kinds of things on a page that are not part of the text.
@@ -716,6 +811,17 @@ impl Frame {
         let shapes = Border::new(size, stroke, radius).shapes(fill);
         let shapes = shapes.into_iter().map(|s| (pos, Item::Shape(s)));
         self.items.splice(0..0, shapes);
+    }
+
+    /// Says that the content stands on a panel. Unlike other tags, this also
+    /// holds for one without content.
+    pub fn tag_panel(&mut self, id: u64, panel: Option<Panel>) {
+        if let Some(panel) = panel {
+            self.tag(vec![Tag {
+                id,
+                role: Role::Panel(Arc::new(panel)),
+            }]);
+        }
     }
 
     /// Wraps the content in a group that cuts it off at the inner edge of

@@ -479,6 +479,13 @@ pub struct RenderedPages {
     pub warnings: Vec<String>,
 }
 
+/// What the author counts on and only a PDF can do.
+fn only_in_pdf(doc: &Document) -> Option<String> {
+    doc.pdf.encryption.as_ref().map(|_| {
+        "only a PDF can have passwords and limits; this file can be read by everybody".into()
+    })
+}
+
 /// Sets a document and makes a picture of each wanted page. `take` gets them
 /// one by one: the number of the page, from 1, the number of pages of the
 /// whole document, and the file. An error it returns ends the work.
@@ -503,10 +510,47 @@ pub fn render_pages(
             &mut |number, file| take(number, count, file),
         )
         .map_err(Error::Output)?;
+        let mut warnings = layout.warnings;
+        warnings.extend(only_in_pdf(&doc));
         Ok(RenderedPages {
             pages: count,
-            warnings: layout.warnings,
+            warnings,
         })
+    })
+}
+
+/// A finished HTML file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedHtml {
+    /// The file.
+    pub html: String,
+    /// Notes for the author: things that worked, but probably not as meant.
+    pub warnings: Vec<String>,
+}
+
+/// Sets a document as one HTML file whose text finds its own lines. It loads
+/// nothing and runs nothing.
+pub fn render_html(input: &Input) -> Result<RenderedHtml, Error> {
+    roomy(|| {
+        let doc = parse_with_data(input.json, input.data, input.limits)?;
+        let Input {
+            fonts,
+            files,
+            limits,
+            ..
+        } = *input;
+        let layout = layout::pages::layout_document_for(&doc, fonts, files, limits, true)
+            .map_err(Error::Layout)?;
+        let until = limits.max_time;
+        let clock = export::draw::Clock {
+            until: until.and_then(|t| std::time::Instant::now().checked_add(t)),
+        };
+        let lang = doc.style.lang.as_deref().unwrap_or("en");
+        let mut warnings = layout.warnings.clone();
+        warnings.extend(only_in_pdf(&doc));
+        let html =
+            export::html::export_html(&layout, &doc.info, lang, clock).map_err(Error::Output)?;
+        Ok(RenderedHtml { html, warnings })
     })
 }
 

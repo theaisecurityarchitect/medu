@@ -7,7 +7,7 @@ hieroglyphs. Djehuti is said to have invented them.
 
 An AI agent, or any other program, describes a document as JSON: headings,
 text, tables, figures, formulas, a template. Medu checks it, says exactly what
-is wrong, and sets it as a PDF, or as SVG or PNG pictures of its pages, with the
+is wrong, and sets it as a PDF, as SVG or PNG pictures of its pages, or as a web page, with the
 typography of a professional typesetting system. The JSON is data: nothing in it is executed.
 
 - **Rust only.** A library and a small command line program. No browser, no
@@ -26,6 +26,7 @@ Medu is at its beginning. What works is ticked in the
 medu render invoice.json -o invoice.pdf     # set a document
 medu render in.json -o out.pdf --font Brand.ttf --json
 medu render in.json -o page.png --pages 1-3 --ppi 200    # page-1.png and on
+medu render in.json -o page.html            # one web page, without scripts
 medu template invoice --lang de -o invoice.json   # a ready-made one to start from
 medu render letter.json --theme house.json --data customer.json -o letter.pdf
 medu check invoice.json                     # only say what is wrong
@@ -48,7 +49,8 @@ From Rust:
 let fonts = medu::font::FontBook::new();
 let out = medu::render_pdf(json, &fonts, &medu::Limits::default())?;
 std::fs::write("out.pdf", out.pdf)?;
-// medu::render_pages makes SVG or PNG pictures of the pages.
+// medu::render_pages makes SVG or PNG pictures of the pages,
+// medu::render_html one web page.
 ```
 
 ## Examples

@@ -2420,7 +2420,7 @@ impl Flow<'_, '_, '_> {
                 },
                 Tag {
                     id: self.engine.element(),
-                    role: Role::Entry,
+                    role: Role::Entry(entry.level.clamp(1, 9)),
                 },
             ];
             let lines = layout_par(self.engine, &nodes, &linked, width - inset, true, false)?;
@@ -3694,6 +3694,11 @@ pub fn layout_block(
     let fill = b.fill.resolve(None);
     let count = frames.len();
     let mut out = Vec::with_capacity(count);
+    let panel = if engine.says_words {
+        Some(engine.element())
+    } else {
+        None
+    };
     for (k, f) in frames.into_iter().enumerate() {
         let mut f = pad_frame(f, inset);
         if expand && width.is_finite() {
@@ -3712,6 +3717,14 @@ pub fn layout_block(
                 f.clip(&stroke, outset, radius);
             }
             f.fill_and_stroke(fill.clone(), &stroke, outset, radius);
+            if let Some(id) = panel {
+                let wide = matches!(b.width, Sizing::Rel(_)).then_some(width);
+                let size = (wide, fixed_height);
+                f.tag_panel(
+                    id,
+                    crate::frame::Panel::new(fill.as_ref(), &stroke, radius, inset, size),
+                );
+            }
         } else {
             f.size.h = 0.0;
         }
@@ -4766,12 +4779,26 @@ fn layout_shape(
             let stroke = resolve_strokes(&r.stroke, fs, default);
             let outset = r.outset.resolve(fs, base);
             let radius = r.radius.map(|x| x.resolve(fs, size.w.min(size.h)));
+            let panel = (fill_paint.clone(), stroke.clone(), radius);
             frame.fill_and_stroke(fill_paint, &stroke, outset, radius);
+            if engine.says_words && has_content {
+                let (fill, stroke, radius) = panel;
+                let size = (fixed_w, fixed_h);
+                let panel = crate::frame::Panel::new(fill.as_ref(), &stroke, radius, inset, size);
+                frame.tag_panel(engine.element(), panel);
+            }
         }
         Node::Ellipse(e) => {
             let default = fill_paint.is_none().then(Stroke::default);
             let stroke = e.stroke.resolve(fs, default);
             let path: Vec<PathItem> = ellipse_path(size);
+            let panel = crate::frame::Panel::new(
+                fill_paint.as_ref(),
+                &Sides::splat(stroke.clone()),
+                crate::geom::Corners::splat(size.w.max(size.h)),
+                inset,
+                (Some(size.w), Some(size.h)),
+            );
             frame.prepend(
                 Point::ZERO,
                 Item::Shape(Shape {
@@ -4781,6 +4808,9 @@ fn layout_shape(
                     stroke,
                 }),
             );
+            if engine.says_words && has_content {
+                frame.tag_panel(engine.element(), panel);
+            }
         }
         _ => {}
     }
@@ -4854,7 +4884,13 @@ pub fn layout_in_gap(
             if b.clip {
                 f.clip(&stroke, outset, radius);
             }
-            f.fill_and_stroke(b.fill.resolve(None), &stroke, outset, radius);
+            let fill = b.fill.resolve(None);
+            f.fill_and_stroke(fill.clone(), &stroke, outset, radius);
+            if engine.says_words {
+                let size = (fixed_w, fixed_h);
+                let panel = crate::frame::Panel::new(fill.as_ref(), &stroke, radius, inset, size);
+                f.tag_panel(engine.element(), panel);
+            }
             let shift = b.baseline.resolve(fs, f.size.h);
             f.baseline = Some(baseline.unwrap_or(f.size.h) + shift);
             Ok(f)

@@ -5,6 +5,7 @@ pub mod einvoice;
 #[cfg(feature = "encryption")]
 mod encrypt;
 mod form;
+pub(crate) mod html;
 pub mod pages;
 pub mod pdf;
 pub(crate) mod pixels;

@@ -8,9 +8,9 @@ const USAGE: &str = "\
 medu - typeset documents from JSON
 
 Usage:
-  medu render <input.json> -o <output.pdf, .svg or .png> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
+  medu render <input.json> -o <output.pdf, .svg, .png or .html> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
               [--separator <sign or tab>] [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
-              [--format <pdf, svg or png>] [--pages <1,3-5>] [--ppi <number>] [--transparent]
+              [--format <pdf, svg, png or html>] [--pages <1,3-5>] [--ppi <number>] [--transparent]
   medu check  <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
   medu expand <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu invoice <input.json> -o <invoice.xml> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
@@ -101,6 +101,7 @@ enum Format {
     Pdf,
     Svg,
     Png,
+    Html,
 }
 
 impl Format {
@@ -109,6 +110,7 @@ impl Format {
             "pdf" => Some(Self::Pdf),
             "svg" => Some(Self::Svg),
             "png" => Some(Self::Png),
+            "html" | "htm" => Some(Self::Html),
             _ => None,
         }
     }
@@ -124,7 +126,7 @@ impl Format {
             None => Ok(Self::Pdf),
             Some(e) => Self::named(&e).ok_or_else(|| {
                 format!(
-                    "{output} ends with neither .pdf, .svg nor .png; say with --format what it is"
+                    "{output} ends with none of .pdf, .svg, .png and .html; say with --format what it is"
                 )
             }),
         }
@@ -295,7 +297,7 @@ fn parse_args() -> Result<Args, String> {
                     args.next()
                         .as_deref()
                         .and_then(Format::named)
-                        .ok_or("--format is followed by pdf, svg or png")?,
+                        .ok_or("--format is followed by pdf, svg, png or html")?,
                 );
             }
             "--pages" => {
@@ -686,19 +688,28 @@ fn run() -> Result<ExitCode, String> {
                 limits: &limits,
             };
             let format = Format::of(&args, output)?;
-            if format != Format::Pdf {
+            if matches!(format, Format::Svg | Format::Png) {
                 return render_pictures(&args, &input, output, format);
             }
             if !args.pages.is_empty() || args.ppi.is_some() || args.transparent {
                 return Err("--pages, --ppi and --transparent are for SVG and PNG".into());
             }
-            match medu::render(&input) {
-                Ok(out) => {
-                    write_output(output, &out.pdf)?;
+            let made = if format == Format::Html {
+                medu::render_html(&input).map(|out| (out.html.into_bytes(), None, out.warnings))
+            } else {
+                medu::render(&input).map(|out| (out.pdf, Some(out.pages), out.warnings))
+            };
+            match made {
+                Ok((file, pages, warnings)) => {
+                    write_output(output, &file)?;
                     if args.json && output != "-" {
-                        println!("{}", safe_json(&serde_json::json!({ "ok": true, "pages": out.pages, "warnings": out.warnings }).to_string()));
+                        let mut about = serde_json::json!({ "ok": true, "warnings": warnings });
+                        if let Some(pages) = pages {
+                            about["pages"] = pages.into();
+                        }
+                        println!("{}", safe_json(&about.to_string()));
                     } else {
-                        for w in &out.warnings {
+                        for w in &warnings {
                             eprintln!("warning: {}", shown(w));
                         }
                     }

@@ -1,0 +1,1570 @@
+//! Writes the document as one HTML file whose text finds its own lines.
+//!
+//! What is a heading, a list or a table is known from the layout, which says
+//! so for those who do not see the page. Numbers, references and literature are
+//! those of the pages. Pictures, charts and formulas become drawings within the
+//! file, which loads nothing and runs nothing.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::sync::Arc;
+
+use super::draw::{Clock, Glyphs};
+use super::svg::{self, escape, nums};
+use crate::field::{FieldKind, Placed};
+use crate::frame::{Destination, Frame, Group, Item, Look, Panel, Role, Tag, Words};
+use crate::geom::{Color, HAlign, Point, Size, Transform};
+use crate::layout::pages::Layout;
+use crate::model::{Heads, Info};
+
+/// The largest file, in bytes.
+const MAX_BYTES: usize = 256 << 20;
+/// How deep elements may lie within each other.
+const DEPTH: usize = 512;
+
+/// The outermost element, and the one that holds the footnotes.
+const ROOT: usize = 0;
+const NOTES: usize = 1;
+
+enum Child {
+    Element(usize),
+    Words(Arc<Words>),
+    /// A drawing as it is written.
+    Drawing(String),
+    Field(Arc<Placed>),
+    Anchor(Arc<str>),
+}
+
+struct Element {
+    /// `None` for the two that hold all others.
+    role: Option<Role>,
+    children: Vec<Child>,
+}
+
+/// Finds out which parts of the pages belong together.
+struct Reader<'a> {
+    elements: Vec<Element>,
+    /// Elements by parent and number: one that goes on over a page break is
+    /// found again.
+    known: HashMap<(usize, u64), usize>,
+    /// The paragraph of text that belongs to no element.
+    loose: Option<usize>,
+    /// The drawings of which a piece was there already.
+    said: HashSet<u64>,
+    pieces: svg::Pieces<'a>,
+    /// How many points one unit of the page has.
+    unit: f64,
+    clock: Clock,
+}
+
+impl Reader<'_> {
+    fn add(&mut self, parent: usize, role: Role) -> usize {
+        let at = self.elements.len();
+        self.elements.push(Element {
+            role: Some(role),
+            children: Vec::new(),
+        });
+        self.elements[parent].children.push(Child::Element(at));
+        at
+    }
+
+    fn enter(&mut self, parent: usize, tag: &Tag) -> usize {
+        // Footnotes come at the end, wherever the page they stood on ended.
+        let parent = if tag.role == Role::Note {
+            NOTES
+        } else {
+            parent
+        };
+        if let Some(at) = self.known.get(&(parent, tag.id)) {
+            return *at;
+        }
+        let at = self.add(parent, tag.role.clone());
+        self.known.insert((parent, tag.id), at);
+        at
+    }
+
+    /// Where text goes: what stands in no paragraph gets one of its own.
+    fn place(&mut self, node: usize) -> usize {
+        if node != ROOT {
+            return node;
+        }
+        match self.loose {
+            Some(at) => at,
+            None => {
+                let at = self.add(ROOT, Role::Paragraph);
+                self.loose = Some(at);
+                at
+            }
+        }
+    }
+
+    fn put(&mut self, node: usize, child: Child) {
+        self.elements[node].children.push(child);
+    }
+
+    /// `line` is the height at which the line stands that the frame is a part
+    /// of.
+    fn frame(
+        &mut self,
+        frame: &Frame,
+        mut line: Option<f64>,
+        node: usize,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > DEPTH {
+            return Err("frames are nested too deeply".into());
+        }
+        self.clock.check()?;
+        for (at, item) in &frame.items {
+            match item {
+                Item::Group(group) => {
+                    self.group(group, *at, line, node, depth)?;
+                }
+                Item::Words(words) => {
+                    line = Some(at.y);
+                    let place = self.place(node);
+                    self.put(place, Child::Words(words.clone()));
+                    if words.ends {
+                        self.loose = None;
+                    }
+                }
+                Item::Field(field) => {
+                    let place = self.place(node);
+                    self.put(place, Child::Field(field.clone()));
+                }
+                Item::Anchor(label) => self.put(node, Child::Anchor(label.clone())),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn group(
+        &mut self,
+        group: &Group,
+        at: Point,
+        line: Option<f64>,
+        mut node: usize,
+        depth: usize,
+    ) -> Result<(), String> {
+        for tag in &group.tags {
+            match &tag.role {
+                Role::Artifact(_) => return Ok(()),
+                role @ (Role::Figure(_) | Role::Formula(_)) => {
+                    let alt = match role {
+                        Role::Figure(alt) => alt.clone(),
+                        Role::Formula(alt) => Some(alt.clone()),
+                        _ => None,
+                    };
+                    // Only the first of several pieces says what they are.
+                    let is_first = self.said.insert(tag.id);
+                    node = match role {
+                        // The number of a line comes before the next line.
+                        Role::Formula(_) if !is_first && line.is_none() => {
+                            self.add(node, role.clone())
+                        }
+                        _ => self.enter(node, tag),
+                    };
+                    let alt = alt.filter(|_| is_first);
+                    return self.drawing(group, at, line, alt.as_deref(), node, depth);
+                }
+                _ => node = self.enter(node, tag),
+            }
+            if node != ROOT {
+                self.loose = None;
+            }
+        }
+        self.frame(&group.frame, line.map(|l| l - at.y), node, depth + 1)
+    }
+
+    /// Something that is drawn. Its caption is text.
+    fn drawing(
+        &mut self,
+        group: &Group,
+        at: Point,
+        line: Option<f64>,
+        alt: Option<&str>,
+        node: usize,
+        depth: usize,
+    ) -> Result<(), String> {
+        let mut captions = Vec::new();
+        let mut labels = Vec::new();
+        let inner = split(&group.frame, &mut captions, &mut labels, depth)?;
+        for label in labels {
+            self.put(node, Child::Anchor(label));
+        }
+        let mut whole = Frame::new(inner.size);
+        whole.items.push((
+            Point::ZERO,
+            Item::Group(Group {
+                frame: inner,
+                transform: group.transform,
+                clip: group.clip.clone(),
+                tags: Vec::new(),
+                effect: group.effect.clone(),
+            }),
+        ));
+        let is_formula = matches!(self.elements[node].role, Some(Role::Formula(_)));
+        if let Some((mut from, mut to)) = extent(&whole, Transform::IDENTITY, depth) {
+            if is_formula {
+                // The space around signs, and lines that stand aligned.
+                from.x = from.x.min(0.0);
+                to.x = to.x.max(group.frame.size.w);
+            }
+            // A little more, so that thin lines at the edge are whole.
+            let more = if is_formula { 0.0 } else { 0.5 };
+            let from = Point::new(from.x - more, from.y - 0.5);
+            let size = Size::new(to.x + more - from.x, to.y + 0.5 - from.y);
+            let [w, h] = [size.w, size.h].map(|v| nums(&[v / self.unit], 4));
+            let mut style = format!("width:{w}rem;aspect-ratio:{}", nums(&[size.w, size.h], 2));
+            style = style.replace(' ', "/");
+            if let Some(line) = line {
+                // It may reach a little into the space between the lines.
+                let slack = if is_formula {
+                    (size.h / 4.0).min(0.3 * self.unit)
+                } else {
+                    0.0
+                };
+                let below = at.y + from.y + size.h - line - slack;
+                let _ = write!(
+                    style,
+                    ";margin:{}rem 0;vertical-align:{}rem",
+                    nums(&[-slack / self.unit], 4),
+                    nums(&[-below / self.unit], 4)
+                );
+            } else {
+                let _ = write!(style, ";max-height:{h}rem");
+            }
+            let drawn = self.pieces.draw(&whole, from, size, alt, &style)?;
+            self.put(node, Child::Drawing(drawn));
+        }
+        for (tags, frame) in captions {
+            let group = Group {
+                frame,
+                transform: Transform::IDENTITY,
+                clip: None,
+                tags,
+                effect: None,
+            };
+            self.group(&group, Point::ZERO, None, node, depth + 1)?;
+        }
+        Ok(())
+    }
+}
+
+/// What is drawn, and apart from it the captions and the places that links
+/// lead to.
+fn split(
+    frame: &Frame,
+    captions: &mut Vec<(Vec<Tag>, Frame)>,
+    labels: &mut Vec<Arc<str>>,
+    depth: usize,
+) -> Result<Frame, String> {
+    if depth > DEPTH {
+        return Err("frames are nested too deeply".into());
+    }
+    let mut out = Frame::new(frame.size);
+    for (at, item) in &frame.items {
+        match item {
+            Item::Group(g) => {
+                if let Some(i) = g.tags.iter().position(|t| t.role == Role::Caption) {
+                    captions.push((g.tags[i..].to_vec(), g.frame.clone()));
+                    continue;
+                }
+                let inner = Group {
+                    frame: split(&g.frame, captions, labels, depth + 1)?,
+                    transform: g.transform,
+                    clip: g.clip.clone(),
+                    tags: Vec::new(),
+                    effect: g.effect.clone(),
+                };
+                out.items.push((*at, Item::Group(inner)));
+            }
+            Item::Anchor(label) => labels.push(label.clone()),
+            Item::Words(_) | Item::Note(_) | Item::Line(..) => {}
+            item => out.items.push((*at, item.clone())),
+        }
+    }
+    Ok(out)
+}
+
+/// The box around all that is drawn.
+fn extent(frame: &Frame, ts: Transform, depth: usize) -> Option<(Point, Point)> {
+    if depth > 2 * DEPTH {
+        return None;
+    }
+    let mut all: Option<(Point, Point)> = None;
+    for (at, item) in &frame.items {
+        let ts = ts.pre_concat(Transform::translate(at.x, at.y));
+        let found = match item {
+            Item::Group(g) => {
+                let ts = ts.pre_concat(g.transform);
+                let inner = extent(&g.frame, ts, depth + 1);
+                let clip = g
+                    .clip
+                    .as_ref()
+                    .map(|c| crate::curve::bounds(c).map(|(a, b)| around(a, b, ts)));
+                match (inner, clip) {
+                    (Some((a, b)), Some(Some((c, d)))) => {
+                        let from = Point::new(a.x.max(c.x), a.y.max(c.y));
+                        let to = Point::new(b.x.min(d.x), b.y.min(d.y));
+                        (from.x < to.x && from.y < to.y).then_some((from, to))
+                    }
+                    (_, Some(None)) => None,
+                    (inner, None) => inner,
+                    (None, _) => None,
+                }
+            }
+            Item::Text(run) => Some(around(
+                Point::new(0.0, -0.95 * run.size),
+                Point::new(run.width(), 0.35 * run.size),
+                ts,
+            )),
+            Item::Shape(shape) => crate::curve::bounds(&shape.path).map(|(a, b)| {
+                let half = shape.stroke.as_ref().map_or(0.0, |s| s.thickness / 2.0);
+                around(
+                    Point::new(a.x - half, a.y - half),
+                    Point::new(b.x + half, b.y + half),
+                    ts,
+                )
+            }),
+            Item::Image(image) => {
+                let Size { w, h } = image.size;
+                Some(around(Point::ZERO, Point::new(w, h), ts))
+            }
+            Item::Field(field) => {
+                let Size { w, h } = field.size;
+                Some(around(Point::ZERO, Point::new(w, h), ts))
+            }
+            _ => None,
+        };
+        let sound = |p: Point| p.x.abs() < 1e7 && p.y.abs() < 1e7;
+        if let Some((a, b)) = found.filter(|(a, b)| sound(*a) && sound(*b)) {
+            all = Some(match all {
+                None => (a, b),
+                Some((c, d)) => (
+                    Point::new(a.x.min(c.x), a.y.min(c.y)),
+                    Point::new(b.x.max(d.x), b.y.max(d.y)),
+                ),
+            });
+        }
+    }
+    all
+}
+
+/// The box around a box that was transformed.
+fn around(a: Point, b: Point, ts: Transform) -> (Point, Point) {
+    let corners = [a, Point::new(b.x, a.y), Point::new(a.x, b.y), b].map(|p| ts.apply(p));
+    corners.iter().fold((corners[0], corners[0]), |(a, b), p| {
+        (
+            Point::new(a.x.min(p.x), a.y.min(p.y)),
+            Point::new(b.x.max(p.x), b.y.max(p.y)),
+        )
+    })
+}
+
+/// Writes the elements.
+struct Writer<'a> {
+    elements: &'a [Element],
+    out: String,
+    /// The names of styles by what they say.
+    styles: HashMap<String, usize>,
+    /// The places that links lead to, with their numbers.
+    targets: HashMap<&'a str, usize>,
+    /// Those that were written, as a name may be there only once.
+    reached: HashSet<&'a str>,
+    /// Those that wait for a place where they may stand.
+    waiting: Vec<&'a str>,
+    /// What text looks like if nothing is said.
+    base: Look,
+    /// The colour behind what is written.
+    ground: Color,
+    /// By how much headings go down, because the title is above them.
+    down: u8,
+    /// The places of the notes, and whether a link to them was written.
+    notes: HashMap<&'a str, bool>,
+    clock: Clock,
+}
+
+fn css_color(c: Color) -> String {
+    let [r, g, b, a] = c.to_rgba();
+    let [r, g, b] = [r, g, b].map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
+    if a >= 1.0 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        let a = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    }
+}
+
+/// The colour of text on a ground. Where it cannot be told from it, since
+/// what is behind it on the page is not here, black or white take its place.
+fn readable(color: Color, ground: Color) -> Color {
+    let light = |c: Color| {
+        let [r, g, b, _] = c.to_rgba();
+        let part = |v: f32| f64::from(v).clamp(0.0, 1.0).powf(2.2);
+        0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b)
+    };
+    let (text, behind) = (light(color), light(ground));
+    let contrast = (text.max(behind) + 0.05) / (text.min(behind) + 0.05);
+    if contrast >= 1.25 && color.to_rgba()[3] >= 0.15 {
+        color
+    } else if behind > 0.18 {
+        Color::BLACK
+    } else {
+        Color::Rgb(1.0, 1.0, 1.0, 1.0)
+    }
+}
+
+/// A colour on another that shows through.
+fn over(top: Color, below: Color) -> Color {
+    let ([r, g, b, a], [x, y, z, _]) = (top.to_rgba(), below.to_rgba());
+    let mix = |t: f32, u: f32| t * a + u * (1.0 - a);
+    Color::Rgb(mix(r, x), mix(g, y), mix(b, z), 1.0)
+}
+
+fn is_mono(fonts: &[String]) -> bool {
+    let first = fonts.first().map(|f| f.to_ascii_lowercase());
+    let first = first.unwrap_or_default();
+    ["mono", "courier", "consol", "code"]
+        .iter()
+        .any(|w| first.contains(w))
+}
+
+/// The names of fonts, with the kind as the last, for readers who do not have
+/// them.
+fn families(fonts: &[String]) -> String {
+    let mut out = String::new();
+    for name in fonts.iter().take(8) {
+        let sound = |c: &char| c.is_alphanumeric() || " -_.".contains(*c);
+        let name: String = name.chars().filter(sound).take(60).collect();
+        let _ = write!(out, "\"{name}\",");
+    }
+    use crate::field::Family;
+    out.push_str(match fonts.first() {
+        _ if is_mono(fonts) => "monospace",
+        None => "serif",
+        Some(first) => match Family::like(first) {
+            Family::Serif => "\"Times New Roman\",Times,serif",
+            Family::Mono => "monospace",
+            Family::Sans => "system-ui,sans-serif",
+        },
+    });
+    out
+}
+
+/// Which heading cells a cell is.
+fn scope(heads: Heads) -> Option<&'static str> {
+    match heads {
+        Heads::None => None,
+        Heads::Column | Heads::Both => Some("col"),
+        Heads::Row => Some("row"),
+    }
+}
+
+impl<'a> Writer<'a> {
+    fn role(&self, at: usize) -> Option<&'a Role> {
+        self.elements[at].role.as_ref()
+    }
+
+    /// Whether an element stands within a line.
+    fn is_inline(&self, at: usize, parent: usize) -> bool {
+        match self.role(at) {
+            Some(Role::Link | Role::Field | Role::Label) => true,
+            // A box in a line.
+            Some(Role::Paragraph | Role::Panel(_)) => {
+                matches!(
+                    self.role(parent),
+                    Some(Role::Paragraph | Role::Heading(..) | Role::Title | Role::Caption)
+                ) && (self.is_only(at) || self.is_simple(at))
+            }
+            Some(Role::Formula(_) | Role::Figure(_)) => {
+                matches!(
+                    self.role(parent),
+                    Some(Role::Paragraph | Role::Heading(..) | Role::Title | Role::Caption)
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether an element holds only what stands in lines.
+    fn is_simple(&self, at: usize) -> bool {
+        self.elements[at].children.iter().all(|c| match c {
+            Child::Element(e) => self.is_inline(*e, at),
+            _ => true,
+        })
+    }
+
+    /// What most of the text of a block looks like.
+    fn look(&self, at: usize) -> Option<&'a Look> {
+        let mut counts: Vec<(&'a Look, usize)> = Vec::new();
+        let mut open = vec![(at, 0)];
+        while let Some((node, depth)) = open.pop() {
+            for child in &self.elements[node].children {
+                match child {
+                    Child::Words(w) if w.text.trim().is_empty() => {}
+                    Child::Words(w) => {
+                        let alike = |l: &Look| self.css(&w.look, l, false).is_empty();
+                        let n = w.text.len();
+                        let room = counts.len() < 16;
+                        match counts.iter_mut().find(|(l, _)| alike(l)) {
+                            Some(known) => known.1 += n,
+                            None if room => counts.push((&w.look, n)),
+                            None => {}
+                        }
+                    }
+                    Child::Element(e)
+                        if depth < 8 && (self.is_inline(*e, node) || self.is_only(node)) =>
+                    {
+                        open.push((*e, depth + 1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+        counts.first().map(|c| c.0)
+    }
+
+    /// Whether a block holds one paragraph and nothing else, which needs no
+    /// element of its own then.
+    fn is_only(&self, at: usize) -> bool {
+        let mut blocks = self.elements[at]
+            .children
+            .iter()
+            .filter(|c| !matches!(c, Child::Anchor(_)));
+        matches!(
+            (blocks.next(), blocks.next()),
+            (Some(Child::Element(e)), None)
+                if matches!(self.role(*e), Some(Role::Paragraph | Role::Code))
+        ) && matches!(
+            self.role(at),
+            Some(Role::Cell { .. } | Role::Body | Role::Note | Role::Paragraph | Role::Panel(_))
+        )
+    }
+
+    /// What has to be said about a look that is not said by what is around it.
+    fn css(&self, look: &Look, outer: &Look, is_block: bool) -> String {
+        let mut out = String::new();
+        if look.fonts != outer.fonts {
+            let _ = write!(out, "font-family:{};", families(&look.fonts));
+        }
+        if (look.size - outer.size).abs() > 0.01 {
+            let _ = write!(
+                out,
+                "font-size:{}rem;",
+                nums(&[look.size / self.base.size], 4)
+            );
+        }
+        if look.weight != outer.weight {
+            let _ = write!(out, "font-weight:{};", look.weight);
+        }
+        if look.italic != outer.italic {
+            out.push_str(if look.italic {
+                "font-style:italic;"
+            } else {
+                "font-style:normal;"
+            });
+        }
+        if look.color != outer.color {
+            let _ = write!(out, "color:{};", css_color(look.color));
+        }
+        if look.smallcaps != outer.smallcaps {
+            out.push_str(if look.smallcaps {
+                "font-variant-caps:small-caps;"
+            } else {
+                "font-variant-caps:normal;"
+            });
+        }
+        if is_block {
+            match look.align {
+                HAlign::Center => out.push_str("text-align:center;"),
+                HAlign::Right => out.push_str("text-align:right;"),
+                HAlign::End => out.push_str("text-align:end;"),
+                HAlign::Left if look.rtl => out.push_str("text-align:left;"),
+                _ => {}
+            }
+        } else {
+            if look.up.abs() > 0.01 {
+                let _ = write!(
+                    out,
+                    "vertical-align:{}rem;line-height:0;",
+                    nums(&[look.up / self.base.size], 4)
+                );
+            }
+            let lines: Vec<&str> = ["underline", "line-through", "overline"]
+                .into_iter()
+                .zip(look.lines)
+                .filter_map(|(name, is)| is.then_some(name))
+                .collect();
+            if !lines.is_empty() {
+                let _ = write!(out, "text-decoration:{};", lines.join(" "));
+            }
+            if let Some(ground) = look.ground {
+                let _ = write!(out, "background:{};", css_color(ground));
+            }
+        }
+        out
+    }
+
+    /// The attribute that says what something looks like.
+    fn class(&mut self, css: String) -> String {
+        if css.is_empty() {
+            return css;
+        }
+        let next = self.styles.len();
+        let n = *self.styles.entry(css).or_insert(next);
+        format!(" class=\"s{n}\"")
+    }
+
+    /// The attributes of a block with this text.
+    fn block(&mut self, look: &Look, outer: &Look) -> String {
+        self.block_on(look, outer, "")
+    }
+
+    /// The ground, the border and the space of a panel.
+    fn panel(&self, panel: &Panel, is_line: bool) -> String {
+        let mut out = String::new();
+        let rem = |v: f64| format!("{}rem", nums(&[v.clamp(0.0, 1e5) / self.base.size], 3));
+        if let Some(ground) = panel.ground {
+            let _ = write!(out, "background:{};", css_color(ground));
+        }
+        let b = &panel.border;
+        for (side, line) in [
+            ("left", &b.left),
+            ("top", &b.top),
+            ("right", &b.right),
+            ("bottom", &b.bottom),
+        ] {
+            if let Some((width, color)) = line {
+                let (width, color) = (rem(*width), css_color(*color));
+                let _ = write!(out, "border-{side}:max(1px,{width}) solid {color};");
+            }
+        }
+        let r = &panel.radius;
+        let round = [r.top_left, r.top_right, r.bottom_right, r.bottom_left];
+        if round.iter().any(|r| *r > 0.0) {
+            let _ = write!(out, "border-radius:{};", round.map(rem).join(" "));
+        }
+        let i = &panel.inset;
+        let space = [i.top, i.right, i.bottom, i.left];
+        if space.iter().any(|s| *s > 0.0) {
+            let _ = write!(out, "padding:{};", space.map(rem).join(" "));
+        }
+        let (w, h) = panel.size;
+        if let Some(w) = w {
+            let _ = write!(out, "width:{};", rem(w));
+        }
+        if let Some(h) = h {
+            let _ = write!(out, "min-height:{};", rem(h));
+        }
+        out.push_str(if is_line {
+            "display:inline-block;max-width:100%;"
+        } else {
+            "max-width:100%;margin-bottom:.9rem;"
+        });
+        out
+    }
+
+    /// The same with more to say.
+    fn block_on(&mut self, look: &Look, outer: &Look, more: &str) -> String {
+        let mut css = self.css(look, outer, true);
+        css.push_str(more);
+        let mut out = self.class(css);
+        if look.rtl != outer.rtl {
+            out.push_str(if look.rtl {
+                " dir=\"rtl\""
+            } else {
+                " dir=\"ltr\""
+            });
+        }
+        if look.lang != outer.lang {
+            let _ = write!(out, " lang=\"{}\"", escape(&look.lang));
+        }
+        out
+    }
+
+    /// The name of a place, if it is one that something leads to and that was
+    /// not named yet.
+    fn name(&mut self, label: &'a str) -> Option<String> {
+        let n = *self.targets.get(label)?;
+        self.reached.insert(label).then(|| format!("m{n}"))
+    }
+
+    /// Puts the names of places here that wait for one.
+    fn arrive(&mut self) {
+        for label in std::mem::take(&mut self.waiting) {
+            if let Some(name) = self.name(label) {
+                let _ = write!(self.out, "<span id=\"{name}\"></span>");
+            }
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.out.len() > MAX_BYTES {
+            return Err(format!("the HTML is larger than {} MB", MAX_BYTES >> 20));
+        }
+        self.clock.check()
+    }
+
+    /// Keeps the characters right before a formula, such as a bracket, in one
+    /// line with it: browsers break there whatever the text says. Whether
+    /// there are any.
+    fn hold(&mut self) -> Option<()> {
+        let tail = self
+            .out
+            .rfind(|c: char| c == '>' || c.is_whitespace())
+            .map_or(0, |i| {
+                i + self.out[i..].chars().next().map_or(0, char::len_utf8)
+            });
+        let text = &self.out[tail..];
+        let is_seen =
+            |c: char| !matches!(c, '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}');
+        if text.len() > 200 || !text.contains(is_seen) {
+            return None;
+        }
+        self.out.insert_str(tail, "<span class=\"hold\">");
+        Some(())
+    }
+
+    /// Writes what stands within a block: text runs on, blocks stand apart.
+    fn children(
+        &mut self,
+        at: usize,
+        outer: &Look,
+        is_code: bool,
+        depth: usize,
+    ) -> Result<(), String> {
+        let elements = self.elements;
+        self.run(&elements[at].children, at, outer, is_code, depth)
+    }
+
+    /// Writes some of the children of an element.
+    fn run(
+        &mut self,
+        children: &[Child],
+        at: usize,
+        outer: &Look,
+        is_code: bool,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > DEPTH {
+            return Err("elements are nested too deeply".into());
+        }
+        self.check()?;
+        // Where the last text is that is seen.
+        let last = children
+            .iter()
+            .rposition(|c| matches!(c, Child::Words(w) if !w.text.trim().is_empty()));
+        // The link that the text before belongs to.
+        let mut link: Option<u64> = None;
+        let mut i = 0;
+        while let Some(child) = children.get(i) {
+            i += 1;
+            let now = match child {
+                Child::Words(w) => w.look.link.as_ref().map(|l| l.1),
+                Child::Anchor(_) => link,
+                _ => None,
+            };
+            if now != link {
+                if link.take().is_some() {
+                    self.out.push_str("</a>");
+                }
+                if let Child::Words(w) = child
+                    && let Some((to, id)) = &w.look.link
+                    && let Some(address) = self.address(to)
+                {
+                    let back = self.back(to);
+                    let _ = write!(self.out, "<a href=\"{address}\"{back}>");
+                    link = Some(*id);
+                }
+            }
+            match child {
+                Child::Anchor(label) => {
+                    let known = self.targets.get_key_value(&**label);
+                    self.waiting.extend(known.map(|(label, _)| *label));
+                }
+                Child::Words(first) => {
+                    self.arrive();
+                    let mut text = first.text.clone();
+                    let mut ends = first.ends;
+                    while let Some(Child::Words(next)) = children.get(i)
+                        && (next.look == first.look
+                            || next.text.is_empty()
+                            || (next.text == " " && next.look.link == first.look.link))
+                        && !ends
+                    {
+                        text.push_str(&next.text);
+                        ends = next.ends;
+                        i += 1;
+                    }
+                    if ends && is_code {
+                        text.push('\n');
+                    }
+                    self.words(&text, &first.look, outer, is_code);
+                    // Several paragraphs that share one element.
+                    let more = last.is_some_and(|l| l >= i);
+                    if ends && !is_code && more {
+                        self.out.push_str("<br>");
+                    }
+                }
+                Child::Drawing(drawn) => {
+                    self.arrive();
+                    let is_held = self.role(at).is_some_and(|r| matches!(r, Role::Formula(_)));
+                    let from = if is_held { self.hold() } else { None };
+                    self.out.push_str(drawn);
+                    if from.is_some() {
+                        self.out.push_str("</span>");
+                    }
+                }
+                Child::Field(field) => {
+                    self.arrive();
+                    self.field(field);
+                }
+                Child::Element(e) => {
+                    // A formula and its number stand beside each other.
+                    let is_label = |c: Option<&Child>| matches!(c, Some(Child::Element(l)) if self.role(*l) == Some(&Role::Label));
+                    if matches!(self.role(*e), Some(Role::Formula(_)))
+                        && !self.is_inline(*e, at)
+                        && let Some(Child::Element(label)) = children.get(i)
+                        && is_label(children.get(i))
+                    {
+                        i += 1;
+                        self.out.push_str("<div class=\"equation\">\n");
+                        self.element(*e, at, outer, depth + 1)?;
+                        self.element(*label, at, outer, depth + 1)?;
+                        self.out.push_str("</div>\n");
+                    } else {
+                        self.element(*e, at, outer, depth + 1)?;
+                    }
+                }
+            }
+        }
+        if link.is_some() {
+            self.out.push_str("</a>");
+        }
+        Ok(())
+    }
+
+    /// What a link has if it leads to a note: a name for the way back.
+    fn back(&mut self, to: &Destination) -> String {
+        let Destination::Label(label) = to else {
+            return String::new();
+        };
+        match self.notes.get_mut(&**label) {
+            Some(called) if !*called => {
+                *called = true;
+                let n = self.targets.get(&**label).copied().unwrap_or(0);
+                format!(" id=\"r{n}\" role=\"doc-noteref\"")
+            }
+            Some(_) => " role=\"doc-noteref\"".into(),
+            None => String::new(),
+        }
+    }
+
+    /// An entry of a table of contents. There are no pages, so it goes
+    /// without the number of one.
+    fn entry(&mut self, at: usize, level: u8, outer: &Look, depth: usize) -> Result<(), String> {
+        let children = &self.elements[at].children;
+        // The number is a paragraph of its own before the title.
+        let mut parts = children.split_inclusive(|c| matches!(c, Child::Words(w) if w.ends));
+        let first = parts.next().unwrap_or_default();
+        let rest = parts.next();
+        let (number, title) = match rest {
+            Some(title) => (Some(first), title),
+            None => (None, first),
+        };
+        let css = match level {
+            0 | 1 => String::new(),
+            _ => format!("margin-inline-start:{}rem;", 1.5 * f64::from(level - 1)),
+        };
+        let class = self.class(css);
+        let _ = write!(self.out, "<li{class}>");
+        if let Some(number) = number {
+            self.out.push_str("<span class=\"label\">");
+            self.run(number, at, outer, false, depth)?;
+            self.out.push_str("</span>");
+        }
+        // The page comes last, after a mark that keeps it in its line.
+        let page = title
+            .iter()
+            .rposition(|c| matches!(c, Child::Words(w) if w.text.contains('\u{2060}')));
+        let mut kept: Vec<Child> = Vec::new();
+        for (i, child) in title.iter().enumerate() {
+            match child {
+                _ if page.is_some_and(|p| i > p) => {}
+                Child::Words(w) if page == Some(i) => {
+                    let mut w = (**w).clone();
+                    w.text.truncate(w.text.rfind('\u{2060}').unwrap_or(0));
+                    kept.push(Child::Words(Arc::new(w)));
+                }
+                Child::Words(w) => kept.push(Child::Words(w.clone())),
+                Child::Element(e) => kept.push(Child::Element(*e)),
+                Child::Drawing(d) => kept.push(Child::Drawing(d.clone())),
+                Child::Field(f) => kept.push(Child::Field(f.clone())),
+                Child::Anchor(_) => {}
+            }
+        }
+        // Nor does it need the space before the number.
+        while let Some(Child::Words(w)) = kept.last_mut() {
+            let text = w.text.trim_end();
+            if text.is_empty() {
+                kept.pop();
+                continue;
+            }
+            let mut w2 = (**w).clone();
+            w2.text.truncate(text.len());
+            *w = Arc::new(w2);
+            break;
+        }
+        self.out.push_str("<span>");
+        self.run(&kept, at, outer, false, depth)?;
+        self.out.push_str("</span></li>\n");
+        Ok(())
+    }
+
+    fn address(&self, to: &Destination) -> Option<String> {
+        match to {
+            Destination::Url(url) => Some(escape(url)),
+            Destination::Label(label) => self.targets.get(&**label).map(|n| format!("#m{n}")),
+        }
+    }
+
+    /// A piece of text in one look.
+    fn words(&mut self, text: &str, look: &Look, outer: &Look, is_code: bool) {
+        let mut clean = String::with_capacity(text.len());
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                clean.push_str(if is_code { "\n" } else { "<br>" });
+            }
+            // What stands for things that are no text.
+            let line: String = line
+                .chars()
+                .filter(|c| !matches!(c, '\u{fffc}' | '\u{200b}'))
+                .collect();
+            clean.push_str(&escape(&line));
+        }
+        if clean.is_empty() {
+            return;
+        }
+        if clean.trim().is_empty() {
+            self.out.push_str(&clean);
+            return;
+        }
+        // Elements that say it already.
+        let mut plain = look.clone();
+        let behind = look.ground.map_or(self.ground, |g| over(g, self.ground));
+        plain.color = readable(look.color, behind);
+        let mut tags: Vec<&str> = Vec::new();
+        if look.up.abs() > 0.01 {
+            tags.push(if look.up > 0.0 { "sup" } else { "sub" });
+        }
+        if !is_code && is_mono(&look.fonts) && !is_mono(&outer.fonts) {
+            tags.push("code");
+        }
+        if look.weight >= 600 && outer.weight < 600 {
+            tags.push("strong");
+            if look.weight == 700 {
+                plain.weight = outer.weight;
+            }
+        }
+        if look.italic && !outer.italic {
+            tags.push("em");
+            plain.italic = outer.italic;
+        }
+        if look.link.is_some() {
+            // Links look like links already.
+            plain.lines[0] = false;
+        }
+        let css = self.css(&plain, outer, false);
+        let mut attributes = self.class(css);
+        if look.lang != outer.lang {
+            let _ = write!(attributes, " lang=\"{}\"", escape(&look.lang));
+        }
+        if tags.is_empty() && !attributes.is_empty() {
+            tags.push("span");
+        }
+        for (i, tag) in tags.iter().enumerate() {
+            let _ = write!(
+                self.out,
+                "<{tag}{}>",
+                if i == 0 { attributes.as_str() } else { "" }
+            );
+        }
+        self.out.push_str(&clean);
+        for tag in tags.iter().rev() {
+            let _ = write!(self.out, "</{tag}>");
+        }
+    }
+
+    fn element(
+        &mut self,
+        at: usize,
+        parent: usize,
+        outer: &Look,
+        depth: usize,
+    ) -> Result<(), String> {
+        let Some(role) = self.role(at) else {
+            return Ok(());
+        };
+        let children: &'a [Child] = &self.elements[at].children;
+        if children.is_empty() && !matches!(role, Role::Cell { .. } | Role::Panel(_)) {
+            return Ok(());
+        }
+        // What is behind the text.
+        let before = self.ground;
+        match role {
+            Role::Cell {
+                ground: Some(c), ..
+            } => self.ground = over(*c, before),
+            Role::Panel(p) => self.ground = p.ground.map_or(before, |c| over(c, before)),
+            _ => {}
+        }
+        let done = self.element_on(at, parent, role, outer, depth);
+        self.ground = before;
+        done
+    }
+
+    /// The same for one on a ground that is known.
+    fn element_on(
+        &mut self,
+        at: usize,
+        parent: usize,
+        role: &'a Role,
+        outer: &Look,
+        depth: usize,
+    ) -> Result<(), String> {
+        let children: &'a [Child] = &self.elements[at].children;
+        // The look of a block holds for all within it.
+        let mut own = self.look(at).cloned();
+        if let Some(look) = &mut own {
+            look.color = readable(look.color, self.ground);
+        }
+        let block = own.as_ref().unwrap_or(outer);
+        let has = |kind: fn(&Role) -> bool| {
+            children
+                .iter()
+                .any(|c| matches!(c, Child::Element(e) if self.role(*e).is_some_and(kind)))
+        };
+        let is_simple = self.is_simple(at);
+        let (tag, attributes, inner) = match role {
+            Role::Paragraph if self.is_only(at) || self.is_only(parent) => {
+                return self.children(at, outer, false, depth);
+            }
+            Role::Paragraph if self.is_inline(at, parent) => {
+                ("span", " class=\"box\"".into(), outer)
+            }
+            Role::Panel(panel) => {
+                let is_line = self.is_inline(at, parent);
+                let is_only = is_simple || self.is_only(at);
+                let block = if is_only { block } else { outer };
+                let css = self.panel(panel, is_line);
+                let tag = if is_line { "span" } else { "div" };
+                (tag, self.block_on(block, outer, &css), block)
+            }
+            Role::Paragraph if is_simple => ("p", self.block(block, outer), block),
+            Role::Title => ("h1", self.block(block, outer), block),
+            Role::Heading(level, _) => {
+                let tag = match level.saturating_add(self.down) {
+                    0 | 1 => "h1",
+                    2 => "h2",
+                    3 => "h3",
+                    4 => "h4",
+                    5 => "h5",
+                    _ => "h6",
+                };
+                (tag, self.block(block, outer), block)
+            }
+            Role::Code => {
+                let attributes = self.block(block, outer);
+                let _ = write!(self.out, "<pre{attributes}><code>");
+                self.children(at, block, true, depth)?;
+                self.out.push_str("</code></pre>\n");
+                return Ok(());
+            }
+            Role::List { numbered } => (if *numbered { "ol" } else { "ul" }, String::new(), outer),
+            Role::Entry(level) => return self.entry(at, *level, outer, depth),
+            Role::Item => ("li", String::new(), outer),
+            Role::Label => ("span", " class=\"label\"".into(), outer),
+            Role::Table => ("table", String::new(), outer),
+            Role::Head => ("thead", String::new(), outer),
+            Role::Rows => ("tbody", String::new(), outer),
+            Role::Foot => ("tfoot", String::new(), outer),
+            Role::Row => ("tr", String::new(), outer),
+            Role::Cell {
+                heads,
+                columns,
+                rows,
+                ground,
+            } => {
+                let mut attributes = String::new();
+                for (name, n) in [("colspan", columns), ("rowspan", rows)] {
+                    if *n > 1 {
+                        let _ = write!(attributes, " {name}=\"{n}\"");
+                    }
+                }
+                let scope = scope(*heads);
+                if let Some(scope) = scope {
+                    let _ = write!(attributes, " scope=\"{scope}\"");
+                }
+                let is_only = is_simple || self.is_only(at);
+                let block = if is_only { block } else { outer };
+                if is_only || ground.is_some() {
+                    let ground = ground.map(|c| format!("background:{};", css_color(c)));
+                    attributes.push_str(&self.block_on(block, outer, &ground.unwrap_or_default()));
+                }
+                let tag = if scope.is_some() { "th" } else { "td" };
+                (tag, attributes, block)
+            }
+            Role::Body | Role::Note if is_simple || self.is_only(at) => {
+                ("div", self.block(block, outer), block)
+            }
+            Role::Figure(_) if self.is_inline(at, parent) => {
+                return self.children(at, outer, false, depth);
+            }
+            Role::Formula(_) if self.is_inline(at, parent) => {
+                return self.children(at, outer, false, depth);
+            }
+            Role::Formula(_) => ("div", " class=\"formula\"".into(), outer),
+            Role::Figure(_) => ("figure", String::new(), outer),
+            Role::Part if has(|r| *r == Role::Caption) => ("figure", String::new(), outer),
+            Role::Caption => {
+                let tag = match self.role(parent) {
+                    Some(Role::Figure(_) | Role::Part) => "figcaption",
+                    _ => "p",
+                };
+                (tag, self.block(block, outer), block)
+            }
+            Role::Quote => ("blockquote", String::new(), outer),
+            Role::Contents => {
+                self.out.push_str("<nav>\n<ul class=\"contents\">\n");
+                self.children(at, outer, false, depth)?;
+                self.out.push_str("</ul>\n</nav>\n");
+                return Ok(());
+            }
+            Role::Link | Role::Field | Role::Artifact(_) => {
+                return self.children(at, outer, false, depth);
+            }
+            Role::Part | Role::Paragraph | Role::Body | Role::Note => ("div", String::new(), outer),
+        };
+        // A place in front of rows and cells cannot have a name there.
+        let is_text = matches!(
+            tag,
+            "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th"
+        ) || tag == "figure";
+        let mut id = None;
+        if is_text {
+            for child in children {
+                if let Child::Anchor(label) = child {
+                    self.waiting.push(label);
+                }
+            }
+            // The first one becomes the name of the element.
+            let waiting = std::mem::take(&mut self.waiting);
+            for label in waiting {
+                if id.is_none() {
+                    id = self.name(label);
+                } else {
+                    self.waiting.push(label);
+                }
+            }
+        }
+        if tag == "table" {
+            self.out.push_str("<div class=\"wide\">");
+        }
+        let _ = write!(self.out, "<{tag}");
+        if let Some(id) = id {
+            let _ = write!(self.out, " id=\"{id}\"");
+        }
+        let _ = write!(self.out, "{attributes}>");
+        let lines = matches!(
+            tag,
+            "ul" | "ol" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "figure" | "blockquote"
+        ) || (tag == "div" && !is_simple);
+        if lines {
+            self.out.push('\n');
+        }
+        self.children(at, inner, false, depth)?;
+        if *role == Role::Note {
+            self.ways_back(children);
+        }
+        let _ = write!(self.out, "</{tag}>");
+        if tag == "table" {
+            self.out.push_str("</div>");
+        }
+        if tag != "span" {
+            self.out.push('\n');
+        }
+        Ok(())
+    }
+
+    /// Links from a note to where it is called.
+    fn ways_back(&mut self, children: &[Child]) {
+        for child in children {
+            if let Child::Anchor(label) = child
+                && self.notes.get(&**label) == Some(&true)
+                && let Some(n) = self.targets.get(&**label)
+            {
+                let _ = write!(
+                    self.out,
+                    " <a href=\"#r{n}\" role=\"doc-backlink\">\u{21a9}\u{fe0e}</a>"
+                );
+            }
+        }
+    }
+
+    fn field(&mut self, placed: &Placed) {
+        let field = &*placed.field;
+        let name = escape(field.name.trim());
+        let words = escape(field.description.as_deref().unwrap_or(&field.name).trim());
+        let value = field.value.as_deref().unwrap_or("");
+        let mut about = format!(" name=\"{name}\" aria-label=\"{words}\" title=\"{words}\"");
+        for (is, what) in [
+            (field.required, " required"),
+            (
+                field.read_only,
+                if field.is_button() || !field.options.is_empty() {
+                    " disabled"
+                } else {
+                    " readonly"
+                },
+            ),
+        ] {
+            if is {
+                about.push_str(what);
+            }
+        }
+        let wide = nums(&[placed.size.w / self.base.size], 2);
+        let style = format!(" style=\"width:{wide}rem\"");
+        let _ = match field.kind {
+            FieldKind::Checkbox | FieldKind::Radio => {
+                let kind = if field.kind == FieldKind::Radio {
+                    "radio"
+                } else {
+                    "checkbox"
+                };
+                let value = if value.trim().is_empty() {
+                    "Yes"
+                } else {
+                    value.trim()
+                };
+                write!(
+                    self.out,
+                    "<input type=\"{kind}\"{about} value=\"{}\"{}>",
+                    escape(value),
+                    if placed.now == 1 { " checked" } else { "" }
+                )
+            }
+            FieldKind::Text if field.lines > 1 => {
+                let text = escape_lines(value);
+                let most = field
+                    .max_length
+                    .map_or(String::new(), |n| format!(" maxlength=\"{n}\""));
+                write!(
+                    self.out,
+                    "<textarea{about}{style}{most} rows=\"{}\">\n{text}</textarea>",
+                    field.lines
+                )
+            }
+            FieldKind::Text => {
+                let kind = if field.password { "password" } else { "text" };
+                let most = field
+                    .max_length
+                    .map_or(String::new(), |n| format!(" maxlength=\"{n}\""));
+                write!(
+                    self.out,
+                    "<input type=\"{kind}\"{about}{style}{most} value=\"{}\">",
+                    escape(value)
+                )
+            }
+            FieldKind::Choice | FieldKind::List => {
+                let size = if field.kind == FieldKind::List {
+                    format!(" size=\"{}\"", field.options.len().clamp(2, 10))
+                } else {
+                    String::new()
+                };
+                let mut options = String::new();
+                let known = field.options.iter().any(|o| o.value == value);
+                if !known && field.kind == FieldKind::Choice {
+                    let value = escape(value);
+                    let _ = write!(
+                        options,
+                        "<option selected value=\"{value}\">{value}</option>"
+                    );
+                }
+                for option in &field.options {
+                    let _ = write!(
+                        options,
+                        "<option value=\"{}\"{}>{}</option>",
+                        escape(&option.value),
+                        if known && option.value == value {
+                            " selected"
+                        } else {
+                            ""
+                        },
+                        escape(&option.text)
+                    );
+                }
+                write!(self.out, "<select{about}{style}{size}>{options}</select>")
+            }
+            FieldKind::Signature => write!(
+                self.out,
+                "<span class=\"sign\" role=\"img\" aria-label=\"{words}\"{style}></span>"
+            ),
+        };
+    }
+}
+
+/// Text whose lines stay as they are.
+fn escape_lines(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(escape).collect();
+    lines.join("\n")
+}
+
+/// How everything looks that does not say it itself.
+const STYLE: &str = "\
+*{box-sizing:border-box}\
+body{margin:0 auto;padding:2rem 1.25rem;max-width:46rem;line-height:1.5;overflow-wrap:break-word}\
+h1,h2,h3,h4,h5,h6{font:inherit;line-height:1.25;margin:1.6rem 0 .6rem}\
+p{margin:0 0 .9rem}\
+a{color:inherit}\
+svg{max-width:100%;height:auto}\
+strong{font-weight:700}\
+code,pre{font-family:inherit}\
+pre{overflow-x:auto;margin:0 0 .9rem;line-height:1.4}\
+pre code{font:inherit}\
+figure{margin:1.4rem 0;text-align:center}\
+figcaption{margin-top:.5rem}\
+figure table{margin:0 auto;text-align:start}\
+blockquote{margin:0 0 .9rem;padding-inline-start:1.5rem}\
+ul,ol{list-style:none;margin:0 0 .9rem;padding:0}\
+li{display:flex;gap:.5rem;margin:.2rem 0}\
+li>div{flex:1;min-width:0}\
+.contents li{gap:.6rem}\
+.wide{overflow-x:auto;margin:0 0 .9rem}\
+table{border-collapse:collapse}\
+th,td{padding:.35rem .6rem;text-align:start;vertical-align:top;font-weight:inherit;border-bottom:1px solid #8886}\
+.formula{margin:0 0 .9rem;overflow-x:auto}\
+.formula svg{display:block;margin:auto}\
+.equation{display:flex;align-items:center;gap:.5rem;margin:0 0 .9rem}\
+.equation .formula{flex:1;margin:0}\
+.box{display:inline-block}\
+.hold{white-space:nowrap}\
+sup,sub{font-size:inherit;line-height:0}\
+:is(p,ul,ol,.wide,pre):last-child:is(td>*,th>*,li>div>*,blockquote>*,div[class]>*){margin-bottom:0}\
+.notes{margin-top:2.5rem;padding-top:.6rem;border-top:1px solid #8888}\
+.notes>div{margin-bottom:.4rem}\
+.label{flex:none}\
+input,select,textarea{font:inherit;max-width:100%}\
+.sign{display:inline-block;height:3rem;max-width:100%;border-bottom:1px solid}\
+@media print{body{max-width:none;padding:0}}";
+
+/// Writes a document that was laid out with its words.
+pub fn export_html(
+    layout: &Layout,
+    info: &Info,
+    lang: &str,
+    clock: Clock,
+) -> Result<String, String> {
+    // Most of the text decides what is usual.
+    let mut counts: Vec<(Look, usize)> = Vec::new();
+    let mut places: Vec<Arc<str>> = Vec::new();
+    for page in &layout.pages {
+        count(&page.frame, &mut counts, &mut places, 0);
+    }
+    let usual = counts.iter().max_by_key(|c| c.1);
+    let mut base = usual.map_or_else(
+        || Look {
+            fonts: Arc::from(vec!["Libertinus Serif".to_owned()]),
+            size: 11.0,
+            weight: 400,
+            italic: false,
+            color: Color::BLACK,
+            lang: lang.into(),
+            link: None,
+            lines: [false; 3],
+            ground: None,
+            smallcaps: false,
+            up: 0.0,
+            rtl: false,
+            align: HAlign::Start,
+        },
+        |c| c.0.clone(),
+    );
+    base.size = base.size.max(1.0);
+    base.lang = lang.into();
+    base.align = HAlign::Start;
+
+    let white = Color::Rgb(1.0, 1.0, 1.0, 1.0);
+    let paper = layout.pages.first().and_then(|p| p.fill.as_ref());
+    let paper = paper.map(|p| p.color()).filter(|c| c.to_rgba()[3] > 0.99);
+    let ground = paper.unwrap_or(white);
+    base.color = readable(base.color, ground);
+
+    let mut glyphs = Glyphs::default();
+    let mut reader = Reader {
+        elements: vec![
+            Element {
+                role: None,
+                children: Vec::new(),
+            },
+            Element {
+                role: None,
+                children: Vec::new(),
+            },
+        ],
+        known: HashMap::new(),
+        loose: None,
+        said: HashSet::new(),
+        pieces: svg::Pieces::new(&mut glyphs, clock),
+        unit: base.size,
+        clock,
+    };
+    for page in &layout.pages {
+        reader.frame(&page.frame, None, ROOT, 0)?;
+    }
+    let elements = reader.elements;
+
+    let mut targets = HashMap::new();
+    let there: HashSet<&str> = elements
+        .iter()
+        .flat_map(|e| &e.children)
+        .filter_map(|c| match c {
+            Child::Anchor(label) => Some(&**label),
+            _ => None,
+        })
+        .collect();
+    for label in places.iter().filter(|l| there.contains(&***l)) {
+        let next = targets.len();
+        targets.entry(&**label).or_insert(next);
+    }
+    let mut notes = HashMap::new();
+    for child in &elements[NOTES].children {
+        if let Child::Element(e) = child {
+            for child in &elements[*e].children {
+                if let Child::Anchor(label) = child {
+                    notes.insert(&**label, false);
+                }
+            }
+        }
+    }
+    let has_title = elements.iter().any(|e| e.role == Some(Role::Title));
+    let mut writer = Writer {
+        elements: &elements,
+        out: String::new(),
+        styles: HashMap::new(),
+        targets,
+        reached: HashSet::new(),
+        waiting: Vec::new(),
+        base: base.clone(),
+        ground,
+        down: u8::from(has_title),
+        notes,
+        clock,
+    };
+    writer.children(ROOT, &base, false, 0)?;
+    if !elements[NOTES].children.is_empty() {
+        writer
+            .out
+            .push_str("<section class=\"notes\" role=\"doc-endnotes\">\n");
+        writer.children(NOTES, &base, false, 0)?;
+        writer.out.push_str("</section>\n");
+    }
+    writer.arrive();
+    writer.check()?;
+
+    let mut out = String::with_capacity(writer.out.len() + 8192);
+    let _ = write!(
+        out,
+        "<!DOCTYPE html>\n<html lang=\"{}\"{}>\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+         img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">\n\
+         <meta name=\"referrer\" content=\"no-referrer\">\n<title>{}</title>\n",
+        escape(lang),
+        if base.rtl { " dir=\"rtl\"" } else { "" },
+        escape(info.title.as_deref().unwrap_or("").trim())
+    );
+    for (name, value) in [
+        ("author", info.author.0.join(", ")),
+        ("description", info.subject.clone().unwrap_or_default()),
+        ("keywords", info.keywords.0.join(", ")),
+    ] {
+        if !value.trim().is_empty() {
+            let _ = writeln!(
+                out,
+                "<meta name=\"{name}\" content=\"{}\">",
+                escape(value.trim())
+            );
+        }
+    }
+    let _ = write!(
+        out,
+        "<style>\n{STYLE}\nbody{{font-family:{};font-weight:{};color:{}{}{}{}}}\n",
+        families(&base.fonts),
+        base.weight,
+        css_color(base.color),
+        paper.map_or(String::new(), |c| format!(";background:{}", css_color(c))),
+        if base.italic {
+            ";font-style:italic"
+        } else {
+            ""
+        },
+        if base.smallcaps {
+            ";font-variant-caps:small-caps"
+        } else {
+            ""
+        },
+    );
+    let mut styles: Vec<(&String, &usize)> = writer.styles.iter().collect();
+    styles.sort_by_key(|s| s.1);
+    for (css, n) in styles {
+        // More weight than the rules for kinds of elements.
+        let _ = writeln!(out, "body .s{n}{{{}}}", css.trim_end_matches(';'));
+    }
+    out.push_str("</style>\n</head>\n<body>\n");
+    out.push_str(&writer.out);
+    out.push_str("</body>\n</html>\n");
+    Ok(out)
+}
+
+/// Counts how much text has which look, and notes where links lead.
+fn count(frame: &Frame, looks: &mut Vec<(Look, usize)>, places: &mut Vec<Arc<str>>, depth: usize) {
+    if depth > DEPTH {
+        return;
+    }
+    for (_, item) in &frame.items {
+        match item {
+            Item::Group(g)
+                if !g
+                    .tags
+                    .iter()
+                    .any(|t| matches!(t.role, Role::Artifact(_) | Role::Cell { .. })) =>
+            {
+                count(&g.frame, looks, places, depth + 1);
+            }
+            // Tables do not decide what is usual, but hold links.
+            Item::Group(g) if !g.tags.iter().any(|t| matches!(t.role, Role::Artifact(_))) => {
+                count(&g.frame, &mut Vec::new(), places, depth + 1);
+            }
+            Item::Words(w) => {
+                if let Some((Destination::Label(label), _)) = &w.look.link {
+                    places.push(label.clone());
+                }
+                let mut plain = w.look.clone();
+                plain.link = None;
+                plain.lines = [false; 3];
+                plain.ground = None;
+                plain.up = 0.0;
+                let room = looks.len() < 64;
+                match looks.iter_mut().find(|(l, _)| *l == plain) {
+                    Some(known) => known.1 += w.text.len(),
+                    None if room => looks.push((plain, w.text.len())),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}

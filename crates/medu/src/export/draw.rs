@@ -1034,7 +1034,7 @@ impl Walker<'_> {
                         self.frame(look, p, ts, depth + 1)?;
                     }
                 }
-                Item::Anchor(_) | Item::Note(_) | Item::Line(..) => {}
+                Item::Anchor(_) | Item::Note(_) | Item::Line(..) | Item::Words(_) => {}
             }
         }
         Ok(())

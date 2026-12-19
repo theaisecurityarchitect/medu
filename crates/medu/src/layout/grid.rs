@@ -926,7 +926,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 content.push((
                     Point::new(pos.x + inset.left, pos.y + inset.top + free * valign),
                     f,
-                    self.tags(ci),
+                    self.tags(ci, engine.says_words),
                 ));
             }
         }
@@ -956,7 +956,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
             content.push((
                 Point::new(x + cell.inset.left, y + cell.inset.top),
                 f,
-                self.tags(ci),
+                self.tags(ci, engine.says_words),
             ));
         }
 
@@ -988,13 +988,23 @@ impl<'a, 'g> Layouter<'a, 'g> {
     }
 
     /// The elements a cell stands in.
-    fn tags(&self, ci: usize) -> Vec<Tag> {
+    fn tags(&self, ci: usize, says_words: bool) -> Vec<Tag> {
         let g = self.g;
         let cell = &g.cells[ci];
         let row = self.first_element + 3 + cell.y as u64;
         let own = self.first_element + 3 + (g.rows + ci) as u64;
         let tag = |id: u64, role: Role| Tag { id, role };
         match g.role {
+            GridRole::Layout if says_words => {
+                let none = Sides::splat(None);
+                let inset = cell.inset;
+                let round = crate::geom::Corners::splat(0.0);
+                let size = (None, None);
+                crate::frame::Panel::new(cell.fill.as_ref(), &none, round, inset, size)
+                    .map(|p| tag(own, Role::Panel(p.into())))
+                    .into_iter()
+                    .collect()
+            }
             GridRole::Layout => Vec::new(),
             GridRole::List | GridRole::Entries => {
                 let label = g.role == GridRole::List && cell.x == 1;
@@ -1028,6 +1038,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                             heads: cell.heads,
                             columns: count(cell.colspan.min(g.cols.len() - cell.x)),
                             rows: count(cell.rowspan.min(g.rows - cell.y)),
+                            ground: cell.fill.as_ref().map(Paint::color),
                         },
                     ),
                 ]

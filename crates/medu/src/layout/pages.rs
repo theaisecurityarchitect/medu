@@ -1293,6 +1293,17 @@ pub fn layout_document(
     files: &crate::image::Files,
     limits: &Limits,
 ) -> Result<Layout> {
+    layout_document_for(doc, fonts, files, limits, false)
+}
+
+/// The same; `says_words` adds the text of the paragraphs as a whole.
+pub fn layout_document_for(
+    doc: &Document,
+    fonts: &FontBook,
+    files: &crate::image::Files,
+    limits: &Limits,
+    says_words: bool,
+) -> Result<Layout> {
     if fonts.fonts().is_empty() {
         return Err(Error::Font("no fonts are available".into()));
     }
@@ -1326,6 +1337,7 @@ pub fn layout_document(
         let mut engine = Engine::new(fonts, files, limits, &info);
         engine.positions = Some(&positions);
         engine.started = started;
+        engine.says_words = says_words;
         engine.page.total = total;
         engine.page.numbering = doc.page.numbering.clone();
         let mut pages = layout_pages(&mut engine, doc)?;

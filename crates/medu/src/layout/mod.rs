@@ -282,6 +282,9 @@ enum Running {
 
 /// The state shared by all layout steps.
 pub struct Engine<'a> {
+    /// Whether paragraphs also say what their text is, for output that breaks
+    /// the lines itself.
+    pub says_words: bool,
     /// The fonts.
     pub fonts: &'a FontBook,
     /// The files the document may name.
@@ -389,6 +392,7 @@ impl<'a> Engine<'a> {
         info: &'a pages::DocInfo,
     ) -> Self {
         Self {
+            says_words: false,
             fonts,
             files,
             pictures: HashMap::new(),

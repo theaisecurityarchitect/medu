@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::draw::{self, Art, Brush, Clock, CompositeMode, Glyphs, Line, Rgba, Spread, Step};
 use super::pixels::Pixels;
 use super::raster;
-use crate::frame::Page;
 use crate::frame::{Destination, Effect, Mix, PathItem, TextRun, rect_path};
+use crate::frame::{Frame, Page};
 use crate::geom::{LineCap, LineJoin, Point, Size, Transform};
 use crate::image::{Drawing, ImageFormat, Picture};
 
@@ -41,7 +41,7 @@ fn num(out: &mut String, v: f64, digits: usize) {
     }
 }
 
-fn nums(values: &[f64], digits: usize) -> String {
+pub fn nums(values: &[f64], digits: usize) -> String {
     let mut out = String::new();
     for (i, v) in values.iter().enumerate() {
         if i > 0 {
@@ -54,7 +54,7 @@ fn nums(values: &[f64], digits: usize) -> String {
 
 /// Text for an attribute or between tags. Characters XML cannot hold are
 /// left out.
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -830,6 +830,74 @@ impl draw::Surface for Writer<'_> {
             .or_insert_with(|| (to.clone(), Vec::new()))
             .1
             .push(corners);
+    }
+}
+
+/// Drawings that stand within one HTML file and share their definitions.
+pub struct Pieces<'a>(Writer<'a>);
+
+impl<'a> Pieces<'a> {
+    /// None yet.
+    pub fn new(glyphs: &'a mut Glyphs, clock: Clock) -> Self {
+        Self(Writer {
+            body: String::new(),
+            defs: String::new(),
+            known: HashMap::new(),
+            names: 0,
+            glyphs,
+            prefix: "f".into(),
+            links: BTreeMap::new(),
+            outer: Vec::new(),
+            masks: Vec::new(),
+            held: Vec::new(),
+            clock,
+            failed: None,
+        })
+    }
+
+    /// The part of a frame in a box, described by `alt`. An empty one says
+    /// that it is decoration.
+    pub fn draw(
+        &mut self,
+        frame: &Frame,
+        from: Point,
+        size: Size,
+        alt: Option<&str>,
+        style: &str,
+    ) -> Result<String, String> {
+        let w = &mut self.0;
+        let clock = w.clock;
+        draw::content(w, frame, clock)?;
+        // Links within drawings that lead out of the document.
+        for (to, areas) in std::mem::take(&mut w.links).into_values() {
+            let Destination::Url(url) = to else { continue };
+            let _ = write!(w.body, "<a href=\"{}\">", escape(&url));
+            for area in areas {
+                let data = path_data(
+                    &crate::curve::closed(area.into_iter()),
+                    Transform::IDENTITY,
+                    2,
+                );
+                let _ = write!(w.body, "<path d=\"{data}\" fill-opacity=\"0\"/>");
+            }
+            w.body.push_str("</a>\n");
+        }
+        w.check()?;
+        let mut out = format!(
+            "<svg viewBox=\"{}\" style=\"{style}\"",
+            nums(&[from.x, from.y, size.w, size.h], 3)
+        );
+        let _ = match alt.map(str::trim) {
+            Some("") | None => write!(out, " aria-hidden=\"true\">"),
+            Some(alt) => write!(out, " role=\"img\" aria-label=\"{}\">", escape(alt)),
+        };
+        let defs = std::mem::take(&mut w.defs);
+        if !defs.is_empty() {
+            let _ = write!(out, "<defs>{defs}</defs>");
+        }
+        out.push_str(&std::mem::take(&mut w.body));
+        out.push_str("</svg>");
+        Ok(out)
     }
 }
 

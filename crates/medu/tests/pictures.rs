@@ -491,7 +491,11 @@ fn examples_of_the_guide() {
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/FORMAT.md"));
     let (guide, fonts) = (guide.unwrap(), FontBook::new());
     for block in guide.split("```json\n").skip(1) {
-        let doc: Value = serde_json::from_str(block.split("```").next().unwrap()).unwrap();
+        let mut doc: Value = serde_json::from_str(block.split("```").next().unwrap()).unwrap();
+        // Pictures cannot have it, which is said.
+        if let Some(setup) = doc.get_mut("pdf").and_then(Value::as_object_mut) {
+            setup.remove("encryption");
+        }
         svg(&doc, &fonts);
         for file in pages(&doc, &options(30.0), &fonts, &Limits::default()).unwrap() {
             assert!(shot(&file).width > 10);

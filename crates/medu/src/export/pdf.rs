@@ -1013,7 +1013,7 @@ impl Exporter {
                     self.found_fields.push((corners, self.fields.len(), node));
                     self.fields.push(field.clone());
                 }
-                Item::Anchor(_) | Item::Note(_) | Item::Line(..) => {}
+                Item::Anchor(_) | Item::Note(_) | Item::Line(..) | Item::Words(_) => {}
             }
         }
         Ok(())

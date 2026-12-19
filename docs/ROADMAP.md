@@ -88,7 +88,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] File attachments
 - [x] Electronic invoices (ZUGFeRD, Factur-X, XRechnung): from data, calculated and checked, or from XML handed over; samples of every kind of tax pass the validator of KoSIT (XRechnung 3.0.2, EN 16931) and the PDFs pass veraPDF
 - [x] PNG and SVG pages: every kind of content, gradients, patterns, pictures and colour glyphs; without the colour profiles of pictures, and text in SVG as outlines
-- [ ] HTML
+- [x] HTML: one file without scripts whose text finds its own lines; structure, links, notes, tables, fields, pictures and formulas as drawings. Layout that belongs to a page (columns, grids, headers, free placing) is not kept
 
 ## 9. Beyond typesetting
 - [x] Form fields to fill in: text, boxes, buttons, choices, lists and room for signatures; also in PDF/A and PDF/UA

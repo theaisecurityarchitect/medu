@@ -688,8 +688,12 @@ fn collect(
                     ..super::Regions::unbounded(f64::INFINITY)
                 };
                 let st = style.apply(&repeat.style);
+                // What fills a gap says nothing.
+                let says = std::mem::take(&mut engine.says_words);
                 let frame =
-                    super::flow::layout_inline_block(engine, &repeat.content.0, &st, unbounded)?;
+                    super::flow::layout_inline_block(engine, &repeat.content.0, &st, unbounded);
+                engine.says_words = says;
+                let frame = frame?;
                 let gap = st.abs(repeat.gap).max(0.0);
                 let cost = weight(&frame, 0);
                 let leader = Leader { frame, gap, cost };
@@ -1597,11 +1601,13 @@ enum LItem<'a> {
         range: Range<usize>,
     },
     Object {
+        at: usize,
         level: u8,
         frame: &'a Frame,
         after: Abs,
     },
     Space {
+        at: usize,
         level: u8,
         width: Abs,
         fr: f64,
@@ -1622,6 +1628,8 @@ impl LItem<'_> {
 struct Line<'a> {
     items: Vec<LItem<'a>>,
     metrics: Metrics,
+    /// Where the text ends that is seen.
+    trimmed: usize,
     /// The line ends the paragraph or is followed by a forced break.
     end: usize,
 }
@@ -1654,6 +1662,7 @@ impl Prepared {
                 } => {
                     if *at >= start && (*at < end || (*at == end && end == self.text.len())) {
                         items.push(LItem::Space {
+                            at: *at,
                             level: *level,
                             width: *width,
                             fr: *fr,
@@ -1669,6 +1678,7 @@ impl Prepared {
                 } => {
                     if ir.start >= start && ir.end <= trimmed {
                         items.push(LItem::Object {
+                            at: ir.start,
                             level: *level,
                             frame,
                             after: if ir.end == trimmed { 0.0 } else { *after },
@@ -1866,6 +1876,7 @@ impl Prepared {
         Ok(Line {
             items,
             metrics: m,
+            trimmed,
             end,
         })
     }
@@ -2177,7 +2188,100 @@ fn text_line(
     Ok(out)
 }
 
+/// What text in a style looks like.
+fn look(style: &Style, paragraph: &Style) -> crate::frame::Look {
+    let color = |fill: Option<crate::paint::Paint>| fill.map(|p| p.color());
+    // Raised or lowered glyphs of the font itself: whoever reads this may not
+    // have the font.
+    let own = |tag: &[u8; 4]| style.features.iter().any(|(t, v)| t == tag && *v > 0);
+    let (size, up) = match (own(b"sups"), own(b"subs")) {
+        (true, _) => (0.65 * style.size, 0.35 * style.size),
+        (_, true) => (0.65 * style.size, -0.15 * style.size),
+        _ => (style.size, 0.0),
+    };
+    crate::frame::Look {
+        fonts: style.fonts.clone(),
+        size,
+        weight: style.weight,
+        italic: style.italic,
+        color: style.color.color(),
+        lang: style.lang.clone(),
+        link: style.link.as_ref().map(|l| (l.to.clone(), l.id)),
+        lines: [&style.underline, &style.strike, &style.overline].map(|l| l.is_some()),
+        ground: style.highlight.as_ref().and_then(|h| {
+            color(
+                h.fill
+                    .resolve(Some(Color::Rgb(1.0, 0.992, 0.067, 0.63).into())),
+            )
+        }),
+        smallcaps: style.smallcaps,
+        up: raised(style) + up,
+        rtl: paragraph.rtl(),
+        align: paragraph.align,
+    }
+}
+
 impl Prepared {
+    /// Adds what the line says in the order in which it is written, and not
+    /// in the one in which it is seen. `objects` are things that are no text,
+    /// with their places in the text; `top` is the baseline.
+    fn say(
+        &self,
+        line: &Line,
+        top: Abs,
+        mut objects: Vec<(usize, (Point, Item))>,
+        frame: &mut Frame,
+    ) {
+        let words = |text: &str, style: &Style, ends: bool| {
+            let words = crate::frame::Words {
+                text: text.to_owned(),
+                look: look(style, &self.style),
+                ends,
+            };
+            (
+                Point::new(0.0, top),
+                Item::Words(std::sync::Arc::new(words)),
+            )
+        };
+        let mut items: Vec<&LItem> = line.items.iter().collect();
+        items.sort_by_key(|item| match item {
+            LItem::Text { range, .. } => range.start,
+            LItem::Object { at, .. } | LItem::Space { at, .. } => *at,
+        });
+        objects.sort_by_key(|o| o.0);
+        let mut objects = objects.into_iter().peekable();
+        let mut said = Vec::new();
+        let mut last = &self.style;
+        for item in items {
+            match item {
+                LItem::Text { range, style, .. } => {
+                    last = style;
+                    if !range.is_empty() {
+                        said.push(words(&self.text[range.clone()], style, false));
+                    }
+                }
+                LItem::Space { width, fr, .. } if *width > 0.0 || *fr > 0.0 => {
+                    said.push(words(" ", last, false));
+                }
+                LItem::Space { .. } | LItem::Object { .. } => {}
+            }
+            if let LItem::Space { at, .. } | LItem::Object { at, .. } = item
+                && let Some((_, object)) = objects.next_if(|o| o.0 == *at)
+            {
+                // Where the baseline is, for what stands on it.
+                said.push(words("", last, false));
+                said.push(object);
+            }
+        }
+        let ends = line.end >= self.text.len();
+        said.push(words(
+            self.text.get(line.trimmed..line.end).unwrap_or(""),
+            last,
+            ends,
+        ));
+        frame.items.extend(said);
+    }
+
     /// Turns a line into a frame of the given width.
     fn commit(&self, engine: &mut Engine, line: &Line, width: Abs) -> Result<Frame> {
         let m = &line.metrics;
@@ -2282,16 +2386,23 @@ impl Prepared {
         let mut top: Abs = 0.0;
         let mut bottom: Abs = 0.0;
         let mut placed: Vec<(Abs, Abs, Item)> = Vec::new(); // x, upward shift, item
+        // Which of them are no text, and where they stand in the text.
+        let mut keys: Vec<(usize, usize)> = Vec::new();
         let mut decos: Vec<Deco> = Vec::new();
         let mut x = offset;
         let mut any_text = false;
         for &idx in &order {
             match &line.items[idx] {
                 LItem::Space {
-                    width, fr, leader, ..
+                    at,
+                    width,
+                    fr,
+                    leader,
+                    ..
                 } => {
                     let w = *width + *fr * fr_unit;
                     if let Some(Filling::Box(node, style)) = leader {
+                        keys.push((placed.len(), *at));
                         let mut frame = super::layout_in_gap(engine, node, style, w)?;
                         let y = frame.baseline();
                         top = top.max(y);
@@ -2351,13 +2462,23 @@ impl Prepared {
                     }
                     x += w;
                 }
-                LItem::Object { frame, after, .. } => {
+                LItem::Object {
+                    at, frame, after, ..
+                } => {
+                    keys.push((placed.len(), *at));
                     top = top.max(frame.baseline());
                     bottom = bottom.max(frame.size.h - frame.baseline());
                     let mut f = (*frame).clone();
                     let y = f.baseline();
                     let w = f.size.w;
                     f.baseline = None;
+                    if engine.says_words {
+                        // The space belongs to the piece if it stands alone.
+                        f.size.w += after;
+                        if let [(_, Item::Group(g))] = &mut f.items[..] {
+                            g.frame.size.w += after;
+                        }
+                    }
                     placed.push((
                         x,
                         y,
@@ -2605,12 +2726,14 @@ impl Prepared {
                 frame.push(at, item);
             }
         }
-        for (dx, shift, item) in placed {
-            let y = match &item {
-                Item::Text(_) => top - shift,
-                _ => top - shift,
-            };
-            frame.push(Point::new(align_offset + dx, y), item);
+        let mut objects = Vec::new();
+        let mut keys = keys.into_iter().peekable();
+        for (i, (dx, shift, item)) in placed.into_iter().enumerate() {
+            let at = Point::new(align_offset + dx, top - shift);
+            match keys.next_if(|k| k.0 == i) {
+                Some((_, key)) if engine.says_words => objects.push((key, (at, item))),
+                _ => frame.push(at, item),
+            }
         }
         for d in &decos {
             for l in d.lines.iter().filter(|l| !l.behind) {
@@ -2627,7 +2750,9 @@ impl Prepared {
                 );
             }
         }
-        let _ = line.end;
+        if engine.says_words {
+            self.say(line, top, objects, &mut frame);
+        }
         Ok(frame)
     }
 }
