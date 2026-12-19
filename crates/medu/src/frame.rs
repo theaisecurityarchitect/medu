@@ -269,6 +269,8 @@ pub enum Item {
     /// The place a footnote is called from; its text goes to the foot of
     /// the same page.
     Note(u32),
+    /// A field to be filled in.
+    Field(Arc<crate::field::Placed>),
     /// A line of text that gets a number at the margin, at its baseline.
     Line(Arc<crate::model::LineNumbers>, Abs),
 }
@@ -458,6 +460,8 @@ pub enum Role {
     Note,
     /// A link.
     Link,
+    /// A field to be filled in.
+    Field,
     /// Nothing that is part of the text.
     Artifact(ArtifactKind),
 }

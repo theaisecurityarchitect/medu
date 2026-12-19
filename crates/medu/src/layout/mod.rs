@@ -4,6 +4,7 @@ pub mod chart;
 pub mod cites;
 mod cjk;
 pub mod flow;
+mod form;
 pub mod grid;
 pub mod inline;
 pub mod math;

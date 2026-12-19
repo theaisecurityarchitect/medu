@@ -406,6 +406,11 @@ impl Search {
                 }
                 Item::Text(run) => self.text(run, ts, view),
                 Item::Shape(shape) => self.shape(shape, ts, view),
+                Item::Field(field) => {
+                    if let Some(look) = field.looks.get(field.now) {
+                        self.frame(look, ts, view, depth + 1);
+                    }
+                }
                 Item::Image(image) => {
                     let Size { w, h } = image.size;
                     let area = Area::of(Point::ZERO, Point::new(w, h), ts);

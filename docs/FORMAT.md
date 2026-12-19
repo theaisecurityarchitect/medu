@@ -401,6 +401,48 @@ Both stay on one page, and neither can stand within the other.
 }
 ```
 
+## Forms
+
+A `field` is filled in by those who open the PDF. It stands in a line of text,
+in a cell of a table or on its own.
+
+| `kind` | What it is | Its own properties |
+|---|---|---|
+| `text` (default) | One or more `lines` | `max_length`, `comb` (a place for each character), `password` |
+| `checkbox` | A box to tick | `checked`; `value` is what the form gets, `Yes` by default |
+| `radio` | One of several buttons of the same `name` | `value` (needed), `checked` |
+| `choice` | A list that folds out | `options`, `editable` |
+| `list` | A list that is always open | `options` |
+| `signature` | Room for a signature | |
+
+All have a `name`, which a program finds the answer by, a `description` that is
+shown and read out, `value`, `required`, `read_only`, `width` (`"1fr"` is the rest of
+the line), `height`, `fill` and `stroke`. Fields of the same name show the same
+value, on as many pages as they like.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    ["Name ", { "type": "field", "name": "name", "description": "First and last name",
+                "required": true, "width": "1fr" }],
+    ["Country ", { "type": "field", "name": "country", "kind": "choice", "value": "DE",
+                   "options": ["Austria", { "value": "DE", "text": "Germany" }] }],
+    ["Payment ", { "type": "field", "name": "pay", "kind": "radio", "value": "card", "checked": true },
+     " card ", { "type": "field", "name": "pay", "kind": "radio", "value": "transfer" }, " transfer"],
+    [{ "type": "field", "name": "terms", "kind": "checkbox" }, " I accept the terms"]
+  ]
+}
+```
+
+What is typed later is set by the program that shows the PDF, in Helvetica,
+Times or Courier, whichever is nearest to the font of the field. Pictures of the
+pages show the fields as they are, and so does a PDF with
+`"pdf": { "flat_fields": true }`, which nobody can fill in any more. Forms go
+together with all standards for archives and with `"ua-1"`. A field that is
+turned keeps its place but stands upright. Sending a form, scripts
+and sums within a form do not exist here.
+
 ## Blacking out
 
 `redact` puts a black bar where `text` would be, or a black box of a `height`

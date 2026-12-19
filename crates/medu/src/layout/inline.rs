@@ -702,6 +702,13 @@ fn collect(
                 let filling = Filling::Box(Box::new(node.clone()), style.clone());
                 out.push_fr(fr.clamp(0.0, 1.0e6), Some(Rc::new(filling)));
             }
+            Node::Field(f) if matches!(f.width, crate::geom::Sizing::Fr(_)) => {
+                let crate::geom::Sizing::Fr(fr) = f.width else {
+                    continue;
+                };
+                let filling = Filling::Box(Box::new(node.clone()), style.clone());
+                out.push_fr(fr.clamp(0.0, 1.0e6), Some(Rc::new(filling)));
+            }
             other => {
                 let frame = super::layout_inline_object(engine, other, style, width)?;
                 out.push_object(frame);

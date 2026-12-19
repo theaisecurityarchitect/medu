@@ -288,6 +288,16 @@ impl Structure {
         self.text_place(place, Some(id)).node
     }
 
+    /// The element of a field to be filled in, also of one in a header.
+    pub fn field(&mut self, place: Place) -> usize {
+        let place = match place.artifact {
+            None => self.text_place(place, None),
+            Some(_) => self.text_place(Self::root(), None),
+        };
+        self.own -= 1;
+        self.child(place.node, self.own, &Role::Field)
+    }
+
     /// The text of a link.
     pub fn link_text(&self, node: usize) -> Option<&str> {
         self.link_texts
@@ -387,5 +397,6 @@ fn kind(role: Role) -> TagKind {
         Role::Entry => KTag::TOCI.into(),
         Role::Note => KTag::Note.into(),
         Role::Link => KTag::Link.into(),
+        Role::Field => KTag::Form.into(),
     }
 }

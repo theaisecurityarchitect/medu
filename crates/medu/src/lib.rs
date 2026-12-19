@@ -20,6 +20,7 @@ pub mod decode;
 pub mod diagram;
 mod drawing;
 pub mod export;
+pub mod field;
 pub mod font;
 pub mod frame;
 pub mod geom;

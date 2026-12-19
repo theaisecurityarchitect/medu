@@ -4806,6 +4806,7 @@ pub fn layout_in_gap(
     gap: Option<Abs>,
 ) -> Result<Frame> {
     match node {
+        Node::Field(field) => super::form::layout_field(engine, field, style, width, gap),
         Node::InlineBox(b) => {
             let st = style.apply(&b.style);
             let fs = st.size;

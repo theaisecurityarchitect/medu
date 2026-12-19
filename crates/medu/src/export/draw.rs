@@ -1026,6 +1026,11 @@ impl Walker<'_> {
                     ];
                     self.surface.link(corners.map(|c| ts.apply(c)), to, *id);
                 }
+                Item::Field(field) => {
+                    if let Some(look) = field.looks.get(field.now) {
+                        self.frame(look, p, ts, depth + 1)?;
+                    }
+                }
                 Item::Anchor(_) | Item::Note(_) | Item::Line(..) => {}
             }
         }

@@ -3390,6 +3390,8 @@ pub enum Node {
     Rotate(Rotate),
     Scale(Scale),
     Skew(Skew),
+    /// A field of a form.
+    Field(Box<crate::field::Field>),
     Fit(Fit),
     Choose(Choose),
     Hide(Hide),
@@ -3405,6 +3407,7 @@ impl Node {
                 | Self::Link(_)
                 | Self::Linebreak(_)
                 | Self::InlineBox(_)
+                | Self::Field(_)
                 | Self::PageNumber(_)
                 | Self::PageCount(_)
                 | Self::Ref(_)
@@ -3484,6 +3487,10 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("fit", "Content made smaller until it fits."),
     ("choose", "The first of several versions that fits."),
     ("hide", "Content that keeps its room but is not shown."),
+    (
+        "field",
+        "A field to be filled in by those who open the PDF.",
+    ),
     ("redact", "Something blacked out, which is not in the file."),
 ];
 
@@ -4084,6 +4091,13 @@ impl Node {
                 Self::Choose(c)
             }
             "hide" => Self::Hide(decode_map(m, cx)),
+            "field" => {
+                let field: crate::field::Field = decode_map(m, cx);
+                if cx.is_ok() {
+                    field.check(cx);
+                }
+                Self::Field(Box::new(field))
+            }
             "redact" => return decode_map::<Redact>(m, cx).shown_as(cx),
             _ => {
                 let mut names: Vec<&str> = ELEMENTS.iter().map(|(n, _)| *n).collect();
@@ -4277,6 +4291,7 @@ impl Decode for Node {
             el!("choose", Choose);
             el!("hide", Hide);
             el!("redact", Redact);
+            el!("field", crate::field::Field);
             defs.refine("Choose", "options", json!({ "minItems": 1, "maxItems": 16 }));
             let one = |a: &str, b: &str| json!({ "required": [a], "not": { "required": [b] } });
             // Null is the same as nothing.
@@ -4547,6 +4562,8 @@ object! {
         pub tagged: bool = true,
         /// The version of PDF, "1.4" to "2.0". By default 1.7, or what the standard asks for.
         pub version: Option<PdfVersion>,
+        /// Whether the fields of a form are written as they are, so that nobody can fill them in.
+        pub flat_fields: bool,
         /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a", "a-4f" and "a-4e" allow them.
         pub attachments: OneOrMany<Attachment>,
         /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML; or the invoice as an object, which Medu calculates, checks and writes as XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The data have to say the same as the pages; give total to have at least the sum compared.

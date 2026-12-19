@@ -1,0 +1,357 @@
+//! Changes a PDF that was just written: parts are read, replaced and added,
+//! and the table of all parts is written anew. It reads only what Medu
+//! writes itself: one table and no parts within others.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// A PDF taken apart.
+pub struct Revision<'a> {
+    /// What stands before the first part.
+    header: &'a [u8],
+    /// The parts by number, without `obj` and `endobj`.
+    parts: BTreeMap<u32, Cow<'a, [u8]>>,
+    /// What is known of the whole file.
+    pub trailer: Vec<u8>,
+}
+
+fn blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\n' | b'\r' | b'\t' | 0 | 12)
+}
+
+fn special(b: u8) -> bool {
+    blank(b) || b"()<>[]{}/%".contains(&b)
+}
+
+fn after_blanks(data: &[u8], mut at: usize) -> usize {
+    while data.get(at).is_some_and(|b| blank(*b)) {
+        at += 1;
+    }
+    at
+}
+
+/// Where a string in brackets ends that begins at `at`.
+fn after_string(data: &[u8], at: usize) -> Option<usize> {
+    let (mut i, mut depth) = (at, 0_usize);
+    loop {
+        match data.get(i)? {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+        if depth == 0 {
+            return Some(i);
+        }
+    }
+}
+
+/// Where the value ends that begins at `at`: a name, number, text, list,
+/// dictionary or the name of another part.
+pub fn after_value(data: &[u8], at: usize) -> Option<usize> {
+    let rest = data.get(at..)?;
+    match rest.first()? {
+        b'(' => after_string(data, at),
+        b'<' if rest.get(1) != Some(&b'<') => Some(at + rest.iter().position(|b| *b == b'>')? + 1),
+        b'<' | b'[' => {
+            // Lists and dictionaries within each other, without going down.
+            let (mut i, mut depth) = (at, 0_usize);
+            loop {
+                let pair = (data.get(i)?, data.get(i + 1));
+                match pair {
+                    (b'(', _) => {
+                        i = after_string(data, i)?;
+                        continue;
+                    }
+                    (b'<', Some(b'<')) => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    (b'>', Some(b'>')) => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    (b'[', _) => depth += 1,
+                    (b']', _) => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        first => {
+            let word = |from: usize| {
+                let mut end = from + 1;
+                while data.get(end).is_some_and(|b| !special(*b)) {
+                    end += 1;
+                }
+                end
+            };
+            let end = word(at);
+            // `12 0 R` is one value.
+            if first.is_ascii_digit() {
+                let second = after_blanks(data, end);
+                if data.get(second).is_some_and(u8::is_ascii_digit) {
+                    let last = after_blanks(data, word(second));
+                    let ends = data.get(last + 1).is_none_or(|b| special(*b));
+                    if data.get(last) == Some(&b'R') && ends {
+                        return Some(last + 1);
+                    }
+                }
+            }
+            Some(end)
+        }
+    }
+}
+
+/// The entries of the dictionary at the beginning of a part: where each name
+/// and its value begins and ends.
+fn entries(part: &[u8]) -> Vec<(usize, usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = after_blanks(part, 0) + 2;
+    loop {
+        at = after_blanks(part, at);
+        if part.get(at) != Some(&b'/') {
+            return out;
+        }
+        let Some(name) = after_value(part, at) else {
+            return out;
+        };
+        let from = after_blanks(part, name);
+        let Some(to) = after_value(part, from) else {
+            return out;
+        };
+        out.push((at, name, from, to));
+        at = to;
+    }
+}
+
+/// What the dictionary at the beginning of a part says about a name, which is
+/// given without its `/`.
+pub fn get<'p>(part: &'p [u8], name: &str) -> Option<&'p [u8]> {
+    entries(part)
+        .into_iter()
+        .find(|(from, to, ..)| &part[from + 1..*to] == name.as_bytes())
+        .map(|(_, _, from, to)| &part[from..to])
+}
+
+/// The number of the part that a value names.
+pub fn named(value: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(value).ok()?;
+    text.strip_suffix(" 0 R")?.trim().parse().ok()
+}
+
+/// The dictionary with another value for a name; `None` takes it away.
+pub fn set(part: &[u8], name: &str, value: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(part.len() + name.len() + value.map_or(0, <[u8]>::len) + 8);
+    let begin = after_blanks(part, 0) + 2;
+    let old = entries(part)
+        .into_iter()
+        .find(|(from, to, ..)| &part[from + 1..*to] == name.as_bytes())
+        .map(|(from, .., to)| (from, to));
+    out.extend_from_slice(&part[..begin]);
+    if let Some(value) = value {
+        out.push(b'/');
+        out.extend_from_slice(name.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(value);
+    }
+    match old {
+        Some((from, to)) => {
+            out.extend_from_slice(&part[begin..from]);
+            out.extend_from_slice(&part[to..]);
+        }
+        None => out.extend_from_slice(&part[begin..]),
+    }
+    out
+}
+
+/// A text as it is written in a PDF.
+pub fn text(s: &str) -> String {
+    use std::fmt::Write;
+    if s.bytes().all(|b| (32..127).contains(&b)) {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('(');
+        for c in s.chars() {
+            if matches!(c, '(' | ')' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push(')');
+        return out;
+    }
+    let mut out = String::from("<FEFF");
+    for unit in s.encode_utf16() {
+        let _ = write!(out, "{unit:04X}");
+    }
+    out.push('>');
+    out
+}
+
+/// A name with everything in it that is not a plain letter written as a
+/// number.
+pub fn name(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("/");
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "#{b:02X}");
+        }
+    }
+    out
+}
+
+fn find_last(data: &[u8], what: &[u8]) -> Option<usize> {
+    data.windows(what.len()).rposition(|w| w == what)
+}
+
+fn number(data: &[u8], at: usize) -> Option<(usize, usize)> {
+    let from = after_blanks(data, at);
+    let mut to = from;
+    while data.get(to).is_some_and(u8::is_ascii_digit) {
+        to += 1;
+    }
+    let n = std::str::from_utf8(data.get(from..to)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    Some((n, to))
+}
+
+impl<'a> Revision<'a> {
+    /// Takes a file apart.
+    pub fn read(pdf: &'a [u8]) -> Option<Self> {
+        let start = find_last(pdf, b"startxref")?;
+        let (table, _) = number(pdf, start + 9)?;
+        let mut at = table.checked_add(4)?;
+        if pdf.get(table..at)? != b"xref" {
+            return None;
+        }
+        let mut places = Vec::new();
+        loop {
+            at = after_blanks(pdf, at);
+            if pdf.get(at..)?.starts_with(b"trailer") {
+                break;
+            }
+            let (first, next) = number(pdf, at)?;
+            let (count, next) = number(pdf, next)?;
+            at = next;
+            for i in 0..count {
+                let (place, next) = number(pdf, at)?;
+                let (_, next) = number(pdf, next)?;
+                let kind = after_blanks(pdf, next);
+                if pdf.get(kind)? == &b'n' {
+                    places.push((place, u32::try_from(first + i).ok()?));
+                }
+                at = kind + 1;
+            }
+        }
+        let from = after_blanks(pdf, at + 7);
+        let trailer = pdf.get(from..after_value(pdf, from)?)?.to_vec();
+        places.sort_unstable();
+        let header = pdf.get(..places.first()?.0)?;
+        let mut parts = BTreeMap::new();
+        for (i, (place, id)) in places.iter().enumerate() {
+            let end = places.get(i + 1).map_or(table, |p| p.0);
+            let whole = pdf.get(*place..end)?;
+            let (n, at) = number(whole, 0)?;
+            let (_, at) = number(whole, at)?;
+            let at = after_blanks(whole, at);
+            if n != *id as usize || !whole.get(at..)?.starts_with(b"obj") {
+                return None;
+            }
+            let from = after_blanks(whole, at + 3);
+            let to = find_last(whole, b"endobj")?;
+            let to = whole[..to].iter().rposition(|b| !blank(*b))? + 1;
+            parts.insert(*id, Cow::Borrowed(whole.get(from..to)?));
+        }
+        Some(Self {
+            header,
+            parts,
+            trailer,
+        })
+    }
+
+    /// A part by its number.
+    pub fn part(&self, id: u32) -> Option<&[u8]> {
+        self.parts.get(&id).map(AsRef::as_ref)
+    }
+
+    /// The number of the part that a part names with `key`.
+    pub fn leads_to(&self, id: u32, key: &str) -> Option<u32> {
+        named(get(self.part(id)?, key)?)
+    }
+
+    /// The number of the part that all others hang on.
+    pub fn catalog(&self) -> Option<u32> {
+        named(get(&self.trailer, "Root")?)
+    }
+
+    /// Puts a part in the place of another.
+    pub fn replace(&mut self, id: u32, part: Vec<u8>) {
+        self.parts.insert(id, Cow::Owned(part));
+    }
+
+    /// Sets a value in the dictionary of a part.
+    pub fn set(&mut self, id: u32, name: &str, value: &str) -> Option<()> {
+        let changed = set(self.part(id)?, name, Some(value.as_bytes()));
+        self.replace(id, changed);
+        Some(())
+    }
+
+    /// Adds a part and gives back its number.
+    pub fn add(&mut self, part: Vec<u8>) -> u32 {
+        let id = self.parts.keys().next_back().map_or(1, |n| n + 1);
+        self.replace(id, part);
+        id
+    }
+
+    /// Takes a part away.
+    pub fn remove(&mut self, id: u32) {
+        self.parts.remove(&id);
+    }
+
+    /// Writes the file.
+    pub fn write(&self) -> Vec<u8> {
+        let size: usize = self.parts.values().map(|p| p.len() + 48).sum();
+        let mut out = Vec::with_capacity(self.header.len() + size + self.trailer.len() + 64);
+        out.extend_from_slice(self.header);
+        let count = self.parts.keys().next_back().map_or(1, |n| n + 1);
+        let mut places = vec![None; count as usize];
+        for (id, part) in &self.parts {
+            places[*id as usize] = Some(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(part);
+            out.extend_from_slice(b"\nendobj\n\n");
+        }
+        let table = out.len();
+        out.extend_from_slice(format!("xref\n0 {count}\n").as_bytes());
+        // Numbers that are not used form a chain that ends where it began.
+        let mut free = 0;
+        let mut rows = Vec::with_capacity(places.len());
+        for (id, place) in places.iter().enumerate().rev() {
+            rows.push(match place {
+                Some(place) => format!("{place:010} 00000 n \n"),
+                None => {
+                    let row = format!("{free:010} {:05} f \n", if id == 0 { 65535 } else { 0 });
+                    free = id;
+                    row
+                }
+            });
+        }
+        for row in rows.iter().rev() {
+            out.extend_from_slice(row.as_bytes());
+        }
+        let trailer = set(&self.trailer, "Size", Some(count.to_string().as_bytes()));
+        out.extend_from_slice(b"trailer\n");
+        out.extend_from_slice(&trailer);
+        out.extend_from_slice(format!("\nstartxref\n{table}\n%%EOF").as_bytes());
+        out
+    }
+}

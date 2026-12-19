@@ -330,6 +330,12 @@ struct Exporter {
     anchors: HashMap<Arc<str>, (usize, Point)>,
     /// Links found on the current page: area corners in page coordinates.
     links: Vec<([Point; 4], Destination, usize)>,
+    /// The fields of the form, and those found on the current page with the
+    /// corners of their places.
+    fields: Vec<Arc<crate::field::Placed>>,
+    found_fields: Vec<([Point; 4], usize, usize)>,
+    /// Whether fields are only drawn.
+    flat: bool,
     structure: Structure,
     /// The size of the current page.
     page: Size,
@@ -977,6 +983,21 @@ impl Exporter {
                     let node = self.structure.link(place, *id);
                     self.links.push((corners, dest.clone(), node));
                 }
+                Item::Field(field) => {
+                    let look = field.looks.get(field.now);
+                    if self.flat || self.structure.bare {
+                        if let Some(look) = look {
+                            self.frame(surface, look, p, ts, place, depth + 1)?;
+                        }
+                        continue;
+                    }
+                    let Size { w, h } = field.size;
+                    let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+                        .map(|(x, y)| ts.apply(p + Point::new(x, y)));
+                    let node = self.structure.field(place);
+                    self.found_fields.push((corners, self.fields.len(), node));
+                    self.fields.push(field.clone());
+                }
                 Item::Anchor(_) | Item::Note(_) | Item::Line(..) => {}
             }
         }
@@ -1048,6 +1069,7 @@ pub fn check(doc: &crate::model::Document, listed: bool, cx: &mut crate::decode:
         check_standard(&doc.pdf, cx);
         check_attachments(&doc.pdf, listed, cx);
     });
+    crate::field::check_all(doc, cx);
     let standards = &doc.pdf.standard.0;
     let ua = crate::model::PdfStandard::Ua1;
     if doc.info.date.is_none()
@@ -1413,6 +1435,9 @@ pub fn export_pdf(
         images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),
         links: Vec::new(),
+        fields: Vec::new(),
+        found_fields: Vec::new(),
+        flat: setup.flat_fields,
         structure: Structure::new(&clean(lang)),
         page: Size::ZERO,
         may_smooth: setup.e_invoice.is_none()
@@ -1491,7 +1516,56 @@ pub fn export_pdf(
                 kpage.add_annotation(annotation);
             }
         }
+        for (corners, number, node) in std::mem::take(&mut ex.found_fields) {
+            let x = corners.map(|p| p.x);
+            let y = corners.map(|p| p.y);
+            let Some(rect) = Rect::from_ltrb(
+                least(&x) as f32,
+                least(&y) as f32,
+                most(&x) as f32,
+                most(&y) as f32,
+            ) else {
+                continue;
+            };
+            let place = format!("{}{number}", super::form::PLACE);
+            let target = Target::Action(Action::Link(LinkAction::new(place)));
+            let field = &ex.fields[number].field;
+            let words = field.description.as_deref().unwrap_or(&field.name);
+            let link = LinkAnnotation::new(rect, target);
+            let annotation = Annotation::new_link(link, Some(clean(words)));
+            if tagged {
+                let id = kpage.add_tagged_annotation(annotation);
+                ex.structure.add(node, id);
+            } else {
+                kpage.add_annotation(annotation);
+            }
+        }
         kpage.finish();
+    }
+    // What the fields look like is drawn on pages of its own, which are taken
+    // out again afterwards.
+    for field in ex.fields.clone() {
+        for look in &field.looks {
+            let mut kpage = document.start_page_with(
+                PageSettings::from_wh(field.size.w as f32, field.size.h as f32)
+                    .ok_or_else(|| PdfError("a field has no size".into()))?,
+            );
+            let mut surface = kpage.surface();
+            ex.page = field.size;
+            ex.structure.bare = true;
+            let drawn = ex.frame(
+                &mut surface,
+                look,
+                Point::ZERO,
+                Transform::IDENTITY,
+                Structure::root(),
+                0,
+            );
+            ex.structure.bare = false;
+            surface.finish();
+            drawn?;
+            kpage.finish();
+        }
     }
 
     // Places that others can lead to, as with `report.pdf#results`.
@@ -1616,6 +1690,12 @@ pub fn export_pdf(
         }
         other => PdfError(format!("{other:?}").chars().take(300).collect()),
     })?;
+    let pdf = if ex.fields.is_empty() {
+        pdf
+    } else {
+        super::form::make(&pdf, &ex.fields)
+            .ok_or_else(|| PdfError("the fields of the form could not be written".into()))?
+    };
     match invoice {
         None => Ok(pdf),
         Some(profile) => einvoice::mark(&pdf, profile).ok_or_else(|| {

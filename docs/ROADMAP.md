@@ -91,7 +91,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] HTML
 
 ## 9. Beyond typesetting
-- [ ] Form fields to fill in
+- [x] Form fields to fill in: text, boxes, buttons, choices, lists and room for signatures; also in PDF/A and PDF/UA
 - [ ] Digital signatures
 - [ ] Encryption with passwords and permissions
 - [x] Watermarks
