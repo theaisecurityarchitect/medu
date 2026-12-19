@@ -353,6 +353,8 @@ pub struct Engine<'a> {
     pub caption: Option<usize>,
     /// Whether pictures are part of a figure that is described as a whole.
     pub in_figure: bool,
+    /// By how much diagrams in a figure are to be lower than they could be.
+    pub less: Abs,
     /// The last number given to an element.
     elements: u64,
     /// The font for formulas, once it is known.
@@ -407,6 +409,7 @@ impl<'a> Engine<'a> {
             balancing: false,
             caption: None,
             in_figure: false,
+            less: 0.0,
             elements: 0,
             math_font: None,
             measured: HashMap::new(),
@@ -667,6 +670,47 @@ impl<'a> Engine<'a> {
         made
     }
 
+    /// Draws a diagram and gives the name it is known by as a picture.
+    pub fn diagram(&mut self, parsed: &std::sync::Arc<crate::diagram::Parsed>) -> Result<String> {
+        // No file can have such a name.
+        let name = format!("\u{1}diagram {}", parsed.number);
+        if !self.pictures.contains_key(&name) {
+            let until = self.limits.max_time.map(|max| self.started + max);
+            let mut notes = Vec::new();
+            let svg = parsed
+                .svg(until, &mut |note| notes.push(note))
+                .map_err(|e| Error::Image(format!("a diagram cannot be drawn: {e}")))?;
+            for note in notes {
+                self.warn(note);
+            }
+            self.drawn(name.clone(), "diagram".into(), svg)?;
+        }
+        Ok(name)
+    }
+
+    /// Reads a drawing and remembers it as a picture under a key.
+    fn drawn(
+        &mut self,
+        key: String,
+        shown: String,
+        data: crate::image::FileBytes,
+    ) -> Result<std::sync::Arc<crate::image::Picture>> {
+        let drawing = crate::drawing::read(self, &data, &shown)?;
+        let size = drawing.frame.size;
+        let picture = std::sync::Arc::new(crate::image::Picture {
+            name: shown,
+            data,
+            format: crate::image::ImageFormat::Svg,
+            width: size.w.round().max(1.0) as u32,
+            height: size.h.round().max(1.0) as u32,
+            dpi: 96.0,
+            turn: 1,
+            drawing: Some(drawing),
+        });
+        self.pictures.insert(key, picture.clone());
+        Ok(picture)
+    }
+
     /// The picture a source names: a file handed over, or a `data:`
     /// address.
     pub fn picture(&mut self, src: &str) -> Result<std::sync::Arc<crate::image::Picture>> {
@@ -676,20 +720,7 @@ impl<'a> Engine<'a> {
         let shown: String = src.chars().take(60).collect();
         let data = self.files.resolve(src).map_err(Error::Image)?;
         if crate::drawing::is_svg(&data) {
-            let drawing = crate::drawing::read(self, &data, &shown)?;
-            let size = drawing.frame.size;
-            let picture = std::sync::Arc::new(crate::image::Picture {
-                name: shown,
-                data,
-                format: crate::image::ImageFormat::Svg,
-                width: size.w.round().max(1.0) as u32,
-                height: size.h.round().max(1.0) as u32,
-                dpi: 96.0,
-                turn: 1,
-                drawing: Some(drawing),
-            });
-            self.pictures.insert(src.to_owned(), picture.clone());
-            return Ok(picture);
+            return self.drawn(src.to_owned(), shown, data);
         }
         let (format, width, height, dpi) =
             crate::image::probe(&data).map_err(|e| Error::Image(format!("\"{shown}\": {e}")))?;

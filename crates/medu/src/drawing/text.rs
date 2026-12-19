@@ -6,6 +6,7 @@ use std::sync::Arc;
 use roxmltree::Node;
 
 use super::{Look, Own, Reader, css, measure, put, tag};
+use crate::font::FontBook;
 use crate::frame::{Frame, Item};
 use crate::geom::{Length, Point, Transform};
 use crate::layout::Result;
@@ -23,6 +24,10 @@ pub(super) enum Anchor {
     Middle,
     End,
 }
+
+/// How far upright letters lean where a font has no italic ones, as a share
+/// of their height.
+const SLANT: f64 = 0.2;
 
 /// The properties of letters.
 #[derive(Debug, Clone)]
@@ -70,16 +75,27 @@ impl Default for Type {
     }
 }
 
-fn families(text: &str) -> Arc<[String]> {
+/// The fonts a list names. The names behind the first one that is there are
+/// only a help for places where it is not, so nothing is said about them.
+fn families(text: &str, book: &FontBook) -> Arc<[String]> {
     let mut out: Vec<String> = Vec::new();
+    let mut found = false;
     for one in text.split(',').take(32) {
         let name = one.trim().trim_matches(['"', '\'']).trim();
-        match name.to_ascii_lowercase().as_str() {
-            "" | "sans-serif" | "cursive" | "fantasy" | "system-ui" | "-apple-system" => {}
-            "serif" => out.push("Libertinus Serif".into()),
-            "monospace" | "ui-monospace" => out.push("DejaVu Sans Mono".into()),
-            _ => out.push(name.to_owned()),
+        let (name, kind) = match name.to_ascii_lowercase().as_str() {
+            "" | "cursive" | "fantasy" => continue,
+            "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" => {
+                ("Liberation Sans", true)
+            }
+            "serif" | "ui-serif" => ("Libertinus Serif", true),
+            "monospace" | "ui-monospace" => ("DejaVu Sans Mono", true),
+            _ => (name, false),
+        };
+        let there = book.has_family(name);
+        if there || !(found || kind) {
+            out.push(name.to_owned());
         }
+        found |= there;
     }
     if out.is_empty() {
         return Style::default().fonts;
@@ -118,13 +134,13 @@ fn weight(text: &str, now: u16) -> Option<u16> {
 
 impl Type {
     /// Takes over what an element says.
-    pub(super) fn read(&mut self, own: &Own) {
+    pub(super) fn read(&mut self, own: &Own, book: &FontBook) {
         let outer = self.size;
         // The short form says everything about the font at once; only what
         // weighs more than it changes that again.
         let short = own.place("font", |v| {
             let mut all = self.clone();
-            all.short(v, outer).then_some(all)
+            all.short(v, outer, book).then_some(all)
         });
         let now = self.weight;
         let over = match short {
@@ -139,7 +155,7 @@ impl Type {
         {
             self.size = v;
         }
-        if let Some((i, v)) = own.place("font-family", |v| Some(families(v)))
+        if let Some((i, v)) = own.place("font-family", |v| Some(families(v, book)))
             && i <= over
         {
             self.fonts = v;
@@ -226,7 +242,7 @@ impl Type {
     }
 
     /// The property `font`, such as `italic bold 12px/1.5 Georgia, serif`.
-    fn short(&mut self, text: &str, outer: f64) -> bool {
+    fn short(&mut self, text: &str, outer: f64, book: &FontBook) -> bool {
         let mut rest = text.trim();
         (self.italic, self.weight) = (false, 400);
         for _ in 0..8 {
@@ -240,7 +256,7 @@ impl Type {
                 self.weight = w;
             } else if let Some(v) = size(word.split('/').next().unwrap_or(word), outer) {
                 self.size = v;
-                self.fonts = families(after);
+                self.fonts = families(after, book);
                 return true;
             }
             rest = after;
@@ -579,11 +595,30 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
         if run.look.type_.size <= 0.0 {
             return Ok(Frame::default());
         }
-        let style = run.look.type_.style();
+        let mut style = run.look.type_.style();
+        // A font without italic letters has its upright ones slanted, as
+        // browsers do it.
+        let font = self.engine.fonts.select_first(&style.fonts, style.face());
+        let slant = style.italic && font.is_some_and(|f| !f.slants());
+        if slant {
+            Rc::make_mut(&mut style).italic = false;
+        }
         let nodes = [model::Node::Text(run.text.as_str().into())];
         let lines = layout_par(self.engine, &nodes, &style, f64::INFINITY, false, false)?;
         let mut line = lines.into_iter().next().unwrap_or_default();
         with_spaces(&mut line, 0);
+        if slant {
+            let (size, baseline) = (line.size, line.baseline());
+            let mut outer = Frame::new(size);
+            outer.baseline = Some(baseline);
+            let transform = Transform {
+                kx: -SLANT,
+                tx: SLANT * baseline,
+                ..Transform::IDENTITY
+            };
+            super::put(&mut outer, line, transform, None, None);
+            line = outer;
+        }
         Ok(line)
     }
 }

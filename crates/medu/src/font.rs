@@ -533,8 +533,12 @@ const BUNDLED: &[&[u8]] = &[
     include_bytes!("../fonts/DejaVuSansMono-Oblique.ttf"),
     include_bytes!("../fonts/DejaVuSansMono-Bold.ttf"),
     include_bytes!("../fonts/DejaVuSansMono-BoldOblique.ttf"),
-    include_bytes!("../fonts/NewCMMath-Regular.otf"),
+    MATH,
 ];
+
+/// The font for formulas.
+#[cfg(feature = "bundled-fonts")]
+pub(crate) const MATH: &[u8] = include_bytes!("../fonts/NewCMMath-Regular.otf");
 
 impl FontBook {
     /// A book without fonts.
@@ -550,6 +554,11 @@ impl FontBook {
         #[cfg(feature = "bundled-fonts")]
         for data in BUNDLED {
             let bytes: FontBytes = Arc::new(*data);
+            book.add_bytes(bytes);
+        }
+        #[cfg(all(feature = "bundled-fonts", feature = "diagrams"))]
+        for data in iteru::font::bundled_files() {
+            let bytes: FontBytes = Arc::new(data);
             book.add_bytes(bytes);
         }
         book

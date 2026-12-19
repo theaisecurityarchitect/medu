@@ -2292,6 +2292,27 @@ impl Chart {
 }
 
 object! {
+    /// A diagram of nodes and connections, such as a flowchart.
+    pub struct Diagram {
+        /// The diagram in the Mermaid notation, or as an object.
+        pub source: crate::diagram::DiagramSource,
+        /// The width. By default the diagram's own, at most the width available.
+        pub width: Sizing,
+        /// The height. By default it follows from the width.
+        pub height: Sizing,
+        /// A description for those who cannot see it. By default the title and description in the diagram.
+        pub alt: Option<String>,
+        /// Where the diagram stands if it is narrower than the space.
+        pub align: Option<Align>,
+        /// The space above.
+        pub above: Option<Length>,
+        /// The space below.
+        pub below: Option<Length>,
+    }
+    required(source)
+}
+
+object! {
     /// A QR code or bar code.
     pub struct Barcode {
         /// What it says. "qr", "datamatrix", "aztec" and "pdf417" hold any text; "code128" holds letters, digits and simple signs, "code39" only capitals, and "itf" digits. "ean13", "ean8", "upca" and "itf14" are numbers, with or without their check digit. The kinds of GS1 take parts with their identifiers in brackets: "(01)04012345678901(10)AB1".
@@ -3176,6 +3197,7 @@ pub enum Node {
     Image(Image),
     Barcode(Barcode, std::sync::Arc<crate::barcode::Symbol>),
     Chart(Box<Chart>),
+    Diagram(Diagram, std::sync::Arc<crate::diagram::Parsed>),
     Math(InlineMath, std::sync::Arc<crate::math::Formula>),
     Equation(Box<Equation>, std::sync::Arc<crate::math::Formula>),
     Repeat(Repeat),
@@ -3269,6 +3291,7 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("image", "A picture."),
     ("chart", "A chart of numbers."),
     ("barcode", "A QR code or bar code."),
+    ("diagram", "A diagram of nodes and connections."),
     ("math", "A formula in a line of text."),
     ("equation", "A formula on a line of its own."),
     ("repeat", "Content repeated across the rest of a line."),
@@ -3623,6 +3646,19 @@ impl Node {
                     return None;
                 }
                 Self::Chart(Box::new(chart))
+            }
+            "diagram" => {
+                let d: Diagram = decode_map(m, cx);
+                if !matches!(m.get("source"), Some(Value::String(_) | Value::Object(_))) {
+                    return None;
+                }
+                match crate::diagram::Parsed::read(&d.source) {
+                    Ok(parsed) => Self::Diagram(d, std::sync::Arc::new(parsed)),
+                    Err(message) => {
+                        cx.key("source", |cx| cx.error(message, None));
+                        return None;
+                    }
+                }
             }
             "barcode" => {
                 let b: Barcode = decode_map(m, cx);
@@ -4047,6 +4083,7 @@ impl Decode for Node {
             el!("title", Title);
             el!("code", Code);
             el!("barcode", Barcode);
+            el!("diagram", Diagram);
             el!("chart", Chart);
             el!("math", InlineMath);
             el!("equation", Equation);

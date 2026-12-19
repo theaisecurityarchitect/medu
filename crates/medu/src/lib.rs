@@ -17,6 +17,7 @@ pub mod bib;
 mod border;
 pub mod curve;
 pub mod decode;
+pub mod diagram;
 mod drawing;
 pub mod export;
 pub mod font;
@@ -386,6 +387,8 @@ pub fn expand(
                     _ => at.text.into(),
                 })
             }),
+            // Braces draw hexagons in a diagram.
+            raw: Some(&|at| at.key == "source" && at.kind == Some("diagram")),
             every: Some(&|at| at.key == "tex"),
             ..medu_template::Rules::default()
         };

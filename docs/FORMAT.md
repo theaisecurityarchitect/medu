@@ -584,6 +584,66 @@ the `series` gives one number for each label, or `null` where there is none.
 - `alt` describes the chart for those who cannot see it. Without one, all its
   numbers are the description.
 
+## Diagrams
+
+Boxes and arrows, sequences, time plans, mind maps and some thirty other kinds
+are drawn by Iteru, the sister project of Medu. `source` takes the notation of
+Mermaid:
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "figure", "caption": "How an order is handled", "content": [
+      { "type": "diagram",
+        "alt": "An order is shipped if the goods are in stock, else they are reordered first.",
+        "source": "flowchart LR\n  A[Order] --> B{In stock?}\n  B -->|yes| C[Ship]\n  B -->|no| D[Reorder]\n  D --> C" }
+    ]},
+    { "type": "diagram", "width": "60%", "align": "center", "alt": "A customer orders, the shop confirms.",
+      "source": "sequenceDiagram\n  Customer->>Shop: Order\n  Shop-->>Customer: Confirmation" }
+  ]
+}
+```
+
+or the same as an object, in the JSON of Iteru (`docs/JSON.md` there). Its
+`"iteru": 1` may be left out. This form is the one for data, because
+placeholders are filled in as everywhere; in the text form nothing is filled
+in, as `{{` draws a hexagon there.
+
+```json
+{
+  "medu": 1,
+  "data": { "boss": "A. Example" },
+  "content": [
+    { "type": "diagram", "alt": "Who reports to whom", "source": {
+      "kind": "flowchart", "direction": "TB",
+      "nodes": [
+        { "id": "boss", "label": "{{boss}}" },
+        { "id": "sales", "label": "Sales" },
+        { "id": "tech", "label": "Engineering" }
+      ],
+      "edges": [ { "from": "boss", "to": "sales" }, { "from": "boss", "to": "tech" } ]
+    } }
+  ]
+}
+```
+
+A diagram has its own size, 96 units to the inch, and is made smaller where it
+does not fit, so that a heading before it and a caption stay on its page.
+`width` and `height` are the most it may take; its proportions stay. `align`,
+`above` and `below` work as for pictures. `alt` describes it for those who
+cannot see it; without it, `accTitle` and `accDescr` of the diagram do, or its
+title.
+
+The words are text in the PDF, set in Liberation Sans, which Iteru measures
+them with; formulas between `$$` are outlines. A font without italic letters
+has its upright ones slanted in a diagram. Links in a diagram do not lead
+anywhere, and it loads nothing: icons and pictures have to be written into it.
+A mistake is reported with the line and column in `source`. A diagram may have
+1 MB of text, 2000 nodes and 4000 edges, and 20 seconds to be drawn within the
+time of the document. For numbers, see [Charts](#charts), which take the
+fonts and colours of the document.
+
 ## Formulas
 
 Formulas are written in the notation of LaTeX. `math` is a formula in a line of
@@ -725,7 +785,9 @@ and patterns, clipping and masks, opacity and the mixing of colours, text with
 `tspan` and `textLength`, style sheets with the usual selectors, `!important`
 and `@media` (a page counts as a light screen), and the common filters (blur,
 shadow, colours, offset, merging; these become pixels). Text uses the fonts
-Medu was given, not those of the computer or of the drawing. Left out with a
+Medu was given, not those of the computer or of the drawing; `sans-serif` is
+Liberation Sans, and where a font has no italic letters the upright ones are
+slanted. Left out with a
 warning are text along a path or from top to bottom, letters turned one by one,
 HTML in a drawing, the basic shapes of CSS, variables of CSS, and rarer filters
 and selectors; scripts and animations are ignored. A picture in an SVG has to

@@ -61,7 +61,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Gradients: linear, radial, conic
 - [x] Tilings: stripes, grid, dots and checks, and content of one's own
 - [x] Charts: bar, stacked, line, area, pie, scatter, with axes, legends and accessible descriptions
-- [ ] Diagrams of nodes and connections: not drawn by Medu; they are to come from the sister project iteru
+- [x] Diagrams of nodes and connections, sequences, time plans and the other kinds of Mermaid, drawn by the sister project Iteru; as text or JSON
 - [x] QR codes, Data Matrix, Aztec and PDF417; bar codes Code 128, Code 39, EAN-13, EAN-8, UPC-A, ITF, ITF-14 and GS1-128, with their digits; all kinds and sizes were read back by the scanner of macOS
 
 ## 6. Mathematics

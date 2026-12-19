@@ -58,10 +58,18 @@ as a Typst source that describes the same pages. Typst is the yardstick
 during development: `tools/compare` renders both PDFs and counts the pixels
 that differ. Typst is not part of Medu and is not shipped with it.
 
+## Building
+
+Medu expects the repository of its sister project Iteru, which draws the
+diagrams, in a folder beside its own (`../iteru`). Cargo asks for it even when
+the feature `diagrams` is off.
+
 ## Fonts
 
 Medu carries Libertinus Serif (SIL Open Font License), DejaVu Sans Mono
 (Bitstream Vera and DejaVu licence) and New Computer Modern Math (GUST Font
 License), about 4.4 MB together; see `crates/medu/fonts`. Building without
-the `bundled-fonts` feature leaves them out. Further fonts are handed over as
+the `bundled-fonts` feature leaves them out. Diagrams bring Liberation Sans
+along (SIL Open Font License, about 820 KB); it belongs to the feature
+`diagrams`. Further fonts are handed over as
 files; Medu never looks for fonts on the system.

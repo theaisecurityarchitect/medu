@@ -611,7 +611,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
     /// The look of an element whose surroundings look like `outer`.
     fn look(&self, outer: &Look, own: &Own) -> Look {
         let mut look = outer.clone();
-        look.type_.read(own);
+        look.type_.read(own, self.engine.fonts);
         let em = look.type_.size;
         if let Some(c) = own.read("color", css::color) {
             look.color = c;

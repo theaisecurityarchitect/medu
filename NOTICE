@@ -28,4 +28,6 @@ were written after Typst's source and keep its constants and order of steps:
 Where words of Thai, Lao, Khmer and Burmese end is found with the models of
 ICU4X (icu_segmenter, Unicode License v3), in crates/medu/src/layout/words.rs.
 
+Diagrams are drawn by the sister project Iteru, which has a NOTICE of its own.
+
 The bundled fonts have their own licences; see crates/medu/fonts/README.md.

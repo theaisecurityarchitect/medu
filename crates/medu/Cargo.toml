@@ -9,13 +9,17 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["bundled-fonts"]
+default = ["bundled-fonts", "diagrams"]
 # Ship Libertinus Serif, DejaVu Sans Mono and New Computer Modern Math
 # inside the library (about 4.4 MB).
 bundled-fonts = []
+# Diagrams of nodes and connections, drawn by the sister project iteru, with
+# Liberation Sans, the font it measures them with (about 820 KB).
+diagrams = ["dep:iteru"]
 
 [dependencies]
 medu-template = { path = "../medu-template", version = "0.0.1" }
+iteru = { path = "../../../iteru/crates/iteru", version = "0.0.1", default-features = false, optional = true }
 serde_json = "1"
 krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
 harfrust = "0.16.2"

@@ -440,6 +440,7 @@ macro_rules! inside {
             | Node::Curve(_)
             | Node::Image(_)
             | Node::Barcode(..)
+            | Node::Diagram(..)
             | Node::Chart(_)
             | Node::Math(..)
             | Node::Equation(..)

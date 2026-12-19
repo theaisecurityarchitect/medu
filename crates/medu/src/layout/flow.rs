@@ -1940,6 +1940,45 @@ impl Flow<'_, '_, '_> {
                 let below = spacing_of(img.below, style);
                 self.single(frame, &st, above, below, false, idx)?;
             }
+            Node::Diagram(d, parsed) => {
+                // A diagram too high for the page is made smaller, so that
+                // what belongs with it, such as a heading, stays with it.
+                let full = self.child_regions().full;
+                let mut height = d.height;
+                let src = self.engine.diagram(parsed)?;
+                let stuck = self.stuck(spacing_of(d.above, style).0);
+                if full.is_finite()
+                    && matches!(d.height, Sizing::Auto)
+                    && stuck + self.engine.less > 0.0
+                {
+                    let room = Size::new(self.regions.width, full);
+                    let img = model::Image {
+                        src: src.clone(),
+                        width: d.width,
+                        ..Default::default()
+                    };
+                    let own = layout_image(self.engine, &img, style, room)?.size.h;
+                    let over = (own + stuck - full).max(0.0) + self.engine.less;
+                    if over > 0.0 && over < full / 2.0 && over < own {
+                        height = Sizing::Rel(crate::geom::Rel {
+                            ratio: 0.0,
+                            length: Length::pt(own - over),
+                        });
+                    }
+                }
+                let img = model::Image {
+                    src,
+                    width: d.width,
+                    height,
+                    fit: Some(model::ImageFit::Contain),
+                    alt: d.alt.clone().or_else(|| parsed.words.clone()),
+                    align: d.align,
+                    above: d.above,
+                    below: d.below,
+                    ..Default::default()
+                };
+                self.node(&Node::Image(img), style, idx)?;
+            }
             Node::Chart(chart) => {
                 let width = self.child_regions().width;
                 let frame = super::chart::layout_chart(self.engine, chart, style, width)?;
@@ -2122,8 +2161,26 @@ impl Flow<'_, '_, '_> {
         }
         let above = spacing_of(fig.above, style);
         let below = spacing_of(fig.below, style);
-        let (frame, st) = self.figure_frame(fig, style, self.regions.width)?;
+        let (mut frame, mut st) = self.figure_frame(fig, style, self.regions.width)?;
+        // Diagrams leave room for the caption, and for a heading before.
+        let full = self.child_regions().full;
+        let over = frame.size.h + self.stuck(above.0) - full;
+        if over > 0.0 && over < full / 2.0 && fig.content.0.iter().any(has_diagram) {
+            let before = std::mem::replace(&mut self.engine.less, over);
+            let again = self.figure_frame(fig, style, self.regions.width);
+            self.engine.less = before;
+            (frame, st) = again?;
+        }
         self.single(frame, &st, above, below, false, idx)
+    }
+
+    /// The height of what must stay with the next block, with the space
+    /// before that one.
+    fn stuck(&self, above: Abs) -> Abs {
+        match &self.sticky {
+            Some(s) => (self.used - s.used).max(0.0) + above,
+            None => 0.0,
+        }
     }
 
     /// A figure with its caption, and the style it is aligned by.
@@ -2931,6 +2988,11 @@ enum Drawing {
     Shown(Option<String>),
 }
 
+/// Whether a node is a diagram that chooses its size itself.
+fn has_diagram(node: &Node) -> bool {
+    matches!(node, Node::Diagram(d, _) if matches!(d.height, Sizing::Auto))
+}
+
 fn describe(nodes: &[Node]) -> Drawing {
     let (mut drawn, mut decoration, mut table) = (false, false, false);
     let mut words: Vec<&str> = Vec::new();
@@ -2948,6 +3010,11 @@ fn describe(nodes: &[Node]) -> Drawing {
             let alt = b.alt.as_deref().unwrap_or(&symbol.words);
             picture(Some(alt));
             words.extend(Some(alt.trim()).filter(|w| !w.is_empty()));
+        }
+        Node::Diagram(d, parsed) => {
+            let alt = d.alt.as_deref().or(parsed.words.as_deref());
+            picture(alt);
+            words.extend(alt.map(str::trim).filter(|w| !w.is_empty()));
         }
         Node::Chart(chart) => {
             let own = chart.words();
