@@ -2,6 +2,7 @@
 
 pub mod chart;
 pub mod cites;
+mod cjk;
 pub mod flow;
 pub mod grid;
 pub mod inline;
@@ -20,6 +21,9 @@ use crate::geom::Abs;
 use crate::model::{Node, RunningPick};
 use crate::numbering::Numbering;
 use crate::style::Style;
+
+/// The most places on the axes of variable fonts a document may use.
+const MAX_INSTANCES: usize = 1000;
 
 /// Why layout stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +319,10 @@ pub struct Engine<'a> {
     /// The lists of font families that were checked already, by their place.
     /// They are held on to, so that no other list can come to that place.
     font_lists: HashMap<usize, Arc<[String]>>,
+    /// Outlines of glyphs that lines along a text leave gaps for.
+    outlines: HashMap<(usize, u16), Arc<[crate::frame::PathItem]>>,
+    /// Variable fonts at the places that were asked for.
+    instances: HashMap<Vec<u64>, Font>,
     /// How many more bytes may be spent on outlines and repeated content.
     drawing_room: usize,
     /// Whether hidden content is being laid out.
@@ -385,6 +393,8 @@ impl<'a> Engine<'a> {
             measured: HashMap::new(),
             notes_placed: std::collections::HashSet::new(),
             font_lists: HashMap::new(),
+            instances: HashMap::new(),
+            outlines: HashMap::new(),
             drawing_room: DRAWING_ROOM,
             hidden: false,
         }
@@ -489,8 +499,36 @@ impl<'a> Engine<'a> {
             }
         }
         self.fonts
-            .select_first(&style.fonts, style.weight, style.italic)
+            .select_first(&style.fonts, style.face())
             .ok_or_else(|| Error::Font("no fonts are available".into()))
+            .map(|font| self.instance(font, style))
+    }
+
+    /// The font as this style wants it, if it is a variable one.
+    pub fn instance(&mut self, font: Font, style: &Style) -> Font {
+        let place = font.place_for(style.face(), style.size, &style.variations);
+        if place.is_empty() {
+            return font;
+        }
+        let key: Vec<u64> =
+            std::iter::once(font.id() as u64)
+                .chain(place.iter().flat_map(|(tag, value)| {
+                    [u64::from(u32::from_be_bytes(*tag)), value.to_bits()]
+                }))
+                .collect();
+        if let Some(known) = self.instances.get(&key) {
+            return known.clone();
+        }
+        if self.instances.len() >= MAX_INSTANCES {
+            self.warn(format!(
+                "more than {MAX_INSTANCES} variants of fonts are used; further ones look like the font itself"
+            ));
+            return font;
+        }
+        let id = self.fonts.fonts().len() + self.instances.len();
+        let made = font.at_place(place, id).unwrap_or(font);
+        self.instances.insert(key, made.clone());
+        made
     }
 
     /// The picture a source names: a file handed over, or a `data:`
@@ -527,6 +565,24 @@ impl<'a> Engine<'a> {
         });
         self.pictures.insert(src.to_owned(), picture.clone());
         Ok(picture)
+    }
+
+    /// The outline of a glyph in multiples of the font size; empty if it has
+    /// none.
+    pub fn outline(&mut self, font: &Font, id: u16) -> Arc<[crate::frame::PathItem]> {
+        let key = (font.id(), id);
+        if let Some(known) = self.outlines.get(&key) {
+            return known.clone();
+        }
+        if self.outlines.len() >= 10_000 {
+            self.outlines.clear();
+        }
+        let path: Arc<[_]> =
+            crate::export::draw::outline(font, harfrust::GlyphId::new(u32::from(id)))
+                .unwrap_or_default()
+                .into();
+        self.outlines.insert(key, path.clone());
+        path
     }
 
     /// The glyph and width of a hyphen in a font at a size.

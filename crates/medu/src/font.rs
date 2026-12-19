@@ -42,6 +42,9 @@ pub struct FontMetrics {
 pub struct FontInfo {
     /// The family name.
     pub family: String,
+    /// The same without words for a width or a weight at its end: many fonts
+    /// name each of their widths as a family of its own.
+    pub wider_family: String,
     /// The weight from 100 to 900.
     pub weight: u16,
     /// Whether the face is italic or oblique.
@@ -52,6 +55,55 @@ pub struct FontInfo {
     pub monospaced: bool,
 }
 
+impl FontInfo {
+    fn is_called(&self, family: &str) -> bool {
+        // Systems hide their own fonts by a dot in front.
+        let is = |name: &str| {
+            name.eq_ignore_ascii_case(family)
+                || name
+                    .strip_prefix('.')
+                    .is_some_and(|name| name.eq_ignore_ascii_case(family))
+        };
+        is(&self.family) || is(&self.wider_family)
+    }
+}
+
+/// The face a text asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Face {
+    /// The weight from 1 to 1000.
+    pub weight: u16,
+    /// Whether it is italic.
+    pub italic: bool,
+    /// The width; 1 is normal.
+    pub width: f64,
+}
+
+impl Face {
+    /// The upright face of normal weight and width.
+    pub const REGULAR: Self = Self {
+        weight: 400,
+        italic: false,
+        width: 1.0,
+    };
+}
+
+/// An axis along which a variable font changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Axis {
+    /// Its name, such as `wght`.
+    pub tag: [u8; 4],
+    /// The least value.
+    pub min: f64,
+    /// The greatest value.
+    pub max: f64,
+    /// The value of the font as it is.
+    pub default: f64,
+}
+
+/// Values on the axes of a variable font.
+pub type Place = Vec<([u8; 4], f64)>;
+
 struct FontInner {
     data: FontBytes,
     /// The parsed font, with its caches for shaping.
@@ -61,7 +113,12 @@ struct FontInner {
     info: FontInfo,
     metrics: FontMetrics,
     /// Sorted, non-overlapping ranges of covered code points.
-    coverage: Vec<(u32, u32)>,
+    coverage: Arc<[(u32, u32)]>,
+    axes: Arc<[Axis]>,
+    /// Where on the axes this instance lies; empty for the font as it is.
+    place: Place,
+    /// The number of the face in its book that this is an instance of.
+    base: usize,
 }
 
 /// One face of a font, ready for shaping and embedding.
@@ -102,6 +159,11 @@ impl Font {
         self.0.id
     }
 
+    /// The number of the face in its book, also for an instance of it.
+    pub fn base(&self) -> usize {
+        self.0.base
+    }
+
     /// Family and style.
     pub fn info(&self) -> &FontInfo {
         &self.0.info
@@ -110,6 +172,64 @@ impl Font {
     /// The metrics.
     pub fn metrics(&self) -> &FontMetrics {
         &self.0.metrics
+    }
+
+    /// Values on the axes of a variable font; empty for the font as it is.
+    pub fn place(&self) -> &[([u8; 4], f64)] {
+        &self.0.place
+    }
+
+    /// Where on the axes of this font a text of the given kind lies. Empty if
+    /// the font does not vary or is right as it is.
+    pub fn place_for(&self, face: Face, size: f64, set: &[([u8; 4], f64)]) -> Place {
+        let mut out = Place::new();
+        for axis in self.0.axes.iter() {
+            let by_hand = set.iter().find(|(tag, _)| *tag == axis.tag);
+            let has = |tag: &[u8; 4]| self.0.axes.iter().any(|a| a.tag == *tag);
+            let value = match (&axis.tag, by_hand) {
+                (_, Some((_, value))) => *value,
+                (b"wght", _) => f64::from(face.weight),
+                (b"wdth", _) => face.width * 100.0,
+                (b"opsz", _) => size,
+                (b"ital", _) if face.italic => 1.0,
+                (b"slnt", _) if face.italic && !has(b"ital") && !self.0.info.italic => {
+                    if axis.min < 0.0 { axis.min } else { axis.max }
+                }
+                _ => continue,
+            };
+            // Steps that nobody sees keep the number of instances small.
+            let value = (value.clamp(axis.min, axis.max) * 64.0).round() / 64.0;
+            if value != axis.default {
+                out.push((axis.tag, value));
+            }
+        }
+        out
+    }
+
+    /// The font at a place on its axes. `id` tells it from all others.
+    pub fn at_place(&self, place: Place, id: usize) -> Option<Self> {
+        let variations = place.iter().map(|(tag, value)| {
+            harfrust::font::variation::Variation::new(harfrust::Tag::new(tag), *value as f32)
+        });
+        let parsed = self
+            .0
+            .parsed
+            .instance_builder()
+            .variations(variations)
+            .build();
+        let metrics = measure(&parsed)?;
+        Some(Self(Arc::new(FontInner {
+            data: self.0.data.clone(),
+            parsed,
+            index: self.0.index,
+            id,
+            info: self.0.info.clone(),
+            metrics,
+            coverage: self.0.coverage.clone(),
+            axes: self.0.axes.clone(),
+            place,
+            base: self.0.base,
+        })))
     }
 
     /// Whether the face has a glyph for the character.
@@ -150,6 +270,44 @@ fn family_name(font: &harfrust::Font) -> Option<String> {
     None
 }
 
+/// A family name without the words for a style at its end.
+fn without_style(name: &str) -> &str {
+    const STYLES: &[&str] = &[
+        "thin",
+        "hairline",
+        "light",
+        "book",
+        "regular",
+        "medium",
+        "bold",
+        "black",
+        "heavy",
+        "italic",
+        "oblique",
+        "condensed",
+        "compressed",
+        "narrow",
+        "extended",
+        "expanded",
+        "wide",
+    ];
+    const DEGREES: &[&str] = &["extra", "semi", "demi", "ultra"];
+    let mut rest = name;
+    while let Some((before, word)) = rest.rsplit_once([' ', '-', '_']) {
+        let word = word.to_ascii_lowercase();
+        let plain = DEGREES
+            .iter()
+            .find_map(|d| word.strip_prefix(d))
+            .unwrap_or(&word);
+        let known = STYLES.contains(&plain) || (plain.is_empty() && rest.len() < name.len());
+        if !known || before.trim().is_empty() {
+            break;
+        }
+        rest = before.trim_end();
+    }
+    rest
+}
+
 fn coverage(font: &harfrust::Font) -> Vec<(u32, u32)> {
     let mut points: Vec<u32> = font
         .charmap()
@@ -170,9 +328,11 @@ fn coverage(font: &harfrust::Font) -> Vec<(u32, u32)> {
     ranges
 }
 
+/// The width classes of fonts as ratios of the normal width.
+const CLASSES: [f32; 9] = [0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.5, 2.0];
+
 /// The width class from 1 to 9 for a width given as a ratio of normal.
 fn width_class(ratio: f32) -> u16 {
-    const CLASSES: [f32; 9] = [0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.5, 2.0];
     let mut best = 5;
     let mut distance = f32::INFINITY;
     for (i, class) in CLASSES.iter().enumerate() {
@@ -185,12 +345,8 @@ fn width_class(ratio: f32) -> u16 {
     best
 }
 
-fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
-    let face = harfrust::Font::new(data.clone(), index)?;
-    // Only TrueType and OpenType files can be embedded.
-    if !matches!(face.kind(), Kind::Sfnt(..)) {
-        return None;
-    }
+/// The measures of a font; `None` if it has none that can be used.
+fn measure(face: &harfrust::Font) -> Option<FontMetrics> {
     let m = face.metrics();
     if m.raw_units_per_em == 0 {
         return None;
@@ -213,7 +369,7 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
     };
     let underline = deco(sm.underline, -0.1);
     let strikethrough = deco(sm.strike_through, ascender * 0.3);
-    let metrics = FontMetrics {
+    Some(FontMetrics {
         units_per_em: upem,
         ascender,
         descender,
@@ -221,13 +377,39 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
         x_height,
         underline,
         strikethrough,
-        overline: (cap_height + underline.1 * 1.5, underline.1),
-    };
+        overline: (cap_height + 0.1, underline.1),
+    })
+}
+
+fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
+    let face = harfrust::Font::new(data.clone(), index)?;
+    // Only TrueType and OpenType files can be embedded.
+    if !matches!(face.kind(), Kind::Sfnt(..)) {
+        return None;
+    }
+    let metrics = measure(&face)?;
+    let axes: Arc<[Axis]> = face
+        .axes()
+        .iter()
+        .take(64)
+        .map(|a| Axis {
+            tag: a.tag().to_be_bytes(),
+            min: f64::from(a.min_value()),
+            max: f64::from(a.max_value()),
+            default: f64::from(a.default_value()),
+        })
+        .filter(|a| {
+            a.min.is_finite() && a.max.is_finite() && a.min <= a.default && a.default <= a.max
+        })
+        .collect();
+    let sm = face.style_metrics();
     let attrs = face.default_attributes();
     let weight = attrs.weight.value();
     let slanted = sm.italic_angle.is_some_and(|a| a.to_f64() != 0.0);
+    let family = family_name(&face)?;
     let info = FontInfo {
-        family: family_name(&face)?,
+        wider_family: without_style(&family).to_owned(),
+        family,
         weight: if weight.is_finite() {
             weight.round().clamp(1.0, 1000.0) as u16
         } else {
@@ -245,7 +427,10 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
         id,
         info,
         metrics,
-        coverage,
+        coverage: coverage.into(),
+        axes,
+        place: Place::new(),
+        base: id,
     })))
 }
 
@@ -338,29 +523,27 @@ impl FontBook {
 
     /// Whether the book has a family of this name.
     pub fn has_family(&self, family: &str) -> bool {
-        self.fonts
-            .iter()
-            .any(|f| f.info().family.eq_ignore_ascii_case(family))
+        self.fonts.iter().any(|f| f.info().is_called(family))
     }
 
     /// The face of a family that is closest to the wanted style.
-    pub fn select(&self, family: &str, weight: u16, italic: bool) -> Option<Font> {
+    pub fn select(&self, family: &str, face: Face) -> Option<Font> {
         self.fonts
             .iter()
-            .filter(|f| f.info().family.eq_ignore_ascii_case(family))
-            .min_by_key(|f| style_distance(f.info(), weight, italic))
+            .filter(|f| f.info().is_called(family))
+            .min_by_key(|f| style_distance(f, face))
             .cloned()
     }
 
     /// The first face of the wanted families that exists, in the closest
     /// style; failing that, the first face in the book.
-    pub fn select_first(&self, families: &[String], weight: u16, italic: bool) -> Option<Font> {
+    pub fn select_first(&self, families: &[String], face: Face) -> Option<Font> {
         families
             .iter()
-            .find_map(|f| self.select(f, weight, italic))
+            .find_map(|f| self.select(f, face))
             .or_else(|| {
                 let first = self.fonts.first()?;
-                self.select(&first.info().family, weight, italic)
+                self.select(&first.info().family, face)
             })
     }
 
@@ -369,13 +552,12 @@ impl FontBook {
     pub fn select_fallback(
         &self,
         families: &[String],
-        weight: u16,
-        italic: bool,
+        face: Face,
         c: char,
         tried: &[usize],
     ) -> Option<Font> {
         for family in families {
-            if let Some(font) = self.select(family, weight, italic)
+            if let Some(font) = self.select(family, face)
                 && !tried.contains(&font.id())
                 && font.covers(c)
             {
@@ -385,20 +567,32 @@ impl FontBook {
         self.fonts
             .iter()
             .filter(|f| !tried.contains(&f.id()) && f.covers(c))
-            .min_by_key(|f| (style_distance(f.info(), weight, italic), f.id()))
+            .min_by_key(|f| (style_distance(f, face), f.id()))
             .cloned()
     }
 }
 
 /// How far a face is from the wanted style; smaller is closer. Style beats
 /// width, width beats weight, as in CSS font matching.
-fn style_distance(info: &FontInfo, weight: u16, italic: bool) -> (u8, u16, u32) {
-    let style = u8::from(info.italic != italic);
-    let stretch = info.stretch.abs_diff(5);
+fn style_distance(font: &Font, face: Face) -> (u8, u32, u32) {
+    let info = font.info();
+    let axis = |tag: &[u8; 4]| font.0.axes.iter().find(|a| a.tag == *tag);
+    let slants =
+        axis(b"ital").is_some_and(|a| a.max >= 1.0) || axis(b"slnt").is_some_and(|a| a.min < 0.0);
+    let style = u8::from(info.italic != face.italic && !(face.italic && slants));
+    // Widths in percent, so that a face and an axis are told alike.
+    let width = face.width * 100.0;
+    let nearest = axis(b"wdth").map_or_else(
+        || f64::from(CLASSES[usize::from(info.stretch.clamp(1, 9)) - 1]) * 100.0,
+        |a| width.clamp(a.min, a.max),
+    );
+    let stretch = ((nearest - width).abs() * 10.0).min(1e9) as u32;
     // CSS: for weights up to 500 prefer lighter faces, above prefer bolder
     // ones; a wanted 400 accepts 500 first and the reverse.
-    let w = u32::from(info.weight);
-    let want = u32::from(weight);
+    let want = u32::from(face.weight);
+    let w = axis(b"wght").map_or(u32::from(info.weight), |a| {
+        f64::from(face.weight).clamp(a.min, a.max) as u32
+    });
     let diff = w.abs_diff(want);
     let weight_dist = if w == want {
         0

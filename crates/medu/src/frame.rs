@@ -62,6 +62,54 @@ pub enum PathItem {
     Close,
 }
 
+/// Where an outline crosses the horizontal line at `y`, from left to right
+/// within each piece.
+pub fn crossings(path: &[PathItem], y: f64) -> impl Iterator<Item = f64> {
+    let mut out = Vec::new();
+    let (mut at, mut first) = (Point::ZERO, Point::ZERO);
+    let straight = |a: Point, b: Point, out: &mut Vec<f64>| {
+        if (a.y <= y) != (b.y <= y) {
+            out.push(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y));
+        }
+    };
+    for item in path {
+        match *item {
+            PathItem::Move(p) => (at, first) = (p, p),
+            PathItem::Line(p) => {
+                straight(at, p, &mut out);
+                at = p;
+            }
+            PathItem::Cubic(b, c, d) => {
+                let low = at.y.min(b.y).min(c.y).min(d.y);
+                let high = at.y.max(b.y).max(c.y).max(d.y);
+                if low <= y && y <= high {
+                    // Sixteen straight pieces are finer than the gaps.
+                    let mut from = at;
+                    for i in 1..=16 {
+                        let t = f64::from(i) / 16.0;
+                        let u = 1.0 - t;
+                        let mix = |p: f64, q: f64, r: f64, s: f64| {
+                            u * u * u * p
+                                + 3.0 * u * u * t * q
+                                + 3.0 * u * t * t * r
+                                + t * t * t * s
+                        };
+                        let to = Point::new(mix(at.x, b.x, c.x, d.x), mix(at.y, b.y, c.y, d.y));
+                        straight(from, to, &mut out);
+                        from = to;
+                    }
+                }
+                at = d;
+            }
+            PathItem::Close => {
+                straight(at, first, &mut out);
+                at = first;
+            }
+        }
+    }
+    out.into_iter()
+}
+
 /// A geometric shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
@@ -220,6 +268,8 @@ pub enum Item {
     /// The place a footnote is called from; its text goes to the foot of
     /// the same page.
     Note(u32),
+    /// A line of text that gets a number at the margin, at its baseline.
+    Line(Arc<crate::model::LineNumbers>),
 }
 
 /// A placed picture.

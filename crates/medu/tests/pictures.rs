@@ -327,7 +327,9 @@ fn svg_is_sound() {
 /// The bundled font with tables that paint the letter A in colours.
 fn colored(colr: &[u8], cpal: &[u8]) -> FontBook {
     let book = FontBook::new();
-    let font = book.select("Libertinus Serif", 400, false).unwrap();
+    let font = book
+        .select("Libertinus Serif", medu::font::Face::REGULAR)
+        .unwrap();
     let data: &[u8] = (**font.data()).as_ref();
     let be = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
     let count = usize::from(u16::from_be_bytes([data[4], data[5]]));
@@ -364,7 +366,9 @@ fn colored(colr: &[u8], cpal: &[u8]) -> FontBook {
 
 fn ids() -> [u16; 3] {
     let book = FontBook::new();
-    let font = book.select("Libertinus Serif", 400, false).unwrap();
+    let font = book
+        .select("Libertinus Serif", medu::font::Face::REGULAR)
+        .unwrap();
     ['A', 'O', 'H'].map(|c| font.glyph(c).unwrap().0)
 }
 

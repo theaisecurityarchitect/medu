@@ -69,7 +69,8 @@ style. They are inherited by everything inside.
 `number-type` (`lining`, `old-style`), `number-width` (`proportional`,
 `tabular`), `smallcaps`, `case` (`upper`, `lower`), `underline`, `strike`,
 `overline`, `highlight`, `baseline-shift`, `dir` (`ltr`, `rtl`), `top-edge`,
-`bottom-edge`, `overhang`.
+`bottom-edge`, `overhang`, `font-width`, `variations`, `costs`,
+`justification-limits`, `line-numbers`, `cjk-latin-spacing`, `smart-quotes`.
 
 ```json
 {
@@ -99,6 +100,59 @@ Text within a paragraph: `span` (only carries properties), `strong`, `emph`,
   ]
 }
 ```
+
+`underline`, `strike` and `overline` are `true`, or an object that says how
+the line looks: `stroke`, `offset` (below the baseline), `extent` (beyond the
+text), `evade` (gaps where letters cross it; on for lines under and over the
+text) and `background`. `highlight` is a colour or an object with `fill`,
+`stroke`, `radius`, `extent`, `top-edge` and `bottom-edge`. A `linebreak` with
+`"justify": true` stretches the line it ends.
+
+```json
+{
+  "medu": 1,
+  "content": [
+    ["The ", { "type": "span", "underline": { "stroke": "1.5pt + #c33", "offset": "2pt" }, "text": "jury" },
+     " said ", { "type": "span", "highlight": { "fill": "#dfd", "stroke": "0.5pt + #393", "radius": "2pt" }, "text": "yes" }, "."]
+  ]
+}
+```
+
+**Lines.** `costs` says how hard line and page breaks try to avoid
+`hyphenation`, a `runt` (a word alone in the last line), a `widow` and an
+`orphan` (a line alone on a page); 100% is usual, 0% does not care.
+`justification-limits` says how far justified lines may change the `spacing`
+between words (66.67% to 150% of it) and what they may add between letters as
+`tracking` (nothing). Web addresses break between their parts, without a
+hyphen. `line-numbers` sets numbers beside the lines: `true`, a pattern, or an
+object with `pattern`, `count` (`document`, `page`), `every`, `distance`,
+`side`, `align` and `style`. Headers, footers and notes are not counted, and
+lines beside each other in a table share a number.
+
+```json
+{
+  "medu": 1,
+  "justify": true,
+  "line-numbers": { "pattern": "1", "every": 5, "style": { "size": "8pt", "color": "#777" } },
+  "content": [
+    { "type": "paragraph",
+      "costs": { "hyphenation": "300%", "widow": "0%" },
+      "justification-limits": { "tracking": { "min": "-0.01em", "max": "0.02em" } },
+      "text": "Counsel often refer to a passage by the number of its line." }
+  ]
+}
+```
+
+**Fonts.** Other fonts than those that come along are handed over by the
+caller. Of a family the face nearest to `weight`, `italic` and `font-width`
+(50% to 200%) is taken. In a variable font these and the optical size set its
+axes; `variations` sets others, such as `{ "GRAD": 50 }`.
+
+**Chinese and Japanese.** Punctuation marks give away the empty half of their
+square where they meet or stand at the ends of a line, after the customs of
+`lang` and `region`. A quarter of an em stands between their signs and Latin
+letters or digits; `cjk-latin-spacing` switches it off. Text runs in rows, not
+in columns from top to bottom.
 
 A link leads to a label in the document, or to an `http`, `https`, `mailto`
 or `tel` address. Nothing else leaves the document.

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use crate::frame::Destination;
 use crate::geom::{Abs, Dir, HAlign, Length, Rel, Stroke, VAlign};
 use crate::model::{
-    BottomEdge, Case, Fill, Linebreaks, NumberType, NumberWidth, StyleProps, TopEdge,
+    BottomEdge, Case, Highlight, HighlightParts, LineNumbering, LineNumbers, LineParts, Linebreaks,
+    NumberType, NumberWidth, Share, StyleProps, TopEdge,
 };
 use crate::paint::Paint;
 
@@ -39,6 +40,10 @@ pub struct Style {
     pub weight: u16,
     /// Italic.
     pub italic: bool,
+    /// Width of the letters; 1 is normal.
+    pub font_width: f64,
+    /// Axes of variable fonts set by hand.
+    pub variations: Arc<[([u8; 4], f64)]>,
     /// Text colour.
     pub color: Paint,
     /// Outline around the letters.
@@ -84,13 +89,22 @@ pub struct Style {
     /// Letter case.
     pub case: Case,
     /// Underline.
-    pub underline: bool,
+    pub underline: Option<Arc<LineParts>>,
     /// Strike-through.
-    pub strike: bool,
+    pub strike: Option<Arc<LineParts>>,
     /// Overline.
-    pub overline: bool,
+    pub overline: Option<Arc<LineParts>>,
     /// Background of the text.
-    pub highlight: Option<Paint>,
+    pub highlight: Option<Arc<HighlightParts>>,
+    /// What line and page breaking tries to avoid: hyphens, runts, widows,
+    /// orphans; 1 is the usual effort.
+    pub costs: BreakCosts,
+    /// How far justified lines change spaces and letters.
+    pub limits: Limits,
+    /// Numbers beside the lines.
+    pub line_numbers: Option<Arc<LineNumbers>>,
+    /// Space between Chinese or Japanese signs and Latin letters.
+    pub cjk_latin_spacing: bool,
     /// Upward shift of the baseline.
     pub baseline_shift: Length,
     /// Base direction; `None` follows the language.
@@ -116,6 +130,8 @@ impl Default for Style {
             size: 11.0,
             weight: 400,
             italic: false,
+            font_width: 1.0,
+            variations: Arc::from(Vec::new()),
             color: Paint::default(),
             text_stroke: None,
             tracking: Length::ZERO,
@@ -138,10 +154,14 @@ impl Default for Style {
             number_width: NumberWidth::Auto,
             smallcaps: false,
             case: Case::None,
-            underline: false,
-            strike: false,
-            overline: false,
+            underline: None,
+            strike: None,
+            overline: None,
             highlight: None,
+            costs: BreakCosts::default(),
+            limits: Limits::default(),
+            line_numbers: None,
+            cjk_latin_spacing: true,
             baseline_shift: Length::ZERO,
             dir: None,
             top_edge: TopEdge::CapHeight,
@@ -150,6 +170,49 @@ impl Default for Style {
             smart_quotes: crate::model::SmartQuotes::On,
             link: None,
             script: None,
+        }
+    }
+}
+
+/// The effort to avoid what looks bad; 1 is usual, 0 none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BreakCosts {
+    /// Hyphenated words.
+    pub hyphenation: f64,
+    /// Single words in the last line.
+    pub runt: f64,
+    /// Last lines alone on a new page.
+    pub widow: f64,
+    /// First lines alone at the end of a page.
+    pub orphan: f64,
+}
+
+impl Default for BreakCosts {
+    fn default() -> Self {
+        Self {
+            hyphenation: 1.0,
+            runt: 1.0,
+            widow: 1.0,
+            orphan: 1.0,
+        }
+    }
+}
+
+/// The least and the most that justified lines make of spaces, and add to
+/// letters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Of the space between words.
+    pub spacing: (Rel, Rel),
+    /// Added after each letter.
+    pub tracking: (Length, Length),
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            spacing: (Rel::ratio(2.0 / 3.0), Rel::ratio(1.5)),
+            tracking: (Length::ZERO, Length::ZERO),
         }
     }
 }
@@ -180,6 +243,52 @@ impl Style {
         }
         if let Some(i) = p.italic {
             s.italic = i;
+        }
+        if let Some(w) = p.font_width {
+            s.font_width = w.0.clamp(0.5, 2.0);
+        }
+        if let Some(axes) = &p.variations {
+            let mut all: Vec<([u8; 4], f64)> = s.variations.to_vec();
+            for (tag, value) in &axes.0 {
+                if let Ok(tag) = <[u8; 4]>::try_from(tag.as_bytes()) {
+                    all.retain(|(x, _)| *x != tag);
+                    all.push((tag, *value));
+                }
+            }
+            all.sort_unstable_by_key(|(tag, _)| *tag);
+            s.variations = Arc::from(all);
+        }
+        if let Some(c) = &p.costs {
+            let set = |to: &mut f64, share: Option<Share>| {
+                if let Some(x) = share {
+                    *to = x.0.min(100.0);
+                }
+            };
+            set(&mut s.costs.hyphenation, c.hyphenation);
+            set(&mut s.costs.runt, c.runt);
+            set(&mut s.costs.widow, c.widow);
+            set(&mut s.costs.orphan, c.orphan);
+        }
+        if let Some(l) = &p.justification_limits {
+            s.limits = Limits {
+                spacing: (
+                    l.spacing.min.unwrap_or(s.limits.spacing.0),
+                    l.spacing.max.unwrap_or(s.limits.spacing.1),
+                ),
+                tracking: (
+                    l.tracking.min.unwrap_or(s.limits.tracking.0),
+                    l.tracking.max.unwrap_or(s.limits.tracking.1),
+                ),
+            };
+        }
+        if let Some(n) = &p.line_numbers {
+            s.line_numbers = match n {
+                LineNumbering::Off => None,
+                LineNumbering::On(n) => Some(n.clone()),
+            };
+        }
+        if let Some(c) = p.cjk_latin_spacing {
+            s.cjk_latin_spacing = c;
         }
         if let Some(c) = &p.color {
             s.color = c.clone();
@@ -233,7 +342,7 @@ impl Style {
         }
         if let Some(f) = &p.features {
             let mut feats: Vec<([u8; 4], u32)> = s.features.to_vec();
-            for (tag, value) in f {
+            for (tag, value) in &f.0 {
                 let b = tag.as_bytes();
                 if b.len() == 4 && tag.is_ascii() {
                     let t = [b[0], b[1], b[2], b[3]];
@@ -255,23 +364,22 @@ impl Style {
         if let Some(c) = p.case {
             s.case = c;
         }
-        if let Some(u) = p.underline {
-            s.underline = u;
+        if let Some(u) = &p.underline {
+            s.underline = u.parts();
         }
-        if let Some(u) = p.strike {
-            s.strike = u;
+        if let Some(u) = &p.strike {
+            s.strike = u.parts();
         }
-        if let Some(u) = p.overline {
-            s.overline = u;
+        if let Some(u) = &p.overline {
+            s.overline = u.parts();
         }
         if let Some(t) = &p.text_stroke {
             s.text_stroke = t.resolve(s.size, s.text_stroke.take());
         }
         if let Some(h) = &p.highlight {
             s.highlight = match h {
-                Fill::Unset => s.highlight,
-                Fill::None => None,
-                Fill::Paint(p) => Some(p.clone()),
+                Highlight::Off => None,
+                Highlight::On(p) => Some(p.clone()),
             };
         }
         if let Some(b) = p.baseline_shift {
@@ -293,6 +401,15 @@ impl Style {
             s.smart_quotes = q;
         }
         Rc::new(s)
+    }
+
+    /// The face this style asks for.
+    pub fn face(&self) -> crate::font::Face {
+        crate::font::Face {
+            weight: self.weight,
+            italic: self.italic,
+            width: self.font_width,
+        }
     }
 
     /// The style changed by `f`.

@@ -9,6 +9,10 @@ were written after Typst's source and keep its constants and order of steps:
 - crates/medu/src/layout/inline.rs: the cost model of line breaking, the
   justification of lines and the amounts of hanging punctuation, after
   typst-layout `inline/linebreak.rs` and `inline/line.rs`.
+  The lines along a text and their gaps follow `inline/deco.rs`, and where web
+  addresses break follows `inline/linebreak.rs`.
+- crates/medu/src/layout/cjk.rs: which signs and marks of Chinese and Japanese
+  text count as what, after typst-layout `inline/shaping.rs`.
 - crates/medu/src/layout/flow.rs: how spacing between blocks collapses and
   how widows and orphans are avoided, after typst-layout `flow/collect.rs`
   and `flow/distribute.rs`.

@@ -25,7 +25,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Emphasis, strong, underline, overline, strike, highlight, sub- and superscript, upper and lower case
 - [ ] Fill and stroke of text, gradients on text, baseline shift, colour emoji
 - [x] Code in lines and blocks with line numbers, marked lines and colours for about twenty languages
-- [ ] Paragraph line numbers
+- [x] Paragraph line numbers
 
 ## 3. Page and layout
 - [ ] Paper sizes, orientation, margins (also inside and outside), binding, background and foreground, fill, automatic height

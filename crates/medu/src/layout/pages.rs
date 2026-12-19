@@ -1535,6 +1535,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     let count = page_columns.len();
     let mut pages = Vec::with_capacity(count);
     let mut number = 0usize;
+    let mut lines = Lines::default();
     for (i, sheet) in page_columns.into_iter().enumerate() {
         engine.tick()?;
         let Sheet {
@@ -1586,7 +1587,10 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         let body = Size::new(body_w, page_h - margin.vertical());
         let corner = Point::new(margin.left, margin.top);
         super::flow::Wide::draw(wide.iter(), body, corner, &mut frame);
-        for (c, col) in cols.into_iter().enumerate() {
+        lines.on_page = 0;
+        for (c, mut col) in cols.into_iter().enumerate() {
+            let last = columns > 1 && c + 1 == columns;
+            lines.number(engine, &mut col, &base, rp.size.w, last)?;
             let x = if base.rtl() {
                 margin.left + (columns - 1 - c) as f64 * (col_w + gutter)
             } else {
@@ -1673,6 +1677,119 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         });
     }
     Ok(pages)
+}
+
+/// Counts the lines of text that show their number.
+#[derive(Default)]
+struct Lines {
+    seen: u64,
+    on_page: u64,
+}
+
+impl Lines {
+    /// Sets the numbers of the lines in a column beside it.
+    fn number(
+        &mut self,
+        engine: &mut Engine,
+        column: &mut Frame,
+        base: &Rc<Style>,
+        page_width: Abs,
+        last_of_several: bool,
+    ) -> Result<()> {
+        fn find(
+            frame: &Frame,
+            to: Transform,
+            out: &mut Vec<(Abs, Arc<model::LineNumbers>)>,
+            depth: usize,
+        ) {
+            if depth > 512 {
+                return;
+            }
+            for (pos, item) in &frame.items {
+                match item {
+                    Item::Line(numbers) => out.push((to.apply(*pos).y, numbers.clone())),
+                    Item::Group(g) => {
+                        let local = Transform::translate(pos.x, pos.y).pre_concat(g.transform);
+                        find(&g.frame, to.pre_concat(local), out, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        find(column, Transform::IDENTITY, &mut found, 0);
+        if found.is_empty() {
+            return Ok(());
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let rtl = base.rtl();
+        let mut set: Vec<(Abs, Arc<model::LineNumbers>, Frame)> = Vec::new();
+        let mut until = f64::NEG_INFINITY;
+        for (y, numbers) in found {
+            engine.tick()?;
+            // Lines beside each other, as in a table, share one number.
+            if y < until {
+                continue;
+            }
+            self.seen += 1;
+            self.on_page += 1;
+            let n = match numbers.count {
+                model::LineCount::Document => self.seen,
+                model::LineCount::Page => self.on_page,
+            };
+            let text = match Numbering::parse(&numbers.pattern) {
+                Some(pattern) => pattern.apply(&[n]),
+                None => {
+                    engine.warn("the pattern for the numbers of lines has no number in it".into());
+                    n.to_string()
+                }
+            };
+            let style = base.apply(&numbers.style).with(|s| {
+                s.line_numbers = None;
+                s.first_line_indent = crate::geom::Length::ZERO;
+                s.hanging_indent = crate::geom::Length::ZERO;
+            });
+            let frame = super::inline::layout_par(
+                engine,
+                &[Node::Text(text)],
+                &style,
+                f64::INFINITY,
+                false,
+                false,
+            )?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+            until = y + frame.size.h.max(1.0);
+            if n.is_multiple_of(u64::from(numbers.every.max(1))) {
+                engine.spend(frame.weight())?;
+                set.push((y, numbers, frame));
+            }
+        }
+        let widest = set.iter().map(|(_, _, f)| f.size.w).fold(0.0, f64::max);
+        let mut beside = Frame::new(column.size);
+        for (y, numbers, frame) in set {
+            let on_right = match numbers.side {
+                None => last_of_several != rtl,
+                Some(side) => side.factor(rtl) == 1.0,
+            };
+            let usual = (0.026 * page_width).clamp(0.75 * base.size, 2.5 * base.size);
+            let distance = numbers.distance.map_or(usual, |d| base.abs(d));
+            let x = if on_right {
+                column.size.w + distance
+            } else {
+                -widest - distance
+            };
+            let align = numbers
+                .align
+                .map_or(if on_right { 0.0 } else { 1.0 }, |a| a.factor(rtl));
+            let shift = (widest - frame.size.w) * align;
+            beside.push_frame(Point::new(x + shift, y - frame.baseline()), frame);
+        }
+        beside.tag(engine.tag(Role::Artifact(ArtifactKind::Page)));
+        column.push_frame(Point::ZERO, beside);
+        Ok(())
+    }
 }
 
 /// Lays out a header, footer, background or foreground into its area. The

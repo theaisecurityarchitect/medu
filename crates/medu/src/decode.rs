@@ -253,7 +253,7 @@ pub fn decode_object<T: Object>(v: &Value, cx: &mut Cx) -> Option<T> {
 pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
     let mut out = T::default();
     for (key, fv) in map {
-        if key == "type" || key == "style" {
+        if key == "type" || (key == "style" && map.contains_key("type")) {
             continue;
         }
         let norm;

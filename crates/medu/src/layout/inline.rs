@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::{Engine, Result};
+use super::{Engine, Result, cjk};
 use crate::font::Font;
-use crate::frame::{Frame, Glyph, Item, Shape, TextRun};
-use crate::geom::{Abs, Color, Point, Size, Stroke};
+use crate::frame::{Frame, Glyph, Item, Shape, TextRun, rounded_rect_path};
+use crate::geom::{Abs, Color, Corners, Point, Size, Stroke};
 use crate::model::{
     BottomEdge, Case, Linebreaks, Node, NumberType, NumberWidth, SmartQuotes, TopEdge,
 };
@@ -37,6 +37,17 @@ struct SGlyph {
     c: char,
     /// Takes no space and draws nothing (line breaks, soft hyphens).
     hidden: bool,
+    /// The font size.
+    em: Abs,
+    /// How much wider it may become in a justified line.
+    stretch: Abs,
+    /// How much narrower it may become on the left and on the right.
+    shrink: [Abs; 2],
+    /// Space set between Chinese or Japanese signs and Latin letters, on the
+    /// left and on the right. It is dropped at the ends of a line.
+    gap: [Abs; 2],
+    /// What a line still lacks may be added after it.
+    flex: bool,
 }
 
 impl SGlyph {
@@ -44,12 +55,48 @@ impl SGlyph {
         matches!(self.c, ' ' | '\u{a0}' | '\u{3000}')
     }
 
-    fn stretch(&self) -> Abs {
-        if self.is_space() { self.adv / 2.0 } else { 0.0 }
+    fn shrinks(&self) -> Abs {
+        self.shrink[0] + self.shrink[1]
     }
 
-    fn shrink(&self) -> Abs {
-        if self.is_space() { self.adv / 3.0 } else { 0.0 }
+    fn is_cjk(&self) -> bool {
+        cjk::is_sign(self.c) || cjk::is_mark(self.c, self.adv, self.em)
+    }
+
+    /// Takes `amount` off the left side of a mark that is half empty.
+    fn cut_left(&mut self, amount: Abs) {
+        self.x_off -= amount;
+        self.adv -= amount;
+        self.shrink[0] -= amount;
+    }
+
+    /// Takes `amount` off its right side.
+    fn cut_right(&mut self, amount: Abs) {
+        self.adv -= amount;
+        self.shrink[1] -= amount;
+    }
+
+    /// What is dropped from its left side where it begins a line: its width
+    /// and how much of that could shrink.
+    fn at_start(&self) -> (Abs, Abs) {
+        if cjk::opens(self.c, self.adv, self.em) {
+            (self.shrink[0], self.shrink[0])
+        } else if self.gap[0] > 0.0 {
+            (self.gap[0], self.shrink[0])
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// What is dropped from its right side where it ends a line.
+    fn at_end(&self, marks: cjk::Marks) -> (Abs, Abs) {
+        if cjk::closes(self.c, self.adv, self.em, marks) {
+            (self.shrink[1], self.shrink[1])
+        } else if self.gap[1] > 0.0 {
+            (self.gap[1], self.shrink[1])
+        } else {
+            (0.0, 0.0)
+        }
     }
 }
 
@@ -252,11 +299,17 @@ pub fn span_style(
             style.with(|s| s.weight = (outer.weight + 300).min(900))
         }
         "emph" if explicit.italic.is_none() => style.with(|s| s.italic = !outer.italic),
-        "underline" => style.with(|s| s.underline = true),
-        "strike" => style.with(|s| s.strike = true),
-        "overline" => style.with(|s| s.overline = true),
+        "underline" if explicit.underline.is_none() => {
+            style.with(|s| s.underline = Some(Default::default()))
+        }
+        "strike" if explicit.strike.is_none() => {
+            style.with(|s| s.strike = Some(Default::default()))
+        }
+        "overline" if explicit.overline.is_none() => {
+            style.with(|s| s.overline = Some(Default::default()))
+        }
         "highlight" if explicit.highlight.is_none() => style.with(|s| {
-            s.highlight = Some(Color::Rgb(1.0, 0.992, 0.067, 0.63).into());
+            s.highlight = Some(Default::default());
         }),
         "sub" | "super" => style.with(|s| {
             if explicit.size.is_none() {
@@ -364,7 +417,8 @@ fn collect(
                 let inner = style.apply(&link.style).with(|s| s.link = Some(dest));
                 collect(engine, &link.text.0, &inner, width, out)?;
             }
-            Node::Linebreak(_) => out.push_text("\n", style),
+            // The line separator tells a break whose line is justified.
+            Node::Linebreak(b) => out.push_text(if b.justify { "\u{2028}" } else { "\n" }, style),
             Node::Math(m, formula) => {
                 let st = super::math::style_around(&m.style, style);
                 let fonts = m.style.font.as_ref().map(|f| f.0.as_slice());
@@ -727,7 +781,9 @@ fn shape_with(
         shaped.set_language(Some(lang));
     }
     let feats = features(style);
-    let options = harfrust::ShapeOptions::new().features(&feats);
+    let options = harfrust::ShapeOptions::new()
+        .features(&feats)
+        .point_size(Some(style.size as f32));
     if harfrust::shape(&face, &mut shaped, options).is_err() {
         // A font that cannot be shaped contributes nothing; say so.
         engine.warn(format!(
@@ -799,11 +855,12 @@ fn shape_with(
             }
             let sub = range.start + lo as usize..range.start + hi as usize;
             let first = text[sub.clone()].chars().next().unwrap_or(' ');
-            tried.push(font.id());
+            tried.push(font.base());
             let fallback = if tried.len() <= 8 {
                 engine
                     .fonts
-                    .select_fallback(&style.fonts, style.weight, style.italic, first, tried)
+                    .select_fallback(&style.fonts, style.face(), first, tried)
+                    .map(|font| engine.instance(font, style))
             } else {
                 None
             };
@@ -848,6 +905,11 @@ fn shape_with(
             unsafe_break: info.unsafe_to_break(),
             c,
             hidden,
+            em: style.size,
+            stretch: 0.0,
+            shrink: [0.0; 2],
+            gap: [0.0; 2],
+            flex: false,
         });
         i += 1;
     }
@@ -864,7 +926,87 @@ fn shape(
     let mut out = Vec::with_capacity(range.len());
     let mut tried = Vec::new();
     shape_with(engine, text, range, style, rtl, &font, &mut tried, &mut out);
+    loosen(&mut out, style);
     Ok(out)
+}
+
+/// Says of each glyph how much it may give way in a justified line, and sets
+/// the marks and the spaces of Chinese and Japanese text. `glyphs` are in
+/// visual order.
+fn loosen(glyphs: &mut [SGlyph], style: &Style) {
+    let marks = cjk::Marks::of(&style.lang, style.region.as_deref());
+    let em = style.size;
+    let (least, most) = style.limits.tracking;
+    let (least, most) = (least.at(em).min(0.0), most.at(em).max(0.0));
+    let n = glyphs.len();
+    let mut any = false;
+    for i in 0..n {
+        let alone = i + 1 == n || glyphs[i + 1].start != glyphs[i].start;
+        let g = &mut glyphs[i];
+        // At most three quarters of a glyph go away: a line whose glyphs
+        // have no width is never full.
+        let limited = |v: Abs| v.min(g.adv * 0.75).max(0.0);
+        if g.is_space() {
+            let (min, max) = style.limits.spacing;
+            g.stretch = (max.resolve(em, g.adv) + most - g.adv).max(0.0);
+            g.shrink[1] = limited(g.adv - min.resolve(em, g.adv) - least);
+            g.flex = true;
+        } else if cjk::opens(g.c, g.adv, em) {
+            g.shrink[0] = g.adv / 2.0;
+        } else if cjk::closes(g.c, g.adv, em, marks) {
+            g.shrink[1] = g.adv / 2.0;
+        } else if cjk::is_centered(g.c, marks) {
+            g.shrink = [g.adv / 4.0; 2];
+        } else if alone && !g.hidden {
+            g.stretch = most;
+            g.shrink[1] = limited(-least);
+        }
+        if !g.is_space() && g.c > '\u{7f}' && g.is_cjk() {
+            g.flex = true;
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    // Two marks in a row share the room between them.
+    for i in 1..n {
+        let (a, b) = glyphs.split_at_mut(i);
+        let (Some(a), Some(b)) = (a.last_mut(), b.first_mut()) else {
+            continue;
+        };
+        let half = a.adv / 2.0;
+        if marks != cjk::Marks::Taiwan
+            && cjk::is_mark(a.c, a.adv, em)
+            && cjk::is_mark(b.c, b.adv, em)
+            && a.shrink[1] + b.shrink[0] >= half - 1e-9
+        {
+            let left = a.shrink[1].min(half);
+            a.cut_right(left);
+            b.cut_left(half - left);
+        }
+        part(a, b, style);
+    }
+}
+
+/// Sets a quarter of an em between a Chinese or Japanese sign and a Latin
+/// letter or a digit. It may shrink to half of that.
+fn part(a: &mut SGlyph, b: &mut SGlyph, style: &Style) {
+    if !style.cjk_latin_spacing {
+        return;
+    }
+    let (gap, give) = (style.size * 0.25, style.size * 0.125);
+    if cjk::is_sign(a.c) && cjk::is_western(b.c) && a.gap[1] == 0.0 {
+        a.adv += gap;
+        a.gap[1] = gap;
+        a.shrink[1] += give;
+    } else if cjk::is_western(a.c) && cjk::is_sign(b.c) && b.gap[0] == 0.0 {
+        b.adv += gap;
+        b.x_off += gap;
+        b.gap[0] = gap;
+        b.shrink[0] += give;
+        a.flex = true;
+    }
 }
 
 /// Runs of text with the places they start at.
@@ -935,6 +1077,9 @@ struct Prepared {
     /// For every byte offset, the item and the glyph that end at or span
     /// over it (`u32::MAX` if none).
     cover: Vec<(u32, u32)>,
+    marks: cjk::Marks,
+    /// Letters give way in justified lines too.
+    letters: bool,
     /// Per item: its glyphs are in text order (reversed for right-to-left).
     mono: Vec<bool>,
 }
@@ -960,7 +1105,22 @@ impl Prepared {
         }
         let hyphenate = self.style.hyphenates();
         let mut last = 0;
-        for (point, kind) in unicode_linebreak::linebreaks(text) {
+        let mut points = unicode_linebreak::linebreaks(text).peekable();
+        loop {
+            // The rules for text know nothing of web addresses.
+            let (before, after) = text.split_at(last);
+            if before.ends_with("://") || after.starts_with("www.") {
+                let address = web_address(after);
+                let base = last;
+                address_breaks(address, |i| f(base + i, Breakpoint::Normal));
+                last += address.len();
+                while points.peek().is_some_and(|(point, _)| *point < last) {
+                    points.next();
+                }
+            }
+            let Some((point, kind)) = points.next() else {
+                break;
+            };
             let breakpoint = if point == text.len() {
                 Breakpoint::Mandatory
             } else {
@@ -1042,6 +1202,27 @@ impl Prepared {
             })
     }
 
+    /// The first glyph of the cluster that begins at `offset`.
+    fn glyph_after(&self, offset: usize) -> Option<&SGlyph> {
+        let &(item, glyph) = self.cover.get(offset + 1)?;
+        match self.items.get(item as usize)? {
+            PItem::Text { glyphs, .. } => glyphs
+                .get(glyph as usize)
+                .filter(|g| g.start as usize == offset),
+            _ => None,
+        }
+    }
+
+    /// The hyphen a line begins with because the line before ended with one,
+    /// as some languages want it.
+    fn repeated_hyphen(&self, start: usize, end: usize) -> bool {
+        start > 0
+            && self.text[..start].ends_with('-')
+            && self
+                .style_at(start - 1)
+                .is_some_and(|s| repeats_hyphen(&s.lang, &self.text[start..end]))
+    }
+
     /// The glyph that ends right before `offset`, with its style.
     fn glyph_before(&self, offset: usize) -> Option<(&SGlyph, &Rc<Style>)> {
         let &(item, glyph) = self.cover.get(offset)?;
@@ -1090,7 +1271,83 @@ fn ends_with_dash(text: &str) -> bool {
     text.ends_with(['-', '\u{2010}', '\u{2013}', '\u{2014}'])
 }
 
+/// Whether a hyphen at the end of a line comes again at the start of the next
+/// one: in Czech, Croatian, Polish, Portuguese, Slovak and Lower Sorbian, and
+/// in Spanish before a small letter.
+fn repeats_hyphen(lang: &str, following: &str) -> bool {
+    match lang {
+        "cs" | "hr" | "pl" | "pt" | "sk" | "dsb" => true,
+        "es" => following.chars().next().is_some_and(|c| !c.is_uppercase()),
+        _ => false,
+    }
+}
+
+/// The web address a text begins with, without the punctuation after it.
+fn web_address(text: &str) -> &str {
+    let mut open: Vec<char> = Vec::new();
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
+        let inside = match c {
+            '(' | '[' => {
+                open.push(c);
+                true
+            }
+            ')' => open.pop() == Some('('),
+            ']' => open.pop() == Some('['),
+            c => c.is_alphanumeric() || "!#$%&*+,-./:;=?@_~'".contains(c),
+        };
+        if !inside {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    text[..end].trim_end_matches(['!', ',', '.', ':', ';', '?', '\''])
+}
+
+/// Where a line may end within a web address: between signs, and where
+/// letters and digits meet. Long pieces may break anywhere.
+fn address_breaks(address: &str, mut f: impl FnMut(usize)) {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Kind {
+        Letter,
+        Digit,
+        Open,
+        Sign,
+    }
+    let mut from = 0;
+    let mut before = Kind::Sign;
+    for (at, c) in address.char_indices() {
+        let kind = match c {
+            c if c.is_alphabetic() => Kind::Letter,
+            c if c.is_numeric() => Kind::Digit,
+            '(' | '[' => Kind::Open,
+            _ => Kind::Sign,
+        };
+        let apart = if kind == Kind::Sign {
+            before == Kind::Sign
+        } else {
+            kind != before
+        };
+        if at > 0 && before != Kind::Open && apart {
+            if at - from < 16 {
+                f(at);
+            } else {
+                for (i, c) in address[from..at].char_indices() {
+                    f(from + i + c.len_utf8());
+                }
+            }
+            from = at;
+        }
+        before = kind;
+    }
+}
+
 impl Prepared {
+    /// Whether the line is stretched to the full width.
+    fn justified(&self, end: usize, bp: Breakpoint) -> bool {
+        self.text[..end].ends_with('\u{2028}') || (self.justify && bp != Breakpoint::Mandatory)
+    }
+
     /// Measures the line `start..end`.
     fn measure(&self, engine: &mut Engine, start: usize, end: usize, bp: Breakpoint) -> Metrics {
         let trimmed = trim_end(&self.text, start, end, bp);
@@ -1102,7 +1359,7 @@ impl Prepared {
                 stretch: Self::sum(&self.stretch, r.clone()),
                 shrink: Self::sum(&self.shrink, r.clone()),
                 justifiables: Self::sum(&self.justifiables, r.clone()),
-                justify: self.justify && bp != Breakpoint::Mandatory,
+                justify: self.justified(end, bp),
                 dash: false,
             };
             // The space in a formula is not needed where the line ends.
@@ -1119,14 +1376,30 @@ impl Prepared {
             } else if ends_with_dash(line) {
                 m.dash = true;
             }
-            // A justifiable glyph at the very end of the line is not stretched.
-            if let Some((g, _)) = self.glyph_before(trimmed)
-                && g.is_space()
-                && m.justifiables > 0
+            if self.repeated_hyphen(start, end)
+                && let Some((g, style)) = self.glyph_before(start)
             {
-                m.justifiables -= 1;
-                m.stretch -= g.stretch();
-                m.shrink -= g.shrink();
+                m.width += engine.hyphen(&g.font, style.size).map_or(0.0, |h| h.1);
+            } else if let Some(g) = self.glyph_after(start) {
+                let (width, shrink) = g.at_start();
+                m.width -= width;
+                m.shrink -= shrink;
+            }
+            // The last glyph of the line does not give way.
+            if !soft
+                && trimmed > start
+                && let Some((g, _)) = self.glyph_before(trimmed)
+            {
+                let (width, shrink) = g.at_end(self.marks);
+                m.width -= width;
+                m.shrink -= shrink;
+                if g.is_space() || self.letters {
+                    m.stretch -= g.stretch;
+                    m.shrink -= g.shrinks() - shrink;
+                }
+                if g.flex && m.justifiables > 0 && (g.is_space() || g.is_cjk()) {
+                    m.justifiables -= 1;
+                }
             }
             m
         } else {
@@ -1315,6 +1588,11 @@ impl Prepared {
                         unsafe_break: false,
                         c: '-',
                         hidden: false,
+                        em: style.size,
+                        stretch: 0.0,
+                        shrink: [0.0; 2],
+                        gap: [0.0; 2],
+                        flex: false,
                     };
                     let v = glyphs.to_mut();
                     if rtl {
@@ -1328,8 +1606,70 @@ impl Prepared {
             }
         }
 
+        let repeated = self.repeated_hyphen(start, end);
+        if repeated && let Some((before, style)) = self.glyph_before(start) {
+            let hyphen = engine
+                .hyphen(&before.font, style.size)
+                .map(|(id, adv)| SGlyph {
+                    id,
+                    adv,
+                    x_off: 0.0,
+                    y_off: 0.0,
+                    start: start as u32,
+                    end: start as u32,
+                    c: '-',
+                    stretch: 0.0,
+                    shrink: [0.0; 2],
+                    gap: [0.0; 2],
+                    flex: false,
+                    ..before.clone()
+                });
+            if let Some(hyphen) = hyphen {
+                items.insert(
+                    0,
+                    LItem::Text {
+                        level: u8::from(self.rtl),
+                        style,
+                        glyphs: std::borrow::Cow::Owned(vec![hyphen]),
+                        range: start..start,
+                    },
+                );
+            }
+        }
+        // What stands at the ends of the line loses the space on that side,
+        // and the last glyph does not give way.
+        if !repeated && let Some(LItem::Text { glyphs, level, .. }) = items.first_mut() {
+            let at = if *level % 2 == 1 { glyphs.len() - 1 } else { 0 };
+            let (width, shrink) = glyphs[at].at_start();
+            if width > 0.0 || shrink > 0.0 {
+                let g = &mut glyphs.to_mut()[at];
+                g.adv -= width;
+                g.x_off -= width;
+                g.shrink[0] -= shrink;
+                g.gap[0] = 0.0;
+            }
+        }
+        if !soft && let Some(LItem::Text { glyphs, level, .. }) = items.last_mut() {
+            let at = if *level % 2 == 1 { 0 } else { glyphs.len() - 1 };
+            let g = &glyphs[at];
+            let (width, shrink) = g.at_end(self.marks);
+            let stays = !g.is_space() && !self.letters;
+            let flex = g.flex && !g.is_space() && !g.is_cjk();
+            if width > 0.0 || shrink > 0.0 || !stays || flex != g.flex {
+                let g = &mut glyphs.to_mut()[at];
+                g.adv -= width;
+                g.shrink[1] -= shrink;
+                g.gap[1] = 0.0;
+                g.flex = flex;
+                if !stays {
+                    g.stretch = 0.0;
+                    g.shrink = [0.0; 2];
+                }
+            }
+        }
+
         let mut m = Metrics {
-            justify: self.justify && bp != Breakpoint::Mandatory,
+            justify: self.justified(end, bp),
             dash,
             ..Default::default()
         };
@@ -1338,31 +1678,13 @@ impl Prepared {
                 LItem::Text { glyphs, .. } => {
                     for g in glyphs.iter() {
                         m.width += g.adv;
-                        if g.is_space() {
-                            m.stretch += g.stretch();
-                            m.shrink += g.shrink();
-                            m.justifiables += 1;
-                        }
+                        m.stretch += g.stretch;
+                        m.shrink += g.shrinks();
+                        m.justifiables += u32::from(g.flex);
                     }
                 }
                 LItem::Object { frame, after, .. } => m.width += frame.size.w + after,
                 LItem::Space { width, .. } => m.width += *width,
-            }
-        }
-        // A space at the very end (kept by a forced break) is not stretched.
-        if let Some(LItem::Text { glyphs, level, .. }) = items.last() {
-            let g = if level % 2 == 1 {
-                glyphs.first()
-            } else {
-                glyphs.last()
-            };
-            if let Some(g) = g
-                && g.is_space()
-                && m.justifiables > 0
-            {
-                m.justifiables -= 1;
-                m.stretch -= g.stretch();
-                m.shrink -= g.shrink();
             }
         }
         Ok(Line {
@@ -1396,6 +1718,7 @@ fn raw_ratio(font_size: Abs, available: Abs, m: &Metrics) -> f64 {
 }
 
 fn raw_cost(
+    costs: &crate::style::BreakCosts,
     min_ratio: f64,
     bp: Breakpoint,
     ratio: f64,
@@ -1412,16 +1735,16 @@ fn raw_cost(
     };
     let mut penalty = 0.0;
     if unbreakable && bp == Breakpoint::Mandatory {
-        penalty += DEFAULT_RUNT_COST;
+        penalty += DEFAULT_RUNT_COST * costs.runt;
     }
     if let Breakpoint::Hyphen(l, r) = bp {
         const LIMIT: u8 = 5;
         let steps = LIMIT.saturating_sub(l) + LIMIT.saturating_sub(r);
         let extra = 0.15 * f64::from(steps);
-        penalty += (1.0 + extra) * DEFAULT_HYPH_COST;
+        penalty += (1.0 + extra) * DEFAULT_HYPH_COST * costs.hyphenation;
     }
     if consecutive_dash {
-        penalty += DEFAULT_HYPH_COST;
+        penalty += DEFAULT_HYPH_COST * costs.hyphenation;
     }
     (1.0 + badness + penalty).powi(2)
 }
@@ -1500,6 +1823,7 @@ impl Prepared {
                 let m = self.measure(engine, start, end, bp);
                 let ratio = raw_ratio(font_size, width, &m);
                 let cost = raw_cost(
+                    &self.style.costs,
                     min_ratio,
                     bp,
                     ratio,
@@ -1580,6 +1904,82 @@ fn shift_of(style: &Style) -> Abs {
         None => 0.0,
     };
     script + style.abs(style.baseline_shift)
+}
+
+/// What goes with a run of text: its background, its lines and its link.
+struct Deco<'a> {
+    x: Abs,
+    width: Abs,
+    style: &'a Rc<Style>,
+    font: Font,
+    lines: Vec<DecoLine>,
+}
+
+/// A piece of a line along a text, from its start and its baseline.
+struct DecoLine {
+    from: Abs,
+    to: Abs,
+    y: Abs,
+    stroke: Stroke,
+    behind: bool,
+}
+
+/// The pieces of a line along a run of text.
+#[allow(clippy::too_many_arguments)]
+fn text_line(
+    engine: &mut Engine,
+    parts: &crate::model::LineParts,
+    position: f64,
+    thickness: f64,
+    evades: bool,
+    style: &Style,
+    shift: Abs,
+    run: &TextRun,
+    width: Abs,
+) -> Result<Vec<DecoLine>> {
+    let em = style.size;
+    let usual = Stroke::new(style.color.clone(), thickness * em);
+    let Some(stroke) = parts.stroke.resolve(em, Some(usual)) else {
+        return Ok(Vec::new());
+    };
+    // Below the baseline of the run.
+    let below = parts.offset.map_or(-position * em, |o| o.at(em));
+    let extent = parts.extent.at(em);
+    let (start, end) = (-extent, width + extent);
+    let piece = |from: Abs, to: Abs| DecoLine {
+        from,
+        to,
+        y: below - shift,
+        stroke: stroke.clone(),
+        behind: parts.background,
+    };
+    if !parts.evade.unwrap_or(evades) {
+        return Ok(vec![piece(start, end)]);
+    }
+    // Where the outlines of the letters cross the line it leaves a gap, and
+    // what is left between two gaps is drawn only if it is worth it.
+    let (gap, least) = (0.08 * em, 0.162 * em);
+    let mut crossings = vec![start - gap, end + gap];
+    let mut x = 0.0;
+    for g in &run.glyphs {
+        engine.tick()?;
+        let outline = engine.outline(&run.font, g.id);
+        crossings.extend(
+            crate::frame::crossings(&outline, below / em)
+                .map(|at| x + g.x_offset + at * em)
+                .filter(|at| (start..=end).contains(at)),
+        );
+        x += g.x_advance;
+    }
+    crossings.sort_unstable_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for pair in crossings.windows(2) {
+        let (from, to) = (pair[0] + gap, pair[1] - gap);
+        if to - from >= least {
+            out.push(piece(from, to));
+        }
+    }
+    Ok(out)
 }
 
 impl Prepared {
@@ -1684,13 +2084,10 @@ impl Prepared {
             }
         }
 
-        // Which glyph is the last on the line: it is never stretched.
-        let last_visual = order.last().copied();
-
         let mut top: Abs = 0.0;
         let mut bottom: Abs = 0.0;
         let mut placed: Vec<(Abs, Abs, Item)> = Vec::new(); // x, upward shift, item
-        let mut decos: Vec<(Abs, Abs, &Rc<Style>, Font)> = Vec::new(); // x, width, style, font
+        let mut decos: Vec<Deco> = Vec::new();
         let mut x = offset;
         let mut any_text = false;
         for &idx in &order {
@@ -1763,10 +2160,9 @@ impl Prepared {
                     style,
                     glyphs,
                     range,
-                    level,
+                    ..
                 } => {
                     any_text = true;
-                    let rtl = level % 2 == 1;
                     let shift = shift_of(style);
                     let n = glyphs.len();
                     let mut i = 0;
@@ -1781,23 +2177,25 @@ impl Prepared {
                         let mut out = Vec::with_capacity(j - i);
                         let mut lo = u32::MAX;
                         let mut hi = 0u32;
-                        for (k, g) in glyphs[i..j].iter().enumerate() {
+                        for g in &glyphs[i..j] {
                             if g.hidden {
                                 continue;
                             }
                             lo = lo.min(g.start);
                             hi = hi.max(g.end);
                             let mut adv = g.adv;
-                            let is_last = Some(idx) == last_visual
-                                && if rtl { i + k == 0 } else { i + k + 1 == n };
-                            if g.is_space() && !is_last {
-                                adv += if ratio >= 0.0 {
-                                    g.stretch() * ratio
-                                } else {
-                                    g.shrink() * ratio
-                                } + extra;
+                            // How much it gives way on each side.
+                            let mut left = 0.0;
+                            if ratio < 0.0 {
+                                left = g.shrink[0] * ratio;
+                                adv += left + g.shrink[1] * ratio;
+                            } else {
+                                adv += g.stretch * ratio;
                             }
-                            out.push((g, adv));
+                            if g.flex {
+                                adv += extra;
+                            }
+                            out.push((g, adv, left));
                             x += adv;
                         }
                         top = top.max(top_edge(style, &font) + shift);
@@ -1809,7 +2207,7 @@ impl Prepared {
                             let tlen = text.len() as u32;
                             let glyphs = out
                                 .iter()
-                                .map(|(g, adv)| {
+                                .map(|(g, adv, left)| {
                                     // The hyphen of a word broken at the end
                                     // of a line is not in the text of the
                                     // paragraph; it gets its own, so that
@@ -1825,7 +2223,7 @@ impl Prepared {
                                     Glyph {
                                         id: g.id,
                                         x_advance: *adv,
-                                        x_offset: g.x_off,
+                                        x_offset: g.x_off + left,
                                         y_offset: g.y_off,
                                         range,
                                     }
@@ -1847,13 +2245,44 @@ impl Prepared {
                             ));
                         }
                         if x > run_start
-                            && (style.underline
-                                || style.strike
-                                || style.overline
+                            && (style.underline.is_some()
+                                || style.strike.is_some()
+                                || style.overline.is_some()
                                 || style.highlight.is_some()
                                 || style.link.is_some())
                         {
-                            decos.push((run_start, x - run_start, style, font));
+                            let lines = [
+                                (&style.underline, font.metrics().underline, true),
+                                (&style.strike, font.metrics().strikethrough, false),
+                                (&style.overline, font.metrics().overline, true),
+                            ];
+                            let run = placed.last().and_then(|(_, _, item)| match item {
+                                Item::Text(run) => Some(run),
+                                _ => None,
+                            });
+                            let mut made = Vec::new();
+                            for (parts, (pos, thickness), evades) in lines {
+                                if let (Some(parts), Some(run)) = (parts, run) {
+                                    made.extend(text_line(
+                                        engine,
+                                        parts,
+                                        pos,
+                                        thickness,
+                                        evades,
+                                        style,
+                                        shift,
+                                        run,
+                                        x - run_start,
+                                    )?);
+                                }
+                            }
+                            decos.push(Deco {
+                                x: run_start,
+                                width: x - run_start,
+                                style,
+                                font,
+                                lines: made,
+                            });
                         }
                         i = j;
                     }
@@ -1878,16 +2307,53 @@ impl Prepared {
             };
         let mut frame = Frame::new(Size::new(frame_width, top + bottom));
         frame.baseline = Some(top);
+        if let Some(numbers) = &self.style.line_numbers {
+            frame.push(Point::new(0.0, top), Item::Line(numbers.clone()));
+        }
 
         // Backgrounds first, then text, then lines over it.
-        for (dx, w, style, font) in &decos {
-            if let Some(h) = &style.highlight {
-                let t = top_edge(style, font) + shift_of(style);
-                let b = style.size * -font.metrics().descender - shift_of(style);
-                frame.push(
-                    Point::new(align_offset + dx, top - t),
-                    Item::Shape(Shape::rect(Size::new(*w, t + b), h.clone())),
-                );
+        for d in &decos {
+            if let Some(h) = &d.style.highlight {
+                let mut edges = (**d.style).clone();
+                (edges.top_edge, edges.bottom_edge) = (h.top_edge, h.bottom_edge);
+                let t = top_edge(&edges, &d.font) + shift_of(d.style);
+                let b = bottom_edge(&edges, &d.font) - shift_of(d.style);
+                let em = d.style.size;
+                let extent = h.extent.at(em);
+                let size = Size::new(d.width + 2.0 * extent, t + b);
+                let radius = h
+                    .radius
+                    .at(em)
+                    .clamp(0.0, size.w.min(size.h).max(0.0) / 2.0);
+                if size.w > 0.0 && size.h > 0.0 {
+                    let shape = Shape {
+                        path: rounded_rect_path(size, Corners::splat(radius)),
+                        fill: h
+                            .fill
+                            .resolve(Some(Color::Rgb(1.0, 0.992, 0.067, 0.63).into())),
+                        even_odd: false,
+                        stroke: h.stroke.resolve(em, None),
+                    };
+                    frame.push(
+                        Point::new(align_offset + d.x - extent, top - t),
+                        Item::Shape(shape),
+                    );
+                }
+            }
+        }
+        let line_item = |d: &Deco, l: &DecoLine| {
+            (
+                Point::new(align_offset + d.x + l.from, top + l.y),
+                Item::Shape(Shape::line(
+                    Point::new(l.to - l.from, 0.0),
+                    l.stroke.clone(),
+                )),
+            )
+        };
+        for d in &decos {
+            for l in d.lines.iter().filter(|l| l.behind) {
+                let (at, item) = line_item(d, l);
+                frame.push(at, item);
             }
         }
         for (dx, shift, item) in placed {
@@ -1897,33 +2363,18 @@ impl Prepared {
             };
             frame.push(Point::new(align_offset + dx, y), item);
         }
-        for (dx, w, style, font) in decos {
-            let fm = font.metrics();
-            let shift = shift_of(style);
-            let mut line_at = |pos: f64, thickness: f64| {
+        for d in &decos {
+            for l in d.lines.iter().filter(|l| !l.behind) {
+                let (at, item) = line_item(d, l);
+                frame.push(at, item);
+            }
+            if let Some(dest) = &d.style.link {
+                let fm = d.font.metrics();
+                let t = d.style.size * fm.ascender;
+                let b = d.style.size * -fm.descender;
                 frame.push(
-                    Point::new(align_offset + dx, top - shift - pos * style.size),
-                    Item::Shape(Shape::line(
-                        Point::new(w, 0.0),
-                        Stroke::new(style.color.clone(), thickness * style.size),
-                    )),
-                );
-            };
-            if style.underline {
-                line_at(fm.underline.0, fm.underline.1);
-            }
-            if style.strike {
-                line_at(fm.strikethrough.0, fm.strikethrough.1);
-            }
-            if style.overline {
-                line_at(fm.overline.0, fm.overline.1);
-            }
-            if let Some(dest) = &style.link {
-                let t = style.size * fm.ascender;
-                let b = style.size * -fm.descender;
-                frame.push(
-                    Point::new(align_offset + dx, top - shift - t),
-                    Item::Link(dest.to.clone(), Size::new(w, t + b), dest.id),
+                    Point::new(align_offset + d.x, top - shift_of(d.style) - t),
+                    Item::Link(dest.to.clone(), Size::new(d.width, t + b), dest.id),
                 );
             }
         }
@@ -2025,6 +2476,33 @@ pub fn layout_par(
         }
     }
 
+    // Space between scripts where the style changes as well.
+    for i in 1..items.len() {
+        let (a, b) = items.split_at_mut(i);
+        if let (
+            Some(PItem::Text {
+                glyphs: a,
+                style: sa,
+                level: la,
+                ..
+            }),
+            Some(PItem::Text {
+                glyphs: b,
+                style: sb,
+                level: lb,
+                ..
+            }),
+        ) = (a.last_mut(), b.first_mut())
+            && *la % 2 == 0
+            && *lb % 2 == 0
+            && sa.script == sb.script
+            && let (Some(a), Some(b)) = (a.last_mut(), b.first_mut())
+        {
+            let style = if cjk::is_sign(a.c) { sa } else { sb };
+            part(a, b, style);
+        }
+    }
+
     // Prefix sums.
     let n = text.len();
     let mut widths = vec![0.0; n + 1];
@@ -2039,11 +2517,9 @@ pub fn layout_par(
                 for g in glyphs {
                     let i = (g.start as usize).min(n.saturating_sub(1)) + 1;
                     widths[i] += g.adv;
-                    if g.is_space() {
-                        stretch[i] += g.stretch();
-                        shrink[i] += g.shrink();
-                        justifiables[i] += 1;
-                    }
+                    stretch[i] += g.stretch;
+                    shrink[i] += g.shrinks();
+                    justifiables[i] += u32::from(g.flex);
                     if g.unsafe_break {
                         unsafe_at[g.start as usize] = true;
                     }
@@ -2124,6 +2600,8 @@ pub fn layout_par(
         rtl,
         any_rtl,
         cover,
+        marks: cjk::Marks::of(&style.lang, style.region.as_deref()),
+        letters: !(style.limits.tracking.0.is_zero() && style.limits.tracking.1.is_zero()),
         mono,
     };
 

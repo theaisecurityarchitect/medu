@@ -329,7 +329,8 @@ impl PathSink for Pen {
     }
 }
 
-fn outline(font: &Font, id: GlyphId) -> Option<Vec<PathItem>> {
+/// The outline of a glyph in multiples of the font size, with y pointing down.
+pub(crate) fn outline(font: &Font, id: GlyphId) -> Option<Vec<PathItem>> {
     let glyph = font.parsed().outline_glyphs().get(id)?;
     let mut pen = Pen {
         path: Vec::new(),
@@ -903,7 +904,7 @@ impl Walker<'_> {
                     ];
                     self.surface.link(corners.map(|c| ts.apply(c)), to, *id);
                 }
-                Item::Anchor(_) | Item::Note(_) => {}
+                Item::Anchor(_) | Item::Note(_) | Item::Line(_) => {}
             }
         }
         Ok(())

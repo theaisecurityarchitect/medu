@@ -1,6 +1,6 @@
 //! Output formats.
 
-mod draw;
+pub(crate) mod draw;
 pub mod einvoice;
 pub mod pages;
 pub mod pdf;

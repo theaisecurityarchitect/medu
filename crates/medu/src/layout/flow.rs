@@ -341,7 +341,8 @@ impl Flow<'_, '_, '_> {
         if let Some(lines) = self.ready.get(&id) {
             return Ok(lines.clone());
         }
-        let style = area.style.clone();
+        // The lines of notes are not counted.
+        let style = area.style.with(|s| s.line_numbers = None);
         let info = self.engine.info;
         let Some(note) = info.footnotes.get(id as usize) else {
             return Ok(Rc::default());
@@ -1394,16 +1395,17 @@ impl Flow<'_, '_, '_> {
         self.space(above.0, above.1);
         let len = lines.len();
         let h = |i: usize| lines.get(i).map_or(0.0, |f: &Frame| f.size.h);
-        let prevent = len >= 2;
+        let orphans = len >= 2 && style.costs.orphan > 0.0;
+        let widows = len >= 2 && style.costs.widow > 0.0;
         let (front_1, front_2, back_2, back_1) =
             (h(0), h(1), h(len.wrapping_sub(2)), h(len.wrapping_sub(1)));
         let needs: Vec<Abs> = (0..len)
             .map(|i| {
-                if prevent && len == 3 && i == 0 {
+                if orphans && widows && len == 3 && i == 0 {
                     front_1 + leading + front_2 + leading + back_1
-                } else if prevent && i == 0 {
+                } else if orphans && i == 0 {
                     front_1 + leading + front_2
-                } else if prevent && i >= 2 && i + 2 == len {
+                } else if widows && i + 2 == len && (i >= 2 || !orphans) {
                     back_2 + leading + back_1
                 } else {
                     h(i)

@@ -301,7 +301,12 @@ impl Exporter {
             return Ok(f.clone());
         }
         let data: krilla::Data = font.data().clone().into();
-        let kf = krilla::text::Font::new(data, font.index()).ok_or_else(|| {
+        let place: Vec<(krilla::text::Tag, f32)> = font
+            .place()
+            .iter()
+            .map(|(tag, value)| (krilla::text::Tag::new(tag), *value as f32))
+            .collect();
+        let kf = krilla::text::Font::new_variable(data, font.index(), &place).ok_or_else(|| {
             PdfError(format!(
                 "the font \"{}\" cannot be embedded",
                 font.info().family
@@ -530,7 +535,7 @@ impl Exporter {
                     let node = self.structure.link(place, *id);
                     self.links.push((corners, dest.clone(), node));
                 }
-                Item::Anchor(_) | Item::Note(_) => {}
+                Item::Anchor(_) | Item::Note(_) | Item::Line(_) => {}
             }
         }
         Ok(())

@@ -425,6 +425,276 @@ keyword! {
 }
 
 object! {
+    /// A line along the text. Parts left out follow the font.
+    pub struct LineParts {
+        /// The line itself. By default it has the colour of the text and the thickness the font asks for.
+        pub stroke: StrokeSpec,
+        /// How far below the baseline the line runs; negative is above.
+        pub offset: Option<Length>,
+        /// How far the line goes beyond the text on both sides.
+        pub extent: Length,
+        /// Whether the line leaves gaps where letters cross it. By default lines under and over the text do.
+        pub evade: Option<bool>,
+        /// Whether the line lies behind the text.
+        pub background: bool,
+    }
+}
+
+/// A line along the text: on, off, or described.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TextLine {
+    /// No line.
+    Off,
+    /// A line with these parts.
+    On(std::sync::Arc<LineParts>),
+}
+
+impl TextLine {
+    /// The parts of the line, if there is one.
+    pub fn parts(&self) -> Option<std::sync::Arc<LineParts>> {
+        match self {
+            Self::Off => None,
+            Self::On(p) => Some(p.clone()),
+        }
+    }
+}
+
+impl Decode for TextLine {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Null | Value::Bool(false) => Some(Self::Off),
+            Value::Bool(true) => Some(Self::On(std::sync::Arc::default())),
+            Value::Object(_) => LineParts::decode(v, cx).map(|p| Self::On(p.into())),
+            _ => {
+                cx.expected(
+                    "true, false or an object with stroke, offset, extent, evade and background",
+                    v,
+                );
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "boolean" }, { "type": "null" }, LineParts::schema(defs)] })
+    }
+}
+
+object! {
+    /// A background behind the text. Parts left out keep their default.
+    pub struct HighlightParts {
+        /// The colour. Yellow by default.
+        pub fill: Fill,
+        /// A line around it.
+        pub stroke: StrokeSpec,
+        /// Rounded corners.
+        pub radius: Length,
+        /// How far it goes beyond the text on both sides.
+        pub extent: Length,
+        /// Where its top is measured from.
+        pub top_edge: TopEdge = TopEdge::Ascender,
+        /// Where its bottom is measured to.
+        pub bottom_edge: BottomEdge = BottomEdge::Descender,
+    }
+}
+
+/// A background behind the text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Highlight {
+    /// No background.
+    Off,
+    /// A background with these parts.
+    On(std::sync::Arc<HighlightParts>),
+}
+
+impl Highlight {
+    /// The yellow of a marker pen.
+    pub fn marker() -> Self {
+        Self::On(std::sync::Arc::default())
+    }
+}
+
+impl Decode for Highlight {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) => return Some(Self::marker()),
+            Value::Object(m) if !m.contains_key("gradient") && !m.contains_key("pattern") => {
+                return HighlightParts::decode(v, cx).map(|p| Self::On(p.into()));
+            }
+            _ => {}
+        }
+        Fill::decode(v, cx).map(|fill| match fill {
+            Fill::None => Self::Off,
+            fill => Self::On(std::sync::Arc::new(HighlightParts {
+                fill,
+                ..Default::default()
+            })),
+        })
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "boolean" }, Fill::schema(defs), HighlightParts::schema(defs)] })
+    }
+}
+
+/// Values by the names fonts use for their features and axes, which have four
+/// characters.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tagged<T>(pub BTreeMap<String, T>);
+
+impl<T: Decode> Decode for Tagged<T> {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let map = BTreeMap::<String, T>::decode(v, cx)?;
+        for tag in map.keys() {
+            if tag.len() != 4 || !tag.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+                let shown: String = tag.chars().take(20).collect();
+                cx.error(
+                    format!("\"{shown}\" is no name of a font feature or axis: these have four characters"),
+                    None,
+                );
+                return None;
+            }
+        }
+        Some(Self(map))
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        BTreeMap::<String, T>::schema(defs)
+    }
+}
+
+/// A share written as a percentage, or as a number where 1 is the whole.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Share(pub f64);
+
+impl Decode for Share {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let share = match v {
+            Value::Number(n) => n.as_f64(),
+            Value::String(_) => {
+                let r = Rel::decode(v, cx)?;
+                r.length.is_zero().then_some(r.ratio)
+            }
+            _ => None,
+        };
+        match share {
+            Some(r) if r.is_finite() && r >= 0.0 => Some(Self(r)),
+            _ => {
+                cx.expected("a percentage such as \"80%\"", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "description": "A percentage such as \"80%\".", "anyOf": [{ "type": "string" }, { "type": "number", "minimum": 0 }] })
+    }
+}
+
+object! {
+    /// How hard breaking lines and pages tries to avoid what looks bad.
+    /// 100% is the usual effort, 0% does not care.
+    pub struct Costs {
+        /// Hyphenated words.
+        pub hyphenation: Option<Share>,
+        /// A single word in the last line of a paragraph.
+        pub runt: Option<Share>,
+        /// The last line of a paragraph alone on a new page. Anything above 0% avoids it.
+        pub widow: Option<Share>,
+        /// The first line of a paragraph alone at the end of a page. Anything above 0% avoids it.
+        pub orphan: Option<Share>,
+    }
+}
+
+object! {
+    /// The least and the most something may become.
+    pub struct SpacingLimits {
+        /// The least, as a part of the natural space.
+        pub min: Option<Rel>,
+        /// The most, as a part of the natural space.
+        pub max: Option<Rel>,
+    }
+}
+
+object! {
+    /// The least and the most that is added between letters.
+    pub struct TrackingLimits {
+        /// The least; negative moves the letters together.
+        pub min: Option<Length>,
+        /// The most.
+        pub max: Option<Length>,
+    }
+}
+
+object! {
+    /// How far justified lines may change the space between words and letters.
+    pub struct JustificationLimits {
+        /// The space between words: 66.67% to 150% by default.
+        pub spacing: SpacingLimits,
+        /// What is added between letters: nothing by default.
+        pub tracking: TrackingLimits,
+    }
+}
+
+keyword! {
+    /// From where the lines are counted.
+    pub enum LineCount { Document = "document", Page = "page" }
+}
+
+object! {
+    /// Numbers beside the lines of text.
+    pub struct LineNumbers {
+        /// How the number looks, such as "1" or "a)".
+        pub pattern: String = "1".into(),
+        /// From where the lines are counted.
+        pub count: LineCount,
+        /// Only every so many lines show their number.
+        pub every: u32 = 1,
+        /// The space between the number and the text. By default it depends on the margin.
+        pub distance: Option<Length>,
+        /// The side the numbers stand on. By default the start side, and the end side of the last of several columns.
+        pub side: Option<crate::geom::HAlign>,
+        /// How the numbers are aligned among themselves. By default towards the text.
+        pub align: Option<crate::geom::HAlign>,
+        /// How the numbers look.
+        pub style: StyleProps,
+    }
+}
+
+/// Numbers beside the lines: off, a pattern, or described.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LineNumbering {
+    /// No numbers.
+    Off,
+    /// Numbers of this kind.
+    On(std::sync::Arc<LineNumbers>),
+}
+
+impl Decode for LineNumbering {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Null | Value::Bool(false) => Some(Self::Off),
+            Value::Bool(true) => Some(Self::On(std::sync::Arc::default())),
+            Value::String(pattern) => Some(Self::On(std::sync::Arc::new(LineNumbers {
+                pattern: pattern.clone(),
+                ..Default::default()
+            }))),
+            Value::Object(_) => cx
+                .nested(|cx| LineNumbers::decode(v, cx))
+                .map(|n| Self::On(n.into())),
+            _ => {
+                cx.expected("true, false, a pattern or an object", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "boolean" }, { "type": "null" }, { "type": "string" }, LineNumbers::schema(defs)] })
+    }
+}
+
+object! {
     /// Properties of text and paragraphs. They are inherited: set on an
     /// element they apply to everything inside it.
     pub struct StyleProps {
@@ -436,6 +706,10 @@ object! {
         pub weight: Option<Weight>,
         /// Whether the text is italic.
         pub italic: Option<bool>,
+        /// How wide the letters are, from 50% (narrow) to 200% (wide), for families that have several widths.
+        pub font_width: Option<Share>,
+        /// The axes of a variable font, for example {"GRAD": 50}. Weight, width, slant and optical size are set by themselves.
+        pub variations: Option<Tagged<f64>>,
         /// The text colour.
         pub color: Option<Paint>,
         /// An outline around the letters.
@@ -464,12 +738,20 @@ object! {
         pub hanging_indent: Option<Length>,
         /// How line breaks are chosen. By default optimised in justified text.
         pub linebreaks: Option<Linebreaks>,
+        /// What breaking lines and pages tries to avoid.
+        pub costs: Option<Costs>,
+        /// How far justified lines may change the space between words and letters.
+        pub justification_limits: Option<JustificationLimits>,
+        /// Numbers beside the lines: true, a pattern such as "1", or an object.
+        pub line_numbers: Option<LineNumbering>,
+        /// Whether a little space is set between Chinese or Japanese signs and Latin letters.
+        pub cjk_latin_spacing: Option<bool>,
         /// Whether pairs of letters are kerned.
         pub kerning: Option<bool>,
         /// Whether standard ligatures are used.
         pub ligatures: Option<bool>,
         /// OpenType features by tag, for example {"ss01": 1, "frac": 1}.
-        pub features: Option<BTreeMap<String, u32>>,
+        pub features: Option<Tagged<u32>>,
         /// Lining or old-style figures.
         pub number_type: Option<NumberType>,
         /// Proportional or tabular figures.
@@ -479,13 +761,13 @@ object! {
         /// A change of letter case.
         pub case: Option<Case>,
         /// A line under the text.
-        pub underline: Option<bool>,
+        pub underline: Option<TextLine>,
         /// A line through the text.
-        pub strike: Option<bool>,
+        pub strike: Option<TextLine>,
         /// A line over the text.
-        pub overline: Option<bool>,
-        /// A background colour behind the text.
-        pub highlight: Option<Fill>,
+        pub overline: Option<TextLine>,
+        /// A background behind the text: a colour, or an object with fill, stroke, radius, extent, top_edge and bottom_edge.
+        pub highlight: Option<Highlight>,
         /// How far the text is moved up from its baseline.
         pub baseline_shift: Option<Length>,
         /// The base direction of text.

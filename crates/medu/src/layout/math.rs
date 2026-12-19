@@ -217,7 +217,7 @@ fn is_for_math(font: &Font) -> bool {
 fn math_font(engine: &mut Engine, wanted: Option<&[String]>) -> Result<Font> {
     let fonts = engine.fonts;
     for family in wanted.into_iter().flatten() {
-        match fonts.select(family, 400, false) {
+        match fonts.select(family, crate::font::Face::REGULAR) {
             Some(font) if is_for_math(&font) => return Ok(font),
             Some(_) => engine.warn(format!(
                 "the font \"{family}\" has no measures for formulas; another one is used for them"
@@ -556,15 +556,13 @@ impl<'e, 'a> Setter<'e, 'a> {
             self.font.clone()
         } else {
             let style = &self.style;
-            let tried = [self.font.id()];
-            match self.engine.fonts.select_fallback(
-                &style.fonts,
-                style.weight,
-                style.italic,
-                first,
-                &tried,
-            ) {
-                Some(font) => font,
+            let tried = [self.font.base()];
+            let found =
+                self.engine
+                    .fonts
+                    .select_fallback(&style.fonts, style.face(), first, &tried);
+            match found {
+                Some(font) => self.engine.instance(font, style),
                 None => {
                     self.engine.warn_missing_glyph(first);
                     self.font.clone()
