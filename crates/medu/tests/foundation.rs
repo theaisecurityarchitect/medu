@@ -688,7 +688,7 @@ fn docs_examples_render() {
         let path = format!("{}/../../docs/{name}.md", env!("CARGO_MANIFEST_DIR"));
         std::fs::read_to_string(path).expect("format guide")
     };
-    let text = read("FORMAT") + &read("CORE");
+    let text = read("FORMAT") + &read("CORE") + &read("TEMPLATES");
     let fonts = FontBook::new();
     let mut count = 0;
     for block in text.split("```json\n").skip(1) {

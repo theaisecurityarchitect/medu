@@ -51,8 +51,9 @@ Text properties of the core: `font`, `size`, `weight`, `italic`, `color`,
 
 The document itself has `medu`, `content`, `styles`, `info` (`title`,
 `author`, `subject`, `keywords`, `date`), `page` (`paper`, `width`, `height`,
-`landscape`, `margin`, `header`, `footer`), `data` and `components`, and the
-text properties.
+`landscape`, `margin`, `header`, `footer`), and the text properties. Filling
+in data (`data`, `let`, `components`) is described in
+[TEMPLATES.md](TEMPLATES.md).
 
 ## Example
 

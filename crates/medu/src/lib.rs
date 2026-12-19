@@ -19,7 +19,6 @@ pub mod curve;
 pub mod decode;
 pub mod export;
 pub mod font;
-pub mod format;
 pub mod frame;
 pub mod geom;
 pub mod highlight;
@@ -32,15 +31,14 @@ pub mod numbering;
 pub mod paint;
 pub mod quotes;
 pub mod style;
-pub mod template;
 mod values;
 
 use std::time::Duration;
 
-pub use decode::Problem;
 pub use export::pages::{PageFormat, PageOptions};
 pub use font::FontBook;
 pub use image::Files;
+pub use medu_template::{Problem, format};
 pub use model::Document;
 
 /// Bounds on what a document may cost. Reaching one is an error, never a
@@ -60,7 +58,7 @@ pub struct Limits {
     /// The longest time layout may take. `None` for no limit.
     pub max_time: Option<Duration>,
     /// What filling data into a template may cost.
-    pub template: template::TemplateLimits,
+    pub template: medu_template::Limits,
     /// The most pixels one picture may have.
     pub max_image_pixels: u64,
     /// The most pixels all different pictures of a document may have together.
@@ -78,7 +76,7 @@ impl Default for Limits {
             max_paragraph_bytes: 256 * 1024,
             max_rounds: 5,
             max_time: Some(Duration::from_secs(30)),
-            template: template::TemplateLimits::default(),
+            template: medu_template::Limits::default(),
             max_image_pixels: 40_000_000,
             max_total_image_pixels: 250_000_000,
             max_page_pixels: 100_000_000,
@@ -359,9 +357,8 @@ pub fn expand(
             }
         },
     }
-    if template::is_template(map) || data.is_some() {
-        let filled = template::expand(map, data, &limits.template).map_err(Error::Invalid)?;
-        return Ok(serde_json::Value::Object(filled));
+    if medu_template::is_template(&value) || data.is_some() {
+        return medu_template::expand(&value, data, &limits.template).map_err(Error::Invalid);
     }
     Ok(value)
 }

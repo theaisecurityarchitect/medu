@@ -280,6 +280,7 @@ dependencies = [
  "hypher",
  "image-webp",
  "krilla",
+ "medu-template",
  "png",
  "read-fonts 0.47.0",
  "roxmltree",
@@ -294,6 +295,13 @@ name = "medu-cli"
 version = "0.0.1"
 dependencies = [
  "medu",
+ "serde_json",
+]
+
+[[package]]
+name = "medu-template"
+version = "0.0.1"
+dependencies = [
  "serde_json",
 ]
 

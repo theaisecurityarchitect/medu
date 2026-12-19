@@ -13,26 +13,31 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value};
 
-use crate::decode::{Problem, suggest};
 use crate::format::{Date, Decimal, Locale};
+use crate::problem::{Problem, suggest};
 
 /// Bounds on what filling a template may cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TemplateLimits {
+pub struct Limits {
     /// The most values the filled document may consist of.
     pub max_nodes: usize,
     /// The most bytes of text the filled document may hold.
     pub max_bytes: usize,
     /// The most steps spent on looking up and calculating.
     pub max_work: usize,
+    /// How deep the document and the components it uses may be nested
+    /// together. Each level takes room on the stack; the default is safe on
+    /// a thread with 2 MB.
+    pub max_depth: usize,
 }
 
-impl Default for TemplateLimits {
+impl Default for Limits {
     fn default() -> Self {
         Self {
             max_nodes: 2_000_000,
             max_bytes: 64 * 1024 * 1024,
             max_work: 50_000_000,
+            max_depth: 160,
         }
     }
 }
@@ -41,8 +46,6 @@ impl Default for TemplateLimits {
 const MAX_EXPR_BYTES: usize = 1000;
 /// How deep an expression may be nested.
 const MAX_EXPR_DEPTH: usize = 32;
-/// How deep components and document structure may be nested together.
-const MAX_DEPTH: usize = 160;
 /// How deep components may use components.
 const MAX_COMPONENT_DEPTH: usize = 8;
 
@@ -118,7 +121,7 @@ impl<'a> Val<'a> {
         match self {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Bool(b),
-            Self::Num(n) => json_number(n),
+            Self::Num(n) => n.to_json(),
             Self::Str(s) => Value::String(s.into_owned()),
             Self::Json(v) => v.into_owned(),
         }
@@ -131,14 +134,6 @@ fn number_of(n: &serde_json::Number) -> Option<Decimal> {
     } else {
         Decimal::from_f64(n.as_f64()?).ok()
     }
-}
-
-pub(crate) fn json_number(n: Decimal) -> Value {
-    let text = n.to_string();
-    if let Ok(i) = text.parse::<i64>() {
-        return Value::from(i);
-    }
-    serde_json::Number::from_f64(n.to_f64()).map_or(Value::Null, Value::Number)
 }
 
 fn clip(s: &str) -> String {
@@ -520,7 +515,7 @@ struct Expander<'a> {
     data: &'a Value,
     components: Option<&'a Map<String, Value>>,
     locale: Locale,
-    limits: &'a TemplateLimits,
+    limits: &'a Limits,
     scope: Vec<(String, Cow<'a, Value>)>,
     /// Where the innermost component's variables begin: outer loop
     /// variables are not visible inside a component.
@@ -540,7 +535,7 @@ impl<'a> Expander<'a> {
         data: &'a Value,
         components: Option<&'a Map<String, Value>>,
         locale: Locale,
-        limits: &'a TemplateLimits,
+        limits: &'a Limits,
     ) -> Self {
         Self {
             data,
@@ -574,7 +569,7 @@ impl<'a> Expander<'a> {
         let mut out = String::new();
         for part in &self.path {
             out.push('/');
-            out.push_str(&part.replace('~', "~0").replace('/', "~1"));
+            out.push_str(&escaped(part));
         }
         out
     }
@@ -797,7 +792,7 @@ impl<'a> Expander<'a> {
                 let y = right.number()?;
                 let mut out = Vec::with_capacity(xs.len());
                 for x in &xs {
-                    out.push(json_number(one(entry(x)?, y)?));
+                    out.push(one(entry(x)?, y)?.to_json());
                 }
                 out
             }
@@ -806,7 +801,7 @@ impl<'a> Expander<'a> {
                 let x = left.number()?;
                 let mut out = Vec::with_capacity(ys.len());
                 for y in &ys {
-                    out.push(json_number(one(x, entry(y)?)?));
+                    out.push(one(x, entry(y)?)?.to_json());
                 }
                 out
             }
@@ -821,7 +816,7 @@ impl<'a> Expander<'a> {
                 self.spend(xs.len())?;
                 let mut out = Vec::with_capacity(xs.len());
                 for (x, y) in xs.iter().zip(&ys) {
-                    out.push(json_number(one(entry(x)?, entry(y)?)?));
+                    out.push(one(entry(x)?, entry(y)?)?.to_json());
                 }
                 out
             }
@@ -943,7 +938,7 @@ impl<'a> Expander<'a> {
                     self.spend(items.len())?;
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
-                        out.push(json_number(Val::from_json(item).number()?.round(places)));
+                        out.push(Val::from_json(item).number()?.round(places).to_json());
                     }
                     return Ok(Val::Json(Cow::Owned(Value::Array(out))));
                 }
@@ -1199,7 +1194,7 @@ impl<'a> Expander<'a> {
         if self.stopped {
             return Value::Null;
         }
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= self.limits.max_depth {
             self.stop("the document is nested too deeply".into());
             return Value::Null;
         }
@@ -1279,7 +1274,7 @@ impl<'a> Expander<'a> {
     }
 
     fn directive(&mut self, map: &'a Map<String, Value>, out: &mut Vec<Value>) {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= self.limits.max_depth {
             self.stop("the document is nested too deeply".into());
             return;
         }
@@ -1608,6 +1603,11 @@ fn order_lets<'a>(
     Ok(ordered)
 }
 
+/// A key as it stands in a JSON Pointer.
+fn escaped(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
 fn is_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -1650,18 +1650,29 @@ fn compare(op: &str, left: &Val, right: &Val) -> Result<bool, String> {
 }
 
 /// Whether a document asks for data to be filled in.
-pub fn is_template(doc: &Map<String, Value>) -> bool {
-    doc.contains_key("data") || doc.contains_key("components") || doc.contains_key("let")
+pub fn is_template(doc: &Value) -> bool {
+    ["data", "components", "let"]
+        .iter()
+        .any(|key| doc.get(key).is_some())
 }
 
 /// Fills the data into a document and resolves repetition, conditions and
 /// components. `data` given by the caller is laid over the document's own
-/// `data`, key by key. The result has no `data` and no `components` left.
-pub fn expand(
-    doc: &Map<String, Value>,
-    data: Option<&Value>,
-    limits: &TemplateLimits,
-) -> Result<Map<String, Value>, Vec<Problem>> {
+/// `data`, key by key. The result has no `data`, `let` and `components` left.
+/// `lang` and `region` of the document choose how numbers and dates look.
+///
+/// # Errors
+///
+/// Everything that is wrong with the template, each with its place in the
+/// document.
+pub fn expand(doc: &Value, data: Option<&Value>, limits: &Limits) -> Result<Value, Vec<Problem>> {
+    let Value::Object(doc) = doc else {
+        return Err(vec![Problem {
+            path: String::new(),
+            message: "the document is not an object".into(),
+            hint: None,
+        }]);
+    };
     let mut problems = Vec::new();
     let mut merged = match doc.get("data") {
         None | Some(Value::Null) => Map::new(),
@@ -1698,7 +1709,7 @@ pub fn expand(
                 };
                 if !ok {
                     problems.push(Problem {
-                        path: format!("/components/{name}"),
+                        path: format!("/components/{}", escaped(name)),
                         message: "a component is an object with \"params\" and \"content\"".into(),
                         hint: None,
                     });
@@ -1781,7 +1792,7 @@ pub fn expand(
         out.insert(key.clone(), filled);
     }
     if expander.problems.is_empty() {
-        Ok(out)
+        Ok(Value::Object(out))
     } else {
         Err(expander.problems)
     }
@@ -1793,10 +1804,7 @@ mod tests {
     use serde_json::json;
 
     fn fill(doc: Value) -> Result<Value, Vec<Problem>> {
-        let Value::Object(map) = doc else {
-            panic!("not an object")
-        };
-        expand(&map, None, &TemplateLimits::default()).map(Value::Object)
+        expand(&doc, None, &Limits::default())
     }
 
     fn ok(doc: Value) -> Value {
@@ -1998,11 +2006,8 @@ mod tests {
 
     #[test]
     fn caller_data_wins() {
-        let Value::Object(doc) = json!({"data": {"a": 1, "b": 2}, "content": ["{{a}}{{b}}"]})
-        else {
-            panic!()
-        };
-        let out = expand(&doc, Some(&json!({"a": 9})), &TemplateLimits::default()).expect("ok");
+        let doc = json!({"data": {"a": 1, "b": 2}, "content": ["{{a}}{{b}}"]});
+        let out = expand(&doc, Some(&json!({"a": 9})), &Limits::default()).expect("ok");
         assert_eq!(out["content"][0], "92");
     }
 
@@ -2056,12 +2061,10 @@ mod tests {
         for _ in 0..5 {
             body = json!([{"type": "each", "in": "l", "content": body}]);
         }
-        let Value::Object(doc) = json!({"data": {"l": list}, "content": body}) else {
-            panic!()
-        };
-        let limits = TemplateLimits {
+        let doc = json!({"data": {"l": list}, "content": body});
+        let limits = Limits {
             max_nodes: 50_000,
-            ..TemplateLimits::default()
+            ..Limits::default()
         };
         let started = std::time::Instant::now();
         let problems = expand(&doc, None, &limits).expect_err("too large");
@@ -2073,12 +2076,10 @@ mod tests {
     fn work_is_bounded() {
         let list: Vec<u32> = (0..10_000).collect();
         let many: Vec<Value> = (0..2000).map(|_| json!("{{sum(l)}}")).collect();
-        let Value::Object(doc) = json!({"data": {"l": list}, "content": many}) else {
-            panic!()
-        };
-        let limits = TemplateLimits {
+        let doc = json!({"data": {"l": list}, "content": many});
+        let limits = Limits {
             max_work: 100_000,
-            ..TemplateLimits::default()
+            ..Limits::default()
         };
         let problems = expand(&doc, None, &limits).expect_err("too much work");
         assert!(problems[0].message.contains("too much calculation"));
@@ -2108,5 +2109,35 @@ mod tests {
             let doc = json!({"data": {"x": [[1]]}, "content": [format!("{{{{{expr}}}}}")]});
             assert!(fill(doc).is_err(), "{expr}");
         }
+    }
+
+    #[test]
+    fn depth_is_for_the_caller_to_choose() {
+        let nested = |n: usize| {
+            let mut v = json!("{{a}}");
+            for _ in 0..n {
+                v = Value::Array(vec![v]);
+            }
+            json!({ "data": { "a": 1 }, "content": v })
+        };
+        let limits = |max_depth| Limits {
+            max_depth,
+            ..Limits::default()
+        };
+        assert!(expand(&nested(5), None, &limits(10)).is_ok());
+        let problems = expand(&nested(15), None, &limits(10)).expect_err("too deep");
+        assert!(problems[0].message.contains("nested too deeply"));
+        // Tests run on threads with 2 MB, where the default has to hold.
+        assert!(expand(&nested(150), None, &Limits::default()).is_ok());
+        assert!(expand(&nested(300), None, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn only_objects_are_documents() {
+        let problems = expand(&json!([1]), None, &Limits::default()).expect_err("a list");
+        assert!(problems[0].path.is_empty());
+        assert!(!is_template(&json!(["data"])));
+        let p = first_problem(json!({ "components": { "a/b": 1 } }));
+        assert_eq!(p.path, "/components/a~1b");
     }
 }

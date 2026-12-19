@@ -7,6 +7,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use serde_json::Value;
+
 /// The most decimal places a number keeps.
 const MAX_SCALE: u32 = 12;
 
@@ -237,6 +239,15 @@ impl Decimal {
     /// Whether the number is below zero.
     pub fn is_negative(self) -> bool {
         self.mantissa < 0
+    }
+
+    /// The number as JSON writes it: whole numbers as such, others as the
+    /// nearest binary fraction.
+    pub fn to_json(self) -> Value {
+        if let Ok(i) = self.to_string().parse::<i64>() {
+            return Value::from(i);
+        }
+        serde_json::Number::from_f64(self.to_f64()).map_or(Value::Null, Value::Number)
     }
 
     /// The nearest floating point number.
@@ -535,13 +546,27 @@ const DA_MONTHS: [&str; 12] = [
     "november",
     "december",
 ];
+const NB_MONTHS: [&str; 12] = [
+    "januar",
+    "februar",
+    "mars",
+    "april",
+    "mai",
+    "juni",
+    "juli",
+    "august",
+    "september",
+    "oktober",
+    "november",
+    "desember",
+];
 const DA_DAYS: [&str; 7] = [
     "mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag",
 ];
 
 impl Locale {
     /// The conventions of a language and region; English for languages
-    /// Medu does not know.
+    /// is not known here.
     pub fn of(lang: &str, region: Option<&str>) -> Self {
         let lang = lang.to_ascii_lowercase();
         let region = region.map(str::to_ascii_uppercase);
@@ -654,8 +679,14 @@ impl Locale {
                 weekdays: &SV_DAYS,
                 ..continental
             },
-            "da" | "nb" | "no" => Self {
+            "da" => Self {
                 months: &DA_MONTHS,
+                weekdays: &DA_DAYS,
+                ..continental
+            },
+            "nb" | "no" => Self {
+                group: NBSP,
+                months: &NB_MONTHS,
                 weekdays: &DA_DAYS,
                 ..continental
             },
@@ -1091,5 +1122,12 @@ mod tests {
             }
         }
         panic!("expected an overflow");
+    }
+
+    #[test]
+    fn norwegian_is_not_danish() {
+        let day = Date::new(2026, 5, 17).expect("a date");
+        assert_eq!(Locale::of("nb", None).date(day, "long"), "17. mai 2026");
+        assert_eq!(Locale::of("da", None).date(day, "long"), "17. maj 2026");
     }
 }

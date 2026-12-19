@@ -124,7 +124,7 @@ pub fn read(bytes: &[u8], options: CsvOptions) -> Result<Value, String> {
                 let value = match decimal {
                     _ if cell.trim().is_empty() => Value::Null,
                     Some(decimal) => number(&cell, *decimal)
-                        .map(crate::template::json_number)
+                        .map(Decimal::to_json)
                         .unwrap_or(Value::String(cell)),
                     None => Value::String(cell),
                 };
