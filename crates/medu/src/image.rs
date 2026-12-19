@@ -209,6 +209,7 @@ fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
     let mut out = Vec::new();
     out.push(0..d.len().min(2));
     let mut at = 2;
+    let mut scanned = false;
     while let (Some(0xff), Some(&marker)) = (d.get(at), d.get(at + 1)) {
         match marker {
             0xff => {
@@ -242,7 +243,7 @@ fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
             // The resolution without its small picture, colours, and how they
             // were mixed.
             0xe0 => body.starts_with(b"JFIF\0"),
-            0xe2 => body.starts_with(b"ICC_PROFILE\0"),
+            0xe2 => !scanned && body.starts_with(b"ICC_PROFILE\0"),
             0xee => body.starts_with(b"Adobe"),
             0xe3..=0xef | 0xfe => false,
             _ => true,
@@ -252,6 +253,7 @@ fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
         }
         at = end;
         if marker == 0xda {
+            scanned = true;
             // The pixels reach to the next marker.
             let pixels = d[at..]
                 .windows(2)

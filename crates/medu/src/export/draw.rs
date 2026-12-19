@@ -733,6 +733,9 @@ fn bitmap(font: &Font, id: GlyphId) -> Option<Art> {
     if u64::from(width) * u64::from(height) > 4_000_000 {
         return None;
     }
+    let (_, clean) = crate::image::cleaned(data, ImageFormat::Png);
+    let plain = clean.unwrap_or_else(|| data.to_vec());
+    let plain = crate::profile::put(&plain, ImageFormat::Png, None).unwrap_or(plain);
     let upem = font.metrics().units_per_em;
     let scale = upem / f64::from(found.ppem_y());
     let mut at = Transform::scale(1.0 / upem, 1.0 / upem)
@@ -756,7 +759,7 @@ fn bitmap(font: &Font, id: GlyphId) -> Option<Art> {
         Art::Picture(
             Arc::new(Picture {
                 name: "a letter".into(),
-                data: Arc::new(data.to_vec()),
+                data: Arc::new(plain),
                 format: ImageFormat::Png,
                 width,
                 height,

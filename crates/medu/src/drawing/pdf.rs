@@ -53,8 +53,9 @@ const MAX_SHADE: f64 = 4.0e6;
 /// What computing the colours of one may cost, in tenths of a microsecond.
 const MAX_SHADING: f64 = 1.0e8;
 /// What all gradients of a page may cost, in pixels of simple ones. Those that
-/// come late on a page with very many are drawn coarser.
-const MAX_SHADED: f64 = 16.0 * MAX_SHADE;
+/// come late on a page with very many are drawn coarser, and left out in the
+/// end.
+const MAX_SHADED: f64 = 8.0 * MAX_SHADE;
 /// The most pieces of outlines on a page.
 const MAX_OUTLINES: usize = MAX_PIECES / 2;
 /// How often the pieces of a pattern may lie over each other.
@@ -823,6 +824,12 @@ struct Drawn {
 /// A picture of a page, and how much larger it is drawn than it is.
 type Shown = Option<(Arc<Picture>, (f64, f64))>;
 
+/// A colour profile that was looked at.
+type Profile = Arc<(Vec<u8>, crate::profile::Version)>;
+
+/// The profiles by where they stand in the file, and for how many colours.
+type Profiles = HashMap<(usize, usize, u8), Option<Profile>>;
+
 /// What is known of a page from drawing it before.
 #[derive(Default)]
 struct Known {
@@ -832,6 +839,7 @@ struct Known {
     ways: HashMap<u128, Way>,
     /// Its pictures, and stencils with their colours.
     pictures: HashMap<(u128, [u8; 4]), Shown>,
+    profiles: Profiles,
 }
 
 /// Draws a page, with each font in the way that is known to work. It puts the
@@ -916,6 +924,9 @@ fn draw(
         cuts,
         shades,
         shading: MAX_SHADED,
+        shaded: HashMap::new(),
+        gradients: HashMap::new(),
+        profiles: std::mem::take(&mut known.profiles),
     };
     let done = catch_unwind(AssertUnwindSafe(|| {
         interpret_page(page, &mut context, &mut painter);
@@ -931,6 +942,7 @@ fn draw(
     }
     let frame = painter.layers.pop().map(|l| l.frame).unwrap_or_default();
     known.pictures = std::mem::take(&mut painter.pictures);
+    known.profiles = std::mem::take(&mut painter.profiles);
     let (mut notes, drawn) = (painter.notes, painter.drawn);
     let mut fonts = HashMap::new();
     let mut again = false;
@@ -1174,7 +1186,15 @@ struct Painter<'e, 'f, 'p> {
     shades: u64,
     /// What gradients may still cost.
     shading: f64,
+    /// The gradients that were drawn as pictures, by the part of the page.
+    shaded: HashMap<(u128, [u64; 5]), Shaded>,
+    /// The others. `None` for those that have to be drawn as pictures.
+    gradients: HashMap<u128, Option<Paint>>,
+    profiles: Profiles,
 }
+
+/// A gradient that was drawn as a picture, and its size on the page.
+type Shaded = (Arc<Picture>, Size);
 
 fn point(p: kurbo::Point) -> Point {
     Point::new(p.x, p.y)
@@ -1427,6 +1447,16 @@ impl<'a> Painter<'_, '_, '_> {
         match paint {
             PdfPaint::Color(c) => Some(rgba(c.to_rgba().components()).into()),
             PdfPaint::Pattern(p) => match &**p {
+                // Working one out takes time, and a page may use it often.
+                Pattern::Shading(s) if s.transfer_function.is_none() => {
+                    let key = s.cache_key();
+                    if let Some(known) = self.gradients.get(&key) {
+                        return known.clone();
+                    }
+                    let made = self.gradient(s);
+                    self.gradients.insert(key, made.clone());
+                    made
+                }
                 Pattern::Shading(s) => self.gradient(s),
                 Pattern::Tiling(t) => Some(self.tile(t)),
             },
@@ -1592,22 +1622,10 @@ impl<'a> Painter<'_, '_, '_> {
                 .insert("has a gradient of too many pieces, which is left out");
             return;
         }
-        // Coarser if many pieces may lie over each other.
-        let each = (self.shades as f64 * MAX_SHADE / MAX_SHADING).max(1.0);
-        let each = each * (1.0 + parts as f64 / 200.0);
-        let room = (MAX_SHADE.min(self.shading / 8.0) / each).max(1.0e4);
-        let scale = (room / area.area()).sqrt().min(2.0 * self.zoom);
-        self.shading -= area.area() * scale * scale * each;
-        self.look_at_clock();
-        let made = pattern.encode().render_texture(area, scale as f32);
-        let Some(picture) = self.picture(made.data, 4, made.width, made.height) else {
+        let Some((picture, size)) = self.shaded(pattern, area, parts) else {
             return;
         };
         let mut inner = Frame::new(self.size);
-        let size = Size::new(
-            f64::from(made.width) / scale,
-            f64::from(made.height) / scale,
-        );
         inner.push(
             Point::new(area.x0, area.y0),
             Item::picture(ImageItem {
@@ -1638,6 +1656,41 @@ impl<'a> Painter<'_, '_, '_> {
             inner = cut;
         }
         put(self.top(), inner, Transform::IDENTITY, None, None);
+    }
+
+    /// The picture of a gradient in a part of the page, and its size there.
+    fn shaded(&mut self, pattern: &ShadingPattern, area: Rect, parts: usize) -> Option<Shaded> {
+        let place = [area.x0, area.y0, area.x1, area.y1, self.zoom].map(f64::to_bits);
+        let key = (pattern.cache_key(), place);
+        // The key says nothing about a curve that changes the colours.
+        let is_kept = pattern.transfer_function.is_none();
+        if is_kept && let Some(known) = self.shaded.get(&key) {
+            return Some(known.clone());
+        }
+        // Coarser if many pieces may lie over each other.
+        let each = (self.shades as f64 * MAX_SHADE / MAX_SHADING).max(1.0);
+        let each = each * (1.0 + parts as f64 / 200.0);
+        let room = (MAX_SHADE.min(self.shading / 8.0) / each).max(1.0e4);
+        let scale = (room / area.area()).sqrt().min(2.0 * self.zoom);
+        // Even the smallest has to be set up.
+        let cost = (area.area() * scale * scale).max(256.0) * each;
+        if cost > self.shading {
+            self.notes
+                .insert("has so many gradients that some of them are left out");
+            return None;
+        }
+        self.shading -= cost;
+        self.look_at_clock();
+        let made = pattern.encode().render_texture(area, scale as f32);
+        let picture = self.picture(made.data, 4, made.width, made.height)?;
+        let size = Size::new(
+            f64::from(made.width) / scale,
+            f64::from(made.height) / scale,
+        );
+        if is_kept {
+            self.shaded.insert(key, (picture.clone(), size));
+        }
+        Some((picture, size))
     }
 
     /// Draws an outline. `by` leads to the page.
@@ -1749,7 +1802,7 @@ impl<'a> Painter<'_, '_, '_> {
             .write_header()
             .and_then(|mut w| w.write_image_data(&data))
             .ok()?;
-        Some(file(out, ImageFormat::Png, w, h))
+        Some(Arc::new(file(out, ImageFormat::Png, w, h)))
     }
 
     /// Looks whether a picture and its masks can be read without harm.
@@ -1836,8 +1889,14 @@ impl<'a> Painter<'_, '_, '_> {
         image: &hayro_interpret::RasterImage<'_>,
     ) -> Option<(Arc<Picture>, f64, f64)> {
         let (w, h) = (image.width(), image.height());
-        if let Some(jpeg) = plain_jpeg(image.stream(), w, h) {
-            return Some((file(jpeg, ImageFormat::Jpeg, w, h), 1.0, 1.0));
+        if let Some((jpeg, colors)) = plain_jpeg(image.stream(), w, h) {
+            // Its colours are what the PDF says, not what the photo says.
+            let profile = colors.and_then(|(n, profile)| self.profile(&profile, n));
+            let data = profile.as_ref().map(|p| p.0.as_slice());
+            let jpeg = crate::profile::put(&jpeg, ImageFormat::Jpeg, data)?;
+            let mut made = file(jpeg, ImageFormat::Jpeg, w, h);
+            made.profile = profile.map(|p| p.1);
+            return Some((Arc::new(made), 1.0, 1.0));
         }
         let mut found = None;
         image.with_rgba(|image, alpha| found = Some((image, alpha)), None);
@@ -1856,6 +1915,28 @@ impl<'a> Painter<'_, '_, '_> {
             None => self.picture(data, each, w, h)?,
         };
         Some((picture, f64::from(sx), f64::from(sy)))
+    }
+
+    /// The colour profile of a picture, if it is one that can be used and says
+    /// something else than sRGB.
+    fn profile(&mut self, stream: &Stream<'_>, colors: u8) -> Option<Profile> {
+        let dict = stream.dict().data();
+        let key = (dict.as_ptr() as usize, dict.len(), colors);
+        if let Some(known) = self.profiles.get(&key) {
+            return known.clone();
+        }
+        // Reading one takes up to some milliseconds.
+        if let Err(e) = self.engine.ticks(500) {
+            self.stop(e);
+        }
+        let data = stream.decoded_data().unwrap_or_default();
+        let made = crate::profile::Reader::new(&data, colors)
+            .ok()
+            .filter(|r| !r.is_srgb())
+            .and_then(|r| Some((crate::profile::whole(&data)?.to_vec(), r.version())))
+            .map(Arc::new);
+        self.profiles.insert(key, made.clone());
+        made
     }
 
     /// The letters of a run as text, if their font can be embedded. Says
@@ -2085,8 +2166,8 @@ fn is_sound(item: &PathItem) -> bool {
     }
 }
 
-fn file(data: Vec<u8>, format: ImageFormat, width: u32, height: u32) -> Arc<Picture> {
-    Arc::new(Picture {
+fn file(data: Vec<u8>, format: ImageFormat, width: u32, height: u32) -> Picture {
+    Picture {
         name: "a picture of a PDF".into(),
         data: Arc::new(data),
         format,
@@ -2096,12 +2177,15 @@ fn file(data: Vec<u8>, format: ImageFormat, width: u32, height: u32) -> Arc<Pict
         turn: 1,
         profile: None,
         drawing: None,
-    })
+    }
 }
 
+/// How many colours a photo has and their profile, if it has one.
+type PhotoColors<'s> = Option<(u8, Stream<'s>)>;
+
 /// A photo that can go into the document as it is, without what it says
-/// about its making.
-fn plain_jpeg(stream: &Stream<'_>, w: u32, h: u32) -> Option<Vec<u8>> {
+/// about its making, and the profile of its colours with their number.
+fn plain_jpeg<'s>(stream: &Stream<'s>, w: u32, h: u32) -> Option<(Vec<u8>, PhotoColors<'s>)> {
     let dict = stream.dict();
     if filters(stream).as_slice() != [Filter::Jpeg]
         || ["Decode", "SMask", "Mask", "SMaskInData", "DecodeParms"]
@@ -2111,10 +2195,10 @@ fn plain_jpeg(stream: &Stream<'_>, w: u32, h: u32) -> Option<Vec<u8>> {
         return None;
     }
     let space = dict.get::<Name<'_>>(b"ColorSpace");
-    let n = if let Some(name) = &space {
+    let (n, profile) = if let Some(name) = &space {
         match &**name {
-            b"DeviceRGB" => 3,
-            b"DeviceGray" => 1,
+            b"DeviceRGB" => (3, None),
+            b"DeviceGray" => (1, None),
             _ => return None,
         }
     } else {
@@ -2125,7 +2209,8 @@ fn plain_jpeg(stream: &Stream<'_>, w: u32, h: u32) -> Option<Vec<u8>> {
             .into_iter();
         match (items.next(), items.next()) {
             (Some(Object::Name(kind)), Some(Object::Stream(profile))) if *kind == *b"ICCBased" => {
-                profile.dict().get::<u32>(b"N")?
+                let n = profile.dict().get::<u8>(b"N")?;
+                (n, Some((n, profile)))
             }
             _ => return None,
         }
@@ -2134,12 +2219,12 @@ fn plain_jpeg(stream: &Stream<'_>, w: u32, h: u32) -> Option<Vec<u8>> {
     let (format, jw, jh, _) = crate::image::probe(&data).ok()?;
     if format != ImageFormat::Jpeg
         || (jw, jh) != (w, h)
-        || crate::image::jpeg_colors(&data).map(u32::from) != Some(n)
+        || crate::image::jpeg_colors(&data) != Some(n)
     {
         return None;
     }
     let (_, clean) = crate::image::cleaned(&data, ImageFormat::Jpeg);
-    Some(clean.unwrap_or_else(|| data.into_owned()))
+    Some((clean.unwrap_or_else(|| data.into_owned()), profile))
 }
 
 /// Puts how opaque each pixel is to its colour. The two may differ in size.

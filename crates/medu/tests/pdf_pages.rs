@@ -1090,14 +1090,14 @@ fn words_in_the_colour_of_what_is_behind_them_are_reported() {
             format!("/G gs {black}"),
             mode("Lighten"),
             vec![],
-            "colour of the paper",
+            "see-through",
         ),
         (
             "screen",
             format!("/G gs {black}"),
             mode("Screen"),
             vec![],
-            "colour of the paper",
+            "see-through",
         ),
         (
             "multiply",
@@ -1132,7 +1132,7 @@ fn words_in_the_colour_of_what_is_behind_them_are_reported() {
             painted.clone(),
             tiled.clone(),
             vec![part(tile, b"")],
-            "colour of the paper",
+            "see-through",
         ),
         (
             "tile",
@@ -1186,5 +1186,240 @@ fn words_in_the_colour_of_what_is_behind_them_are_reported() {
             warnings.iter().any(|w| w.contains(expected))
         };
         assert!(right, "{name}: {warnings:?}");
+    }
+}
+
+/// A text has to differ from what is behind a fair part of it, not from
+/// something that lies near.
+#[test]
+fn a_fair_part_of_a_text_has_to_be_seen() {
+    let words = "BT /F 12 Tf 20 50 Td (HIDDEN words) Tj ET";
+    let white = format!("1 g {words}");
+    let red = format!("1 0 0 rg 0 0 200 100 re f {words}");
+    let state = |inner: &str| format!("{HELVETICA}/ExtGState<</G<<{inner}>>>>");
+    let plain = HELVETICA.to_owned();
+    let form = |resources: &str, content: &str| {
+        vec![part(
+            &format!(
+                "/Subtype/Form/BBox[0 0 200 100]/Group<</S/Transparency/CS/DeviceGray>>\
+                 /Resources<<{HELVETICA}{resources}>>"
+            ),
+            content.as_bytes(),
+        )]
+    };
+    let twice = "/ExtGState<</G<</ca .1>>>>/XObject<</X 5 0 R>>".to_owned();
+    for (name, content, resources, objects, expected) in [
+        (
+            "on its colour",
+            red,
+            plain.clone(),
+            vec![],
+            "what is behind it",
+        ),
+        (
+            "on a round box of its colour",
+            format!("1 0 0 rg 0 40 m 0 90 0 90 50 90 c 190 90 l 190 20 l 0 20 l h f {words}"),
+            plain.clone(),
+            vec![],
+            "what is behind it",
+        ),
+        (
+            "on another",
+            format!("1 0 0 rg 0 0 200 100 re f {white}"),
+            plain.clone(),
+            vec![],
+            "",
+        ),
+        (
+            "beside a speck",
+            format!("0 g 30 52 .5 .5 re f {white}"),
+            plain.clone(),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "on a thin line",
+            format!("0 g 0 52 200 .3 re f {white}"),
+            plain.clone(),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "on many thin lines",
+            format!(
+                "0 g {} {white}",
+                (46..62)
+                    .map(|y| format!("0 {y} 200 .5 re f "))
+                    .collect::<String>()
+            ),
+            plain.clone(),
+            vec![],
+            "",
+        ),
+        (
+            "half on a box",
+            format!("0 g 0 0 60 100 re f {white}"),
+            plain.clone(),
+            vec![],
+            "",
+        ),
+        (
+            "on two halves",
+            format!("0 0 1 rg 0 0 200 100 re f 1 g 0 0 60 100 re f 60 0 140 100 re f {white}"),
+            plain.clone(),
+            vec![],
+            "colour of the paper",
+        ),
+        (
+            "through a slit",
+            format!("q 0 0 22 100 re W n 0 g {words} Q"),
+            plain.clone(),
+            vec![],
+            "cut off",
+        ),
+        (
+            "through a mask with a speck",
+            format!("/G gs 0 g {words}"),
+            state("/SMask<</S/Luminosity/G 5 0 R>>"),
+            form("", "1 g 25 50 .1 .1 re f"),
+            "cut off",
+        ),
+        (
+            "faint within something faint",
+            "/G gs /X Do".into(),
+            twice,
+            form("/ExtGState<</H<</ca .1>>>>", &format!("/H gs 0 g {words}")),
+            "see-through",
+        ),
+        (
+            "as faint as once",
+            "/X Do".into(),
+            "/XObject<</X 5 0 R>>".into(),
+            form("/ExtGState<</H<</ca .1>>>>", &format!("/H gs 0 g {words}")),
+            "",
+        ),
+        (
+            "below a veil of white",
+            format!("0 g 0 0 200 100 re f /G gs 1 g 0 0 200 100 re f {white}"),
+            state("/ca .5"),
+            vec![],
+            "",
+        ),
+    ] {
+        let (_, warnings) = draw(
+            &doc(1),
+            page(&content, &resources, &objects),
+            PageFormat::Svg,
+        )
+        .unwrap();
+        assert!(
+            if expected.is_empty() {
+                warnings.is_empty()
+            } else {
+                warnings.iter().any(|w| w.contains(expected))
+            },
+            "{name}: {warnings:?}"
+        );
+    }
+}
+
+/// What a mask lets through is worked out once, and not for ever.
+#[test]
+fn masks_and_gradients_that_are_used_often_take_their_time_once() {
+    let start = std::time::Instant::now();
+    let masked = |inner: &str, content: &str| {
+        let resources = format!("{HELVETICA}/ExtGState<</G<</SMask<</S/Luminosity/G 5 0 R>>>>>>");
+        let about = "/Subtype/Form/BBox[0 0 200 100]/Group<</S/Transparency/CS/DeviceGray>>";
+        let file = page(content, &resources, &[part(about, inner.as_bytes())]);
+        draw(&doc(1), file, PageFormat::Svg).unwrap().1
+    };
+    let use_it = "/G gs BT /F 12 Tf 20 50 Td (words) Tj ET ";
+    let holes: String = (0..4_000)
+        .map(|i| {
+            format!(
+                "1 g {} 1 1 1 re f 0 g {} 1 1 1 re f ",
+                i % 200,
+                (i + 1) % 200
+            )
+        })
+        .collect();
+    let warnings = masked(&holes, use_it);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    masked(&holes, &use_it.repeat(100));
+    // A colour that is computed, for a place that is always the same.
+    let sweep =
+        "/Shading<</S<</ShadingType 1/ColorSpace/DeviceRGB/Domain[0 200 0 100]/Function 5 0 R>>>>";
+    let program = part(
+        "/FunctionType 4/Domain[0 200 0 100]/Range[0 1 0 1 0 1]",
+        format!(
+            "{{ 100 div exch 200 div exch {} 0 }}",
+            "sin cos ".repeat(1000)
+        )
+        .as_bytes(),
+    );
+    let file = page(&"/S sh ".repeat(5000), sweep, &[program]);
+    draw(&doc(1), file, PageFormat::Svg).unwrap();
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// A photo of 8 x 8 pixels of the colour 200, 120, 60.
+fn flat_jpeg() -> Vec<u8> {
+    let mut out = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+    out.extend([8; 64]);
+    // Brightness and two colours, each by itself.
+    out.extend([0xff, 0xc0, 0, 17, 8, 0, 8, 0, 8, 3]);
+    out.extend([1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    // Codes of one and two bits for numbers of four and six bits, and one
+    // that says that nothing follows.
+    out.extend([0xff, 0xc4, 0, 21, 0, 1, 1]);
+    out.extend([0; 14]);
+    out.extend([4, 6]);
+    out.extend([0xff, 0xc4, 0, 20, 0x10, 1]);
+    out.extend([0; 15]);
+    out.push(0);
+    out.extend([0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+    out.extend([0x4a, 0x4d, 0x5a, 0xff, 0xd9]);
+    out
+}
+
+/// The colours of a photo are those the PDF says, not those the photo says.
+#[test]
+fn photos_keep_the_colours_the_pdf_says() {
+    let photo = flat_jpeg();
+    let mut p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    p3[9] = 0x40;
+    let srgb = moxcms::ColorProfile::new_srgb().encode().unwrap();
+    let mut own = photo.clone();
+    let mut segment = vec![0xff, 0xe2];
+    segment.extend((16 + p3.len() as u16).to_be_bytes());
+    segment.extend(b"ICC_PROFILE\0\x01\x01");
+    segment.extend(&p3);
+    own.splice(2..2, segment);
+    let image = |photo: &[u8], space: &str| {
+        let about = format!(
+            "/Subtype/Image/Width 8/Height 8/BitsPerComponent 8/Filter/DCTDecode/ColorSpace{space}"
+        );
+        part(&about, photo)
+    };
+    let shown = |photo: &[u8], space: &str, profile: &[u8]| {
+        let objects = [image(photo, space), part("/N 3", profile)];
+        let file = page("200 0 0 100 0 0 cm /X Do", "/XObject<</X 5 0 R>>", &objects);
+        let colour = at(&pixels(file.clone()).0, 100, 50);
+        let pdf = pdf(&doc(1), file);
+        let is_named = pdf.windows(9).any(|w| w == b"/ICCBased");
+        (colour, is_named)
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3);
+    let (plain, wide) = ([200, 120, 60], [213, 115, 41]);
+    for (name, photo, space, profile, colour, is_named) in [
+        ("none", &photo, "/DeviceRGB", &p3, plain, false),
+        ("wide", &photo, "[/ICCBased 6 0 R]", &p3, wide, true),
+        ("sRGB", &photo, "[/ICCBased 6 0 R]", &srgb, plain, false),
+        ("of its own", &own, "/DeviceRGB", &srgb, plain, false),
+        ("both", &own, "[/ICCBased 6 0 R]", &srgb, plain, false),
+    ] {
+        let (found, named) = shown(photo, space, profile);
+        assert!(near(found, colour), "{name}: {found:?}");
+        assert_eq!(named, is_named, "{name}");
     }
 }

@@ -43,14 +43,17 @@ In a place with a language of its own, such as a formula, a text from the data
 stays a text: each program sees to that for its own places. In Medu's formulas
 signs like `\` and `_` in the data are shown as they are, and a value is one
 part of the formula: `\frac{{a}}{{b}}` is a fraction of the two, however long
-they are. Only where the
+they are. After `\text`, `\color` and the like a value may stand with braces of
+its own or without: `\text{{a}}`. Only where the
 placeholder is the whole formula (`"tex": "{{formula}}"`) is the data read as one.
 A text that was put together with a text of the data is an error where it is to
 be the whole formula, for nobody can tell any more which words are whose: one
 handed to a component as `"y {{a}}"`, and one joined by an expression, as in
 `{{ 'y + ' + a }}` or `join(list, ' + ')`, also through `let`. Hand over the value
 and write the formula where it is used. Numbers do no harm: `"x = {{n}}"` and
-`"x = {{n | number:2}}"` may be handed over.
+`"x = {{n | number:2}}"` may be handed over. What a component is handed may have
+up to 512 parts that come from the data; of more than that nobody keeps count,
+and all its texts are taken for texts of the data.
 
 **Calculating.** `+ - * /`, brackets, comparisons (`== != < <= > >=`), `and`,
 `or`, `not`. Numbers are decimal: `0.1 + 0.2` is `0.3`, and rounding is

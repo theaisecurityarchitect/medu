@@ -1457,8 +1457,11 @@ fn length(s: &str) -> Option<(f64, bool)> {
 /// A number, or a part of a formula, as it stands after `before`. After a
 /// command only its first sign would count without braces, in `x^` as well; a
 /// letter would become a part of the command's name, and nothing at all would
-/// let the command take what follows.
+/// let what follows belong to what is in front.
 pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
+    if text.is_empty() {
+        return "{}".into();
+    }
     let before = before.trim_end();
     let start = before
         .trim_end_matches('*')
@@ -1472,10 +1475,10 @@ pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
     }
     // A sign between two parts keeps the room around it.
     let sign = |c: char| !c.is_alphanumeric();
-    let lone = text.chars().nth(1).is_none() && text.chars().all(sign) && !text.is_empty();
+    let lone = text.chars().nth(1).is_none() && text.chars().all(sign);
     if before.ends_with(['^', '_'])
         || (!lone || takes_parts(command)) && !command.is_empty()
-        || !lone && before.ends_with(['}', ']'])
+        || !lone && (before.ends_with(['}', ']']) || is_second(before))
     {
         return format!("{{{text}}}").into();
     }
@@ -1485,6 +1488,23 @@ pub fn as_one<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
 /// Whether a command needs parts of a formula behind it.
 fn takes_parts(command: &str) -> bool {
     command.ends_with("frac") || command.ends_with("binom") || command == "sqrt"
+}
+
+/// Whether what follows is the second part of a command whose first part is a
+/// single sign without braces, as in `\frac1`.
+fn is_second(before: &str) -> bool {
+    let mut signs = before.chars();
+    if signs.next_back().is_none() {
+        return false;
+    }
+    let start = signs.as_str().trim_end();
+    let name = start.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    name.ends_with('\\')
+        && match &start[name.len()..] {
+            "sqrt" => false,
+            "overset" | "underset" | "stackrel" => true,
+            command => takes_parts(command),
+        }
 }
 
 /// Whether a text is the bracket that a command such as `\left` asks for.
@@ -1503,6 +1523,8 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
     let mut open: Vec<bool> = Vec::new();
     // Whether the innermost braces hold plain characters, such as a colour.
     let mut raw = false;
+    // Whether the next braces hold the columns of a table.
+    let (mut table, mut columns) = (false, false);
     let mut command = "";
     let mut rest = before;
     while let Some(c) = rest.chars().next() {
@@ -1518,39 +1540,34 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
                     letters
                 };
                 command = &name[..letters];
+                columns = false;
                 len += letters;
             }
             '{' => {
-                let text = matches!(
-                    command,
-                    "text"
-                        | "textrm"
-                        | "textnormal"
-                        | "mbox"
-                        | "textup"
-                        | "textbf"
-                        | "textit"
-                        | "emph"
-                        | "texttt"
-                );
-                raw = matches!(
-                    command,
-                    "operatorname" | "textcolor" | "begin" | "end" | "hspace" | "mspace"
-                );
-                open.push(text || in_text);
+                raw = columns || holds_plain(command);
+                columns = false;
+                let name = rest[1..].split('}').next().unwrap_or_default();
+                table = command == "begin" && matches!(name.trim(), "array" | "alignedat");
+                open.push(holds_text(command) || in_text);
                 command = "";
             }
             '}' => {
                 open.pop();
                 raw = false;
                 command = "";
+                columns = std::mem::take(&mut table);
             }
             '$' if in_text => open.push(false),
             '$' => {
                 open.pop();
             }
             '*' | ' ' => {}
-            _ => command = "",
+            // Where a table stands may be said before its columns.
+            '[' | ']' | 't' | 'b' | 'c' if columns => {}
+            _ => {
+                command = "";
+                columns = false;
+            }
         }
         rest = &rest[len..];
     }
@@ -1558,9 +1575,19 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
     if !in_text && !raw && is_bracket(command, text) {
         return text.into();
     }
+    // What takes text or plain characters takes them in braces.
+    let is_safe = !text.contains(['{', '}', '\\']);
+    if !in_text && !raw {
+        if holds_text(command) {
+            return format!("{{{}}}", escaped(text)).into();
+        }
+        if (columns || holds_plain(command)) && is_safe {
+            return format!("{{{text}}}").into();
+        }
+    }
     // Numbers and names need nothing, and plain characters are read as they
     // are up to the closing brace.
-    if (raw && !text.contains(['{', '}', '\\']))
+    if (raw && is_safe)
         || text.bytes().all(|b| b.is_ascii_alphanumeric())
         || (!in_text
             && text
@@ -1574,10 +1601,50 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
             as_one(before, text)
         };
     }
+    let inner = escaped(text);
+    Cow::Owned(if in_text {
+        inner
+    } else {
+        format!("{{\\text{{{inner}}}}}")
+    })
+}
+
+/// Whether a command is followed by text in braces.
+fn holds_text(command: &str) -> bool {
+    matches!(
+        command,
+        "text"
+            | "textrm"
+            | "textnormal"
+            | "mbox"
+            | "textup"
+            | "textbf"
+            | "textit"
+            | "emph"
+            | "texttt"
+    )
+}
+
+/// Whether a command is followed by plain characters in braces, such as the
+/// name of a colour.
+fn holds_plain(command: &str) -> bool {
+    matches!(
+        command,
+        "operatorname"
+            | "color"
+            | "textcolor"
+            | "begin"
+            | "end"
+            | "hspace"
+            | "mspace"
+            | "tag"
+            | "label"
+    )
+}
+
+/// A text with everything that has a meaning in formulas written out.
+fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
-    if !in_text {
-        out.push_str("{\\text{");
-    }
     for c in text.chars() {
         match c {
             '\\' => out.push_str("\\textbackslash{}"),
@@ -1589,10 +1656,7 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
             c => out.push(c),
         }
     }
-    if !in_text {
-        out.push_str("}}");
-    }
-    Cow::Owned(out)
+    out
 }
 
 #[cfg(test)]
@@ -1614,6 +1678,22 @@ mod tests {
             ("\\text{if $x$ is ", "a}b", "a\\}b"),
             ("\\text {a} + ", "c d", "{\\text{c d}}"),
             ("\\textcolor{", "#ff0000", "#ff0000"),
+            ("\\color{ ", "#ff0000", "#ff0000"),
+            ("\\textcolor", "#ff0000", "{#ff0000}"),
+            ("\\tag{", "A_1 b", "A_1 b"),
+            ("\\begin{array}", "c|c", "{c|c}"),
+            ("\\begin{array}[t]{", "c|c", "c|c"),
+            ("\\begin{matrix}", "c|c", "{\\text{c|c}}"),
+            ("\\text", "a_b c", "{a\\_b c}"),
+            ("\\textbf ", "50 %", "{50 \\%}"),
+            ("\\hspace", "1.5em", "{1.5em}"),
+            ("\\frac1", "34", "{34}"),
+            ("\\binom n ", "ab", "{ab}"),
+            ("\\overset a", "bc", "{bc}"),
+            ("\\frac1", "3", "{3}"),
+            ("x", "34", "34"),
+            ("x", "", "{}"),
+            ("\\text{x", "", ""),
             ("\\textcolor{red}{", "#1", "{\\text{\\#1}}"),
             (
                 "",

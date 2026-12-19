@@ -944,8 +944,11 @@ fn a_profile_that_is_no_good_is_left_out() {
     let huge = vec![0; 5_000_000];
     let mut future = p3.clone();
     future[8] = 5;
+    let mut lab = p3.clone();
+    lab[20..24].copy_from_slice(b"Lab ");
     for (profile, why) in [
-        (&p3[..200], "it cannot be read"),
+        (&p3[..200], "its length is wrong"),
+        (&lab[..], "it is of a kind that is not read"),
         (&grey[..], "it is for other colours than the picture has"),
         (&huge[..], "it is too large"),
         (&future[..], "its version is not known"),
@@ -962,6 +965,63 @@ fn a_profile_that_is_no_good_is_left_out() {
         // Nothing of it is left in the PDF either.
         let plain = with_profile(None, png::ColorType::Rgb, &c);
         assert_eq!(as_pdf(&file, &json!({})), as_pdf(&plain, &json!({})));
+    }
+}
+
+/// Who reads a file later must not find another profile than the one that was
+/// looked at.
+#[test]
+fn a_file_holds_the_one_profile_that_was_read() {
+    let mut p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    p3[9] = 0x40;
+    let c = [200, 120, 60];
+    let png = with_profile(Some(&p3), png::ColorType::Rgb, &c);
+    let plain = with_profile(None, png::ColorType::Rgb, &c);
+    let none = as_pdf(&plain, &json!({}));
+    let at = png.windows(4).position(|w| w == b"iCCP").unwrap() - 4;
+    let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize + 12;
+    let mut twice = png.clone();
+    twice.splice(at..at, png[at..at + len].to_vec());
+    let mut damaged = png.clone();
+    damaged[at + len - 1] ^= 1;
+    for (file, why) in [(twice, "there are several"), (damaged, "it is damaged")] {
+        let (shot, warnings) = drawn(&file);
+        assert!(warnings[0].ends_with(why), "{warnings:?}");
+        shot.near(5, 5, [c[0], c[1], c[2], 255]);
+        assert_eq!(as_pdf(&file, &json!({})), none);
+    }
+    // What stands behind its end stays behind.
+    let mut long = p3.clone();
+    long.extend(b"a secret");
+    let file = with_profile(Some(&long), png::ColorType::Rgb, &c);
+    assert!(drawn(&file).1.is_empty());
+    assert_eq!(as_pdf(&file, &json!({})), as_pdf(&png, &json!({})));
+
+    // In a WebP file it has a place, and the file says whether there is one.
+    let mut webp = Vec::new();
+    let mut encoder = image_webp::WebPEncoder::new(&mut webp);
+    encoder.set_icc_profile(p3.clone());
+    encoder
+        .encode(&c, 1, 1, image_webp::ColorType::Rgb8)
+        .unwrap();
+    assert!(drawn(&webp).1.is_empty());
+    let mut unsaid = webp.clone();
+    unsaid[20] &= !0x20;
+    let mut behind = Vec::new();
+    image_webp::WebPEncoder::new(&mut behind)
+        .encode(&c, 1, 1, image_webp::ColorType::Rgb8)
+        .unwrap();
+    behind.extend(b"ICCP");
+    behind.extend((p3.len() as u32).to_le_bytes());
+    behind.extend(&p3);
+    for file in [unsaid, behind] {
+        let (shot, warnings) = drawn(&file);
+        assert!(
+            warnings[0].ends_with("it stands where none belongs"),
+            "{warnings:?}"
+        );
+        shot.near(5, 5, [c[0], c[1], c[2], 255]);
+        assert!(!holds(&as_pdf(&file, &json!({})), "/ICCBased"));
     }
 }
 

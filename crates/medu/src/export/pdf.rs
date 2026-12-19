@@ -802,19 +802,15 @@ impl Exporter {
     /// Whether a picture can go into the file with its colours as they stand
     /// there, and its file. Otherwise its pixels are turned into sRGB.
     fn with_profile(&self, picture: &crate::image::Picture) -> (bool, crate::image::FileBytes) {
-        use crate::image::ImageFormat;
         use krilla::configure::PdfVersion as V;
         let data = picture.data.clone();
-        let Some(profile) = picture.profile else {
-            // One that cannot be used is still in a WebP file.
-            let bad = picture.format == ImageFormat::WebP
-                && crate::profile::find(&data, picture.format).is_some();
-            return (!bad, data);
-        };
         // For archives, inks need a profile for the whole document.
         if !self.may_smooth && crate::image::colors(&data, picture.format) == Some(4) {
             return (false, data);
         }
+        let Some(profile) = picture.profile else {
+            return (true, data);
+        };
         // What each version of PDF knows.
         let (major, minor) = match self.version {
             V::Pdf14 => (2, 2),

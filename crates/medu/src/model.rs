@@ -3114,6 +3114,16 @@ fn redacted_word(lang: Option<&str>) -> &'static str {
     }
 }
 
+/// Whether a text is only what stands for words that were blacked out.
+pub fn is_redacted(text: &str) -> bool {
+    let known = |word: &str| {
+        ["de", "fr", "es", "it", "nl", "pt", "pl", "en"]
+            .iter()
+            .any(|lang| redacted_word(Some(lang)) == word)
+    };
+    text.split_whitespace().all(known)
+}
+
 impl Redact {
     /// The element that is shown instead.
     fn shown_as(self, cx: &mut Cx) -> Option<Node> {

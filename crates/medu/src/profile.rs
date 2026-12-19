@@ -36,35 +36,180 @@ pub fn find(d: &[u8], format: ImageFormat) -> Option<Result<Vec<u8>, &'static st
     }
 }
 
-/// Looks at the profile a file brings.
-pub fn of(d: &[u8], format: ImageFormat) -> Option<Result<Version, &'static str>> {
-    let colors = crate::image::colors(d, format)?;
-    Some(find(d, format)?.and_then(|data| Reader::new(&data, colors).map(|r| r.version)))
+/// What became of the profile of a picture file.
+#[derive(Debug, Default)]
+pub struct Settled {
+    /// The file with no other profile than the one that was looked at, if that
+    /// is not what it was.
+    pub data: Option<Vec<u8>>,
+    /// The profile that is left in it.
+    pub version: Option<Version>,
+    /// Why one was taken out.
+    pub why: Option<&'static str>,
 }
 
-/// A PNG or JPEG file without its profile. The others are unpacked where a
-/// profile would do harm.
-pub fn removed(d: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
-    let parts: Vec<Range<usize>> = match format {
-        ImageFormat::Png => png_chunks(d)
-            .filter(|(kind, _, _)| kind == b"iCCP")
-            .map(|(_, whole, _)| whole)
-            .collect(),
-        ImageFormat::Jpeg => jpeg_segments(d).map(|(whole, _)| whole).collect(),
-        ImageFormat::Gif | ImageFormat::Svg | ImageFormat::WebP => return None,
+/// Looks at the profile a file brings. Whoever reads the file later then finds
+/// this one or none: files may hold several, or some where they do not belong.
+pub fn settled(d: &[u8], format: ImageFormat) -> Settled {
+    let found = find(d, format);
+    if found.is_none() && !has_marks(d, format) {
+        return Settled::default();
+    }
+    let checked = match (found, crate::image::colors(d, format)) {
+        (Some(Ok(data)), Some(colors)) => Reader::new(&data, colors).map(|r| (r, data)),
+        (Some(Err(why)), _) => Err(why),
+        (Some(Ok(_)), None) => Err("it cannot be read"),
+        (None, _) => Err("it stands where none belongs"),
     };
-    let mut out = Vec::with_capacity(d.len());
+    match checked {
+        Ok((reader, data)) => Settled {
+            data: put(d, format, Some(whole(&data).unwrap_or(&data))),
+            version: Some(reader.version),
+            why: None,
+        },
+        Err(why) => Settled {
+            data: put(d, format, None),
+            version: None,
+            why: Some(why),
+        },
+    }
+}
+
+/// Whether there is anything in a file that could be taken for a profile.
+fn has_marks(d: &[u8], format: ImageFormat) -> bool {
+    match format {
+        ImageFormat::Png => png_chunks(d).any(|(kind, ..)| kind == *b"iCCP"),
+        ImageFormat::Jpeg => jpeg_segments(d).next().is_some(),
+        ImageFormat::WebP => d.windows(4).any(|w| w == b"ICCP"),
+        ImageFormat::Gif | ImageFormat::Svg => false,
+    }
+}
+
+/// A file with this profile and no other, or without any.
+pub fn put(d: &[u8], format: ImageFormat, profile: Option<&[u8]>) -> Option<Vec<u8>> {
+    let (gone, place, new): (Vec<Range<usize>>, usize, Vec<u8>) = match format {
+        ImageFormat::Png => (
+            png_chunks(d)
+                .filter(|(kind, ..)| kind == b"iCCP")
+                .map(|(_, whole, _)| whole)
+                .collect(),
+            // Behind the first chunk, which says how large the picture is.
+            png_chunks(d).next()?.1.end,
+            match profile {
+                Some(profile) => png_chunk(profile)?,
+                None => Vec::new(),
+            },
+        ),
+        ImageFormat::Jpeg => {
+            let mut place = 2;
+            // What says which kind of file it is has to stay in front.
+            while let Some([0xff, 0xe0, a, b]) = d.get(place..place + 4) {
+                place += 2 + usize::from(u16::from_be_bytes([*a, *b]));
+            }
+            (
+                jpeg_segments(d).map(|(whole, _)| whole).collect(),
+                place.min(d.len()),
+                match profile {
+                    Some(profile) => jpeg_parts(profile)?,
+                    None => Vec::new(),
+                },
+            )
+        }
+        ImageFormat::WebP => return webp_with(d, profile),
+        ImageFormat::Gif | ImageFormat::Svg => return None,
+    };
+    let mut out = Vec::with_capacity(d.len() + new.len());
     let mut at = 0;
-    for part in parts {
+    let mut new = Some(new);
+    for part in gone.into_iter().chain(std::iter::once(d.len()..d.len())) {
+        if place <= part.start
+            && let Some(new) = new.take()
+        {
+            let place = place.max(at);
+            out.extend_from_slice(d.get(at..place)?);
+            out.extend(new);
+            at = place;
+        }
         out.extend_from_slice(d.get(at..part.start)?);
         at = part.end;
     }
-    out.extend_from_slice(d.get(at..)?);
     Some(out)
 }
 
-/// The chunks of a PNG file in front of its pixels: kind, the whole chunk and
-/// its content.
+/// The chunk of a PNG file with a profile.
+fn png_chunk(profile: &[u8]) -> Option<Vec<u8>> {
+    let mut body = b"iCCPprofile\0\0".to_vec();
+    let mut packer = flate2::write::ZlibEncoder::new(&mut body, Default::default());
+    packer.write_all(profile).ok()?;
+    packer.finish().ok()?;
+    let mut chunk = u32::try_from(body.len() - 4).ok()?.to_be_bytes().to_vec();
+    chunk.extend_from_slice(&body);
+    chunk.extend(sum(&body).to_be_bytes());
+    Some(chunk)
+}
+
+fn sum(d: &[u8]) -> u32 {
+    let mut sum = flate2::Crc::new();
+    sum.update(d);
+    sum.sum()
+}
+
+/// The segments of a JPEG file with a profile.
+fn jpeg_parts(profile: &[u8]) -> Option<Vec<u8>> {
+    const MOST: usize = 65_000;
+    let parts = profile.chunks(MOST);
+    let count = u8::try_from(parts.len()).ok()?;
+    let mut out = Vec::new();
+    for (number, part) in (1..=count).zip(parts) {
+        out.extend([0xff, 0xe2]);
+        let len = u16::try_from(2 + MARK.len() + 2 + part.len()).ok()?;
+        out.extend(len.to_be_bytes());
+        out.extend_from_slice(MARK);
+        out.extend([number, count]);
+        out.extend_from_slice(part);
+    }
+    Some(out)
+}
+
+/// A WebP file with this profile and no other, and nothing behind its end.
+fn webp_with(d: &[u8], profile: Option<&[u8]>) -> Option<Vec<u8>> {
+    let mut out = d.get(..12)?.to_vec();
+    let mut rest = 12;
+    for (kind, whole, _) in webp_chunks(d) {
+        rest = whole.end;
+        if kind == *b"ICCP" {
+            continue;
+        }
+        let start = out.len();
+        out.extend_from_slice(d.get(whole)?);
+        if kind == *b"VP8X" && start == 12 {
+            let flags = out.get_mut(start + 8)?;
+            *flags &= !WEBP_HAS_PROFILE;
+            if let Some(profile) = profile {
+                *flags |= WEBP_HAS_PROFILE;
+                out.extend(b"ICCP");
+                out.extend(u32::try_from(profile.len()).ok()?.to_le_bytes());
+                out.extend_from_slice(profile);
+                out.resize(out.len().next_multiple_of(2), 0);
+            }
+        }
+    }
+    // A last chunk that is cut off is left to whoever reads it.
+    if d.get(rest..rest + 4).is_some_and(|kind| kind != b"ICCP") {
+        out.extend_from_slice(d.get(rest..webp_end(d))?);
+    }
+    let len = u32::try_from(out.len() - 8).ok()?.to_le_bytes();
+    out.get_mut(4..8)?.copy_from_slice(&len);
+    Some(out)
+}
+
+/// How the parts of a profile in a JPEG file begin.
+const MARK: &[u8] = b"ICC_PROFILE\0";
+
+/// The flag of a WebP file that brings a profile.
+const WEBP_HAS_PROFILE: u8 = 0x20;
+
+/// The chunks of a PNG file: kind, the whole chunk and its content.
 fn png_chunks(d: &[u8]) -> impl Iterator<Item = ([u8; 4], Range<usize>, Range<usize>)> + '_ {
     let mut at = 8_usize;
     std::iter::from_fn(move || {
@@ -73,7 +218,7 @@ fn png_chunks(d: &[u8]) -> impl Iterator<Item = ([u8; 4], Range<usize>, Range<us
         let start = at + 8;
         let end = start.checked_add(u32::from_be_bytes([a, b, c, e]) as usize)?;
         let whole = at..end.checked_add(4)?;
-        if kind == *b"IDAT" || whole.end > d.len() {
+        if whole.end > d.len() {
             return None;
         }
         at = whole.end;
@@ -84,7 +229,6 @@ fn png_chunks(d: &[u8]) -> impl Iterator<Item = ([u8; 4], Range<usize>, Range<us
 /// The segments of a JPEG file with parts of a profile: the whole segment and
 /// what is behind its mark.
 fn jpeg_segments(d: &[u8]) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
-    const MARK: &[u8] = b"ICC_PROFILE\0";
     let mut at = 2_usize;
     std::iter::from_fn(move || {
         loop {
@@ -117,7 +261,18 @@ fn jpeg_segments(d: &[u8]) -> impl Iterator<Item = (Range<usize>, Range<usize>)>
 }
 
 fn in_png(d: &[u8]) -> Option<Result<Vec<u8>, &'static str>> {
-    let (_, _, body) = png_chunks(d).find(|(kind, _, _)| kind == b"iCCP")?;
+    // It stands in front of the pixels.
+    let mut found = png_chunks(d)
+        .take_while(|(kind, ..)| kind != b"IDAT")
+        .filter(|(kind, ..)| kind == b"iCCP");
+    let (_, whole, body) = found.next()?;
+    if found.next().is_some() {
+        return Some(Err("there are several"));
+    }
+    // The sum is over the kind and the content.
+    if d.get(body.end..whole.end) != Some(&sum(&d[body.start - 4..body.end]).to_be_bytes()) {
+        return Some(Err("it is damaged"));
+    }
     let body = &d[body];
     // Its name, how it is packed, and then the profile.
     let Some((0, packed)) = body
@@ -170,30 +325,46 @@ fn in_jpeg(d: &[u8]) -> Option<Result<Vec<u8>, &'static str>> {
 }
 
 fn in_webp(d: &[u8]) -> Option<Result<Vec<u8>, &'static str>> {
-    let content = webp_chunk(d)?;
-    Some(if content.len() > MAX_BYTES {
+    // The first chunk says whether there is one.
+    let (first, _, flags) = webp_chunks(d).next()?;
+    if first != *b"VP8X" || d.get(flags.start)? & WEBP_HAS_PROFILE == 0 {
+        return None;
+    }
+    let mut found = webp_chunks(d).filter(|(kind, ..)| kind == b"ICCP");
+    let (_, _, content) = found.next()?;
+    Some(if found.next().is_some() {
+        Err("there are several")
+    } else if content.len() > MAX_BYTES {
         Err("it is too large")
     } else {
-        d.get(content)
-            .map(<[u8]>::to_vec)
-            .ok_or("it cannot be read")
+        Ok(d[content].to_vec())
     })
 }
 
-/// Where the profile of a WebP file is said to be.
-fn webp_chunk(d: &[u8]) -> Option<Range<usize>> {
+/// Where a WebP file ends by its own words.
+fn webp_end(d: &[u8]) -> usize {
+    let said = d.get(4..8).and_then(|b| b.try_into().ok());
+    let said = u32::from_le_bytes(said.unwrap_or_default()) as usize;
+    said.saturating_add(8).min(d.len())
+}
+
+/// The chunks of a WebP file: kind, the whole chunk and its content.
+fn webp_chunks(d: &[u8]) -> impl Iterator<Item = ([u8; 4], Range<usize>, Range<usize>)> + '_ {
+    let end_of_all = webp_end(d);
     let mut at = 12_usize;
-    loop {
+    std::iter::from_fn(move || {
         let head: &[u8; 8] = d.get(at..at.checked_add(8)?)?.try_into().ok()?;
         let [kind @ .., a, b, c, e] = *head;
         let len = u32::from_le_bytes([a, b, c, e]) as usize;
         let start = at + 8;
         let end = start.checked_add(len)?;
-        if kind == *b"ICCP" {
-            return Some(start..end);
+        if end > end_of_all {
+            return None;
         }
-        at = end.checked_add(len % 2)?;
-    }
+        let whole = at..(end + len % 2).min(d.len());
+        at = whole.end;
+        Some((kind, whole, start..end))
+    })
 }
 
 /// The same file whose profile says that it is of an older minor version, for
@@ -206,39 +377,13 @@ pub fn aged(d: &[u8], format: ImageFormat, minor: u8) -> Option<Vec<u8>> {
     // A sum over the profile, which would no longer fit; zeros say that none
     // was made.
     profile.get_mut(84..100)?.fill(0);
-    let mut out = d.to_vec();
-    match format {
-        ImageFormat::Png => {
-            let (_, whole, _) = png_chunks(d).find(|(kind, _, _)| kind == b"iCCP")?;
-            let mut body = b"iCCPprofile\0\0".to_vec();
-            let mut packer = flate2::write::ZlibEncoder::new(&mut body, Default::default());
-            packer.write_all(&profile).ok()?;
-            packer.finish().ok()?;
-            let mut sum = flate2::Crc::new();
-            sum.update(&body);
-            let mut chunk = u32::try_from(body.len() - 4).ok()?.to_be_bytes().to_vec();
-            chunk.extend(body);
-            chunk.extend(sum.sum().to_be_bytes());
-            out.splice(whole, chunk);
-        }
-        ImageFormat::Jpeg => {
-            let mut parts: Vec<_> = jpeg_segments(d).map(|(_, content)| content).collect();
-            parts.sort_by_key(|content| d.get(content.start).copied());
-            let mut rest = profile.as_slice();
-            for content in parts {
-                let target = out.get_mut(content.start + 2..content.end)?;
-                let (now, later) = rest.split_at_checked(target.len())?;
-                target.copy_from_slice(now);
-                rest = later;
-            }
-        }
-        ImageFormat::WebP => {
-            let content = webp_chunk(d)?;
-            out.get_mut(content)?.copy_from_slice(&profile);
-        }
-        ImageFormat::Gif | ImageFormat::Svg => return None,
-    }
-    Some(out)
+    put(d, format, Some(&profile))
+}
+
+/// A profile without what stands behind its end.
+pub fn whole(d: &[u8]) -> Option<&[u8]> {
+    let size = u32::from_be_bytes(d.get(..4)?.try_into().ok()?) as usize;
+    d.get(..size).filter(|d| d.len() > 128)
 }
 
 /// A profile that was read, for pixels whose colours are a byte each.
@@ -258,6 +403,7 @@ impl Reader {
         if !(2..=4).contains(&major) {
             return Err("its version is not known");
         }
+        let data = whole(data).ok_or("its length is wrong")?;
         let options = ParsingOptions {
             max_profile_size: MAX_BYTES + 1,
             ..ParsingOptions::default()
@@ -282,6 +428,14 @@ impl Reader {
                 | ProfileClass::ColorSpace
         ) {
             return Err("it is not one for pictures");
+        }
+        // Without tables its numbers lead to one kind of colours only.
+        if profile.pcs != DataColorSpace::Xyz
+            && profile.lut_a_to_b_perceptual.is_none()
+            && profile.lut_a_to_b_colorimetric.is_none()
+            && profile.lut_a_to_b_saturation.is_none()
+        {
+            return Err("it is of a kind that is not read");
         }
         let transform = profile
             .create_transform_8bit(
@@ -308,5 +462,37 @@ impl Reader {
             .transform(pixels, &mut out)
             .map_err(|_| "its colour profile cannot be used".to_owned())?;
         Ok(out)
+    }
+
+    /// Whether the colours are those of sRGB, as far as one can see.
+    #[cfg(feature = "pdf-pages")]
+    pub fn is_srgb(&self) -> bool {
+        let steps = (0..=255).step_by(15).map(|v| v as u8);
+        let test: Vec<u8> = match self.colors {
+            1 => (0..=255).collect(),
+            3 => steps
+                .clone()
+                .flat_map(|r| steps.clone().map(move |g| (r, g)))
+                .flat_map(|(r, g)| steps.clone().flat_map(move |b| [r, g, b]))
+                .collect(),
+            _ => return false,
+        };
+        let Ok(now) = self.to_srgb(&test) else {
+            return false;
+        };
+        let near = |a: &u8, b: &u8| a.abs_diff(*b) <= 2;
+        match self.colors {
+            1 => test
+                .iter()
+                .zip(now.as_chunks::<3>().0)
+                .all(|(v, c)| c.iter().all(|c| near(c, v))),
+            _ => test.iter().zip(&now).all(|(a, b)| near(a, b)),
+        }
+    }
+
+    /// What is known about the profile.
+    #[cfg(feature = "pdf-pages")]
+    pub fn version(&self) -> Version {
+        self.version
     }
 }

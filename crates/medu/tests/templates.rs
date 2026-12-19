@@ -443,6 +443,51 @@ fn values_stay_one_part_of_a_formula() {
             r"\left( y \right)",
         ),
         (r"{{ 'a' }}{{ '+' }}{{a}}", json!(2), json!(0), r"a+2"),
+        (r"\frac1{{b}}", json!(0), json!(34), r"\frac{1}{34}"),
+        (r"\binom n{{b}}", json!(0), json!("ab"), r"\binom{n}{ab}"),
+        (
+            r"\overset a{{b}}",
+            json!(0),
+            json!("bc"),
+            r"\overset{a}{bc}",
+        ),
+        (r"x{{a}}^2", json!(""), json!(0), r"x{}^2"),
+        (
+            r"\text{{a}}x",
+            json!("50 % of_it"),
+            json!(0),
+            r"\text{50 \% of\_it}x",
+        ),
+        (
+            r"\operatorname{{a}} x",
+            json!("a b"),
+            json!(0),
+            r"\operatorname{a b} x",
+        ),
+        (
+            r"a\hspace{{a}}b",
+            json!("1.5em"),
+            json!(0),
+            r"a\hspace{1.5em}b",
+        ),
+        (
+            r"\textcolor{{a}}{x}",
+            json!("#ff0000"),
+            json!(0),
+            r"\textcolor{#ff0000}{x}",
+        ),
+        (
+            r"{\color{ {{a}} } x}",
+            json!("#ff0000"),
+            json!(0),
+            r"{\color{#ff0000} x}",
+        ),
+        (
+            r"\begin{array}{{a}} x & y\end{array}",
+            json!("c|c"),
+            json!(0),
+            r"\begin{array}{c|c} x & y\end{array}",
+        ),
     ] {
         let found = set(tex, json!({ "a": a, "b": b }));
         assert!(found == set(same, json!({})), "{tex} is not {same}");

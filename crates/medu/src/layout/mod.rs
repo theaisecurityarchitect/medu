@@ -832,22 +832,17 @@ impl<'a> Engine<'a> {
             )));
         }
         let (turn, clean) = crate::image::cleaned(&data, format);
-        let mut data = clean.map_or(data, std::sync::Arc::new);
+        let data = clean.map_or(data, std::sync::Arc::new);
         // Unpacking a profile takes up to some milliseconds.
         self.ticks(500)?;
-        let profile = match crate::profile::of(&data, format) {
-            None => None,
-            Some(Ok(version)) => Some(version),
-            Some(Err(why)) => {
-                self.warn(format!(
-                    "the colour profile of the picture \"{shown}\" is left out: {why}"
-                ));
-                if let Some(without) = crate::profile::removed(&data, format) {
-                    data = std::sync::Arc::new(without);
-                }
-                None
-            }
-        };
+        let settled = crate::profile::settled(&data, format);
+        if let Some(why) = settled.why {
+            self.warn(format!(
+                "the colour profile of the picture \"{shown}\" is left out: {why}"
+            ));
+        }
+        let data = settled.data.map_or(data, std::sync::Arc::new);
+        let profile = settled.version;
         let picture = std::sync::Arc::new(crate::image::Picture {
             name: src.chars().take(60).collect(),
             data,

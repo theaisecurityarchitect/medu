@@ -1,9 +1,12 @@
 //! Finds text that is in the document but cannot be seen on the page: outside
-//! of it, cut off, see-through, too small, or of the colour of the paper.
+//! of it, cut off, see-through, too small, or of the colour of what is behind it.
 //!
 //! Mostly that is a mistake, such as a column that got too long. It is also how
 //! somebody puts words into a document that people do not notice and programs
 //! that read the file do.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::export::raster::{composite, mode_of};
 use crate::frame::{Frame, Item, Mix, Page, PathItem, Shape, TextRun};
@@ -15,13 +18,25 @@ const SMALLEST: f64 = 1.0;
 /// The most notes of one kind.
 const NOTES: usize = 4;
 /// How often text is compared with what lies under it, in a whole document.
-const COMPARISONS: usize = 3_000_000;
+const COMPARISONS: usize = 20_000_000;
 /// The most things in drawings that are looked at, in a whole document.
 const DRAWN: usize = 2_000_000;
 /// The most lines an outline is looked at with that cuts something off.
 const LINES: usize = 20_000;
 /// The most places that are told apart where a mask lets something through.
 const PLACES: usize = 1024;
+/// How much of a text has to be seen, and has to differ from what is behind it.
+const FAIR: f64 = 0.2;
+/// How opaque something is at least that is seen, and how much colours differ
+/// that can be told apart.
+const FAINT: f64 = 0.02;
+const APART: f32 = 0.035;
+/// The most colours behind text that are kept apart on a page, and the most
+/// pieces a text is cut into by what covers it.
+const COLORS: usize = 32;
+const PIECES: usize = 256;
+/// The most lines an outline has that may lie behind a text as one colour.
+const EDGES: usize = 64;
 /// How deep groups are followed.
 const DEPTH: usize = 256;
 
@@ -33,6 +48,16 @@ struct Area {
 }
 
 impl Area {
+    /// More than any page.
+    const ALL: Self = Self {
+        from: Point { x: -1e9, y: -1e9 },
+        to: Point { x: 1e9, y: 1e9 },
+    };
+
+    fn size(self) -> f64 {
+        (self.to.x - self.from.x).max(0.0) * (self.to.y - self.from.y).max(0.0)
+    }
+
     /// The box around a box that was transformed.
     fn of(from: Point, to: Point, ts: Transform) -> Self {
         let corners =
@@ -114,44 +139,68 @@ impl Area {
 enum Window {
     /// An outline made of straight lines.
     Outline(Vec<(Point, Point)>, bool),
-    /// The places where a mask lets something through.
-    Mask(Vec<Area>),
+    /// The places where a mask lets something through, in its own coordinates,
+    /// and the way to the page.
+    Mask(Arc<Vec<Area>>, Transform),
 }
 
 impl Window {
-    /// Whether something of a box may be seen through it.
-    fn shows(&self, area: Area) -> bool {
+    /// Whether a part of a box as large as that may be seen through it.
+    fn shows(&self, area: Area, part: f64) -> bool {
         let (lines, even_odd) = match self {
-            Self::Mask(places) => return places.iter().any(|p| p.touches(area)),
+            Self::Mask(places, ts) => {
+                let mut seen = 0.0;
+                return places.iter().any(|p| {
+                    let there = Area::of(p.from, p.to, *ts).cut(area);
+                    seen += there.size();
+                    !there.is_empty() && seen >= part * area.size()
+                });
+            }
             Self::Outline(lines, even_odd) => (lines, *even_odd),
         };
         if lines.iter().any(|(a, b)| area.is_crossed(*a, *b)) {
             return true;
         }
-        // No line goes through it, so that all of it is inside or none.
-        let Point { x, y } = area.from;
-        let mut turns = 0;
-        for (a, b) in lines {
-            if (a.y <= y) != (b.y <= y) && a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x) > x {
-                turns += if b.y > a.y { 1 } else { -1 };
-            }
-        }
-        if even_odd { turns % 2 != 0 } else { turns != 0 }
+        is_inside(area.from, lines, even_odd)
     }
 
     fn weight(&self) -> usize {
         match self {
-            Self::Mask(places) => places.len(),
+            Self::Mask(places, _) => places.len(),
             Self::Outline(lines, _) => lines.len(),
         }
     }
 }
 
+/// Whether a point is inside an outline.
+fn is_inside(at: Point, lines: &[(Point, Point)], even_odd: bool) -> bool {
+    let Point { x, y } = at;
+    let mut turns = 0;
+    for (a, b) in lines {
+        if (a.y <= y) != (b.y <= y) && a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x) > x {
+            turns += if b.y > a.y { 1 } else { -1 };
+        }
+    }
+    if even_odd { turns % 2 != 0 } else { turns != 0 }
+}
+
+/// A colour with its opacity, which the others are not multiplied by.
+type Rgba = [f32; 4];
+
 /// Something that was painted on the page.
-enum Ground {
-    /// A box, and whether it has the colour of the paper.
-    Box(Area, bool),
-    /// A straight line and half its thickness.
+struct Ground {
+    area: Area,
+    form: Form,
+    /// Its colour, if it is one and that is known.
+    color: Option<Rgba>,
+}
+
+/// What a ground covers of its box.
+enum Form {
+    All,
+    /// What is inside an outline of straight lines.
+    Outline(Vec<(Point, Point)>, bool),
+    /// A straight line, with half its thickness.
     Line(Point, Point, f64),
 }
 
@@ -222,15 +271,17 @@ enum Why {
     SeeThrough,
     Small,
     Paper,
+    Ground,
 }
 
 impl Why {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Outside,
         Self::CutOff,
         Self::SeeThrough,
         Self::Small,
         Self::Paper,
+        Self::Ground,
     ];
 
     fn says(self) -> &'static str {
@@ -240,6 +291,7 @@ impl Why {
             Self::SeeThrough => "is see-through",
             Self::Small => "is smaller than one point",
             Self::Paper => "has the colour of the paper",
+            Self::Ground => "has the colour of what is behind it",
         }
     }
 }
@@ -247,9 +299,15 @@ impl Why {
 struct Search {
     page: usize,
     /// The colour of the paper, if it is one colour.
-    paper: Option<Color>,
+    paper: Option<Rgba>,
     /// Where something was painted on this page so far.
     painted: Vec<Ground>,
+    /// The colours of what was painted on this page. `None` if there are too
+    /// many, or something that lets others shine through.
+    colors: Option<Vec<Rgba>>,
+    /// What each mask lets through, in its own coordinates. `None` stands for
+    /// everything.
+    masks: HashMap<(*const Frame, bool), Option<Arc<Vec<Area>>>>,
     left: usize,
     /// How many more things in drawings are looked at.
     drawn: usize,
@@ -267,6 +325,8 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
         page: 0,
         paper: None,
         painted: Vec::new(),
+        colors: Some(Vec::new()),
+        masks: HashMap::new(),
         left: COMPARISONS,
         drawn: DRAWN,
         unchecked: false,
@@ -276,11 +336,11 @@ pub fn notes(pages: &[Page]) -> Vec<String> {
     for (i, page) in pages.iter().enumerate() {
         search.page = i + 1;
         search.paper = match &page.fill {
-            None => Some(Color::WHITE),
-            Some(Paint::Solid(color)) if color.alpha() >= 1.0 => Some(*color),
-            Some(_) => None,
+            None => Some([1.0; 4]),
+            Some(fill) => one_color(fill).map(|c| over(c, [1.0; 4])),
         };
         search.painted.clear();
+        search.colors = Some(Vec::new());
         let size = page.frame.size;
         let all = Area {
             from: Point::ZERO,
@@ -384,7 +444,9 @@ impl Search {
                             },
                         };
                         let odd = effect.is_some_and(|e| e.even_odd);
-                        cut = lines(clip, ts).map(|lines| (Window::Outline(lines, odd), view));
+                        if self.may(clip.len()) {
+                            cut = lines(clip, ts).map(|lines| (Window::Outline(lines, odd), view));
+                        }
                     }
                     if cut.is_some() {
                         view.window = cut.as_ref();
@@ -394,10 +456,9 @@ impl Search {
                     if view.mix == Mix::Normal {
                         view.mix = effect.map_or(Mix::Normal, |e| e.mix);
                     }
-                    let mask = effect.and_then(|e| e.mask.as_ref()).map(|mask| {
-                        let mut places = Vec::new();
-                        self.lit(&mask.frame, ts, view.seen, mask.alpha, &mut places, depth);
-                        (Window::Mask(places), view)
+                    let mask = effect.and_then(|e| e.mask.as_ref()).and_then(|mask| {
+                        let places = self.places(mask, depth)?;
+                        Some((Window::Mask(places, ts), view))
                     });
                     if mask.is_some() {
                         view.window = mask.as_ref();
@@ -429,7 +490,7 @@ impl Search {
                                 self.frame(&drawing.frame, ts, view, depth + 1);
                             }
                         }
-                        None => self.paints(area, false, view),
+                        None => self.paints(area, Form::All, None, view),
                     }
                 }
                 _ => {}
@@ -437,38 +498,71 @@ impl Search {
         }
     }
 
-    /// Remembers something that covers a part of the page.
-    fn paints(&mut self, area: Area, paper: bool, view: View<'_>) {
-        let area = area.cut(view.seen);
-        if view.opacity > 0.01 && !area.is_empty() && self.is_shown(area, view) {
-            self.painted.push(Ground::Box(area, paper));
+    /// Counts something that takes time. Says whether there is still some.
+    fn may(&mut self, cost: usize) -> bool {
+        if self.left < cost {
+            self.unchecked = true;
+            return false;
         }
+        self.left -= cost;
+        true
+    }
+
+    /// Remembers something that covers a part of the page.
+    fn paints(&mut self, area: Area, form: Form, color: Option<Rgba>, view: View<'_>) {
+        let area = area.cut(view.seen);
+        if f64::from(color.map_or(1.0, |c| c[3])) * view.opacity <= FAINT
+            || area.is_empty()
+            || !self.is_shown(area, view, 0.0)
+        {
+            return;
+        }
+        // Through a window only some of it may be there.
+        let color = color.filter(|_| view.window.is_none() && view.mix == Mix::Normal);
+        let color = color.map(|[r, g, b, a]| [r, g, b, a * view.opacity as f32]);
+        if let Some(color) = color
+            && let Some(colors) = &mut self.colors
+            && !colors.contains(&color)
+        {
+            if color[3] >= OPAQUE && colors.len() < COLORS {
+                colors.push(color);
+            } else {
+                self.colors = None;
+            }
+        }
+        self.painted.push(Ground { area, form, color });
     }
 
     fn shape(&mut self, shape: &Shape, ts: Transform, view: View<'_>) {
         if let Some(fill) = &shape.fill
             && let Some((from, to)) = crate::curve::bounds(&shape.path)
+            && self.may(shape.path.len() / 8)
         {
             let area = Area::of(from, to, ts);
-            if !self.is_paper(fill, view.mix) {
-                self.paints(area, false, view);
-            } else if matches!(fill, Paint::Solid(c) if c.alpha() >= 1.0)
-                && view.opacity >= 1.0
-                && view.window.is_none()
-                && lines(&shape.path, ts).is_none()
-            {
-                self.paints(area, true, view);
+            let mut color = one_color(fill);
+            let form = match lines(&shape.path, ts) {
+                None if shape.path.len() <= EDGES => Form::All,
+                Some(lines) if lines.len() <= EDGES => Form::Outline(lines, shape.even_odd),
+                _ => {
+                    color = None;
+                    Form::All
+                }
+            };
+            let is_known = color.is_some() && view.window.is_none() && view.mix == Mix::Normal;
+            // What is not known well counts only where it can be seen.
+            if is_known || self.tells(fill, view, self.paper) {
+                self.paints(area, form, color, view);
             }
         }
         // Text may stand on a thick line, such as the head of a table.
         if let Some(stroke) = &shape.stroke
-            && !self.is_paper(&stroke.paint, view.mix)
-            && view.opacity > 0.01
+            && self.tells(&stroke.paint, view, self.paper)
         {
             let half = stroke.thickness / 2.0 * least_scale(ts);
             if half * 2.0 < SMALLEST {
                 return;
             }
+            let color = one_color(&stroke.paint).filter(|_| stroke.dash.is_none());
             let mut last = Point::ZERO;
             for item in shape.path.iter().take(1000) {
                 let next = match item {
@@ -479,19 +573,47 @@ impl Search {
                     PathItem::Line(p) | PathItem::Cubic(_, _, p) => ts.apply(*p),
                     PathItem::Close => continue,
                 };
+                let flat = (last.x - next.x).abs() < 1e-6 || (last.y - next.y).abs() < 1e-6;
                 let around = Area {
                     from: Point::new(last.x.min(next.x) - half, last.y.min(next.y) - half),
                     to: Point::new(last.x.max(next.x) + half, last.y.max(next.y) + half),
                 };
-                if around.touches(view.seen) && self.is_shown(around, view) {
-                    self.painted.push(Ground::Line(last, next, half));
-                }
+                let (form, color) = if flat && !matches!(item, PathItem::Cubic(..)) {
+                    (Form::All, color)
+                } else {
+                    (Form::Line(last, next, half), None)
+                };
+                self.paints(around, form, color, view);
                 last = next;
             }
         }
     }
 
-    /// The places where a mask lets something through.
+    /// What a mask lets through, if that is not everything.
+    fn places(&mut self, mask: &crate::frame::Mask, depth: usize) -> Option<Arc<Vec<Area>>> {
+        let key = (Arc::as_ptr(&mask.frame), mask.alpha);
+        if let Some(known) = self.masks.get(&key) {
+            return known.clone();
+        }
+        let mut out = Vec::new();
+        let all = self.lit(
+            &mask.frame,
+            Transform::IDENTITY,
+            Area::ALL,
+            mask.alpha,
+            &mut out,
+            depth,
+        );
+        if all.is_none() {
+            self.unchecked = true;
+        }
+        let made = all.map(|()| Arc::new(out));
+        self.masks.insert(key, made.clone());
+        made
+    }
+
+    /// The places where a mask lets something through. `None` if there are too
+    /// many to tell.
     fn lit(
         &mut self,
         mask: &Frame,
@@ -500,11 +622,9 @@ impl Search {
         alpha: bool,
         out: &mut Vec<Area>,
         depth: usize,
-    ) {
+    ) -> Option<()> {
         if depth > DEPTH || self.drawn < mask.items.len() {
-            self.unchecked = true;
-            out.push(seen);
-            return;
+            return None;
         }
         self.drawn -= mask.items.len();
         // Whether something is let through where a paint is.
@@ -527,7 +647,7 @@ impl Search {
                         }
                     }
                     if group.effect.as_ref().is_none_or(|e| e.opacity > 0.01) && !seen.is_empty() {
-                        self.lit(&group.frame, ts, seen, alpha, out, depth + 1);
+                        self.lit(&group.frame, ts, seen, alpha, out, depth + 1)?;
                     }
                 }
                 Item::Text(run) => {
@@ -555,11 +675,10 @@ impl Search {
                     {
                         // What was let through before is covered again.
                         let area = area.cut(seen);
-                        if out.len() <= PLACES {
-                            *out = out.iter().flat_map(|a| a.without(area)).collect();
-                        } else {
-                            out.retain(|a| !area.holds(*a));
+                        if out.len() > PLACES || !self.may(4 * out.len()) {
+                            return None;
                         }
+                        *out = out.iter().flat_map(|a| a.without(area)).collect();
                     }
                 }
                 Item::Image(image) => {
@@ -570,18 +689,17 @@ impl Search {
             }
         }
         out.retain(|a| !a.is_empty());
+        Some(())
     }
 
-    /// Whether something of a box is let through by all that is around it.
-    fn is_shown(&mut self, area: Area, view: View<'_>) -> bool {
+    /// Whether such a part of a box is let through by all that is around it.
+    fn is_shown(&mut self, area: Area, view: View<'_>, part: f64) -> bool {
         let mut next = view.window;
         while let Some((window, outer)) = next {
-            if self.left < window.weight() {
-                self.unchecked = true;
+            if !self.may(window.weight()) {
                 return true;
             }
-            self.left -= window.weight();
-            if !window.shows(area) {
+            if !window.shows(area, part) {
                 return false;
             }
             next = outer.window;
@@ -589,23 +707,25 @@ impl Search {
         true
     }
 
-    /// Whether a paint looks like the paper, or like nothing at all, once it is
-    /// mixed with it.
-    fn is_paper(&self, paint: &Paint, mix: Mix) -> bool {
-        let seen = |color: Color| {
-            let [r, g, b, a] = color.to_rgba();
-            if a <= 0.01 {
-                return false;
-            }
-            let Some(paper) = self.paper else {
-                return true;
-            };
-            let paper = paper.to_rgba();
-            let there = [r * a, g * a, b * a, a];
-            let now = composite(mode_of(mix), there, paper);
-            now.iter().zip(paper).any(|(a, b)| (a - b).abs() > 0.02)
+    /// Whether a paint can be told from a ground, or from some ground if that
+    /// is not known.
+    fn tells(&self, paint: &Paint, view: View<'_>, ground: Option<Rgba>) -> bool {
+        let on = |color: Rgba, ground: Rgba| {
+            let now = composite(mode_of(view.mix), multiplied(color), ground);
+            now.iter().zip(ground).any(|(a, b)| (a - b).abs() > APART)
         };
-        !any_color(paint, 0, &seen)
+        any_color(paint, 0, &|color| {
+            let [r, g, b, a] = color.to_rgba();
+            let color = [r, g, b, a * view.opacity as f32];
+            f64::from(color[3]) > FAINT
+                && match ground {
+                    Some(ground) => on(color, ground),
+                    None => (0..8).any(|i: u8| {
+                        let one = |bit: u8| f32::from(i >> bit & 1);
+                        on(color, [one(0), one(1), one(2), 1.0])
+                    }),
+                }
+        })
     }
 
     fn text(&mut self, run: &TextRun, ts: Transform, view: View<'_>) {
@@ -614,26 +734,31 @@ impl Search {
         }
         let area = text_area(run, ts);
         let scale = least_scale(ts);
-        let outlined = run
-            .stroke
-            .as_ref()
-            .is_some_and(|s| s.thickness * scale > 0.02 && !self.is_paper(&s.paint, view.mix));
-        let clear = matches!(&run.fill, Paint::Solid(color) if color.alpha() <= 0.01);
-        let faded = view.opacity <= 0.01;
+        let stroke = run.stroke.as_ref();
+        let stroke = stroke.filter(|s| s.thickness * scale > 0.02);
+        let paints: Vec<&Paint> = std::iter::once(&run.fill)
+            .chain(stroke.map(|s| &s.paint))
+            .collect();
+        let (on_page, there) = (area.cut(view.page), area.cut(view.seen));
         let why = if !area.touches(view.page) {
             Why::Outside
-        } else if !area.touches(view.seen) || !self.is_shown(area, view) {
+        } else if !area.touches(view.seen) {
             Why::CutOff
         } else if run.size * scale < SMALLEST {
             Why::Small
-        } else if faded {
+        } else if on_page.size() < FAIR * area.size() {
+            Why::Outside
+        } else if there.is_empty()
+            || there.size() < FAIR * on_page.size()
+            || !self.is_shown(there, view, FAIR)
+        {
+            Why::CutOff
+        } else if !paints.iter().any(|p| self.tells(p, view, None)) {
             Why::SeeThrough
-        } else if outlined {
-            return;
-        } else if clear {
-            Why::SeeThrough
-        } else if self.is_paper(&run.fill, view.mix) && !self.lies_on_something(area) {
-            Why::Paper
+        } else if let Some(why) = self.is_lost(&paints, view, there)
+            && !crate::model::is_redacted(&run.text)
+        {
+            why
         } else {
             return;
         };
@@ -647,33 +772,155 @@ impl Search {
         }
     }
 
-    /// Whether something was painted where a text stands. Once that was asked
-    /// too often the answer is yes, and a note says so.
-    fn lies_on_something(&mut self, area: Area) -> bool {
-        if self.left < self.painted.len() {
-            self.unchecked = true;
-            return true;
+    /// Whether a text has the colours of what is behind it. Once that was asked
+    /// too often the answer is no, and a note says so.
+    fn is_lost(&mut self, paints: &[&Paint], view: View<'_>, area: Area) -> Option<Why> {
+        let differs = |this: &Self, ground| paints.iter().any(|p| this.tells(p, view, ground));
+        // Mostly a text differs from all there is on a page.
+        if let (Some(paper), Some(colors)) = (self.paper, &self.colors)
+            && std::iter::once(&paper)
+                .chain(colors)
+                .all(|c| differs(self, Some(*c)))
+        {
+            return None;
         }
-        self.left -= self.painted.len();
+        let painted = std::mem::take(&mut self.painted);
+        let why = self.compared(&painted, differs, area);
+        self.painted = painted;
+        why
+    }
+
+    /// Whether a ground looks like the paper.
+    fn is_paper(&self, ground: Option<Rgba>) -> bool {
+        match (ground, self.paper) {
+            (Some(a), Some(b)) => a.iter().zip(b).all(|(a, b)| (a - b).abs() <= APART),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn compared(
+        &mut self,
+        painted: &[Ground],
+        differs: impl Fn(&Self, Option<Rgba>) -> bool,
+        area: Area,
+    ) -> Option<Why> {
+        let enough = FAIR * area.size();
+        let (mut seen, mut on_ground) = (0.0, false);
+        // What is still to be covered, and what shines through on the way.
+        let mut rest = vec![area];
+        let mut veils: Vec<Rgba> = Vec::new();
+        let behind = |veils: &[Rgba], ground| veils.iter().rev().fold(ground, |g, v| over(*v, g));
         // What was painted last lies on top.
-        for ground in self.painted.iter().rev() {
-            match ground {
-                Ground::Box(p, false) if p.touches(area) => return true,
-                Ground::Box(p, true) if p.holds(area) => return false,
-                Ground::Line(a, b, half) => {
+        for ground in painted.iter().rev() {
+            if !self.may(1) {
+                return None;
+            }
+            if !ground.area.touches(area) {
+                continue;
+            }
+            let (mut part, mut color) = (ground.area, ground.color);
+            match &ground.form {
+                Form::All => {}
+                Form::Outline(lines, even_odd) => {
+                    if !self.may(lines.len()) {
+                        return None;
+                    }
+                    if lines.iter().any(|(a, b)| area.is_crossed(*a, *b)) {
+                        color = None;
+                    } else if !is_inside(area.from, lines, *even_odd) {
+                        continue;
+                    } else if part.holds(area) {
+                        part = area;
+                    }
+                }
+                Form::Line(a, b, half) => {
                     let wide = Area {
                         from: Point::new(area.from.x - half, area.from.y - half),
                         to: Point::new(area.to.x + half, area.to.y + half),
                     };
                     if wide.is_crossed(*a, *b) {
-                        return true;
+                        let least = (area.to.x - area.from.x).min(area.to.y - area.from.y);
+                        seen += area.size() * (2.0 * half / least).min(1.0);
                     }
+                    if seen >= enough {
+                        return None;
+                    }
+                    continue;
                 }
-                Ground::Box(..) => {}
+            }
+            if let Some(veil) = color
+                && veil[3] < OPAQUE
+            {
+                if part.holds(area) && veils.len() < 8 {
+                    veils.push(veil);
+                    continue;
+                }
+                color = None;
+            }
+            if !self.may(4 * rest.len()) {
+                return None;
+            }
+            let there: f64 = rest.iter().map(|r| r.cut(part).size()).sum();
+            if there <= 0.0 {
+                continue;
+            }
+            let now = color.map(|c| behind(&veils, c));
+            if differs(self, now) {
+                seen += there;
+            } else {
+                on_ground |= !self.is_paper(now);
+            }
+            rest = rest.iter().flat_map(|r| r.without(part)).collect();
+            if seen >= enough || rest.is_empty() {
+                break;
+            }
+            if rest.len() > PIECES {
+                self.unchecked = true;
+                return None;
             }
         }
-        false
+        let now = self.paper.map(|c| behind(&veils, c));
+        on_ground |= !rest.is_empty() && !self.is_paper(now);
+        if differs(self, now) {
+            seen += rest.iter().map(|r| r.size()).sum::<f64>();
+        }
+        (seen < enough).then_some(if on_ground { Why::Ground } else { Why::Paper })
     }
+}
+
+/// How opaque something is at least that nothing shines through.
+const OPAQUE: f32 = 0.99;
+
+fn multiplied([r, g, b, a]: Rgba) -> Rgba {
+    [r * a, g * a, b * a, a]
+}
+
+/// A colour on top of one that is opaque.
+fn over(color: Rgba, ground: Rgba) -> Rgba {
+    let a = color[3];
+    let [r, g, b, _] = std::array::from_fn(|i| color[i] * a + ground[i] * (1.0 - a));
+    [r, g, b, 1.0]
+}
+
+/// The colour of a paint, if it is only one.
+fn one_color(paint: &Paint) -> Option<Rgba> {
+    let stops = match paint {
+        Paint::Solid(color) => return Some(color.to_rgba()),
+        Paint::Gradient(g, _) => &g.stops,
+        Paint::Placed(p) => match &p.kind {
+            PlacedKind::Linear { stops, .. } | PlacedKind::Radial { stops, .. } => stops,
+            PlacedKind::Tile(_) => return None,
+        },
+        Paint::Pattern(..) | Paint::Tile(..) => return None,
+    };
+    let first = stops.first()?.1.to_rgba();
+    let same = |c: Rgba| {
+        c.iter()
+            .zip(first)
+            .all(|(a, b)| (a - b).abs() <= APART / 2.0)
+    };
+    stops.iter().all(|s| same(s.1.to_rgba())).then_some(first)
 }
 
 /// How much longer things become in the direction in which that is least.
