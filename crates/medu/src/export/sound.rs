@@ -102,38 +102,50 @@ pub fn value(data: &[u8], at: usize, depth: usize) -> Option<(Value<'_>, usize)>
     Some((found, end))
 }
 
-/// What a part holds, and whether it is a stream.
-pub type Whole<'d> = (Value<'d>, bool);
+/// The bytes of a stream, and how many come out of them.
+pub struct Stream<'d> {
+    data: &'d [u8],
+    size: u64,
+}
+
+/// What a part holds, and its stream if it is one.
+pub struct Whole<'d> {
+    value: Value<'d>,
+    stream: Option<Stream<'d>>,
+}
+
+impl Whole<'_> {
+    fn is_shown(&self) -> bool {
+        entry(&self.value, "Subtype").is_some()
+    }
+}
 
 /// How many bytes all streams of a file may hold once they are unpacked.
 pub const MAX_UNPACKED: u64 = 4_000_000_000;
 
-/// Whether every program gets the same out of a stream: it is packed in one of
-/// the ways Medu knows, without mistakes. `left` is how much may still come
-/// out of the file.
-fn is_readable(about: &Value<'_>, data: &[u8], left: &mut u64) -> bool {
+/// How much comes out of a stream, if every program gets the same out of it: it
+/// is packed in one of the ways Medu knows, without mistakes. `left` is how
+/// much may still come out of the file.
+fn unpacked(about: &Value<'_>, data: &[u8], left: &mut u64) -> Option<u64> {
     if entry(about, "DecodeParms").is_some() || entry(about, "DP").is_some() {
-        return false;
+        return None;
     }
+    let plain = data.len() as u64;
     match entry(about, "Filter") {
-        None => true,
+        None => Some(plain),
+        // Whether it is a photo is looked at where it is used.
+        Some(Name(name)) if name == b"DCTDecode" => Some(plain),
         Some(Name(name)) if name == b"FlateDecode" => {
             let mut packed = flate2::read::ZlibDecoder::new(data);
             let read = std::io::copy(&mut (&mut packed).take(*left), &mut std::io::sink());
-            let Ok(n) = read else { return false };
-            *left -= n;
+            let size = read.ok()?;
+            *left -= size;
             // The end is read as well, where it says whether all was right.
-            *left > 0
-                && matches!(packed.read(&mut [0]), Ok(0))
-                && packed.total_in() == data.len() as u64
+            let is_whole =
+                *left > 0 && matches!(packed.read(&mut [0]), Ok(0)) && packed.total_in() == plain;
+            is_whole.then_some(size)
         }
-        Some(Name(name)) if name == b"DCTDecode" => {
-            matches!(
-                crate::image::probe(data),
-                Ok((crate::image::ImageFormat::Jpeg, ..))
-            )
-        }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -141,28 +153,26 @@ fn is_readable(about: &Value<'_>, data: &[u8], left: &mut u64) -> bool {
 /// and nothing else. `whole` goes from its number to the next part.
 pub fn part<'d>(whole: &'d [u8], id: u32, left: &mut u64) -> Option<Whole<'d>> {
     let rest = whole.strip_prefix(format!("{id} 0 obj").as_bytes())?;
-    let (read, end) = value(rest, after_blanks(rest, 0), 0)?;
+    let (value, end) = value(rest, after_blanks(rest, 0), 0)?;
     let mut after = rest[end..].trim_ascii_start();
-    let mut is_stream = false;
-    if let Some(stream) = after.strip_prefix(b"stream") {
-        is_stream = true;
-        let stream = stream.strip_prefix(b"\r").unwrap_or(stream);
-        let stream = stream.strip_prefix(b"\n")?;
-        let Number(len) = entry(&read, "Length")? else {
+    let mut stream = None;
+    if let Some(inner) = after.strip_prefix(b"stream") {
+        let inner = inner.strip_prefix(b"\r").unwrap_or(inner);
+        let inner = inner.strip_prefix(b"\n")?;
+        let Number(len) = entry(&value, "Length")? else {
             return None;
         };
         if len.fract() != 0.0 || *len < 0.0 {
             return None;
         }
-        let (data, behind) = stream.split_at_checked(*len as usize)?;
-        if !is_readable(&read, data, left) {
-            return None;
-        }
+        let (data, behind) = inner.split_at_checked(*len as usize)?;
+        let size = unpacked(&value, data, left)?;
+        stream = Some(Stream { data, size });
         after = behind.trim_ascii_start();
         after = after.strip_prefix(b"endstream")?.trim_ascii_start();
     }
     let is_all = after.strip_prefix(b"endobj")?.trim_ascii().is_empty();
-    is_all.then_some((read, is_stream))
+    is_all.then_some(Whole { value, stream })
 }
 
 fn entry<'v, 'd>(value: &'v Value<'d>, name: &str) -> Option<&'v Value<'d>> {
@@ -175,146 +185,406 @@ fn entry<'v, 'd>(value: &'v Value<'d>, name: &str) -> Option<&'v Value<'d>> {
 /// What something is, by what leads to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
+    /// The links and fields of a page, and one of them.
     Notes,
     Note,
+    /// One that the structure names.
+    Held,
+    /// The fields of a form, and one of them.
     Fields,
     Field,
+    Mark,
+    Border,
+    Signature,
     Action,
     /// How a field looks, or how it does in one of its states.
     Looks,
-    State,
-    Look,
     Form,
+    FormFonts,
+    PlainFont,
     Names,
     /// Files by name, or their list.
     Files,
     FileList,
     File,
+    Embedded,
+    About,
+    Settings,
     Outline,
-    /// Everything else: fonts, pictures, the structure and so on.
+    Place,
+    /// What is drawn, and what that needs.
+    Resources,
+    Font,
+    Letters,
+    System,
+    Descriptor,
+    FontFile,
+    Bytes,
+    Codes,
+    State,
+    Mask,
+    Space,
+    Profile,
+    Pattern,
+    Shading,
+    Function,
+    Drawn,
+    Blend,
+    /// Everything that is not shown: the structure, notes on the file and so
+    /// on.
     Other,
 }
 
-/// The entries something may have, and what they lead to. Names without a role
-/// hold numbers, words or texts.
-type Entries = &'static [(&'static str, Option<Role>)];
+/// What an entry holds.
+#[derive(Clone, Copy)]
+enum Is {
+    /// One of these names, or any.
+    Word(&'static [&'static str]),
+    Number,
+    Text,
+    /// This text.
+    Says(&'static [u8]),
+    Truth,
+    /// So many numbers, or any number of them.
+    Numbers(Option<usize>),
+    Words,
+    Truths,
+    /// How wide letters are: numbers, and lists of them.
+    Widths,
+    /// Texts, or pairs of them.
+    Choices,
+    /// The value of a field.
+    Chosen,
+    /// The page it is on.
+    Page,
+    To(Role),
+    Each(Role),
+    Named(Role),
+}
+
+/// The entries something may have, and whether it has to have them.
+type Entries = &'static [(&'static str, Is, bool)];
+
+const YES: bool = true;
+const NO: bool = false;
+const ANY: Is = Is::Word(&[]);
+const DEFLATED: Is = Is::Word(&["FlateDecode"]);
+const BOX: Is = Is::Numbers(Some(4));
+const TURN: Is = Is::Numbers(Some(6));
 
 const CATALOG: Entries = &[
-    ("AF", Some(Role::FileList)),
-    ("AcroForm", Some(Role::Form)),
-    ("Lang", None),
-    ("MarkInfo", Some(Role::Other)),
-    ("Metadata", Some(Role::Other)),
-    ("Names", Some(Role::Names)),
-    ("Outlines", Some(Role::Outline)),
-    ("OutputIntents", Some(Role::Other)),
-    ("PageLabels", Some(Role::Other)),
-    ("StructTreeRoot", Some(Role::Other)),
-    ("Type", None),
-    ("Version", None),
-    ("ViewerPreferences", Some(Role::Other)),
+    ("AF", Is::To(Role::FileList), NO),
+    ("AcroForm", Is::To(Role::Form), NO),
+    ("Lang", Is::Text, NO),
+    ("MarkInfo", Is::To(Role::Other), NO),
+    ("Metadata", Is::To(Role::Other), NO),
+    ("Names", Is::To(Role::Names), NO),
+    ("Outlines", Is::To(Role::Outline), NO),
+    ("OutputIntents", Is::To(Role::Other), NO),
+    ("PageLabels", Is::To(Role::Other), NO),
+    ("StructTreeRoot", Is::To(Role::Other), NO),
+    ("Type", Is::Word(&["Catalog"]), YES),
+    ("ViewerPreferences", Is::To(Role::Settings), NO),
 ];
+const SETTINGS: Entries = &[("DisplayDocTitle", Is::Truth, NO)];
 const PAGE: Entries = &[
-    ("Annots", Some(Role::Notes)),
-    ("Contents", Some(Role::Other)),
-    ("Group", Some(Role::Other)),
-    ("MediaBox", Some(Role::Other)),
-    ("Resources", Some(Role::Other)),
-    ("StructParents", None),
-    ("Tabs", None),
-    ("Type", None),
+    ("Annots", Is::To(Role::Notes), NO),
+    ("MediaBox", BOX, YES),
+    ("Resources", Is::To(Role::Resources), NO),
+    ("StructParents", Is::Number, NO),
+    ("Tabs", Is::Word(&["S"]), NO),
+    ("Type", Is::Word(&["Page"]), YES),
+];
+const LINK: Entries = &[
+    ("A", Is::To(Role::Action), NO),
+    // Without this entry there is a line around it.
+    ("Border", Is::Numbers(Some(3)), YES),
+    ("Contents", Is::Text, NO),
+    ("Dest", Is::To(Role::Place), NO),
+    ("F", Is::Number, YES),
+    ("Rect", BOX, YES),
+    ("StructParent", Is::Number, NO),
+    ("Subtype", Is::Word(&["Link"]), YES),
+    ("Type", Is::Word(&["Annot"]), NO),
+];
+const WIDGET: Entries = &[
+    ("AP", Is::To(Role::Looks), YES),
+    ("AS", ANY, NO),
+    ("BS", Is::To(Role::Border), NO),
+    ("F", Is::Number, YES),
+    ("MK", Is::To(Role::Mark), NO),
+    ("P", Is::Page, NO),
+    ("Parent", Is::To(Role::Field), NO),
+    ("Rect", BOX, YES),
+    ("StructParent", Is::Number, NO),
+    ("Subtype", Is::Word(&["Widget"]), YES),
+    ("Type", Is::Word(&["Annot"]), NO),
 ];
 const FIELD: Entries = &[
-    ("A", Some(Role::Action)),
-    ("AF", Some(Role::FileList)),
-    ("AP", Some(Role::Looks)),
-    ("AS", None),
-    ("BS", Some(Role::Other)),
-    ("Border", Some(Role::Other)),
-    ("Contents", None),
-    ("DA", None),
-    ("DV", Some(Role::Other)),
-    ("Dest", Some(Role::Other)),
-    ("F", None),
-    ("FT", None),
-    ("Ff", None),
-    ("H", None),
-    ("I", Some(Role::Other)),
-    ("Kids", Some(Role::Fields)),
-    ("MK", Some(Role::Other)),
-    ("MaxLen", None),
-    ("Opt", Some(Role::Other)),
-    ("P", Some(Role::Other)),
-    ("Parent", Some(Role::Field)),
-    ("Q", None),
-    ("QuadPoints", Some(Role::Other)),
-    ("Rect", Some(Role::Other)),
-    ("StructParent", None),
-    ("Subtype", None),
-    ("T", None),
-    ("TU", None),
-    ("Type", None),
-    ("V", Some(Role::Other)),
+    ("DA", Is::Text, NO),
+    ("DV", Is::Chosen, NO),
+    ("FT", Is::Word(&["Btn", "Ch", "Sig", "Tx"]), YES),
+    ("Ff", Is::Number, NO),
+    ("I", Is::Numbers(None), NO),
+    ("MaxLen", Is::Number, NO),
+    ("Opt", Is::Choices, NO),
+    ("Q", Is::Number, NO),
+    ("T", Is::Text, YES),
+    ("TU", Is::Text, NO),
+    ("V", Is::Chosen, NO),
+];
+const KIDS: (&str, Is, bool) = ("Kids", Is::Each(Role::Field), YES);
+const MARK: Entries = &[
+    ("BC", Is::Numbers(None), NO),
+    ("BG", Is::Numbers(None), NO),
+    ("CA", Is::Text, NO),
+];
+const BORDER: Entries = &[("S", Is::Word(&["S"]), NO), ("W", Is::Number, YES)];
+const SIGNATURE: Entries = &[
+    ("ByteRange", BOX, YES),
+    ("ContactInfo", Is::Text, NO),
+    ("Contents", Is::Text, YES),
+    ("Filter", Is::Word(&["Adobe.PPKLite"]), YES),
+    ("Location", Is::Text, NO),
+    ("M", Is::Text, NO),
+    ("Name", Is::Text, NO),
+    ("Reason", Is::Text, NO),
+    ("SubFilter", Is::Word(&["ETSI.CAdES.detached"]), YES),
+    ("Type", Is::Word(&["Sig"]), YES),
 ];
 const FORM: Entries = &[
-    ("DA", None),
-    ("DR", Some(Role::Other)),
-    ("Fields", Some(Role::Fields)),
-    ("SigFlags", None),
+    ("DA", Is::Text, NO),
+    ("DR", Is::To(Role::FormFonts), NO),
+    ("Fields", Is::To(Role::Fields), YES),
+    ("SigFlags", Is::Number, NO),
+];
+const FORM_FONTS: Entries = &[("Font", Is::Named(Role::PlainFont), YES)];
+/// Fonts that every program brings along, for what people fill in.
+const PLAIN_FONT: Entries = &[
+    (
+        "BaseFont",
+        Is::Word(&["Courier", "Helvetica", "Times-Roman", "ZapfDingbats"]),
+        YES,
+    ),
+    ("Encoding", Is::Word(&["WinAnsiEncoding"]), NO),
+    ("Subtype", Is::Word(&["Type1"]), YES),
+    ("Type", Is::Word(&["Font"]), YES),
 ];
 const ACTION: Entries = &[
-    ("D", Some(Role::Other)),
-    ("S", None),
-    ("Type", None),
-    ("URI", None),
+    ("S", Is::Word(&["URI"]), YES),
+    ("Type", Is::Word(&["Action"]), NO),
+    ("URI", Is::Text, YES),
 ];
+const LOOKS: Entries = &[("N", Is::To(Role::Drawn), YES)];
 const NAMES: Entries = &[
-    ("Dests", Some(Role::Other)),
-    ("EmbeddedFiles", Some(Role::Files)),
+    ("Dests", Is::To(Role::Other), NO),
+    ("EmbeddedFiles", Is::To(Role::Files), NO),
 ];
 const FILES: Entries = &[
-    ("Kids", Some(Role::Files)),
-    ("Limits", Some(Role::Other)),
-    ("Names", Some(Role::FileList)),
+    ("Kids", Is::Each(Role::Files), NO),
+    ("Limits", Is::To(Role::Other), NO),
+    ("Names", Is::To(Role::FileList), NO),
 ];
 const FILE: Entries = &[
-    ("AFRelationship", None),
-    ("Desc", None),
-    ("EF", Some(Role::Other)),
-    ("F", None),
-    ("Type", None),
-    ("UF", None),
+    ("AFRelationship", ANY, NO),
+    ("Desc", Is::Text, NO),
+    ("EF", Is::To(Role::Embedded), YES),
+    ("F", Is::Text, YES),
+    ("Type", Is::Word(&["Filespec"]), YES),
+    ("UF", Is::Text, NO),
 ];
+const EMBEDDED: Entries = &[
+    ("F", Is::To(Role::Bytes), YES),
+    ("UF", Is::To(Role::Bytes), NO),
+];
+const BYTES: Entries = &[
+    ("Filter", DEFLATED, NO),
+    ("Length", Is::Number, YES),
+    ("Params", Is::To(Role::About), NO),
+    ("Subtype", ANY, NO),
+    ("Type", Is::Word(&["EmbeddedFile"]), NO),
+];
+const ABOUT: Entries = &[("ModDate", Is::Text, NO), ("Size", Is::Number, NO)];
 const OUTLINE: Entries = &[
-    ("A", Some(Role::Action)),
-    ("Count", None),
-    ("Dest", Some(Role::Other)),
-    ("First", Some(Role::Outline)),
-    ("Last", Some(Role::Outline)),
-    ("Next", Some(Role::Outline)),
-    ("Parent", Some(Role::Outline)),
-    ("Prev", Some(Role::Outline)),
-    ("Title", None),
-    ("Type", None),
+    ("Count", Is::Number, NO),
+    ("Dest", Is::To(Role::Place), NO),
+    ("First", Is::To(Role::Outline), NO),
+    ("Last", Is::To(Role::Outline), NO),
+    ("Next", Is::To(Role::Outline), NO),
+    ("Parent", Is::To(Role::Outline), NO),
+    ("Prev", Is::To(Role::Outline), NO),
+    ("Title", Is::Text, NO),
+    ("Type", Is::Word(&["Outlines"]), NO),
 ];
-const LOOKS: Entries = &[
-    ("D", Some(Role::State)),
-    ("N", Some(Role::State)),
-    ("R", Some(Role::State)),
+const RESOURCES: Entries = &[
+    ("ColorSpace", Is::Named(Role::Space), NO),
+    ("ExtGState", Is::Named(Role::State), NO),
+    ("Font", Is::Named(Role::Font), NO),
+    ("Pattern", Is::Named(Role::Pattern), NO),
+    ("ProcSet", Is::Words, NO),
+    ("Shading", Is::Named(Role::Shading), NO),
+    ("XObject", Is::Named(Role::Drawn), NO),
+];
+const FONT: Entries = &[
+    ("BaseFont", ANY, YES),
+    ("DescendantFonts", Is::Each(Role::Letters), YES),
+    ("Encoding", Is::Word(&["Identity-H"]), YES),
+    ("Subtype", Is::Word(&["Type0"]), YES),
+    ("ToUnicode", Is::To(Role::Codes), YES),
+    ("Type", Is::Word(&["Font"]), YES),
+];
+const LETTERS: Entries = &[
+    ("BaseFont", ANY, YES),
+    ("CIDSystemInfo", Is::To(Role::System), YES),
+    ("CIDToGIDMap", Is::Word(&["Identity"]), NO),
+    ("DW", Is::Number, YES),
+    ("FontDescriptor", Is::To(Role::Descriptor), YES),
+    ("Subtype", Is::Word(&["CIDFontType0", "CIDFontType2"]), YES),
+    ("Type", Is::Word(&["Font"]), YES),
+    ("W", Is::Widths, NO),
+];
+const SYSTEM: Entries = &[
+    ("Ordering", Is::Says(b"(Identity)"), YES),
+    ("Registry", Is::Says(b"(Adobe)"), YES),
+    ("Supplement", Is::Number, YES),
+];
+const DESCRIPTOR: Entries = &[
+    ("Ascent", Is::Number, NO),
+    ("CIDSet", Is::To(Role::Bytes), NO),
+    ("CapHeight", Is::Number, NO),
+    ("Descent", Is::Number, NO),
+    ("Flags", Is::Number, YES),
+    ("FontBBox", BOX, NO),
+    ("FontFile2", Is::To(Role::FontFile), NO),
+    ("FontFile3", Is::To(Role::FontFile), NO),
+    ("FontName", ANY, YES),
+    ("ItalicAngle", Is::Number, NO),
+    ("StemV", Is::Number, NO),
+    ("Type", Is::Word(&["FontDescriptor"]), YES),
+];
+const FONT_FILE: Entries = &[
+    ("Filter", DEFLATED, NO),
+    ("Length", Is::Number, YES),
+    ("Subtype", Is::Word(&["CIDFontType0C"]), NO),
+];
+const CODES: Entries = &[
+    ("Filter", DEFLATED, NO),
+    ("Length", Is::Number, YES),
+    ("Type", Is::Word(&["CMap"]), YES),
+    ("WMode", Is::Number, NO),
+];
+const STATE: Entries = &[
+    ("BM", Is::Word(MODES), NO),
+    ("CA", Is::Number, NO),
+    ("SMask", Is::To(Role::Mask), NO),
+    ("Type", Is::Word(&["ExtGState"]), YES),
+    ("ca", Is::Number, NO),
+];
+const MODES: &[&str] = &[
+    "Color",
+    "ColorBurn",
+    "ColorDodge",
+    "Darken",
+    "Difference",
+    "Exclusion",
+    "HardLight",
+    "Hue",
+    "Lighten",
+    "Luminosity",
+    "Multiply",
+    "Normal",
+    "Overlay",
+    "Saturation",
+    "Screen",
+    "SoftLight",
+];
+const MASK: Entries = &[
+    ("G", Is::To(Role::Drawn), YES),
+    ("S", Is::Word(&["Alpha", "Luminosity"]), YES),
+    ("Type", Is::Word(&["Mask"]), YES),
+];
+const PROFILE: Entries = &[
+    ("Filter", DEFLATED, NO),
+    ("Length", Is::Number, YES),
+    ("N", Is::Number, YES),
+    ("Range", Is::Numbers(None), NO),
+];
+const TILES: Entries = &[
+    ("BBox", BOX, YES),
+    ("Filter", DEFLATED, NO),
+    ("Length", Is::Number, YES),
+    ("Matrix", TURN, NO),
+    ("PaintType", Is::Number, YES),
+    ("PatternType", Is::Number, YES),
+    ("Resources", Is::To(Role::Resources), YES),
+    ("TilingType", Is::Number, YES),
+    ("Type", Is::Word(&["Pattern"]), NO),
+    ("XStep", Is::Number, YES),
+    ("YStep", Is::Number, YES),
+];
+const SHADED: Entries = &[
+    ("Matrix", TURN, NO),
+    ("PatternType", Is::Number, YES),
+    ("Shading", Is::To(Role::Shading), YES),
+    ("Type", Is::Word(&["Pattern"]), NO),
+];
+const SHADING: Entries = &[
+    ("AntiAlias", Is::Truth, NO),
+    ("ColorSpace", Is::To(Role::Space), YES),
+    ("Coords", Is::Numbers(None), NO),
+    ("Domain", Is::Numbers(None), NO),
+    ("Extend", Is::Truths, NO),
+    ("Function", Is::To(Role::Function), YES),
+    ("Matrix", TURN, NO),
+    ("ShadingType", Is::Number, YES),
+];
+const FUNCTION: Entries = &[
+    ("Bounds", Is::Numbers(None), NO),
+    ("C0", Is::Numbers(None), NO),
+    ("C1", Is::Numbers(None), NO),
+    ("Domain", Is::Numbers(None), YES),
+    ("Encode", Is::Numbers(None), NO),
+    ("Filter", DEFLATED, NO),
+    ("FunctionType", Is::Number, YES),
+    ("Functions", Is::Each(Role::Function), NO),
+    ("Length", Is::Number, NO),
+    ("N", Is::Number, NO),
+    ("Range", Is::Numbers(None), NO),
+];
+const DRAWING: Entries = &[
+    ("BBox", BOX, YES),
+    ("Filter", DEFLATED, NO),
+    ("Group", Is::To(Role::Blend), NO),
+    ("Length", Is::Number, YES),
+    ("Resources", Is::To(Role::Resources), NO),
+    ("Subtype", Is::Word(&["Form"]), YES),
+    ("Type", Is::Word(&["XObject"]), NO),
+];
+const PICTURE: Entries = &[
+    ("BitsPerComponent", Is::Number, YES),
+    ("ColorSpace", Is::To(Role::Space), YES),
+    ("Decode", Is::Numbers(Some(8)), NO),
+    ("Filter", Is::Word(&["DCTDecode", "FlateDecode"]), NO),
+    ("Height", Is::Number, YES),
+    ("Interpolate", Is::Truth, NO),
+    ("Length", Is::Number, YES),
+    ("SMask", Is::To(Role::Drawn), NO),
+    ("Subtype", Is::Word(&["Image"]), YES),
+    ("Type", Is::Word(&["XObject"]), NO),
+    ("Width", Is::Number, YES),
+];
+const BLEND: Entries = &[
+    ("CS", Is::To(Role::Space), NO),
+    ("I", Is::Truth, NO),
+    ("S", Is::Word(&["Transparency"]), YES),
+    ("Type", Is::Word(&["Group"]), NO),
 ];
 
 /// What runs, loads or changes something, wherever it stands.
 const NEVER: &[&str] = &[
     "AA",
+    "AP",
     "Alternates",
-    // They change colours on paper only.
-    "BG2",
-    "HalftoneType",
-    "TR",
-    "TR2",
-    "TransferFunction",
-    "UCR",
-    "UCR2",
     "FS",
     "JS",
     "OC",
@@ -326,28 +596,64 @@ const NEVER: &[&str] = &[
     "PieceInfo",
     "Ref",
     "RichMediaContent",
+    "URI",
     "XFA",
 ];
-const ACTIONS: &[&[u8]] = &[
-    b"GoTo3DView",
-    b"GoToDp",
-    b"GoToE",
-    b"GoToR",
-    b"Hide",
-    b"ImportData",
-    b"JavaScript",
-    b"Launch",
-    b"Movie",
-    b"Named",
-    b"Rendition",
-    b"ResetForm",
-    b"RichMediaExecute",
-    b"SetOCGState",
-    b"Sound",
-    b"SubmitForm",
-    b"Thread",
-    b"Trans",
+
+/// What draws on a page, and what stands before each: `n` a number, `s` a
+/// text, `l` a list of both, `d` what is said about a part, `/` a name, and
+/// other letters a name of that kind of thing.
+const DRAWS: &[(&str, &[&str])] = &[
+    ("B", &[""]),
+    ("B*", &[""]),
+    ("BDC", &["/d"]),
+    ("BMC", &["/"]),
+    ("BT", &[""]),
+    ("CS", &["C"]),
+    ("Do", &["X"]),
+    ("EMC", &[""]),
+    ("ET", &[""]),
+    ("G", &["n"]),
+    ("J", &["n"]),
+    ("K", &["nnnn"]),
+    ("M", &["n"]),
+    ("Q", &[""]),
+    ("RG", &["nnn"]),
+    ("S", &[""]),
+    ("SCN", &["n", "nnn", "nnnn", "P"]),
+    ("TJ", &["l"]),
+    ("Tf", &["Fn"]),
+    ("Tj", &["s"]),
+    ("Tm", &["nnnnnn"]),
+    ("Tr", &["n"]),
+    ("W", &[""]),
+    ("W*", &[""]),
+    ("c", &["nnnnnn"]),
+    ("cm", &["nnnnnn"]),
+    ("cs", &["C"]),
+    ("d", &["ln"]),
+    ("f", &[""]),
+    ("f*", &[""]),
+    ("g", &["n"]),
+    ("gs", &["E"]),
+    ("h", &[""]),
+    ("j", &["n"]),
+    ("k", &["nnnn"]),
+    ("l", &["nn"]),
+    ("m", &["nn"]),
+    ("n", &[""]),
+    ("q", &[""]),
+    ("rg", &["nnn"]),
+    ("scn", &["n", "nnn", "nnnn", "P"]),
+    ("sh", &["S"]),
+    ("w", &["n"]),
 ];
+
+/// The most bytes of what draws that are read, also if it is read again for
+/// another place.
+const MAX_DRAWN: usize = 2_000_000_000;
+/// The same for one part, which is held as a whole.
+const MAX_HELD: usize = 500_000_000;
 
 struct Check<'p, 'd> {
     parts: &'p BTreeMap<u32, Whole<'d>>,
@@ -357,6 +663,13 @@ struct Check<'p, 'd> {
     reached: BTreeSet<u32>,
     /// The catalog and the tree of pages.
     pages: BTreeSet<u32>,
+    /// The part that is looked at, and which of them lead to which.
+    now: u32,
+    ways: BTreeSet<(u32, u32)>,
+    /// The names of fields.
+    names: BTreeSet<Vec<u16>>,
+    /// How many bytes of what draws may still be read.
+    left: usize,
 }
 
 /// Looks at all that the end of a file leads to. `None` if something is there
@@ -369,79 +682,86 @@ pub fn check(parts: &BTreeMap<u32, Whole<'_>>, trailer: &[u8]) -> Option<()> {
         seen: BTreeSet::new(),
         reached: BTreeSet::new(),
         pages: BTreeSet::new(),
+        now: 0,
+        ways: BTreeSet::new(),
+        names: BTreeSet::new(),
+        left: MAX_DRAWN,
     };
     let Part(root) = entry(&trailer, "Root")? else {
         return None;
     };
     check.catalog(*root)?;
-    for (name, value) in match &trailer {
-        Dictionary(all) => all,
-        _ => return None,
-    } {
+    for (name, value) in dictionary(&trailer)? {
         if !matches!(&name[..], b"Root" | b"Size" | b"Prev") {
             check.any(value, Role::Other)?;
         }
     }
     while let Some((id, role)) = check.open.pop() {
-        if role == Role::Other && check.pages.contains(&id) {
-            continue;
-        }
         check.reached.insert(id);
         if !check.seen.insert((id, role)) {
+            // Each link and field stands at one place only.
+            if matches!(role, Role::Note | Role::Field) && parts.get(&id)?.is_shown() {
+                return None;
+            }
             continue;
         }
-        let (value, is_stream) = parts.get(&id)?;
-        if *is_stream != (role == Role::Look) && role != Role::Other {
-            return None;
-        }
-        check.one(value, role, *is_stream)?;
+        check.now = id;
+        check.one(parts.get(&id)?, role)?;
     }
-    // A field that is shown but that the form does not know would be passed
-    // over by programs that list them.
+    // A field that is shown but that the form does not know, or the other way
+    // round, would be passed over by some programs.
     let is_known = |(id, role): &(u32, Role)| {
-        let is_field = parts
-            .get(id)
-            .is_some_and(|(v, _)| Check::is(v, "Subtype", "Widget"));
-        *role != Role::Note || !is_field || check.seen.contains(&(*id, Role::Field))
+        let part = parts.get(id);
+        let is_field = part.is_some_and(|p| is_word(&p.value, "Subtype", "Widget"));
+        let has = |role| check.seen.contains(&(*id, role));
+        match role {
+            Role::Note | Role::Held if is_field => has(Role::Field) && has(Role::Note),
+            Role::Held => has(Role::Note),
+            Role::Field if is_field => has(Role::Note),
+            _ => true,
+        }
     };
     let is_whole = check.reached.len() == parts.len() && check.seen.iter().all(is_known);
-    is_whole.then_some(())
+    (is_whole && check.is_without_circles()).then_some(())
+}
+
+fn dictionary<'v, 'd>(value: &'v Value<'d>) -> Option<&'v BTreeMap<Vec<u8>, Value<'d>>> {
+    match value {
+        Dictionary(all) => Some(all),
+        _ => None,
+    }
+}
+
+fn is_word(value: &Value<'_>, key: &str, name: &str) -> bool {
+    matches!(entry(value, key), Some(Name(n)) if n == name.as_bytes())
+}
+
+fn size(value: &Value<'_>, key: &str) -> Option<f64> {
+    match entry(value, key) {
+        Some(Number(n)) => Some(*n),
+        _ => None,
+    }
 }
 
 impl<'p, 'd> Check<'p, 'd> {
-    fn is(value: &Value<'_>, key: &str, name: &str) -> bool {
-        matches!(entry(value, key), Some(Name(n)) if n == name.as_bytes())
-    }
-
     /// A part that is no stream and belongs to one place only.
     fn own(&mut self, id: u32) -> Option<&'p Value<'d>> {
-        let (value, is_stream) = self.parts.get(&id)?;
+        let part = self.parts.get(&id)?;
         self.pages.insert(id);
-        (self.reached.insert(id) && !is_stream).then_some(value)
+        (self.reached.insert(id) && part.stream.is_none()).then_some(&part.value)
     }
 
     fn catalog(&mut self, id: u32) -> Option<()> {
         let root = self.own(id)?;
-        let Dictionary(all) = root else {
-            return None;
-        };
         let Part(tree) = entry(root, "Pages")? else {
             return None;
         };
-        if !Self::is(root, "Type", "Catalog") {
-            return None;
-        }
-        for (name, value) in all.iter().filter(|(n, _)| &n[..] != b"Pages") {
-            self.entry(name, value, CATALOG)?;
-        }
         // The tree of pages. Each node counts the pages under it.
         let mut counts: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+        let mut pages = Vec::new();
         let mut open = vec![(*tree, Vec::new())];
         while let Some((id, above)) = open.pop() {
             let node = self.own(id)?;
-            let Dictionary(all) = node else {
-                return None;
-            };
             let parent = match entry(node, "Parent") {
                 Some(Part(parent)) => Some(parent),
                 None => None,
@@ -450,23 +770,19 @@ impl<'p, 'd> Check<'p, 'd> {
             if parent != above.last() || above.len() > DEPTH {
                 return None;
             }
-            let rest = all.iter().filter(|(n, _)| &n[..] != b"Parent");
-            if Self::is(node, "Type", "Page") {
-                entry(node, "MediaBox").filter(|b| is_box(b))?;
-                for (name, value) in rest {
-                    self.entry(name, value, PAGE)?;
-                }
+            if is_word(node, "Type", "Page") {
                 for up in &above {
                     counts.get_mut(up)?.1 += 1.0;
                 }
+                pages.push((id, node));
                 continue;
             }
             let (List(kids), Number(count)) = (entry(node, "Kids")?, entry(node, "Count")?) else {
                 return None;
             };
-            let mut known = rest.map(|(n, _)| &n[..]);
-            if !Self::is(node, "Type", "Pages")
-                || !known.all(|n| matches!(n, b"Type" | b"Kids" | b"Count"))
+            let mut known = dictionary(node)?.keys();
+            if !is_word(node, "Type", "Pages")
+                || !known.all(|n| matches!(&n[..], b"Type" | b"Kids" | b"Count" | b"Parent"))
             {
                 return None;
             }
@@ -480,204 +796,616 @@ impl<'p, 'd> Check<'p, 'd> {
                 open.push((*kid, path.clone()));
             }
         }
-        counts.values().all(|(a, b)| a == b).then_some(())
+        if !counts.values().all(|(a, b)| a == b) {
+            return None;
+        }
+        // Now all pages are known, and what leads to one.
+        self.entries(root, &[CATALOG], &["Pages"])?;
+        for (id, page) in pages {
+            self.now = id;
+            self.entries(page, &[PAGE], &["Parent", "Contents"])?;
+            entry(page, "MediaBox").filter(|b| is_box(b))?;
+            if let Some(contents) = entry(page, "Contents") {
+                let Part(contents) = contents else {
+                    return None;
+                };
+                let part = self.parts.get(contents)?;
+                let known = dictionary(&part.value)?.keys();
+                if !known
+                    .into_iter()
+                    .all(|k| matches!(&k[..], b"Length" | b"Filter"))
+                {
+                    return None;
+                }
+                self.reached.insert(*contents);
+                self.draws(part, entry(page, "Resources"))?;
+            }
+        }
+        Some(())
+    }
+
+    /// The entries of something that has only known ones. `others` were looked
+    /// at before.
+    fn entries(&mut self, value: &'p Value<'d>, known: &[Entries], others: &[&str]) -> Option<()> {
+        let all = dictionary(value)?;
+        let known = || known.iter().flat_map(|k| k.iter());
+        for (name, value) in all {
+            if others.iter().any(|o| o.as_bytes() == name) {
+                continue;
+            }
+            let (_, is, _) = known().find(|(n, ..)| n.as_bytes() == name)?;
+            self.holds(value, *is)?;
+        }
+        let mut needed = known().filter(|(_, _, is_needed)| *is_needed);
+        needed
+            .all(|(name, ..)| all.contains_key(name.as_bytes()))
+            .then_some(())
+    }
+
+    /// Whether a value is what it has to be.
+    fn holds(&mut self, value: &'p Value<'d>, is: Is) -> Option<()> {
+        let each = |fits: fn(&Value<'_>) -> bool| match value {
+            List(all) => all.iter().all(fits),
+            _ => false,
+        };
+        let is_number = |v: &Value<'_>| matches!(v, Number(_));
+        let is_text = |v: &Value<'_>| matches!(v, Text(_));
+        let fits = match is {
+            Is::To(role) => return self.any(value, role),
+            Is::Each(role) => {
+                let List(all) = value else {
+                    return None;
+                };
+                return all.iter().try_for_each(|v| self.any(v, role));
+            }
+            Is::Named(role) => {
+                return dictionary(value)?
+                    .values()
+                    .try_for_each(|v| self.any(v, role));
+            }
+            Is::Word(words) => {
+                let Name(name) = value else {
+                    return None;
+                };
+                words.is_empty() || words.iter().any(|w| w.as_bytes() == name)
+            }
+            Is::Number => is_number(value),
+            Is::Text => is_text(value),
+            Is::Says(text) => matches!(value, Text(t) if *t == text),
+            Is::Truth => matches!(value, Value::Truth),
+            Is::Numbers(count) => {
+                each(is_number) && matches!(value, List(v) if count.is_none_or(|n| n == v.len()))
+            }
+            Is::Words => each(|v| matches!(v, Name(_))),
+            Is::Truths => each(|v| matches!(v, Value::Truth)),
+            Is::Widths => each(|v| match v {
+                List(all) => all.iter().all(|v| matches!(v, Number(_))),
+                v => matches!(v, Number(_)),
+            }),
+            Is::Choices => {
+                each(is_text)
+                    || each(|v| match v {
+                        List(pair) => matches!(pair[..], [Text(_), Text(_)]),
+                        _ => false,
+                    })
+            }
+            Is::Chosen => match value {
+                Part(_) => return self.any(value, Role::Signature),
+                value => matches!(value, Text(_) | Name(_)),
+            },
+            Is::Page => matches!(value, Part(id) if self.pages.contains(id)),
+        };
+        fits.then_some(())
+    }
+
+    /// A value, or the part it names.
+    fn any(&mut self, value: &'p Value<'d>, role: Role) -> Option<()> {
+        match value {
+            // Pages are looked at from the tree of pages.
+            Part(id) if self.pages.contains(id) => (role == Role::Other).then_some(()),
+            Part(id) => {
+                if is_drawn(role) && self.now != 0 {
+                    self.ways.insert((self.now, *id));
+                }
+                self.open.push((*id, role));
+                Some(())
+            }
+            // Each field is a part, so that it can be found again.
+            _ if matches!(role, Role::Note | Role::Held | Role::Field) => None,
+            _ => self.plain(value, role),
+        }
+    }
+
+    /// Whether nothing that is drawn holds itself.
+    fn is_without_circles(&self) -> bool {
+        let mut waits: BTreeMap<u32, usize> = BTreeMap::new();
+        for (from, to) in &self.ways {
+            waits.entry(*from).or_default();
+            *waits.entry(*to).or_default() += 1;
+        }
+        let mut free: Vec<u32> = waits.iter().filter(|w| *w.1 == 0).map(|w| *w.0).collect();
+        let mut done = 0;
+        while let Some(id) = free.pop() {
+            done += 1;
+            for (_, to) in self.ways.range((id, 0)..=(id, u32::MAX)) {
+                let Some(n) = waits.get_mut(to) else {
+                    continue;
+                };
+                *n -= 1;
+                if *n == 0 {
+                    free.push(*to);
+                }
+            }
+        }
+        done == waits.len()
+    }
+
+    /// What is a part of its own.
+    fn one(&mut self, part: &'p Whole<'d>, role: Role) -> Option<()> {
+        let value = &part.value;
+        let known = match role {
+            Role::Bytes => BYTES,
+            Role::FontFile => FONT_FILE,
+            Role::Codes => CODES,
+            Role::Profile => PROFILE,
+            Role::Drawn if is_word(value, "Subtype", "Image") => {
+                self.picture(part)?;
+                PICTURE
+            }
+            Role::Drawn => {
+                self.draws(part, entry(value, "Resources"))?;
+                DRAWING
+            }
+            Role::Pattern if part.stream.is_some() => {
+                let numbers = ["PatternType", "PaintType", "XStep", "YStep"];
+                let [kind, paint, x, y] = numbers.map(|n| size(value, n));
+                if (kind, paint) != (Some(1.0), Some(1.0)) || x == Some(0.0) || y == Some(0.0) {
+                    return None;
+                }
+                self.draws(part, entry(value, "Resources"))?;
+                TILES
+            }
+            Role::Function if part.stream.is_some() => {
+                (size(value, "FunctionType") == Some(4.0)).then_some(())?;
+                let (data, _) = self.unpacked(part)?;
+                is_program(&data).then_some(())?;
+                FUNCTION
+            }
+            Role::Other => return self.other(value, part.stream.is_some()),
+            _ if part.stream.is_some() => return None,
+            _ => return self.plain(value, role),
+        };
+        part.stream.as_ref()?;
+        self.entries(value, &[known], &[])
+    }
+
+    /// What is no stream.
+    fn plain(&mut self, value: &'p Value<'d>, role: Role) -> Option<()> {
+        let known = match role {
+            Role::Notes => return self.holds(value, Is::Each(Role::Note)),
+            Role::Fields => {
+                let List(all) = value else {
+                    return None;
+                };
+                // Two fields of one name would have one value for some
+                // programs and two for others.
+                for one in all {
+                    let Part(id) = one else {
+                        return None;
+                    };
+                    let Some(Text(name)) = entry(&self.parts.get(id)?.value, "T") else {
+                        return None;
+                    };
+                    if !self.names.insert(letters(name, false)?) {
+                        return None;
+                    }
+                }
+                return self.holds(value, Is::Each(Role::Field));
+            }
+            Role::FileList => {
+                // The list by name has the names in between.
+                let List(all) = value else {
+                    return None;
+                };
+                let mut all = all.iter().filter(|v| !matches!(v, Text(_)));
+                return all.try_for_each(|v| self.any(v, Role::File));
+            }
+            Role::Files if matches!(value, List(_)) => {
+                return self.holds(value, Is::Each(Role::Files));
+            }
+            Role::Note | Role::Held | Role::Field => return self.note(value, role),
+            Role::Looks => {
+                // Either one look, or one for each state.
+                let look = entry(value, "N")?;
+                let states = match look {
+                    Part(id) if self.parts.get(id)?.stream.is_none() => {
+                        self.reached.insert(*id);
+                        Some(&self.parts.get(id)?.value)
+                    }
+                    Part(_) => None,
+                    look => Some(look),
+                };
+                let Some(states) = states else {
+                    return self.entries(value, &[LOOKS], &[]);
+                };
+                (dictionary(value)?.len() == 1).then_some(())?;
+                let mut looks = dictionary(states)?.values();
+                if !looks.all(|v| matches!(v, Part(_))) {
+                    return None;
+                }
+                return self.holds(states, Is::Named(Role::Drawn));
+            }
+            Role::Action => {
+                let address = matches!(entry(value, "URI"), Some(Text(t)) if is_address(t));
+                address.then_some(ACTION)?
+            }
+            Role::File => {
+                let files = entry(value, "EF")?;
+                let same = |a: Option<&Value<'_>>, b: Option<&Value<'_>>| match (a, b) {
+                    (_, None) => true,
+                    (Some(Part(a)), Some(Part(b))) => a == b,
+                    (Some(Text(a)), Some(Text(b))) => {
+                        letters(a, true).is_some_and(|a| Some(a) == letters(b, true))
+                    }
+                    _ => false,
+                };
+                // All programs find the same file under the same name.
+                let has_one = same(entry(value, "F"), entry(value, "UF"))
+                    && same(entry(files, "F"), entry(files, "UF"));
+                has_one.then_some(FILE)?
+            }
+            Role::Place => {
+                let List(all) = value else {
+                    return None;
+                };
+                let [Part(page), Name(kind), rest @ ..] = &all[..] else {
+                    return None;
+                };
+                let fits = self.pages.contains(page)
+                    && kind == b"XYZ"
+                    && rest.len() == 3
+                    && rest.iter().all(|v| matches!(v, Number(_) | Value::Null));
+                return fits.then_some(());
+            }
+            Role::Space => {
+                return match value {
+                    Name(n) => {
+                        matches!(&n[..], b"DeviceRGB" | b"DeviceGray" | b"DeviceCMYK").then_some(())
+                    }
+                    List(all) => match &all[..] {
+                        [Name(n), profile @ Part(_)] if n == b"ICCBased" => {
+                            self.any(profile, Role::Profile)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            Role::Letters => {
+                // The file of a font goes with its kind.
+                let about = match entry(value, "FontDescriptor")? {
+                    Part(id) => &self.parts.get(id)?.value,
+                    about => about,
+                };
+                let [old, new] = ["FontFile2", "FontFile3"].map(|f| entry(about, f).is_some());
+                let is_old = is_word(value, "Subtype", "CIDFontType2");
+                let fits = old == is_old
+                    && new != is_old
+                    && entry(value, "CIDToGIDMap").is_some() == is_old;
+                fits.then_some(LETTERS)?
+            }
+            Role::Font => {
+                matches!(entry(value, "DescendantFonts"), Some(List(all)) if all.len() == 1)
+                    .then_some(FONT)?
+            }
+            Role::Pattern => (size(value, "PatternType") == Some(2.0)).then_some(SHADED)?,
+            Role::Function => matches!(size(value, "FunctionType"), Some(2.0 | 3.0))
+                .then_some(FUNCTION)
+                .filter(|_| entry(value, "Length").is_none())?,
+            Role::Mark => MARK,
+            Role::Border => BORDER,
+            Role::Signature => SIGNATURE,
+            Role::Form => FORM,
+            Role::FormFonts => FORM_FONTS,
+            Role::PlainFont => PLAIN_FONT,
+            Role::Names => NAMES,
+            Role::Files => FILES,
+            Role::Embedded => EMBEDDED,
+            Role::About => ABOUT,
+            Role::Settings => SETTINGS,
+            Role::Outline => OUTLINE,
+            Role::Resources => RESOURCES,
+            Role::System => SYSTEM,
+            Role::Descriptor => DESCRIPTOR,
+            Role::State => STATE,
+            Role::Mask => MASK,
+            Role::Shading => SHADING,
+            Role::Blend => BLEND,
+            Role::Other => return self.other(value, false),
+            Role::Drawn | Role::FontFile | Role::Bytes | Role::Codes | Role::Profile => {
+                return None;
+            }
+        };
+        self.entries(value, &[known], &[])
+    }
+
+    /// A link or a field.
+    fn note(&mut self, value: &'p Value<'d>, role: Role) -> Option<()> {
+        let is_widget = is_word(value, "Subtype", "Widget");
+        if !is_widget && role == Role::Field {
+            // Those it holds are shown.
+            let List(kids) = entry(value, "Kids")? else {
+                return None;
+            };
+            let mut states = BTreeSet::new();
+            for kid in kids {
+                let Part(kid) = kid else {
+                    return None;
+                };
+                let kid = &self.parts.get(kid)?.value;
+                if !matches!(entry(kid, "Parent"), Some(Part(id)) if *id == self.now) {
+                    return None;
+                }
+                states.extend(self.states(kid).into_iter().flat_map(BTreeMap::keys));
+            }
+            let is_shown = match entry(value, "V") {
+                Some(Name(v)) => v == b"Off" || states.contains(v),
+                _ => true,
+            };
+            if kids.is_empty() || !is_shown {
+                return None;
+            }
+            return self.entries(value, &[FIELD, &[KIDS]], &[]);
+        }
+        // It is shown, on the screen and on paper, and not drawn by the
+        // program itself.
+        if !matches!(entry(value, "F"), Some(Number(f)) if [4.0, 132.0].contains(f)) {
+            return None;
+        }
+        if !is_widget {
+            let is_bare = matches!(entry(value, "Border"), Some(List(all))
+                if all.iter().all(|v| matches!(v, Number(0.0))));
+            let leads = [entry(value, "A"), entry(value, "Dest")];
+            let is_one = leads.iter().flatten().count() == 1;
+            return (is_bare && is_one).then(|| self.entries(value, &[LINK], &[]))?;
+        }
+        if !self.has_look(value) {
+            return None;
+        }
+        // What belongs to others says nothing of its own.
+        if entry(value, "Parent").is_some() {
+            self.entries(value, &[WIDGET], &[])
+        } else {
+            self.entries(value, &[WIDGET, FIELD], &[])
+        }
+    }
+
+    /// The looks of a field for each of its states, if it has some.
+    fn states(&self, field: &'p Value<'d>) -> Option<&'p BTreeMap<Vec<u8>, Value<'d>>> {
+        let look = match entry(entry(field, "AP")?, "N")? {
+            Part(id) => {
+                let part = self.parts.get(id)?;
+                part.stream.is_none().then_some(&part.value)?
+            }
+            look => look,
+        };
+        dictionary(look)
     }
 
     /// Whether one look of a field is the one that all programs show, and the
     /// one that goes with its value.
-    fn has_look(&self, field: &Value<'d>) -> bool {
-        let look = entry(field, "AP").and_then(|a| entry(a, "N"));
-        let (look, is_stream) = match look {
-            Some(Part(id)) => match self.parts.get(id) {
-                Some((look, is_stream)) => (look, *is_stream),
-                None => return false,
-            },
-            Some(look) => (look, false),
-            None => return false,
-        };
+    fn has_look(&self, field: &'p Value<'d>) -> bool {
         let now = entry(field, "AS");
-        if is_stream {
+        let Some(states) = self.states(field) else {
             return now.is_none();
-        }
-        let (Dictionary(states), Some(Name(now))) = (look, now) else {
+        };
+        let Some(Name(now)) = now else {
             return false;
         };
-        // The value may stand at the field that this one belongs to.
-        let mut at = field;
-        let mut value = entry(at, "V");
-        for _ in 0..DEPTH {
-            let Some(Part(above)) = entry(at, "Parent").filter(|_| value.is_none()) else {
-                break;
-            };
-            let Some((above, _)) = self.parts.get(above) else {
-                return false;
-            };
-            at = above;
-            value = entry(at, "V");
-        }
+        // The value may stand at the field that this one belongs to, which
+        // says whether another one shows it.
+        let (value, is_alone) = match entry(field, "Parent") {
+            Some(Part(above)) => match self.parts.get(above) {
+                Some(above) => (entry(&above.value, "V"), false),
+                None => return false,
+            },
+            Some(_) => return false,
+            None => (entry(field, "V"), true),
+        };
         let wanted = match value {
             Some(Name(value)) if states.contains_key(value) => &value[..],
+            Some(Name(value)) if is_alone && value != b"Off" => return false,
             Some(Name(_)) | None => b"Off",
             _ => return false,
         };
         states.contains_key(now) && now == wanted
     }
 
-    /// An entry of something that has only known ones.
-    fn entry(&mut self, name: &[u8], value: &'p Value<'d>, known: Entries) -> Option<()> {
-        let (_, role) = known.iter().find(|(n, _)| n.as_bytes() == name)?;
-        match role {
-            Some(role) => self.any(value, *role),
-            None => matches!(value, Name(_) | Text(_) | Number(_) | Value::Truth).then_some(()),
-        }
-    }
-
-    /// A value, or the part it names.
-    fn any(&mut self, value: &'p Value<'d>, role: Role) -> Option<()> {
-        match value {
-            Part(id) if role == Role::Other && self.pages.contains(id) => Some(()),
-            Part(id) => {
-                self.open.push((*id, role));
-                Some(())
-            }
-            _ if role == Role::Look => None,
-            _ => self.one(value, role, false),
-        }
-    }
-
-    fn one(&mut self, value: &'p Value<'d>, role: Role, is_stream: bool) -> Option<()> {
-        let each = match role {
-            Role::Notes => Some(Role::Note),
-            Role::Fields => Some(Role::Field),
-            Role::FileList => Some(Role::File),
-            Role::Files if matches!(value, List(_)) => Some(Role::Files),
-            _ => None,
-        };
-        if let Some(each) = each {
-            let List(all) = value else {
-                return None;
-            };
-            // The list of files by name has the names in between.
-            // Each field is a part, so that it can be found again.
-            if each == Role::Note && !all.iter().all(|v| matches!(v, Part(_))) {
-                return None;
-            }
-            let is_name = |v: &Value<'_>| each == Role::File && matches!(v, Text(_));
-            return all
-                .iter()
-                .filter(|v| !is_name(v))
-                .try_for_each(|v| self.any(v, each));
-        }
-        let known = match role {
-            Role::Other | Role::Look => return self.other(value, is_stream),
-            // Names of states may be anything.
-            Role::State => {
-                let Dictionary(all) = value else {
-                    return None;
-                };
-                return all.values().try_for_each(|v| self.any(v, Role::Look));
-            }
-            Role::Note => {
-                let is_link = Self::is(value, "Subtype", "Link");
-                // It is shown, on the screen and on paper, and not drawn by
-                // the program itself.
-                let is_shown =
-                    matches!(entry(value, "F"), Some(Number(f)) if [4.0, 132.0].contains(f));
-                // Without this entry there is a line around it.
-                let is_bare = matches!(entry(value, "Border"), Some(List(all))
-                    if matches!(all[..], [Number(0.0), Number(0.0), Number(0.0)]))
-                    && entry(value, "BS").is_none();
-                let is_widget = Self::is(value, "Subtype", "Widget") && self.has_look(value);
-                if !(is_shown && (is_link && is_bare || is_widget)) {
-                    return None;
-                }
-                FIELD
-            }
-            Role::Field => {
-                // Either it is shown itself, or those it holds are.
-                if entry(value, "Subtype").is_some() || entry(value, "Kids").is_none() {
-                    return self.one(value, Role::Note, false);
-                }
-                FIELD
-            }
-            Role::Action => {
-                let is_address = Self::is(value, "S", "URI")
-                    && matches!(entry(value, "URI"), Some(Text(t)) if is_address(t));
-                let is_place = Self::is(value, "S", "GoTo") && entry(value, "URI").is_none();
-                if !is_address && !is_place {
-                    return None;
-                }
-                ACTION
-            }
-            Role::Looks => LOOKS,
-            Role::Form => FORM,
-            Role::Names => NAMES,
-            Role::Files => FILES,
-            Role::File => FILE,
-            Role::Outline => OUTLINE,
-            Role::Notes | Role::Fields | Role::FileList => return None,
-        };
-        let Dictionary(all) = value else {
+    /// What comes out of a stream, and how much that is.
+    fn unpacked(&mut self, part: &Whole<'d>) -> Option<(Vec<u8>, usize)> {
+        let stream = part.stream.as_ref()?;
+        let size = usize::try_from(stream.size).ok()?;
+        self.left = self.left.checked_sub(size)?;
+        if size > MAX_HELD {
             return None;
+        }
+        let mut out = Vec::with_capacity(size);
+        if entry(&part.value, "Filter").is_some() {
+            let mut packed = flate2::read::ZlibDecoder::new(stream.data);
+            packed.read_to_end(&mut out).ok()?;
+        } else {
+            out.extend_from_slice(stream.data);
+        }
+        Some((out, size))
+    }
+
+    /// Reads what draws on a page or in a part of it: only what Medu writes,
+    /// with the right things in front, and only with what is there.
+    fn draws(&mut self, part: &Whole<'d>, resources: Option<&'p Value<'d>>) -> Option<()> {
+        if is_word(&part.value, "Filter", "DCTDecode") {
+            return None;
+        }
+        let (data, _) = self.unpacked(part)?;
+        let resources = match resources {
+            Some(Part(id)) => Some(&self.parts.get(id)?.value),
+            all => all,
         };
-        for (name, value) in all {
-            // How something looks in its only state is a part of its own.
-            if role == Role::Looks && matches!(value, Part(_)) {
-                let Part(id) = value else {
+        let has = |kind: &str, name: &[u8]| {
+            let all = resources.and_then(|r| entry(r, kind));
+            matches!(all, Some(Dictionary(all)) if all.contains_key(name))
+        };
+        let (mut kept, mut marked, mut in_text) = (0_usize, 0_usize, false);
+        let mut before: Vec<Value<'_>> = Vec::new();
+        let mut at = after_blanks(&data, 0);
+        while let Some(first) = data.get(at) {
+            if !(first.is_ascii_alphabetic()) {
+                let (one, end) = value(&data, at, 0)?;
+                // No other part can be named here.
+                if matches!(one, Part(_)) || before.len() > 6 {
                     return None;
-                };
-                let is_stream = self.parts.get(id)?.1;
-                let role = if is_stream { Role::Look } else { Role::State };
-                self.any(value, role)?;
+                }
+                before.push(one);
+                at = after_blanks(&data, end);
                 continue;
             }
-            self.entry(name, value, known)?;
+            let long = |b: &&u8| b.is_ascii_alphabetic() || **b == b'*';
+            let end = at + data[at..].iter().take_while(long).count();
+            let word = &data[at..end];
+            let (_, ways) = DRAWS.iter().find(|(w, _)| w.as_bytes() == word)?;
+            let fits = |way: &&&str| {
+                way.len() == before.len()
+                    && way
+                        .bytes()
+                        .zip(&before)
+                        .all(|(kind, one)| match (kind, one) {
+                            (b'n', Number(_)) | (b's', Text(_)) => true,
+                            (b'l', List(all)) => {
+                                let is_text = word == b"TJ";
+                                all.iter().all(|v| match v {
+                                    Number(_) => true,
+                                    Text(_) => is_text,
+                                    _ => false,
+                                })
+                            }
+                            (b'd', Dictionary(all)) => {
+                                all.keys().all(|k| SAID.contains(&&k[..]))
+                                    && all.values().all(is_flat)
+                            }
+                            (b'/', Name(n)) => n != b"OC",
+                            (b'C', Name(n)) => {
+                                let own: [&[u8]; 4] =
+                                    [b"DeviceRGB", b"DeviceGray", b"DeviceCMYK", b"Pattern"];
+                                own.contains(&&n[..]) || has("ColorSpace", n)
+                            }
+                            (b'E', Name(n)) => has("ExtGState", n),
+                            (b'F', Name(n)) => has("Font", n),
+                            (b'P', Name(n)) => has("Pattern", n),
+                            (b'S', Name(n)) => has("Shading", n),
+                            (b'X', Name(n)) => has("XObject", n),
+                            _ => false,
+                        })
+            };
+            ways.iter().find(fits)?;
+            match word {
+                b"q" => kept += 1,
+                b"Q" => kept = kept.checked_sub(1)?,
+                b"BMC" | b"BDC" => marked += 1,
+                b"EMC" => marked = marked.checked_sub(1)?,
+                b"BT" | b"ET" if in_text == (word == b"BT") => return None,
+                b"BT" | b"ET" => in_text = !in_text,
+                b"Tj" | b"TJ" | b"Tm" if !in_text => return None,
+                _ => {}
+            }
+            before.clear();
+            at = after_blanks(&data, end);
         }
-        Some(())
+        (kept == 0 && marked == 0 && !in_text && before.is_empty()).then_some(())
     }
 
-    /// What only may not run, load or hide something. How deep values lie
-    /// within each other was limited when they were read.
+    /// Whether a picture has as many pixels as it says.
+    fn picture(&mut self, part: &Whole<'d>) -> Option<()> {
+        let about = &part.value;
+        let whole = |name: &str| {
+            let n = size(about, name)?;
+            (n.fract() == 0.0 && (1.0..=100_000.0).contains(&n)).then_some(n as u64)
+        };
+        let (wide, high, bits) = (
+            whole("Width")?,
+            whole("Height")?,
+            whole("BitsPerComponent")?,
+        );
+        let space = match entry(about, "ColorSpace")? {
+            Part(id) => &self.parts.get(id)?.value,
+            space => space,
+        };
+        let colors = match space {
+            Name(n) => match &n[..] {
+                b"DeviceGray" => 1,
+                b"DeviceRGB" => 3,
+                b"DeviceCMYK" => 4,
+                _ => return None,
+            },
+            List(all) => {
+                let Some(Part(profile)) = all.get(1) else {
+                    return None;
+                };
+                size(&self.parts.get(profile)?.value, "N")? as u64
+            }
+            _ => return None,
+        };
+        // What lets it shine through is a picture in grey of its own.
+        if let Some(mask) = entry(about, "SMask") {
+            let Part(mask) = mask else {
+                return None;
+            };
+            let mask = &self.parts.get(mask)?.value;
+            let is_one = is_word(mask, "Subtype", "Image")
+                && is_word(mask, "ColorSpace", "DeviceGray")
+                && entry(mask, "SMask").is_none();
+            is_one.then_some(())?;
+        }
+        let stream = part.stream.as_ref()?;
+        if is_word(about, "Filter", "DCTDecode") {
+            // Unpacking a photo takes three bytes for each pixel.
+            let pixels = usize::try_from(wide * high).ok()?;
+            self.left = self.left.checked_sub(3 * pixels)?;
+            if pixels > 100_000_000 {
+                return None;
+            }
+            let found = super::pixels::whole_jpeg(stream.data)?;
+            return (bits == 8 && found == (wide, high, colors)).then_some(());
+        }
+        let is_whole = matches!(bits, 1 | 2 | 4 | 8 | 16)
+            && (wide * colors * bits).div_ceil(8) * high == stream.size;
+        is_whole.then_some(())
+    }
+
+    /// What is never shown only may not run, load or hide something. How deep
+    /// values lie within each other was limited when they were read.
     fn other(&mut self, value: &'p Value<'d>, is_stream: bool) -> Option<()> {
         match value {
             // Pages are looked at from the tree of pages.
             Part(id) if self.pages.contains(id) => {}
             Part(id) => self.open.push((*id, Role::Other)),
             List(all) => {
-                // Colours of a printer's own inks, which may be seen on paper
-                // only.
-                if matches!(&all[..], [Name(n), ..] if matches!(&n[..], b"Separation" | b"DeviceN"))
-                {
-                    return None;
-                }
                 for one in all {
                     self.other(one, false)?;
                 }
             }
             Dictionary(all) => {
                 let has = |name: &str| all.contains_key(name.as_bytes());
-                let indirect = |name: &str| matches!(entry(value, name), Some(Part(_)));
                 let is_bad = NEVER.iter().any(|n| has(n))
                     || is_stream && (has("F") || has("FFilter") || has("FDecodeParms"))
                     // A name of a file, or an address.
-                    || matches!(entry(value, "F"), Some(Text(_) | Dictionary(_)))
-                    || has("URI")
-                    // A program for printers.
-                    || Self::is(value, "Subtype", "PS")
-                    || has("Subtype2")
-                    || matches!(entry(value, "BG"), Some(v) if !matches!(v, List(_)))
-                    // Layers that can be switched off.
-                    || ["OCG", "OCMD"].into_iter().any(|t| Self::is(value, "Type", t))
-                    || ["Type", "Subtype", "S"].into_iter().any(indirect)
-                    || matches!(entry(value, "S"), Some(Name(n)) if ACTIONS.contains(&&n[..]));
+                    || matches!(entry(value, "F"), Some(Text(_) | Dictionary(_)));
                 if is_bad {
                     return None;
                 }
                 // The structure names the links and fields it holds.
-                let is_held = Self::is(value, "Type", "OBJR");
+                let is_held = is_word(value, "Type", "OBJR");
                 for (name, one) in all {
                     if is_held && &name[..] == b"Obj" {
-                        self.any(one, Role::Note)?;
+                        self.any(one, Role::Held)?;
                     } else {
                         self.other(one, false)?;
                     }
@@ -687,6 +1415,122 @@ impl<'p, 'd> Check<'p, 'd> {
         }
         Some(())
     }
+}
+
+/// What may be said about a part of a page where it is drawn.
+const SAID: &[&[u8]] = &[
+    b"ActualText",
+    b"Alt",
+    b"Attached",
+    b"BBox",
+    b"E",
+    b"Lang",
+    b"MCID",
+    b"Subtype",
+    b"Type",
+];
+
+/// Whether a value holds no others, or a list of such.
+fn is_flat(value: &Value<'_>) -> bool {
+    let is_plain = |v: &Value<'_>| matches!(v, Name(_) | Text(_) | Number(_));
+    match value {
+        List(all) => all.iter().all(is_plain),
+        value => is_plain(value),
+    }
+}
+
+/// Whether something is drawn, or leads to what is.
+fn is_drawn(role: Role) -> bool {
+    use Role::{Drawn, Function, Mask, Pattern, Resources, Shading, State};
+    matches!(
+        role,
+        Drawn | Resources | State | Mask | Pattern | Shading | Function
+    )
+}
+
+/// Whether a program for the colours of a gradient has only known words.
+fn is_program(data: &[u8]) -> bool {
+    const WORDS: &[&[u8]] = &[
+        b"abs",
+        b"add",
+        b"and",
+        b"atan",
+        b"cvi",
+        b"cvr",
+        b"div",
+        b"dup",
+        b"exch",
+        b"floor",
+        b"ge",
+        b"gt",
+        b"if",
+        b"ifelse",
+        b"index",
+        b"le",
+        b"lt",
+        b"mod",
+        b"mul",
+        b"neg",
+        b"pop",
+        b"roll",
+        b"sub",
+        b"truncate",
+    ];
+    let is_end = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'{' | b'}');
+    let mut depth = 0_i32;
+    for b in data {
+        depth += i32::from(*b == b'{') - i32::from(*b == b'}');
+        if !(0..=250).contains(&depth) {
+            return false;
+        }
+    }
+    let mut words = data.split(is_end).filter(|w| !w.is_empty());
+    depth == 0 && words.all(|w| WORDS.contains(&w) || number(w).is_some())
+}
+
+/// The letters of a text, however it is written. Names of files are the only
+/// ones that Medu writes in UTF-8.
+fn letters(text: &[u8], is_file: bool) -> Option<Vec<u16>> {
+    let inner = text.get(1..text.len().checked_sub(1)?)?;
+    let mut bytes = Vec::with_capacity(inner.len());
+    if text.first()? == &b'<' {
+        let digits: Vec<u8> = inner.iter().copied().filter(|b| *b != b' ').collect();
+        for pair in digits.chunks(2) {
+            // A last digit that stands alone has a zero after it.
+            let pair = [pair[0], *pair.get(1).unwrap_or(&b'0')];
+            let pair = std::str::from_utf8(&pair).ok()?;
+            bytes.push(u8::from_str_radix(pair, 16).ok()?);
+        }
+    } else {
+        let mut all = inner.iter();
+        while let Some(b) = all.next() {
+            bytes.push(match b {
+                b'\\' => match all.next()? {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'b' => 8,
+                    b'f' => 12,
+                    b @ (b'(' | b')' | b'\\') => *b,
+                    // Medu writes no numbers of signs here.
+                    _ => return None,
+                },
+                b => *b,
+            });
+        }
+    }
+    Some(match bytes.strip_prefix(&[0xfe, 0xff]) {
+        Some(rest) => {
+            let pairs = rest.chunks(2).map(|p| match p {
+                [a, b] => Some(u16::from_be_bytes([*a, *b])),
+                _ => None,
+            });
+            pairs.collect::<Option<_>>()?
+        }
+        None if bytes.iter().all(u8::is_ascii) => bytes.into_iter().map(u16::from).collect(),
+        None if is_file => std::str::from_utf8(&bytes).ok()?.encode_utf16().collect(),
+        None => return None,
+    })
 }
 
 /// Four numbers that make a box.

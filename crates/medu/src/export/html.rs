@@ -1099,7 +1099,11 @@ impl<'a> Writer<'a> {
             // What is not seen needs no link.
             let is_seen = |c: char| !c.is_whitespace() && !matches!(c, '\u{2060}' | '\u{fffc}');
             let leads = match child {
-                Child::Words(w) if w.ends && link.is_none() && !w.text.contains(is_seen) => None,
+                // Nor is it for what shows nothing at the end of a line that
+                // a link begins, whichever link was before.
+                Child::Words(w) if w.ends && !w.text.contains(is_seen) => {
+                    w.look.link.as_ref().filter(|l| link == Some(l.1))
+                }
                 Child::Words(w) => w.look.link.as_ref(),
                 // A box within a link is part of it.
                 Child::Element(e) if !is_open && self.inline[*e] => {

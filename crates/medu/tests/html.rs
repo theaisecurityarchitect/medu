@@ -277,6 +277,21 @@ fn boxes_in_a_line_keep_their_text_apart() {
     assert!(!html.contains("\"></a>"), "{html}");
 }
 
+/// A line that ends with a link that shows nothing more there.
+#[test]
+fn links_around_nothing_are_not_written() {
+    let link =
+        |to: &str, text: serde_json::Value| json!({ "type": "link", "to": to, "text": text });
+    let boxed = json!({ "type": "box", "content": ["in"], "fill": "yellow" });
+    let inner = link("https://b.example", json!([boxed]));
+    let html = body(json!([[link("https://a.example", json!(["x ", inner]))]]));
+    assert!(!html.contains("\"></a>"), "{html}");
+    assert!(
+        html.contains("<a href=\"https://b.example\"><span"),
+        "{html}"
+    );
+}
+
 #[test]
 fn a_link_around_a_box_stays_one() {
     let to = "https://a.example";

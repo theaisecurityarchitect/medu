@@ -722,7 +722,6 @@ pub fn conic_at(turn: f64, start: f64, end: f64, stops: &[(f64, Rgba)], spread: 
     color_at(stops, spread_of(t, spread, stops))
 }
 
-/// Gives the colour at a pixel, multiplied by its opacity.
 /// The colours of a gradient or pattern in a grid, row by row, multiplied by their
 /// opacity. `ts` leads from where it is painted to the grid, of which each
 /// cell is one wide and high.
@@ -733,6 +732,7 @@ pub fn colors_in(brush: &Brush, ts: Transform, columns: usize, rows: usize) -> O
     Some(all.map(|(x, y)| shade(x, y)).collect())
 }
 
+/// Gives the colour at a pixel, multiplied by its opacity.
 type Shade<'a> = Box<dyn Fn(i32, i32) -> Rgba + 'a>;
 
 fn shade<'b>(brush: &'b Brush, ts: Transform, own: Option<&'b Drawn>) -> Option<Shade<'b>> {

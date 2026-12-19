@@ -240,16 +240,29 @@ impl Field {
         }
     }
 
+    /// What it stands for, without spaces around it.
+    fn value(&self) -> &str {
+        self.value.as_deref().unwrap_or_default().trim()
+    }
+
+    /// Whether it is chosen, with what is chosen among radio buttons.
+    pub fn is_chosen(&self, chosen: &HashMap<String, String>) -> bool {
+        match self.kind {
+            FieldKind::Radio => chosen
+                .get(self.name.trim())
+                .is_some_and(|v| v == self.value()),
+            _ => self.is_button() && self.checked,
+        }
+    }
+
     /// The names of what it can be: one for what only shows its value.
     pub fn states(&self) -> usize {
         if self.is_button() { 2 } else { 1 }
     }
 }
 
-/// Looks at all fields of a document together.
-pub fn check_all(doc: &Document, cx: &mut Cx) {
-    let mut known: HashMap<&str, (&Field, bool)> = HashMap::new();
-    let mut problems = Vec::new();
+/// Looks at all fields of a document, also at those around its pages.
+fn each<'d>(doc: &'d Document, look: &mut impl FnMut(&'d Field)) {
     let mut setups: Vec<&PageSetup> = vec![&doc.page];
     crate::layout::pages::walk(&doc.content.0, &mut |node| {
         if let Node::Pagebreak(b) = node
@@ -270,19 +283,44 @@ pub fn check_all(doc: &Document, cx: &mut Cx) {
     });
     for content in around.chain([&doc.content.0]) {
         crate::layout::pages::walk(content, &mut |node| {
-            let Node::Field(field) = node else { return };
-            let name = field.name.trim();
-            let (first, chosen) = known.entry(name).or_insert((field, false));
-            if !std::ptr::eq(*first, &**field) && !go_together(first, field) {
-                problems.push(format!(
-                    "there are two fields named \"{name}\" that differ in more than their size and look"
-                ));
-            }
-            if field.kind == FieldKind::Radio && field.checked && std::mem::replace(chosen, true) {
-                problems.push(format!("two radio buttons named \"{name}\" are chosen"));
+            if let Node::Field(field) = node {
+                look(field);
             }
         });
     }
+}
+
+/// What is chosen among the radio buttons of each name. All buttons that stand
+/// for it are shown as chosen, as they are when somebody clicks on one.
+pub fn chosen(doc: &Document) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    each(doc, &mut |field| {
+        if field.kind == FieldKind::Radio && field.checked {
+            out.insert(field.name.trim().to_owned(), field.value().to_owned());
+        }
+    });
+    out
+}
+
+/// Looks at all fields of a document together.
+pub fn check_all(doc: &Document, cx: &mut Cx) {
+    let mut known: HashMap<&str, (&Field, Option<&str>)> = HashMap::new();
+    let mut problems = Vec::new();
+    each(doc, &mut |field| {
+        let name = field.name.trim();
+        let (first, chosen) = known.entry(name).or_insert((field, None));
+        if !std::ptr::eq(*first, field) && !go_together(first, field) {
+            problems.push(format!(
+                "there are two fields named \"{name}\" that differ in more than their size and look"
+            ));
+        }
+        if field.kind == FieldKind::Radio
+            && field.checked
+            && *chosen.get_or_insert(field.value()) != field.value()
+        {
+            problems.push(format!("two radio buttons named \"{name}\" are chosen"));
+        }
+    });
     for problem in problems.into_iter().take(20) {
         cx.error(problem, None);
     }

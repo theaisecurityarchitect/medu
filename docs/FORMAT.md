@@ -176,7 +176,8 @@ in columns from top to bottom.
 A link leads to a label in the document, or to an `http`, `https`, `mailto`
 or `tel` address. Nothing else leaves the document. An address may hold letters
 such as `ü`; in the PDF they are written the way all programs read them
-(`xn--mnchen-3ya.de`, `%C3%BC`). From outside, the place of
+(`xn--mnchen-3ya.de`, `%C3%BC`). A backslash in an `http` or `https` address
+is written as a slash, as browsers read it. From outside, the place of
 a label is reached by its name, as in `report.pdf#intro`, in readers that know
 this.
 
@@ -427,7 +428,8 @@ in a cell of a table or on its own.
 All have a `name`, which a program finds the answer by, a `description` that is
 shown and read out, `value`, `required`, `read_only`, `width` (`"1fr"` is the rest of
 the line), `height`, `fill` and `stroke`. Fields of the same name show the same
-value, on as many pages as they like.
+value, on as many pages as they like. Radio buttons of the same name and `value`
+are chosen together: if one is `checked`, all of them are.
 
 ```json
 {
@@ -1561,7 +1563,9 @@ then those of the offices that vouch for it. Whether others trust them is for
 their programs to say. The signature follows PAdES (level B-B) and goes together
 with all standards for archives and with `"ua-1"`. Its time is that of the
 computer, or `--date`. Only files can be signed that are just as Medu wrote them,
-not ones that another program saved anew, and none that are encrypted.
+not ones that another program saved anew, and none that are encrypted: Medu has
+a list of all it writes into a PDF and refuses what is not on it. `medu sign`
+does not write over the key, the certificates or the files with passwords.
 
 A time service can prove when a file was signed (level B-T). Medu never uses the
 network, so you carry the question there and the answer back; the question holds

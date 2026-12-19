@@ -355,13 +355,62 @@ const GREETING: [&str; 5] = ["sehr geehrte", "guten tag", "liebe", "hallo", "wer
 
 /// Where the first of some words stands.
 fn first(text: &str, words: &[&str]) -> Option<usize> {
-    words.iter().filter_map(|w| text.find(w)).min()
+    let places = |w: &&str| {
+        let len = w.len();
+        text.match_indices(*w).map(|(at, _)| at).find(|at| {
+            // Not within another word, as in "Liebermannstraße".
+            let after = &text[at + len..];
+            let after = after.strip_prefix(['r', 's', 'n']).unwrap_or(after);
+            !text[..*at].ends_with(char::is_alphanumeric)
+                && !after.starts_with(char::is_alphanumeric)
+        })
+    };
+    words.iter().filter_map(places).min()
 }
 
 /// Whom a letter greets, if it does.
 fn greeted(text: &str) -> Option<String> {
     let at = first(text, &GREETING)?;
     Some(text[at..].chars().take(45).collect())
+}
+
+/// Whether a notice names the 31st of March 2027 as the day, and no other day
+/// of that year.
+fn gives_notice(text: &str) -> bool {
+    const DAY: &str = "31. märz 2027";
+    let years = |text: &str| {
+        let all = text.match_indices("20").map(|(at, _)| at);
+        let is_year = |at: &usize| {
+            text[at + 2..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count()
+                == 2
+        };
+        all.filter(is_year).min()
+    };
+    let mut is_named = false;
+    for (at, _) in text.match_indices("zum ") {
+        if text[..at].ends_with("bis ") {
+            continue;
+        }
+        // What is meant ends with the year, or where the sentence goes on.
+        let rest = &text[at + 4..];
+        let end = rest.find("zum ").unwrap_or(rest.len());
+        let rest = &rest[..end];
+        let Some(year) = years(rest).filter(|y| rest[..*y].chars().count() < 40) else {
+            continue;
+        };
+        if rest[year..].starts_with("2027") {
+            let date = &rest[..year + 4];
+            let is_end = ["ende märz", "ende des monats märz", "monatsende märz"];
+            if !date.ends_with(DAY) && !is_end.iter().any(|w| date.starts_with(w)) {
+                return false;
+            }
+            is_named = true;
+        }
+    }
+    is_named || text.contains(DAY)
 }
 
 /// Whether an offer says what its data say.
@@ -453,16 +502,7 @@ fn check_made(task: &Value, made: &Made, text: &str) -> Vec<String> {
             // The day that he gives notice for.
             let day = below.split_once("kündig").is_some_and(|(_, after)| {
                 let near: String = after.chars().take(250).collect();
-                let days = near
-                    .match_indices("zum ")
-                    .filter(|(at, _)| !near[..*at].ends_with("bis "))
-                    .map(|(at, _)| near[at + 4..].trim_start());
-                let days: Vec<&str> = days
-                    .map(|d| d.trim_start_matches("ablauf des "))
-                    .filter(|d| d.starts_with(|c: char| c.is_ascii_digit()))
-                    .collect();
-                near.contains("31. märz 2027")
-                    && days.iter().all(|d| d.starts_with("31. märz 2027"))
+                gives_notice(&near)
             });
             ask(day, "he does not give notice for 31. März 2027");
             let end = low.rsplit_once("mit freundlichen grüßen");

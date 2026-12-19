@@ -299,6 +299,8 @@ impl Counts {
 /// Facts gathered from the document before layout.
 #[derive(Debug, Default)]
 pub struct DocInfo {
+    /// What is chosen among radio buttons, by their name.
+    pub chosen: HashMap<String, String>,
     /// Labels defined by elements.
     pub labels: BTreeSet<String>,
     /// Headings by the number they were given when the document was read.
@@ -827,6 +829,7 @@ pub fn analyze(doc: &Document, in_notes: bool, literature: Option<&Literature>) 
                 None => lang.to_owned(),
             }
         },
+        chosen: crate::field::chosen(doc),
         ..DocInfo::default()
     };
     let lang = info.lang.clone();

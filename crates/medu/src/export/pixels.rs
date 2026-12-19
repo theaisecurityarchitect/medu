@@ -124,6 +124,27 @@ fn jpeg_pixels(data: &[u8]) -> Decoded {
     Ok((size(w)?, size(h)?, opaque(&pixels)))
 }
 
+/// How wide and high a photo is and how many colours it has, if all of it can
+/// be read.
+#[cfg(feature = "signatures")]
+pub fn whole_jpeg(data: &[u8]) -> Option<(u64, u64, u64)> {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    let begun = data.windows(2).position(|w| w == [0xff, 0xda])?;
+    data[begun..].windows(2).position(|w| w == [0xff, 0xd9])?;
+    let mut decoder = JpegDecoder::new(Cursor::new(data));
+    decoder.decode_headers().ok()?;
+    let colors = match decoder.input_colorspace()? {
+        ColorSpace::Luma => 1,
+        ColorSpace::YCbCr | ColorSpace::RGB => 3,
+        ColorSpace::CMYK | ColorSpace::YCCK => 4,
+        _ => return None,
+    };
+    let (w, h) = decoder.dimensions()?;
+    decoder.decode().ok()?;
+    Some((w as u64, h as u64, colors))
+}
+
 /// The pixels of a photo in the colours of a printing machine, by its
 /// profile.
 fn printed_pixels(data: &[u8], profile: &[u8]) -> Decoded {

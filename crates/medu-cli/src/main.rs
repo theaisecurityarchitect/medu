@@ -513,21 +513,51 @@ fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Whether two names stand for one file. Files that are not there yet are told
-/// apart by their folders and names.
+/// Whether two names stand for one file, whatever links lead to it. Files that
+/// are not there yet are told apart by their folders and names.
 fn is_same(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a == "-" || b == "-" {
+        return false;
+    }
     let place = |name: &str| {
-        let path = std::path::Path::new(name);
-        if let Ok(whole) = path.canonicalize() {
-            return Some(whole);
+        let mut path = std::path::PathBuf::from(name);
+        // A link to a file that is not there yet: it is made by writing.
+        for _ in 0..40 {
+            if let Ok(whole) = path.canonicalize() {
+                return Some(whole);
+            }
+            let Ok(to) = path.read_link() else { break };
+            path = path.parent()?.join(to);
         }
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
         let folder = folder.unwrap_or(std::path::Path::new("."));
         Some(folder.canonicalize().ok()?.join(path.file_name()?))
     };
+    // One file can also have several names.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let number = |name: &str| std::fs::metadata(name).ok().map(|m| (m.dev(), m.ino()));
+        if number(a).is_some_and(|a| Some(a) == number(b)) {
+            return true;
+        }
+    }
     // On many computers small and capital letters make no difference.
     let place = |name: &str| place(name).map(|p| p.to_string_lossy().to_lowercase());
-    a == b || a != "-" && b != "-" && place(a).is_some_and(|a| Some(a) == place(b))
+    place(a).is_some_and(|a| Some(a) == place(b))
+}
+
+/// Refuses to write over a file that is needed.
+fn keep(output: &str, what: &str, others: &[(&Option<String>, &str)]) -> Result<(), String> {
+    for (other, name) in others {
+        if other.as_ref().is_some_and(|o| is_same(o, output)) {
+            return Err(format!("{what} needs another file than {name}"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a sign could do something to a terminal: move, colour or hide text,
@@ -798,12 +828,21 @@ fn run() -> Result<ExitCode, String> {
             };
             let pdf = read_input(&need(&args.input, "a PDF")?)?;
             let output = need(&args.output, "-o <output.pdf>")?;
-            if args
-                .time_request
-                .as_ref()
-                .is_some_and(|p| is_same(p, &output))
-            {
-                return Err("--time-request needs another file than -o".into());
+            let secret = [
+                (&args.key, "--key"),
+                (&args.certificates, "--certificates"),
+                (&args.password, "--password-file"),
+                (&args.owner_password, "--owner-password-file"),
+            ];
+            keep(&output, "-o", &secret)?;
+            if let Some(request) = &args.time_request {
+                let what = "--time-request";
+                keep(request, what, &secret)?;
+                keep(
+                    request,
+                    what,
+                    &[(&args.output, "-o"), (&args.input, "the PDF")],
+                )?;
             }
             let text = |path: String| {
                 String::from_utf8(read_input(&path)?)
@@ -849,7 +888,13 @@ fn run() -> Result<ExitCode, String> {
                     if let (Some(path), Some(request)) = (&args.time_request, request) {
                         write_output(path, &request)?;
                     }
-                    write_output(&output, &pdf)?;
+                    if let Err(e) = write_output(&output, &pdf) {
+                        // Nothing is left to ask a time for.
+                        if let Some(path) = args.time_request.as_ref().filter(|p| *p != "-") {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        return Err(e);
+                    }
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
@@ -865,6 +910,7 @@ fn run() -> Result<ExitCode, String> {
             };
             let pdf = read_input(&need(&args.input, "a signed PDF")?)?;
             let output = need(&args.output, "-o <output.pdf>")?;
+            keep(&output, "-o", &[(&args.answer, "--answer")])?;
             let answer = read_input(&need(&args.answer, "--answer <time.tsr>")?)?;
             match medu::sign::add_time(&pdf, &answer) {
                 Ok((pdf, time)) => {

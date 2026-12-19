@@ -453,8 +453,13 @@ fn files_that_can_be_read_in_two_ways_are_not_signed() {
     assert!(sign(&file(&more, "")).is_err());
     let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Contents 5 0 R>>";
     for (content, is_good) in [
-        ("<</Length 1>>\nstream\nq\nendstream", true),
-        ("<</Length 1/F(x)>>\nstream\nq\nendstream", false),
+        ("<</Length 3>>\nstream\nq Q\nendstream", true),
+        // What is begun ends, and nothing stands in it that Medu does not write.
+        ("<</Length 1>>\nstream\nq\nendstream", false),
+        ("<</Length 2>>\nstream\nsh\nendstream", false),
+        ("<</Length 4>>\nstream\n/a x\nendstream", false),
+        ("<</Length 5>>\nstream\n/a Do\nendstream", false),
+        ("<</Length 3/F(x)>>\nstream\nq Q\nendstream", false),
     ] {
         let parts = [parts[0], parts[1], page, parts[3], content];
         assert_eq!(sign(&file(&parts, "")).is_ok(), is_good, "{content}");
@@ -488,7 +493,7 @@ fn files_that_programs_show_in_different_ways_are_not_signed() {
         "<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(1)/Rect[0 0 9 9]/F 4/AP<</N 7 0 R>>>>",
         "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4/Border[0 0 0]\
          /A<</S/URI/URI(https://example.com)>>>>",
-        "<</Subtype/Form/BBox[0 0 9 9]/Length 1>>\nstream\nq\nendstream",
+        "<</Subtype/Form/BBox[0 0 9 9]/Length 3>>\nstream\nq Q\nendstream",
         "<</Type/Page/Parent 2 0 R/MediaBox[0 0 90 90]>>",
         "<</X 9 0 R>>",
     ];
@@ -547,6 +552,29 @@ fn files_that_programs_show_in_different_ways_are_not_signed() {
             "/Subtype/Form",
             "/Subtype/Form/Y[/Separation/None/DeviceRGB 8 0 R]",
         ),
+        (6, "/BBox[0 0 9 9]", ""),
+        (
+            6,
+            "/Subtype/Form",
+            "/Subtype/Form/Resources<</Properties<</a 8 0 R>>>>",
+        ),
+        (
+            6,
+            "/Subtype/Form",
+            "/Subtype/Form/Resources<</ColorSpace<</DefaultRGB/DeviceRGB>>/XObject<</a 7 0 R>>>>",
+        ),
+        // Looks and fields where none belong, and a link with two goals.
+        (5, "/F 4", "/F 4/AP<</N 7 0 R>>"),
+        (5, "/F 4", "/F 4/FT/Tx/T(b)"),
+        (5, "/F 4", "/F 4/Dest[3 0 R/XYZ 0 0 null]"),
+        (4, "/AP<</N 7 0 R>>", "/AP<</N 7 0 R/D 7 0 R>>"),
+        (2, "5 0 R 6 0 R", "6 0 R"),
+        (3, "[5 0 R]", "[5 0 R 5 0 R]"),
+        (
+            0,
+            "/Type/Catalog",
+            "/Type/Catalog/ViewerPreferences<</HideMenubar true>>",
+        ),
         // Streams that programs cannot unpack, or only some can.
         (6, "/Length", "/Filter/FlateDecode/Length"),
         (6, "/Length", "/Filter/DCTDecode/Length"),
@@ -584,11 +612,56 @@ fn files_that_programs_show_in_different_ways_are_not_signed() {
     ] {
         assert_eq!(button(value, state), is_good, "{value}{state}");
     }
+    // Pictures hold all of their pixels, and fonts are in the file.
+    let shown = |part: &str| {
+        let mut parts = good.to_vec();
+        let page = parts[2].replace("/x 7 0 R", "/x 7 0 R/y 9 0 R");
+        parts[2] = &page;
+        parts.push(part);
+        sign(&parts).is_ok()
+    };
+    let picture = |about: &str, data: &str| {
+        let len = data.len();
+        shown(&format!(
+            "<</Subtype/Image/Width 2/Height 2/BitsPerComponent 8{about}/Length {len}>>\nstream\n{data}\nendstream"
+        ))
+    };
+    assert!(picture("/ColorSpace/DeviceGray", "abcd"));
+    for (about, data) in [
+        ("/ColorSpace/DeviceGray", "abc"),
+        ("/ColorSpace/DeviceRGB", "abcd"),
+        ("/ColorSpace[/CalGray<</WhitePoint[1 1 1]>>]", "abcd"),
+        ("/ColorSpace/DeviceGray/Filter/DCTDecode", "abcd"),
+        ("/ColorSpace/DeviceGray/Decode[1 0]", "abcd"),
+        ("/ColorSpace/DeviceGray/Alternates[]", "abcd"),
+    ] {
+        assert!(!picture(about, data), "{about} {data}");
+    }
+    let mut more = good.to_vec();
+    let page = more[2].replace("/XObject", "/Font<</f 9 0 R>>/XObject");
+    more[2] = &page;
+    more.push("<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>");
+    assert!(sign(&more).is_err());
     // The word that says what it does is kept somewhere else.
     let mut more = parts.to_vec();
     more[5] = "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4/Border[0 0 0]/A<</S 9 0 R/F(x)>>>>";
     more[8] = "/Launch";
     assert!(sign(&more).is_err());
+}
+
+/// Buttons that stand for the same are chosen together.
+#[test]
+fn radio_buttons_with_one_value_can_be_signed() {
+    let button = |value: &str, checked: bool| json!({ "type": "field", "kind": "radio", "name": "a", "value": value, "checked": checked });
+    let fields = json!([button("1", true), button("1", false), button("2", false)]);
+    let pdf = render(json!({}), fields);
+    let count = |text: &str| {
+        pdf.windows(text.len())
+            .filter(|w| *w == text.as_bytes())
+            .count()
+    };
+    assert_eq!((count("/AS/1"), count("/AS/Off")), (2, 1));
+    sign(&pdf, &signers()[1].0, &about(None)).unwrap();
 }
 
 /// What people write in addresses cannot be signed only if it is in ASCII.

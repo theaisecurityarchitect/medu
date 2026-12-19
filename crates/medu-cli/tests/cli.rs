@@ -61,6 +61,46 @@ fn a_signed_file_is_not_written_over() {
         assert_eq!(out.status.code(), Some(2));
         assert!(said.contains("another file than -o"), "{said}");
     }
+    // Other names for the same file, and files that are needed.
+    #[cfg(unix)]
+    {
+        let inside = |name: &str| format!("{folder}/{name}");
+        for name in ["link.tsq", "hard.pdf", "new-signed.pdf"] {
+            let _ = std::fs::remove_file(inside(name));
+        }
+        std::os::unix::fs::symlink("new-signed.pdf", inside("link.tsq")).unwrap();
+        std::fs::hard_link(&pdf, inside("hard.pdf")).unwrap();
+        let sign = |output: &str, question: &str| {
+            let out = medu(&[
+                "sign",
+                &pdf,
+                "-o",
+                output,
+                "--key",
+                &key,
+                "--certificates",
+                &input,
+                "--time-request",
+                question,
+            ]);
+            assert_eq!(out.status.code(), Some(2), "{output} {question}");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(said.contains("needs another file than"), "{said}");
+        };
+        let question = inside("question.tsq");
+        sign(&inside("new-signed.pdf"), &inside("link.tsq"));
+        for (output, question) in [
+            (&output, &inside("hard.pdf")),
+            (&key, &question),
+            (&input, &question),
+            (&output, &key),
+            (&output, &input),
+        ] {
+            sign(output, question);
+        }
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "none");
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+    }
     // A missing file needs no long explanation.
     let out = medu(&["render", "/no/such/file.json", "-o", &output]);
     let said = String::from_utf8_lossy(&out.stderr).into_owned();

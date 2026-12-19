@@ -27,11 +27,22 @@ pub fn ascii(address: &str) -> String {
         out.push_str(&percent(&rest[end..]));
         return out;
     }
-    let Some(rest) = rest.strip_prefix("//") else {
+    // Browsers read a backslash in the address of a page as a slash, other
+    // programs do not. They would open another page.
+    let path = rest.find(['?', '#']).unwrap_or(rest.len());
+    let slashed;
+    let rest = if matches!(&*kind, "http" | "https") {
+        slashed = rest[..path].replace('\\', "/") + &rest[path..];
+        let name = slashed.trim_start_matches('/');
+        out.push_str("//");
+        name
+    } else if let Some(rest) = rest.strip_prefix("//") {
+        out.push_str("//");
+        rest
+    } else {
         return out + &percent(rest);
     };
-    out.push_str("//");
-    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (place, path) = rest.split_at(end);
     let place = match place.rsplit_once('@') {
         Some((who, place)) => {
@@ -56,28 +67,45 @@ fn host(name: &str) -> String {
     if name.is_ascii() {
         return percent(name);
     }
-    // Accents that stand alone would have to be put on their letters first,
-    // which browsers do when they read such a name.
-    let is_loose = |c: char| matches!(c, '\u{300}'..='\u{36f}');
-    let lower = name.to_lowercase();
-    if lower.contains(is_loose) {
-        return percent(name);
-    }
     let mut out = String::new();
-    for (i, label) in lower.split(['.', '。', '．', '｡']).enumerate() {
+    for (i, label) in name.split(['.', '。', '．', '｡']).enumerate() {
         if i > 0 {
             out.push('.');
         }
-        let is_name = |c: char| c.is_alphanumeric() || c == '-' || !c.is_ascii();
-        match punycode(label) {
-            _ if label.is_ascii() => out.push_str(&percent(label)),
-            Some(code) if label.chars().all(is_name) => {
+        let lower: Option<String> = label.chars().map(small).collect();
+        match lower.and_then(|l| punycode(&l)) {
+            Some(code) if !label.is_ascii() => {
                 let _ = write!(out, "xn--{code}");
             }
+            // Browsers find out themselves what it stands for.
             _ => out.push_str(&percent(label)),
         }
     }
     out
+}
+
+/// The small letter for one in the name of a host, if it is sure that browsers
+/// read it as just this letter. They put accents on their letters, take
+/// ligatures apart and leave some signs out, for which there are long tables.
+fn small(c: char) -> Option<char> {
+    let mut all = c.to_lowercase();
+    let (Some(low), None) = (all.next(), all.next()) else {
+        return None;
+    };
+    let is_sure = matches!(low,
+        'a'..='z' | '0'..='9' | '-'
+        | 'ß'..='ö' | 'ø'..='ÿ'
+        | 'ā'..='ı' | 'ĵ'..='ľ' | 'ł'..='ň' | 'ŋ'..='ž' | 'ș'..='ț' | 'ə' | 'ạ'..='ỹ'
+        | 'ά'..='ώ'
+        | 'а'..='џ'
+        | 'א'..='ת'
+        | 'ء'..='ؿ' | 'ف'..='ي' | 'ٹ'..='ۓ'
+        | 'ऄ'..='न' | 'प'..='र' | 'ल' | 'ळ' | 'व'..='ह' | 'ा'..='्'
+        | 'ก'..='ะ' | 'ั' | 'า' | 'ิ'..='ฺ' | 'เ'..='๎'
+        | '々' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー'
+        | '㐀'..='䶿' | '一'..='鿿'
+        | '가'..='힣');
+    (is_sure && c != 'ẞ').then_some(low)
 }
 
 /// Writes what is not allowed in an address as the numbers of its bytes.
@@ -190,7 +218,21 @@ mod tests {
             ("https://üser@[::1]:8/", "https://%C3%BCser@[::1]:8/"),
             ("https://mu\u{308}nchen.de", "https://mu%CC%88nchen.de"),
             ("tel:+49 30", "tel:+49%2030"),
-            ("https://a.b/{x}|\\", "https://a.b/%7Bx%7D%7C%5C"),
+            ("https://a.b/{x}|?\\", "https://a.b/%7Bx%7D%7C?%5C"),
+            // Browsers open the first of two hosts here, so all have to.
+            (
+                "https://bank.example\\@evil.example/login",
+                "https://bank.example/@evil.example/login",
+            ),
+            ("https:\\\\a.example\\b", "https://a.example/b"),
+            ("https:///a.example", "https://a.example"),
+            ("tel:1\\2", "tel:1%5C2"),
+            // What browsers change first is left to them.
+            ("https://ΟΔΟΣ.gr", "https://xn--pxavbq.gr"),
+            ("https://ﬁ.de", "https://%EF%AC%81.de"),
+            ("https://x².de", "https://x%C2%B2.de"),
+            ("https://か\u{3099}.jp", "https://%E3%81%8B%E3%82%99.jp"),
+            ("https://a\u{ad}ü.de", "https://a%C2%AD%C3%BC.de"),
         ] {
             assert_eq!(ascii(from), to);
         }

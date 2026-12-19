@@ -69,6 +69,15 @@ fn right_answers_are_told_from_wrong_ones() {
                 wrong.push(format!("{id}, {what}: was let through"));
             }
         }
+        // Other ways to say the same.
+        for change in changes["right"][id].as_array().into_iter().flatten() {
+            let what = change[0].as_str().unwrap();
+            let text = changed(&good.to_string(), change[1].as_object().unwrap());
+            let found = faults(&task, &format!("{id}-said"), &text);
+            if !found.is_empty() {
+                wrong.push(format!("{id}, {what}: {found:?}"));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // The broken file says what helps.

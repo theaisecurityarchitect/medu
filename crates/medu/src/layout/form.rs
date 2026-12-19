@@ -108,7 +108,7 @@ pub fn layout_field(
         field: Arc::new(field.clone()),
         size,
         looks,
-        now: usize::from(button && field.checked),
+        now: usize::from(field.is_chosen(&engine.info.chosen)),
         size_of_text: fs,
         color: st.color.color(),
         family: st
