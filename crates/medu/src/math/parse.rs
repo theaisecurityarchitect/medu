@@ -1535,7 +1535,12 @@ pub fn plain<'t>(before: &str, text: &'t str) -> Cow<'t, str> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || b"+-.".contains(&b)))
     {
-        return Cow::Borrowed(text);
+        // Of several signs only the first would be raised in `x^ab`.
+        return if raw || in_text {
+            Cow::Borrowed(text)
+        } else {
+            as_one(before, text)
+        };
     }
     let mut out = String::with_capacity(text.len() + 8);
     if !in_text {
@@ -1569,6 +1574,9 @@ mod tests {
             ("x = ", "-3", "-3"),
             ("x = ", "1.234,50 €", "{\\text{1.234,50 €}}"),
             ("x_", "a b", "{\\text{a b}}"),
+            ("x_", "ab", "{ab}"),
+            ("x^", "12", "{12}"),
+            ("f = ", "x''", "{\\text{x''}}"),
             ("x = \\text{for ", "a_b $5", "a\\_b \\$5"),
             ("\\text{if $x = ", "a b", "{\\text{a b}}"),
             ("\\text{if $x$ is ", "a}b", "a\\}b"),

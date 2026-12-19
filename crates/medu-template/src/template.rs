@@ -10,6 +10,7 @@
 //! document as it is.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ops::{Deref, Range};
 use std::rc::Rc;
 use std::time::Instant;
@@ -312,6 +313,14 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 match chars.get(i) {
                     None => return Err("a text in quotes is not closed".into()),
                     Some(&q) if q == c => break,
+                    // A quotation mark or another backslash. A letter says
+                    // that a command was meant, such as \alpha of a formula.
+                    Some('\\') if chars.get(i + 1).is_some_and(|c| c.is_alphanumeric()) => {
+                        return Err(format!(
+                            "\"\\{}\" means nothing in a text in quotes; write the backslash twice",
+                            chars[i + 1]
+                        ));
+                    }
                     Some('\\') if i + 1 < chars.len() => {
                         text.push(chars[i + 1]);
                         i += 2;
@@ -810,9 +819,9 @@ pub struct Insertion<'i> {
     /// of the document itself, such as what it hands to a component.
     /// These are shown only where [`Rules::every`] asks for them.
     pub own: bool,
-    /// Whether the text was put together from words of the document and of the
-    /// data before it was handed to a component. If the place has a language
-    /// of its own, nobody can tell any more which words are whose.
+    /// Whether the text was put together with a text of the data, in an
+    /// expression or before it was handed to a component. If the place has a
+    /// language of its own, nobody can tell any more which words are whose.
     pub mixed: bool,
 }
 
@@ -903,18 +912,29 @@ impl Origin {
     }
 }
 
-/// Where data lies within a value that the document hands over: names of
-/// properties down to it, or to the list or directive that holds it.
-type Traces = Vec<(Vec<String>, Origin)>;
+/// Where data lies within a value that the document hands over: the way down
+/// to it, or to the directive that holds it.
+type Traces = Vec<(Vec<Seg>, Origin)>;
 
 /// More than these are taken together, so that looking for one stays quick.
-const MAX_TRACES: usize = 64;
+const MAX_TRACES: usize = 512;
+
+/// What an expression gave.
+struct Found<'a> {
+    value: Val<'a>,
+    origin: Origin,
+    /// Where data lies in it.
+    traces: Traces,
+    /// Whether it is nothing but a number written out.
+    number: bool,
+}
 
 /// What is known of a value while it is being put together.
 #[derive(Default)]
 struct Handing {
-    at: Vec<String>,
-    /// How many lists and directives are around. Places in them shift.
+    at: Vec<Seg>,
+    /// How many directives are around, and lists with some. Places in them
+    /// shift.
     within: usize,
     traces: Traces,
 }
@@ -930,20 +950,37 @@ struct Var<'a> {
 }
 
 impl Var<'_> {
-    /// Where the part comes from that a path leads to.
-    fn origin(&self, rest: &[Seg]) -> Origin {
-        let mut origin = Origin::OWN;
+    /// Where data lies in the part that a path leads to.
+    fn below(&self, rest: &[Seg]) -> Traces {
+        let mut out = Traces::new();
         for (path, from) in self.traces.iter() {
-            let same = |(seg, key): (&Seg, &String)| match seg {
-                Seg::Key(name) => name == key,
+            let same = |(seg, at): (&Seg, &Seg)| match (seg, at) {
+                (Seg::Key(a), Seg::Key(b)) => a == b,
+                (Seg::Index(a), Seg::Index(b)) => a == b,
                 _ => true,
             };
             if rest.iter().zip(path).all(same) {
-                origin = origin.and(*from);
+                // The parts of every entry are a list of their own.
+                let left = if rest.contains(&Seg::All) {
+                    &[]
+                } else {
+                    path.get(rest.len()..).unwrap_or_default()
+                };
+                out.push((left.to_vec(), *from));
             }
         }
-        origin
+        out
     }
+
+    /// Where the part comes from that a path leads to.
+    fn origin(&self, rest: &[Seg]) -> Origin {
+        together(&self.below(rest))
+    }
+}
+
+/// Where a value comes from, taken as one.
+fn together(traces: &Traces) -> Origin {
+    traces.iter().fold(Origin::OWN, |all, t| all.and(t.1))
 }
 
 /// The traces of a value that comes from one place as a whole.
@@ -957,6 +994,10 @@ fn whole(origin: Origin) -> Traces {
 
 struct Expander<'a> {
     data: &'a Value,
+    /// The values among the data that were calculated by joining texts.
+    joined: &'a BTreeSet<String>,
+    /// Whether the expression at hand joined a text of the data with another.
+    joining: bool,
     components: Option<&'a Map<String, Value>>,
     locale: Locale,
     limits: &'a Limits,
@@ -995,13 +1036,15 @@ struct Expander<'a> {
 impl<'a> Expander<'a> {
     fn new(
         data: &'a Value,
-        components: Option<&'a Map<String, Value>>,
+        joined: &'a BTreeSet<String>,
         locale: Locale,
         limits: &'a Limits,
     ) -> Self {
         Self {
             data,
-            components,
+            joined,
+            joining: false,
+            components: None,
             locale,
             limits,
             scope: Vec::new(),
@@ -1185,53 +1228,80 @@ impl<'a> Expander<'a> {
         paths(expr, &mut |segs| {
             if let Some(Seg::Key(name)) = segs.first() {
                 let of = self.var(name).map(|v| v.origin(&segs[1..]));
-                origin = origin.and(of.unwrap_or(Origin::DATA));
+                origin = origin.and(of.unwrap_or_else(|| self.of_data(name)));
             }
         });
         origin
     }
 
+    /// Where a value comes from that is no variable.
+    fn of_data(&self, name: &str) -> Origin {
+        Origin {
+            mixed: self.joined.contains(name),
+            ..Origin::DATA
+        }
+    }
+
     /// Remembers that data is in what is being handed over.
-    fn trace(&mut self, origin: Origin) {
-        if let Some(handing) = &mut self.handed
-            && origin != Origin::OWN
-        {
+    fn trace(&mut self, traces: &Traces) {
+        let Some(handing) = &mut self.handed else {
+            return;
+        };
+        for (below, origin) in traces {
+            if *origin == Origin::OWN {
+                continue;
+            }
             // Objects of the data have just been looked at.
             let origin = Origin {
                 maker: Maker::Both,
-                ..origin
+                ..*origin
             };
-            let found = (handing.at.clone(), origin);
-            if handing.traces.len() < MAX_TRACES {
-                if !handing.traces.contains(&found) {
-                    handing.traces.push(found);
+            let mut at = handing.at.clone();
+            if handing.within == 0 {
+                at.extend(below.iter().cloned());
+            }
+            let found = (at, origin);
+            if handing.traces.iter().rev().any(|t| *t == found) {
+                continue;
+            }
+            handing.traces.push(found);
+            if handing.traces.len() > MAX_TRACES {
+                // First the entries of a list are taken together, then all.
+                let mut fewer = Traces::new();
+                for (mut path, origin) in std::mem::take(&mut handing.traces) {
+                    for seg in &mut path {
+                        if matches!(seg, Seg::Index(_)) {
+                            *seg = Seg::All;
+                        }
+                    }
+                    if !fewer.iter().any(|(p, o)| *p == path && *o == origin) {
+                        fewer.push((path, origin));
+                    }
                 }
-            } else {
-                let all = handing
-                    .traces
-                    .iter()
-                    .fold(origin, |all, (_, one)| all.and(*one));
-                handing.traces = whole(all);
+                if fewer.len() > MAX_TRACES / 2 {
+                    fewer = whole(together(&fewer));
+                }
+                handing.traces = fewer;
             }
         }
     }
 
     /// Goes into a part of what is being handed over.
-    fn traced<T>(&mut self, key: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+    fn traced<T>(&mut self, name: &str, seg: Seg, f: impl FnOnce(&mut Self) -> T) -> T {
         let named = self.handed.as_mut().is_some_and(|h| {
             if h.within == 0 {
-                h.at.push(key.to_owned());
+                h.at.push(seg);
             }
             h.within == 0
         });
-        let out = self.at(key, f);
+        let out = self.at(name, f);
         if named && let Some(h) = &mut self.handed {
             h.at.pop();
         }
         out
     }
 
-    /// Goes into a list or a directive of what is being handed over.
+    /// Goes into a directive, or a list with one, of what is being handed over.
     fn shifted<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         if let Some(h) = &mut self.handed {
             h.within += 1;
@@ -1509,11 +1579,14 @@ impl<'a> Expander<'a> {
         // Left of "and" and "or" a value that does not exist is false.
         let last = steps.iter().position(|(op, _)| matches!(*op, "and" | "or"));
         self.quiet += usize::from(last.is_some());
+        let joins = steps.iter().any(|(op, _)| *op == "+");
+        let mut own = !joins || self.origin(first) == Origin::OWN;
         let mut left = self.eval(first);
         while let Some((op, right)) = steps.pop() {
             if last == Some(steps.len()) {
                 self.quiet -= 1;
             }
+            own = own && (!joins || self.origin(right) == Origin::OWN);
             left = match (op, left) {
                 (_, Err(fail @ (Fail::Other(_) | Fail::Stopped))) => Err(fail),
                 ("and" | "or", left) => {
@@ -1525,14 +1598,21 @@ impl<'a> Expander<'a> {
                     }
                 }
                 (_, Err(missing)) => Err(missing),
-                (op, Ok(left)) => self.binary(op, &left, right),
+                (op, Ok(left)) => self.binary(op, &left, right, own),
             };
         }
         left
     }
 
     /// One step of a chain: the value so far, a sign, and what follows it.
-    fn binary(&mut self, op: &str, left: &Val<'a>, right: &Expr) -> Result<Val<'a>, Fail> {
+    /// `own` says that no data is in either.
+    fn binary(
+        &mut self,
+        op: &str,
+        left: &Val<'a>,
+        right: &Expr,
+        own: bool,
+    ) -> Result<Val<'a>, Fail> {
         let right = self.eval(right)?;
         match op {
             "+" | "-" | "*" | "/" => {
@@ -1544,6 +1624,7 @@ impl<'a> Expander<'a> {
                         return Err(Fail::Other("the text gets longer than 1 MB".into()));
                     }
                     self.spend(text_cost(x) + text_cost(y))?;
+                    self.joining |= !own;
                     return Ok(Val::Str(Cow::Owned(format!("{x}{y}"))));
                 }
                 self.arithmetic(op, left, &right)
@@ -1767,6 +1848,11 @@ impl<'a> Expander<'a> {
                     return Err(Fail::Other("join() needs a list".into()));
                 };
                 self.spend(list_cost(items))?;
+                // Numbers cannot be more than they seem.
+                let texts = items.iter().any(Value::is_string);
+                let of_data = |e: &Expr| self.origin(e) != Origin::OWN;
+                let joining = texts && of_data(&args[0]) || args.get(1).is_some_and(of_data);
+                self.joining |= joining;
                 let mut out = String::new();
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
@@ -1973,9 +2059,18 @@ impl<'a> Expander<'a> {
 
     /// Evaluates `expr | filters` as written between `{{` and `}}`, and says
     /// where the value comes from.
-    fn evaluate(&mut self, src: &str) -> Result<(Val<'a>, Origin), Fail> {
+    fn evaluate(&mut self, src: &str) -> Result<Found<'a>, Fail> {
         self.spend(READING_COST + src.len() / 4)?;
         let (expr, filters) = parse(src)?;
+        // A value that is only handed on keeps what is known of its parts.
+        let traces = match &expr {
+            Expr::Path(segs) if filters.is_empty() => match segs.first() {
+                Some(Seg::Key(name)) => self.var(name).map(|v| v.below(&segs[1..])),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.spend(traces.as_ref().map_or(0, Vec::len))?;
         let mut origin = self.origin(&expr);
         for filter in &filters {
             // The sign of a currency may come from the data as well.
@@ -1983,11 +2078,12 @@ impl<'a> Expander<'a> {
                 && self.named_currency(word).is_some()
             {
                 let of = self.var(word).map(|v| v.origin(&[]));
-                origin = origin.and(of.unwrap_or(Origin::DATA));
+                origin = origin.and(of.unwrap_or_else(|| self.of_data(word)));
             }
         }
         let has_default = filters.iter().any(|f| f.name == "default");
         self.quiet += usize::from(has_default);
+        self.joining = false;
         let found = self.eval(&expr);
         self.quiet -= usize::from(has_default);
         let mut value = match found {
@@ -1999,7 +2095,16 @@ impl<'a> Expander<'a> {
         for filter in &filters {
             value = self.filter(value, filter, has_default)?;
         }
-        Ok((value, origin))
+        let number = filters.iter().any(|f| f.name == "number");
+        origin.mixed |= self.joining;
+        // Of several texts together a number can be calculated, or a test.
+        origin.mixed &= matches!(value, Val::Str(_) | Val::Json(_)) && !number;
+        Ok(Found {
+            value,
+            origin,
+            traces: traces.unwrap_or_else(|| whole(origin)),
+            number,
+        })
     }
 
     fn report(&mut self, fail: Fail) {
@@ -2033,7 +2138,12 @@ impl<'a> Expander<'a> {
                 // list.
                 Piece::Placeholder(range, inner) if range == (0..s.len()) && !self.flat => {
                     return match self.evaluate(inner) {
-                        Ok((value, origin)) => {
+                        Ok(Found {
+                            value,
+                            origin,
+                            traces,
+                            ..
+                        }) => {
                             if let Val::Json(found) = &value
                                 && (self.spend(weight(found)).is_err()
                                     || origin.maker == Maker::Data && !self.admit(found))
@@ -2041,7 +2151,7 @@ impl<'a> Expander<'a> {
                                 return Value::Null;
                             }
                             let mut value = value.into_json();
-                            self.trace(origin);
+                            self.trace(&traces);
                             if self.rules.guard.is_some() && origin != Origin::OWN {
                                 let key = self.key();
                                 let inside = origin.maker == Maker::Data;
@@ -2057,11 +2167,12 @@ impl<'a> Expander<'a> {
                     };
                 }
                 Piece::Placeholder(_, inner) => {
-                    let found = self.evaluate(inner).and_then(|(value, origin)| {
+                    let found = self.evaluate(inner).and_then(|found| {
+                        let (value, origin) = (found.value, found.origin);
                         // Only a text can be more than it seems.
                         let own = origin == Origin::OWN || !matches!(value, Val::Str(_));
-                        if !own {
-                            self.trace(Origin::MIXED);
+                        if !own && !found.number {
+                            self.trace(&whole(Origin::MIXED));
                         }
                         Ok((self.display(&value)?, own, origin.mixed))
                     });
@@ -2110,7 +2221,7 @@ impl<'a> Expander<'a> {
             && range == (0..s.len())
         {
             return match self.evaluate(inner) {
-                Ok((value, origin)) => (value.into_held(), whole(origin)),
+                Ok(found) => (found.value.into_held(), found.traces),
                 Err(fail) => {
                     self.report(fail);
                     (Held::Ref(&Value::Null), Vec::new())
@@ -2125,9 +2236,7 @@ impl<'a> Expander<'a> {
             .map(|h| h.traces)
             .unwrap_or_default();
         // What is put together here may be a part of something larger.
-        if let Some(all) = traces.iter().map(|t| t.1).reduce(Origin::and) {
-            self.trace(all);
-        }
+        self.trace(&whole(together(&traces)));
         (Held::Own(Rc::new(value)), traces)
     }
 
@@ -2154,7 +2263,14 @@ impl<'a> Expander<'a> {
             }
             Value::Array(items) => {
                 self.nodes += 1;
-                Value::Array(self.shifted(|e| e.items(items)))
+                let shifts = items
+                    .iter()
+                    .any(|i| i.as_object().is_some_and(is_directive));
+                Value::Array(if shifts {
+                    self.shifted(|e| e.items(items))
+                } else {
+                    self.items(items)
+                })
             }
             Value::Object(map) if is_directive(map) => {
                 // A directive that is not inside a list gives a list.
@@ -2176,7 +2292,8 @@ impl<'a> Expander<'a> {
                     if self.stopped {
                         break;
                     }
-                    let filled = self.traced(key, |e| e.value(value));
+                    let seg = Seg::Key(key.clone());
+                    let filled = self.traced(key, seg, |e| e.value(value));
                     out.insert(key.clone(), filled);
                 }
                 self.kind = kind;
@@ -2199,7 +2316,7 @@ impl<'a> Expander<'a> {
             if self.stopped {
                 break;
             }
-            self.at(&i.to_string(), |e| match item {
+            self.traced(&i.to_string(), Seg::Index(i), |e| match item {
                 Value::Object(map) if is_directive(map) => e.directive(map, &mut out),
                 other => {
                     let filled = e.value(other);
@@ -2337,7 +2454,11 @@ impl<'a> Expander<'a> {
                 return;
             }
         };
-        let (list, origin) = match self.at("in", |e| e.evaluate(source)) {
+        let Found {
+            value: list,
+            traces,
+            ..
+        } = match self.at("in", |e| e.evaluate(source)) {
             Ok(found) => found,
             Err(fail) => {
                 self.at("in", |e| e.report(fail));
@@ -2360,8 +2481,15 @@ impl<'a> Expander<'a> {
             self.body("empty", map.get("empty"), out);
             return;
         }
+        // What is known of the list, to be asked for its entries.
+        let known = Var {
+            name: String::new(),
+            value: Held::Ref(&Value::Null),
+            traces: Rc::new(traces),
+            kept: 0,
+        };
         for i in 0..count {
-            if self.spend(ROUND_COST).is_err() {
+            if self.spend(ROUND_COST + known.traces.len()).is_err() {
                 return;
             }
             // An entry of a list that was calculated is copied out of it.
@@ -2372,7 +2500,7 @@ impl<'a> Expander<'a> {
             };
             let Some(entry) = entry else { return };
             let before = self.scope.len();
-            let mut named = self.keep(name, entry, whole(origin));
+            let mut named = self.keep(name, entry, known.below(&[Seg::Index(i)]));
             if let Some(index) = index
                 && named.is_ok()
             {
@@ -2387,8 +2515,8 @@ impl<'a> Expander<'a> {
             for (key, expr) in &lets {
                 let done = self.at("let", |e| {
                     e.at(key, |e| {
-                        let (value, origin) = e.evaluate(expr)?;
-                        e.keep(key, value.into_held(), whole(origin))
+                        let found = e.evaluate(expr)?;
+                        e.keep(key, found.value.into_held(), found.traces)
                     })
                 });
                 if let Err(fail) = done {
@@ -2831,7 +2959,7 @@ pub fn expand_by(
         return Err(problems);
     }
     let mut filler = Filler::over(doc, merged, limits)?;
-    let mut expander = Expander::new(&filler.data, None, filler.locale, &filler.limits);
+    let mut expander = Expander::new(&filler.data, &filler.joined, filler.locale, &filler.limits);
     expander.work = filler.spent.work;
     expander.components = components;
     expander.rules = rules;
@@ -2924,13 +3052,18 @@ pub fn locale_of(lang: &str, region: Option<&str>) -> Locale {
     Locale::of(language, region.or(own))
 }
 
-/// Adds the values of `let` to the data. Gives the steps it took as well.
+/// The data with the calculated values, the names of those that were put
+/// together with texts of the data, and the steps it took.
+type Calculated = (Map<String, Value>, BTreeSet<String>, usize);
+
+/// Adds the values of `let` to the data.
 fn calculate(
     doc: &Map<String, Value>,
     mut merged: Map<String, Value>,
     locale: Locale,
     limits: &Limits,
-) -> Result<(Map<String, Value>, usize), Vec<Problem>> {
+) -> Result<Calculated, Vec<Problem>> {
+    let mut joined = BTreeSet::new();
     let mut work = 0;
     let mut kept = 0;
     // Calculated values join the data, one after the other.
@@ -2955,15 +3088,16 @@ fn calculate(
             })?;
             for (name, expr) in ordered {
                 let data = Value::Object(std::mem::take(&mut merged));
-                let mut expander = Expander::new(&data, None, locale, limits);
+                let mut expander = Expander::new(&data, &joined, locale, limits);
                 (expander.work, expander.kept) = (work, kept);
                 expander.path = vec!["let".to_owned(), name.clone()];
-                let result = expander.evaluate(expr).and_then(|(value, _)| {
+                let result = expander.evaluate(expr).and_then(|found| {
+                    let value = found.value;
                     let weight = value.weight();
                     expander.spend(weight)?;
                     expander.kept = expander.kept.saturating_add(weight);
                     expander.check_kept()?;
-                    Ok(value.into_json())
+                    Ok((value.into_json(), found.origin.mixed))
                 });
                 if let Err(fail) = result {
                     expander.report(fail);
@@ -2974,7 +3108,10 @@ fn calculate(
                     unreachable!("built as an object above")
                 };
                 merged = map;
-                if let Ok(value) = result {
+                if let Ok((value, mixed)) = result {
+                    if mixed {
+                        joined.insert(name.clone());
+                    }
                     merged.insert(name.clone(), value);
                 }
             }
@@ -2987,7 +3124,7 @@ fn calculate(
             }]);
         }
     }
-    Ok((merged, work))
+    Ok((merged, joined, work))
 }
 
 /// Fills single texts, for documents that are not JSON, such as the cells of
@@ -3006,6 +3143,8 @@ fn calculate(
 #[derive(Debug, Clone)]
 pub struct Filler {
     data: Value,
+    /// The calculated values that were put together with texts of the data.
+    joined: BTreeSet<String>,
     locale: Locale,
     limits: Limits,
     spent: Spent,
@@ -3045,9 +3184,10 @@ impl Filler {
         limits: &Limits,
     ) -> Result<Self, Vec<Problem>> {
         let locale = locale(words, &data)?;
-        let (data, work) = calculate(words, data, locale, limits)?;
+        let (data, joined, work) = calculate(words, data, locale, limits)?;
         Ok(Self {
             data: Value::Object(data),
+            joined,
             locale,
             limits: limits.clone(),
             spent: Spent {
@@ -3168,7 +3308,7 @@ impl Filler {
         names: &[(&str, &Value)],
     ) -> Result<Value, Vec<Problem>> {
         self.run(path, names, None, |e| match e.evaluate(expression) {
-            Ok((value, _)) => value.into_json(),
+            Ok(found) => found.value.into_json(),
             Err(fail) => {
                 e.report(fail);
                 Value::Null
@@ -3183,7 +3323,7 @@ impl Filler {
         guard: Option<&'s Guard<'s>>,
         fill: impl FnOnce(&mut Expander<'s>) -> Value,
     ) -> Result<Value, Vec<Problem>> {
-        let mut e = Expander::new(&self.data, None, self.locale, &self.limits);
+        let mut e = Expander::new(&self.data, &self.joined, self.locale, &self.limits);
         (e.nodes, e.bytes, e.work) = (self.spent.nodes, self.spent.bytes, self.spent.work);
         e.base = path;
         e.rules.guard = guard;
@@ -3749,7 +3889,7 @@ mod tests {
         );
         gives(
             used("each", json!(["{{t}}", "c"])),
-            json!([{ "f": "=<t>" }, { "f": "=<c>" }]),
+            json!([{ "f": "=<t>" }, { "f": "=c" }]),
         );
         let p = run(json!([{ "no": "a{{t}}" }])).expect_err("refused");
         assert_eq!(

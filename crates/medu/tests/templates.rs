@@ -379,6 +379,10 @@ fn formulas_put_together_with_data_are_refused() {
         let e = set(with, tex).unwrap_err();
         assert!(e.contains("cannot be read as a formula"), "{tex}: {e}");
     }
+    let joined = json!({ "medu": 1, "data": { "a": "\\frac{1}{2}" },
+        "let": { "w": "'y + ' + a" }, "content": [{ "type": "equation", "tex": "{{w}}" }] });
+    let e = medu::parse(&joined.to_string(), &Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("cannot be read as a formula"), "{e}");
     assert!(set(json!({ "g": "{{t}}", "h": "y {{a}}" }), "{{f.g}}").is_ok());
     assert!(set(json!({ "g": "x^2" }), "{{f.g}} + 1").is_ok());
 }

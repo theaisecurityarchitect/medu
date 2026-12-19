@@ -43,16 +43,20 @@ In a place with a language of its own, such as a formula, a text from the data
 stays a text: each program sees to that for its own places. In Medu's formulas
 signs like `\` and `_` in the data are shown as they are. Only where the
 placeholder is the whole formula (`"tex": "{{formula}}"`) is the data read as one.
-A text with data in it, such as `"y {{a}}"`, that is handed to a component and
-is the whole formula there, is an error: hand over the value and write the
-formula where it is used.
+A text that was put together with a text of the data is an error where it is to
+be the whole formula, for nobody can tell any more which words are whose: one
+handed to a component as `"y {{a}}"`, and one joined by an expression, as in
+`{{ 'y + ' + a }}` or `join(list, ' + ')`, also through `let`. Hand over the value
+and write the formula where it is used. Numbers do no harm: `"x = {{n}}"` and
+`"x = {{n | number:2}}"` may be handed over.
 
 **Calculating.** `+ - * /`, brackets, comparisons (`== != < <= > >=`), `and`,
 `or`, `not`. Numbers are decimal: `0.1 + 0.2` is `0.3`, and rounding is
 commercial. `items.*.price` is the list of all prices; lists can be
 calculated with entry by entry (`items.*.qty * items.*.price`). Functions:
 `sum`, `avg`, `min`, `max`, `count`, `round(value, places)`, `abs`,
-`join(list, ', ')`. `round` works on a list entry by entry, and dividing by zero is an
+`join(list, ', ')`. In a text in quotes a backslash stands before a
+quotation mark or another backslash; before a letter it is an error. `round` works on a list entry by entry, and dividing by zero is an
 error. `count` gives 0 for a value that does not exist, and `count(people.*.mail)`
 is the number of those that have one.
 

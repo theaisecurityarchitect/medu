@@ -332,6 +332,90 @@ fn what_was_mixed_is_known_wherever_it_ends() {
     }
 }
 
+/// Texts that an expression joins are as mixed as those in one text, and what
+/// the document says itself stays known beside them.
+#[test]
+fn what_an_expression_joins_is_mixed() {
+    let seen = |content: serde_json::Value| {
+        let found = std::cell::RefCell::new(Vec::new());
+        let doc = json!({
+            "data": { "a": "DATA", "n": 3, "l": ["DATA", "DATA"], "nums": [1, 2] },
+            "let": { "w": "'y + ' + a", "again": "w", "len": "count('y' + a)", "sum": "n + 1" },
+            "components": {
+                "c": { "params": { "f": null }, "content": [{ "equation": "{{f}}" }] },
+                "more": { "params": { "f": null }, "content": [{ "equation": "{{ 'y + ' + f }}" }] },
+                "rows": { "params": { "rows": null }, "content": [
+                    { "type": "each", "in": "rows", "as": "r", "content": [{ "equation": "{{r.f}}" }] }] },
+                "on": { "params": { "rows": null }, "content": [
+                    { "type": "use", "component": "rows", "with": { "rows": "{{rows}}" } }] } },
+            "content": content });
+        let rules = Rules {
+            guard: Some(&|at| {
+                if at.key == "equation" {
+                    found.borrow_mut().push(at.mixed);
+                }
+                Ok(at.text.into())
+            }),
+            ..Rules::default()
+        };
+        expand_by(&doc, None, &Limits::default(), rules).expect("fills");
+        found.into_inner()
+    };
+    let equation = |text: &str| seen(json!([{ "equation": text }]));
+    let hand = |name: &str, with: serde_json::Value| {
+        seen(json!([{ "type": "use", "component": name, "with": with }]))
+    };
+    for text in [
+        "{{ 'y + ' + a }}",
+        "{{ a + ' + y' }}",
+        "{{ a + a }}",
+        "{{ join(l, ' + ') }}",
+        "{{ join(l) | upper }}",
+        "{{ join(nums, a) }}",
+        "{{w}}",
+        "{{again}}",
+        "x {{w}}",
+    ] {
+        assert_eq!(equation(text), [true], "{text}");
+    }
+    for text in [
+        "{{a}}",
+        "{{ join(nums, ' + ') }}",
+        "{{ a | upper }}",
+        "{{ n | number:2 }}",
+    ] {
+        assert_eq!(equation(text), [false], "{text}");
+    }
+    for nothing in ["{{len}}", "{{sum}}", "{{ 'y + ' + 'x' }}"] {
+        assert!(!equation(nothing).contains(&true), "{nothing}");
+    }
+    let each = json!([{ "type": "each", "in": "l", "let": { "w": "'y + ' + item" },
+        "content": [{ "equation": "{{w}}" }] }]);
+    assert_eq!(seen(each), [true, true]);
+    assert_eq!(hand("c", json!({ "f": "{{ 'y + ' + a }}" })), [true]);
+    assert_eq!(hand("more", json!({ "f": "{{a}}" })), [true]);
+    // A number has no words.
+    assert!(hand("c", json!({ "f": "x = {{ n | number:2 }}" })).is_empty());
+    assert!(hand("c", json!({ "f": "x = {{n}}" })).is_empty());
+    // Rows know of each other's fields, also when they are handed on.
+    let rows = json!([{ "f": "x^2", "c": "for {{a}}" }, { "f": "y {{a}}" }, { "f": "{{a}}" }]);
+    for name in ["rows", "on"] {
+        assert_eq!(hand(name, json!({ "rows": rows })), [true, false], "{name}");
+    }
+    let row = json!({ "f": "x^2", "c": "for {{a}}" });
+    let many: Vec<_> = std::iter::repeat_n(row, 2000).collect();
+    assert!(hand("rows", json!({ "rows": many })).is_empty());
+}
+
+/// A command in quotes does not lose its backslash in silence.
+#[test]
+fn letters_have_no_meaning_after_a_backslash_in_quotes() {
+    let fill = |text: &str| filled(json!({ "content": [text] }));
+    assert_eq!(fill(r"{{ 'a\\b\'c' }}"), Ok(json!([r"a\b'c"])));
+    let err = fill(r"{{ '\alpha' }}").expect_err("a command");
+    assert!(err.contains("twice"), "{err}");
+}
+
 fn filled(doc: serde_json::Value) -> Result<serde_json::Value, String> {
     let filled = medu_template::expand(&doc, None, &Limits::default());
     filled
