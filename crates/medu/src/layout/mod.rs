@@ -1,6 +1,7 @@
 //! Layout: from the document model to frames.
 
 pub mod chart;
+pub mod cites;
 pub mod flow;
 pub mod grid;
 pub mod inline;
@@ -29,6 +30,8 @@ pub enum Error {
     Font(String),
     /// A picture cannot be used.
     Image(String),
+    /// Literature or the style for citing it cannot be used.
+    Source(String),
 }
 
 impl std::fmt::Display for Error {
@@ -37,6 +40,7 @@ impl std::fmt::Display for Error {
             Self::Limit(m) => write!(f, "limit reached: {m}"),
             Self::Font(m) => write!(f, "font problem: {m}"),
             Self::Image(m) => write!(f, "picture problem: {m}"),
+            Self::Source(m) => write!(f, "literature problem: {m}"),
         }
     }
 }

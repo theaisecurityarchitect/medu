@@ -106,7 +106,7 @@ impl PItem {
 }
 
 /// Collects the text and the objects of a paragraph.
-struct Collector {
+pub(super) struct Collector {
     text: String,
     segs: Vec<(Range<usize>, Seg)>,
     /// Which quotations are open in this paragraph.
@@ -116,7 +116,7 @@ struct Collector {
 }
 
 impl Collector {
-    fn push_text(&mut self, s: &str, style: &Rc<Style>) {
+    pub(super) fn push_text(&mut self, s: &str, style: &Rc<Style>) {
         if s.is_empty() {
             return;
         }
@@ -162,6 +162,21 @@ impl Collector {
             return;
         }
         self.segs.push((start..end, Seg::Text(style.clone())));
+    }
+
+    /// Takes away the spaces at the end, for what stands right at the word
+    /// before it.
+    pub(super) fn attach(&mut self) {
+        while let Some((range, Seg::Text(_))) = self.segs.last_mut() {
+            let kept = self.text[range.clone()].trim_end_matches(' ').len();
+            range.end = range.start + kept;
+            let (end, empty) = (range.end, kept == 0);
+            self.text.truncate(end);
+            if !empty {
+                break;
+            }
+            self.segs.pop();
+        }
     }
 
     fn push_object(&mut self, frame: Frame) {
@@ -433,28 +448,52 @@ fn collect(
                     }
                     continue;
                 };
-                let note = &engine.info.footnotes[id as usize];
-                let to = engine.link_to(crate::frame::Destination::Label(note.anchor.clone()));
-                let applied = style.apply(&n.style);
-                let sup = if has_script_glyphs(engine, &applied, &note.number, true) {
-                    with_script_feature(&applied, true)
-                } else {
-                    span_style(
-                        "super",
-                        style,
-                        applied,
-                        &crate::model::StyleProps::default(),
-                    )
+                push_note(engine, id, &style.apply(&n.style), style, out);
+            }
+            Node::Cite(c) => {
+                let info = engine.info;
+                let cited = info
+                    .literature
+                    .as_ref()
+                    .and_then(|l| l.cites.get(&c.serial.0));
+                let Some(cited) = cited else {
+                    if !engine.hidden {
+                        engine.warn(if info.literature.is_some() {
+                            "a citation in a header, a footer or a list marker has no place and is left out".into()
+                        } else {
+                            "there is a citation, but no \"bibliography\" that names the sources".to_owned()
+                        });
+                        if info.literature.is_none() {
+                            out.push_text("??", style);
+                        }
+                    }
+                    continue;
+                };
+                let applied = style.apply(&c.style);
+                if let Some(names) = &cited.names {
+                    super::cites::push(engine, names, &applied, out);
                 }
-                .with(|s| s.link = Some(to));
-                // The number stays with the word before it, and the mark
-                // that calls the note stays with the number.
-                let mut mark = Frame::new(crate::geom::Size::ZERO);
-                mark.push(crate::geom::Point::ZERO, crate::frame::Item::Note(id));
-                out.push_text("\u{2060}", style);
-                out.push_object(mark);
-                out.push_text("\u{2060}", style);
-                out.push_text(&note.number, &sup);
+                match info.footnote_ids.get(&c.serial.0) {
+                    Some(&id) => push_note(engine, id, &applied, style, out),
+                    None => {
+                        if cited.names.is_some() {
+                            out.push_text(" ", style);
+                        }
+                        super::cites::push(engine, &cited.text, &applied, out);
+                    }
+                }
+            }
+            Node::Cited(runs, anchor) => {
+                if let Some(anchor) = anchor {
+                    let mut mark = Frame::new(crate::geom::Size::ZERO);
+                    mark.push(
+                        crate::geom::Point::ZERO,
+                        crate::frame::Item::Anchor(anchor.clone()),
+                    );
+                    out.push_object(mark);
+                    out.push_text("\u{2060}", style);
+                }
+                super::cites::push(engine, runs, style, out);
             }
             Node::RunningHeading(h) => {
                 let text = engine.running_heading(h.level, h.numbered);
@@ -511,6 +550,38 @@ fn collect(
         }
     }
     Ok(())
+}
+
+/// Writes the number of a footnote, and the mark that calls it.
+fn push_note(
+    engine: &mut Engine,
+    id: u32,
+    applied: &Rc<Style>,
+    style: &Rc<Style>,
+    out: &mut Collector,
+) {
+    let note = &engine.info.footnotes[id as usize];
+    let to = engine.link_to(crate::frame::Destination::Label(note.anchor.clone()));
+    let sup = if has_script_glyphs(engine, applied, &note.number, true) {
+        with_script_feature(applied, true)
+    } else {
+        span_style(
+            "super",
+            style,
+            applied.clone(),
+            &crate::model::StyleProps::default(),
+        )
+    }
+    .with(|s| s.link = Some(to));
+    // The number stays with the word before it, and the mark that calls the
+    // note stays with the number.
+    let mut mark = Frame::new(crate::geom::Size::ZERO);
+    mark.push(crate::geom::Point::ZERO, crate::frame::Item::Note(id));
+    out.attach();
+    out.push_text("\u{2060}", style);
+    out.push_object(mark);
+    out.push_text("\u{2060}", style);
+    out.push_text(&note.number, &sup);
 }
 
 /// The style that asks the font for its own small raised or lowered glyphs.

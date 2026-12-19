@@ -663,6 +663,11 @@ impl Locale {
         }
     }
 
+    /// The name of a month from 1 to 12.
+    pub fn month(&self, n: usize) -> Option<&'static str> {
+        self.months.get(n.checked_sub(1)?).copied()
+    }
+
     /// A number with a fixed count of decimal places, grouped.
     pub fn number(&self, value: Decimal, places: u32) -> String {
         let places = places.min(MAX_SCALE);

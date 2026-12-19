@@ -607,6 +607,72 @@ and footers have no place for notes; a footnote there gives a warning.
 superscripts, and with them the numbers of footnotes, use the small figures
 the font brings along when it has them for every character.
 
+## Literature
+
+Works are cited with `cite`, and one `bibliography` in the document says where
+they come from, how they are cited, and where their list stands:
+
+```json
+{
+  "medu": 1,
+  "content": [
+    ["The method is old ", { "type": "cite", "to": "knuth84", "locator": "94-98" }, "."],
+    { "type": "bibliography", "citation_style": "author-date", "sources": [
+      { "key": "knuth84", "type": "book", "title": "The TeXbook",
+        "author": "Donald E. Knuth", "publisher": "Addison-Wesley", "issued": "1984" },
+      "@book{ct, title={Computers and Typesetting}, author={Knuth, Donald E.}, year=1984}"
+    ] }
+  ]
+}
+```
+
+**Sources.** `sources` is one of these, or a list of them: the name of a
+BibTeX/BibLaTeX or CSL-JSON file handed over, a text in BibTeX, or a work as an
+object. An object uses the names of CSL variables; persons and dates may be
+written as texts, such as `"von der Heide, Anna and Jörg Müller"` and
+`"2011-05"`.
+
+In BibTeX, macros, accents, names with "von" and "Jr", and letters protected by
+braces are understood; other commands of LaTeX are not run, and their
+arguments stay as text. Formulas in titles are kept as plain text.
+
+**`cite`.** `to` is a key or a list of keys; works cited at one place belong
+into one list, because only then can the style sort and shorten them. In the
+list an entry may be an object with `key`, `locator`, `locator_kind`, `prefix`
+and `suffix`; for a single work these stand on the `cite` itself.
+
+| `show` | result with "author-date" |
+| --- | --- |
+| `"normal"` | (Knuth, 1984) |
+| `"prose"` | Knuth (1984) |
+| `"author"` | Knuth |
+| `"year"` | 1984 |
+| `"full"` | the entry as in the list |
+| `"none"` | nothing; the work is only listed |
+
+`locator_kind` is `"page"` unless said otherwise: `"chapter"`, `"section"`,
+`"figure"`, `"volume"` and so on. The word for it comes from the style and the
+language.
+
+**Styles.** `citation_style` is `"numeric"` (the default), `"author-date"`,
+`"alphanumeric"`, `"notes"` (citations become footnotes, numbered together with
+the others), or the name of a file in CSL, the Citation Style Language, handed
+over like a picture. The thousands of public CSL styles have their own licence
+(CC BY-SA) and do not come with Medu. Of CSL 1.0.2 these parts are missing: a
+style that only refers to another one is refused (hand over the one it refers
+to), and words are built in for English, German, French, Spanish, Italian,
+Dutch, Portuguese, Polish, Swedish and Danish; for other languages the style
+must bring them, or English is used.
+
+**The list.** It shows what is cited, in the order of the style; `all: true`
+adds the rest. `title` replaces the title, which is otherwise
+"Bibliography" in the language of the document, and an empty text leaves it
+out; `level` is its level as a heading, `spacing` the space between entries.
+Every citation is a link to its entry.
+
+A key that no source has is written as `key??`, with a warning that names the
+closest one. A citation in a header or footer is left out with a warning.
+
 ## Quotes
 
 A `quote` in a line gets the quotation marks of the language. With

@@ -1821,6 +1821,7 @@ impl Flow<'_, '_, '_> {
             }
             Node::Figure(fig) => self.figure(fig, style, idx)?,
             Node::Outline(o) => self.outline(o, style, idx)?,
+            Node::Bibliography(b) => self.sources(b, style, idx)?,
             Node::Quote(q) => {
                 // Quotes in a line were taken as text above.
                 let st = style.apply(&q.style);
@@ -2071,7 +2072,8 @@ impl Flow<'_, '_, '_> {
             let heading = Node::Heading(model::Heading {
                 text: model::Inline(title),
                 outlined: false,
-                ..Default::default()
+                numbering: None,
+                ..o.heading.0.as_deref().cloned().unwrap_or_default()
             });
             self.node(&heading, style, idx)?;
         }
@@ -2215,6 +2217,91 @@ impl Flow<'_, '_, '_> {
             self.space(leading, BLOCK);
         }
         Ok(())
+    }
+}
+
+impl Flow<'_, '_, '_> {
+    /// The list of works.
+    fn sources(&mut self, b: &model::Bibliography, style: &Rc<Style>, idx: usize) -> Result<()> {
+        let info = self.engine.info;
+        let Some(literature) = &info.literature else {
+            self.engine
+                .warn("a bibliography in a header or footer has no place and is left out".into());
+            return Ok(());
+        };
+        let st = style.apply(&b.style);
+        if let Some(heading) = super::pages::heading_of_sources(b, &info.lang) {
+            self.node(&Node::Heading(heading), style, idx)?;
+        }
+        if literature.entries.is_empty() {
+            self.engine.warn(
+                "the bibliography is empty; works are listed when they are cited, or all with \"all\": true".into(),
+            );
+            return Ok(());
+        }
+        let numbered = literature.entries.iter().any(|e| !e.first.is_empty());
+        let inner = if literature.hanging && !numbered {
+            st.with(|s| {
+                s.first_line_indent = Length::ZERO;
+                s.hanging_indent = Length::em(1.5);
+            })
+        } else {
+            st.with(|s| s.first_line_indent = Length::ZERO)
+        };
+        let mut firsts: Vec<[Node; 1]> = Vec::with_capacity(literature.entries.len());
+        let mut texts: Vec<[Node; 1]> = Vec::with_capacity(literature.entries.len());
+        for entry in &literature.entries {
+            self.engine.tick()?;
+            firsts.push([Node::Cited(entry.first.as_slice().into(), None)]);
+            let text = Node::Cited(
+                entry.runs.as_slice().into(),
+                Some(super::cites::anchor(entry.work)),
+            );
+            texts.push([Node::Par(model::Par {
+                text: model::Inline(vec![text]),
+                ..Default::default()
+            })]);
+        }
+        let spacing = match b.spacing {
+            Some(s) => st.abs(s),
+            None => st.abs(st.par_spacing),
+        };
+        let gap = if numbered { 0.65 * st.size } else { 0.0 };
+        self.space(st.abs(Length::em(1.2)), PAR);
+        let mut frames = self.broken(&|e, regions| {
+            let mut cells = Vec::with_capacity(texts.len() * 2);
+            for (y, (first, text)) in firsts.iter().zip(&texts).enumerate() {
+                if numbered {
+                    cells.push(list_cell(1, y, Body::Inline(first), &inner));
+                }
+                cells.push(list_cell(3, y, Body::Item(text, None), &inner));
+            }
+            let input = GridInput {
+                cols: vec![
+                    Sizing::Rel(crate::geom::Rel::pt(0.0)),
+                    Sizing::Auto,
+                    Sizing::Rel(crate::geom::Rel::pt(gap)),
+                    Sizing::Fr(1.0),
+                ],
+                row_sizes: Vec::new(),
+                rows: texts.len(),
+                col_gutter: 0.0,
+                row_gutter: spacing,
+                cells,
+                header_rows: 0,
+                footer_rows: 0,
+                repeat: false,
+                lines: GridLines::default(),
+                width: None,
+                font_size: st.size,
+                serial: 0,
+                role: super::grid::GridRole::List,
+            };
+            layout_grid(e, &input, regions)
+        })?;
+        let tags = self.engine.tag(Role::List { numbered });
+        tag_all(&mut frames, &tags);
+        self.multi(frames, &st, (st.abs(Length::em(1.2)), PAR), false, idx)
     }
 }
 

@@ -1,0 +1,195 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One of the citation styles of Medu. -->
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text" page-range-format="expanded" demote-non-dropping-particle="never">
+  <info><title>Author and date</title></info>
+  <macro name="who">
+    <names variable="author">
+      <name and="text" initialize-with=". " delimiter=", " name-as-sort-order="all" sort-separator=", " delimiter-precedes-last="never"/>
+      <label form="short" prefix=" (" suffix=")"/>
+      <substitute>
+        <names variable="editor"/>
+        <names variable="translator"/>
+        <names variable="director"/>
+        <text variable="title" font-style="italic"/>
+      </substitute>
+    </names>
+  </macro>
+  <macro name="title">
+    <choose>
+      <if type="book collection thesis report map motion_picture musical_score periodical standard software legislation" match="any">
+        <text variable="title" font-style="italic"/>
+      </if>
+      <else-if type="webpage post post-weblog manuscript document dataset" match="any">
+        <text variable="title" font-style="italic"/>
+      </else-if>
+      <else>
+        <text variable="title" quotes="true"/>
+      </else>
+    </choose>
+  </macro>
+  <macro name="edition">
+    <choose>
+      <if is-numeric="edition">
+        <group delimiter=" ">
+          <number variable="edition" form="ordinal"/>
+          <text term="edition" form="short"/>
+        </group>
+      </if>
+      <else>
+        <text variable="edition"/>
+      </else>
+    </choose>
+  </macro>
+  <macro name="within">
+    <choose>
+      <if type="article-journal article-magazine article-newspaper review review-book" match="any">
+        <group delimiter=", ">
+          <group delimiter=" ">
+            <text variable="container-title" font-style="italic"/>
+            <group>
+              <text variable="volume"/>
+              <text variable="issue" prefix="(" suffix=")"/>
+            </group>
+          </group>
+          <choose>
+            <if type="article-magazine article-newspaper" match="any">
+              <date variable="issued" form="text" date-parts="year-month-day"/>
+            </if>
+          </choose>
+          <text macro="pages"/>
+        </group>
+      </if>
+      <else-if type="chapter paper-conference entry entry-dictionary entry-encyclopedia" match="any">
+        <group delimiter=", ">
+          <names variable="editor container-author" delimiter=", ">
+            <name and="text" initialize-with=". " delimiter=", " et-al-min="4" et-al-use-first="1" delimiter-precedes-last="never"/>
+            <label form="short" prefix=" (" suffix=")"/>
+          </names>
+          <text variable="container-title" font-style="italic"/>
+          <group delimiter="&#160;">
+            <label variable="volume" form="short"/>
+            <text variable="volume"/>
+          </group>
+          <text macro="series"/>
+          <text macro="edition"/>
+          <text macro="pages"/>
+        </group>
+      </else-if>
+      <else>
+        <group delimiter=", ">
+          <group delimiter="&#160;">
+            <label variable="volume" form="short"/>
+            <text variable="volume"/>
+          </group>
+          <text macro="series"/>
+          <text macro="edition"/>
+          <text variable="version" prefix="Version "/>
+          <group delimiter=" ">
+            <text variable="genre"/>
+            <text variable="number"/>
+          </group>
+        </group>
+      </else>
+    </choose>
+  </macro>
+  <macro name="series">
+    <group delimiter=" ">
+      <text variable="collection-title"/>
+      <text variable="collection-number"/>
+    </group>
+  </macro>
+  <macro name="pages">
+    <group delimiter="&#160;">
+      <label variable="page" form="short"/>
+      <text variable="page"/>
+    </group>
+  </macro>
+  <macro name="publisher">
+    <group delimiter=", ">
+      <group delimiter=": ">
+        <text variable="publisher-place"/>
+        <text variable="publisher"/>
+      </group>
+      
+    </group>
+  </macro>
+  <macro name="access">
+    <choose>
+      <if variable="DOI">
+        <text variable="DOI" prefix="https://doi.org/"/>
+      </if>
+      <else-if variable="URL">
+        <group delimiter=" ">
+          <text variable="URL"/>
+          <group delimiter=" " prefix="(" suffix=")">
+            <text term="accessed"/>
+            <date variable="accessed" form="text"/>
+          </group>
+        </group>
+      </else-if>
+    </choose>
+  </macro>
+  <macro name="where">
+    <group delimiter="&#160;">
+      <label variable="locator" form="short"/>
+      <text variable="locator"/>
+    </group>
+  </macro>
+  <macro name="year">
+    <choose>
+      <if variable="issued">
+        <date variable="issued"><date-part name="year"/></date>
+      </if>
+      <else>
+        <text term="no date" form="short"/>
+      </else>
+    </choose>
+  </macro>
+  <macro name="who-short">
+    <names variable="author">
+      <name form="short" and="text" delimiter=", " delimiter-precedes-last="never" initialize-with=". "/>
+      <substitute>
+        <names variable="editor"/>
+        <names variable="translator"/>
+        <names variable="director"/>
+        <text variable="title" form="short" font-style="italic"/>
+      </substitute>
+    </names>
+  </macro>
+  <citation et-al-min="3" et-al-use-first="1" disambiguate-add-names="true" disambiguate-add-givenname="true" disambiguate-add-year-suffix="true" collapse="year" after-collapse-delimiter="; " cite-group-delimiter=", ">
+    <layout prefix="(" suffix=")" delimiter="; ">
+      <group delimiter=", ">
+        <text macro="who-short"/>
+        <text macro="year"/>
+        <text macro="where"/>
+      </group>
+    </layout>
+  </citation>
+  <bibliography hanging-indent="true" et-al-min="11" et-al-use-first="10">
+    <sort>
+      <key macro="who"/>
+      <key variable="issued"/>
+      <key variable="title"/>
+    </sort>
+    <layout>
+      <group delimiter=". " suffix=".">
+        <group delimiter=" ">
+          <text macro="who"/>
+          <text macro="year" prefix="(" suffix=")"/>
+        </group>
+        <text macro="title"/>
+        <group delimiter=" ">
+          <choose>
+            <if type="chapter paper-conference entry entry-dictionary entry-encyclopedia" match="any">
+              <text term="in" text-case="capitalize-first"/>
+            </if>
+          </choose>
+          <text macro="within"/>
+        </group>
+        <text macro="publisher"/>
+        <text variable="note"/>
+        <text macro="access"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>

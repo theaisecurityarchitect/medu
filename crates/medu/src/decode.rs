@@ -56,6 +56,8 @@ pub struct Cx<'a> {
     pub styles: Option<&'a Map<String, Value>>,
     /// The title of the document, for where it is shown.
     pub title: Option<&'a str>,
+    /// Whether a bibliography was read already.
+    pub has_sources: bool,
     /// The deepest nesting of elements allowed.
     pub max_depth: usize,
     depth: usize,
@@ -80,6 +82,7 @@ impl<'a> Cx<'a> {
             dropped: 0,
             styles: None,
             title: None,
+            has_sources: false,
             max_depth,
             depth: 0,
             style_room: 64 << 20,

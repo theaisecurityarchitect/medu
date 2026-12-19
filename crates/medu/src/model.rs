@@ -1908,7 +1908,210 @@ object! {
         /// What fills the line between title and page number: dots by default, an empty text for nothing.
         pub fill: Option<Inline>,
     }
-    flatten(style: StyleProps)
+    flatten(style: StyleProps, heading: TitleStyle)
+}
+
+/// How the heading looks that an element brings along: as the styles of the
+/// document say. It is not part of the format.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TitleStyle(pub Option<Box<Heading>>);
+
+impl TitleStyle {
+    fn of(level: u8, cx: &mut Cx) -> Self {
+        let map = json!({ "type": "heading", "text": "", "level": level });
+        match Node::decode(&map, cx) {
+            Some(Node::Heading(h)) => Self(Some(Box::new(h))),
+            _ => Self(None),
+        }
+    }
+}
+
+impl Object for TitleStyle {
+    const NAME: &'static str = "TitleStyle";
+    fn field_names(_: &mut Vec<&'static str>) {}
+    fn set_field(&mut self, _: &str, _: &Value, _: &mut Cx) -> bool {
+        false
+    }
+    fn field_schemas(_: &mut Defs, _: &mut Map<String, Value>) {}
+}
+
+/// Where works that can be cited come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    /// A file handed over, by name, or a `data:` address.
+    File(String),
+    /// Text in the notation of BibTeX.
+    Text(String),
+    /// A work described in the document.
+    Work(Box<crate::bib::Work>),
+}
+
+/// The sources of a document.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Sources(pub Vec<Source>);
+
+impl Sources {
+    fn read(&mut self, v: &Value, cx: &mut Cx) {
+        match v {
+            Value::String(s) if s.trim_start().starts_with(['@', '%']) => {
+                if let Err(e) = crate::bib::bibtex::parse(s) {
+                    cx.error(e, None);
+                }
+                self.0.push(Source::Text(s.clone()));
+            }
+            Value::String(s) => self.0.push(Source::File(s.clone())),
+            Value::Object(_) => {
+                if let Some(work) = crate::bib::Work::decode(v, cx) {
+                    self.0.push(Source::Work(Box::new(work)));
+                }
+            }
+            _ => cx.expected("the name of a file, a work or text in BibTeX", v),
+        }
+    }
+}
+
+impl Decode for Sources {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let mut out = Self::default();
+        match v {
+            Value::Array(items) if items.len() > crate::bib::import::MAX_WORKS => {
+                cx.error("too many works", None);
+                return None;
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    cx.index(i, |cx| out.read(item, cx));
+                }
+            }
+            v => out.read(v, cx),
+        }
+        Some(out)
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let work = crate::bib::Work::schema(defs);
+        let one = json!({ "anyOf": [
+            { "type": "string", "description": "The name of a BibTeX or CSL-JSON file handed over, or text in BibTeX." },
+            work
+        ] });
+        json!({ "anyOf": [one, { "type": "array", "items": one }] })
+    }
+}
+
+object! {
+    /// The list of the works that are cited, and where the works come from. A document has one.
+    pub struct Bibliography {
+        /// The works: names of BibTeX (.bib) or CSL-JSON files handed over, works as objects, or text in BibTeX.
+        pub sources: Sources,
+        /// How works are cited and listed: "numeric", "author-date", "alphanumeric", "notes", or the name of a CSL file handed over.
+        pub citation_style: String = "numeric".to_owned(),
+        /// The title above the list; by default "Bibliography" in the language of the document. An empty text leaves it out.
+        pub title: Option<Inline>,
+        /// The level of this title.
+        pub level: u8 = 1,
+        /// Whether works are listed that are not cited.
+        pub all: bool,
+        /// The space between entries. By default that between paragraphs.
+        pub spacing: Option<Length>,
+        /// A name by which the list can be referenced.
+        pub label: Option<String>,
+    }
+    flatten(style: StyleProps, heading: TitleStyle, serial: Serial)
+    required(sources)
+}
+
+keyword! {
+    /// What a citation shows.
+    pub enum CiteShow { Normal = "normal", Prose = "prose", Author = "author", Year = "year", Full = "full", None = "none" }
+}
+
+keyword! {
+    /// What a place in a work is counted by.
+    pub enum LocatorKind {
+        Page = "page", Chapter = "chapter", Section = "section", Paragraph = "paragraph", Part = "part",
+        Volume = "volume", Figure = "figure", Table = "table", Line = "line", Verse = "verse", Note = "note",
+        Book = "book", Column = "column", Folio = "folio", Issue = "issue", Opus = "opus",
+        Appendix = "appendix", Article = "article", Supplement = "supplement", SubVerbo = "sub-verbo",
+        Timestamp = "timestamp"
+    }
+}
+
+object! {
+    /// A work in a citation.
+    pub struct CiteItem {
+        /// The key of the work.
+        pub key: String,
+        /// The place in the work, such as "12" or "12-14".
+        pub locator: Option<String>,
+        /// What the place is counted by: "page" by default, or "chapter", "section", "figure" and so on.
+        pub locator_kind: LocatorKind,
+        /// Text before it, such as "see".
+        pub prefix: Option<String>,
+        /// Text after it.
+        pub suffix: Option<String>,
+    }
+    required(key)
+}
+
+/// The works of a citation.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CiteItems(pub Vec<CiteItem>);
+
+impl Decode for CiteItems {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let one = |v: &Value, cx: &mut Cx| match v {
+            Value::String(s) => Some(CiteItem {
+                key: s.trim().to_owned(),
+                ..CiteItem::default()
+            }),
+            Value::Object(_) => CiteItem::decode(v, cx),
+            _ => {
+                cx.expected("the key of a work", v);
+                None
+            }
+        };
+        let items: Vec<CiteItem> = match v {
+            Value::Array(items) if items.len() > 1000 => {
+                cx.error("more than 1000 works in one citation", None);
+                return None;
+            }
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| cx.index(i, |cx| one(v, cx)))
+                .collect(),
+            v => one(v, cx).into_iter().collect(),
+        };
+        Some(Self(items))
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let item = CiteItem::schema(defs);
+        json!({ "anyOf": [
+            { "type": "string" }, item,
+            { "type": "array", "items": { "anyOf": [{ "type": "string" }, item] } }
+        ] })
+    }
+}
+
+object! {
+    /// Cites one or more works of the bibliography.
+    pub struct Cite {
+        /// The key of the work, or a list of keys. Instead of a key also an object with "key", "locator", "prefix" and "suffix".
+        pub to: CiteItems,
+        /// The place in the work, such as "12-14".
+        pub locator: Option<String>,
+        /// What the place is counted by: "page" by default, or "chapter", "section", "figure" and so on.
+        pub locator_kind: LocatorKind,
+        /// Text before the citation, such as "see".
+        pub prefix: Option<String>,
+        /// Text after the citation.
+        pub suffix: Option<String>,
+        /// What is shown: as the style says ("normal"), for use in a sentence ("prose": Knuth (1984)), only the "author" or the "year", the "full" entry, or "none" to only list the work.
+        pub show: CiteShow,
+    }
+    flatten(style: StyleProps, serial: Serial)
+    required(to)
 }
 
 object! {
@@ -2200,6 +2403,14 @@ pub enum Node {
     Repeat(Repeat),
     Figure(Figure),
     Ref(Ref),
+    Cite(Cite),
+    /// A citation or entry as it was written, and the anchor at it; made
+    /// while a page is laid out, never read from JSON.
+    Cited(
+        std::sync::Arc<[crate::bib::render::Run]>,
+        Option<std::sync::Arc<str>>,
+    ),
+    Bibliography(Box<Bibliography>),
     Outline(Outline),
     RunningHeading(RunningHeading),
     Quote(Quote),
@@ -2229,6 +2440,8 @@ impl Node {
                 | Self::PageNumber(_)
                 | Self::PageCount(_)
                 | Self::Ref(_)
+                | Self::Cite(_)
+                | Self::Cited(..)
                 | Self::Footnote(_)
                 | Self::Repeat(_)
                 | Self::RunningHeading(_)
@@ -2275,6 +2488,11 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("repeat", "Content repeated across the rest of a line."),
     ("figure", "A figure with a number and a caption."),
     ("ref", "A reference to a labelled element."),
+    ("cite", "A citation of works of the bibliography."),
+    (
+        "bibliography",
+        "The list of works, and where they come from.",
+    ),
     ("outline", "A table of contents or list of figures."),
     ("running_heading", "The heading current on a page."),
     ("quote", "A quotation."),
@@ -2318,6 +2536,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("table_of_contents", "outline"),
     ("contents", "outline"),
     ("reference", "ref"),
+    ("citation", "cite"),
+    ("references", "bibliography"),
     ("blockquote", "quote"),
     ("picture", "image"),
     ("figure-image", "image"),
@@ -2484,6 +2704,10 @@ pub const NOT_FOR_STYLES: &[&str] = &[
     "items",
     "src",
     "tex",
+    "sources",
+    "locator",
+    "prefix",
+    "suffix",
     "path",
     "points",
     "value",
@@ -2634,7 +2858,47 @@ impl Node {
                 Self::Figure(f)
             }
             "ref" => Self::Ref(decode_map(m, cx)),
-            "outline" => Self::Outline(decode_map(m, cx)),
+            "outline" => {
+                let mut o: Outline = decode_map(m, cx);
+                o.heading = TitleStyle::of(1, cx);
+                Self::Outline(o)
+            }
+            "cite" => {
+                let mut c: Cite = decode_map(m, cx);
+                c.serial = Serial(cx.serial());
+                let extra = c.locator.is_some() || c.prefix.is_some() || c.suffix.is_some();
+                match &mut c.to.0[..] {
+                    [one] if extra => {
+                        if c.locator.is_some() {
+                            one.locator.clone_from(&c.locator);
+                            one.locator_kind = c.locator_kind;
+                        }
+                        one.prefix = c.prefix.clone().or(one.prefix.take());
+                        one.suffix = c.suffix.clone().or(one.suffix.take());
+                    }
+                    [_, _, ..] if extra => cx.error(
+                        "\"locator\", \"prefix\" and \"suffix\" belong to one work",
+                        Some("write them into \"to\": [{\"key\": \"a\", \"locator\": \"12\"}, \"b\"]".into()),
+                    ),
+                    [] if m.get("to").is_some_and(Value::is_array) && cx.is_ok() => {
+                        cx.key("to", |cx| cx.error("the citation names no work", None));
+                    }
+                    _ => {}
+                }
+                Self::Cite(c)
+            }
+            "bibliography" => {
+                let mut b: Bibliography = decode_map(m, cx);
+                b.serial = Serial(cx.serial());
+                b.heading = TitleStyle::of(b.level.clamp(1, 6), cx);
+                if std::mem::replace(&mut cx.has_sources, true) {
+                    cx.error(
+                        "a document has one bibliography",
+                        Some("put all sources into the first one".into()),
+                    );
+                }
+                Self::Bibliography(Box::new(b))
+            }
             "running_heading" => Self::RunningHeading(decode_map(m, cx)),
             "quote" => Self::Quote(decode_map(m, cx)),
             "footnote" => {
@@ -2818,6 +3082,8 @@ impl Decode for Node {
             el!("repeat", Repeat);
             el!("figure", Figure);
             el!("ref", Ref);
+            el!("cite", Cite);
+            el!("bibliography", Bibliography);
             el!("outline", Outline);
             el!("running_heading", RunningHeading);
             el!("quote", Quote);

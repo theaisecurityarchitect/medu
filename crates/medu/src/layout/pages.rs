@@ -70,7 +70,12 @@ pub struct NoteInfo {
 fn for_contents(nodes: &[Node]) -> Vec<Node> {
     let mut copy = nodes.to_vec();
     change(&mut copy, &mut |nodes| {
-        nodes.retain(|n| !matches!(n, Node::Footnote(_) | Node::Outline(_)));
+        nodes.retain(|n| {
+            !matches!(
+                n,
+                Node::Footnote(_) | Node::Outline(_) | Node::Cite(_) | Node::Bibliography(_)
+            )
+        });
         for node in nodes {
             match node {
                 Node::Heading(h) => h.serial = model::Serial::default(),
@@ -176,6 +181,19 @@ pub fn word(lang: &str, key: &str) -> &'static str {
     }
 }
 
+/// What the list of works is called, by language.
+pub fn word_for_sources(lang: &str) -> &'static str {
+    match lang.get(..2).unwrap_or("en").to_ascii_lowercase().as_str() {
+        "de" => "Literaturverzeichnis",
+        "fr" => "Bibliographie",
+        "es" => "Bibliografía",
+        "it" | "pt" | "pl" => "Bibliografia",
+        "nl" | "da" => "Bibliografie",
+        "sv" => "Litteraturförteckning",
+        _ => "Bibliography",
+    }
+}
+
 /// What is known about a heading before layout.
 #[derive(Debug, Clone)]
 pub struct HeadingInfo {
@@ -207,6 +225,8 @@ pub struct DocInfo {
     pub footnotes: Vec<NoteInfo>,
     /// Footnotes by the number they were given when the document was read.
     pub footnote_ids: HashMap<u32, u32>,
+    /// The citations and the list of works.
+    pub literature: Option<super::cites::Literature>,
     /// What was odd about the labels, for the warnings.
     pub notes: Vec<String>,
 }
@@ -260,6 +280,11 @@ macro_rules! inside {
                     $f(&$($m)? t.0);
                 }
             }
+            Node::Bibliography(b) => {
+                if let Some(t) = &$($m)? b.title {
+                    $f(&$($m)? t.0);
+                }
+            }
             Node::Stack(s) => {
                 for item in s.items.$iter() {
                     if let model::StackItem::Content(c) = item {
@@ -306,6 +331,8 @@ macro_rules! inside {
             | Node::Code(_)
             | Node::Pieces(_)
             | Node::Ref(_)
+            | Node::Cite(_)
+            | Node::Cited(..)
             | Node::RunningHeading(_)
             | Node::PageNumber(_)
             | Node::PageCount(_) => {}
@@ -395,8 +422,64 @@ pub fn node_id<T>(node: &T) -> usize {
     std::ptr::from_ref(node) as usize
 }
 
+/// The heading over the list of works, unless an empty one was asked for.
+pub fn heading_of_sources(b: &model::Bibliography, lang: &str) -> Option<model::Heading> {
+    let mut heading = b.heading.0.as_deref().cloned().unwrap_or_default();
+    heading.text = match &b.title {
+        Some(title) => title.clone(),
+        None => model::Inline(vec![Node::Text(word_for_sources(lang).to_owned())]),
+    };
+    heading.serial = b.serial;
+    heading.label.clone_from(&b.label);
+    let empty = |n: &Node| matches!(n, Node::Text(t) if t.is_empty());
+    (!heading.text.0.iter().all(empty)).then_some(heading)
+}
+
+/// Writes all citations and the list of works.
+fn cite(
+    doc: &Document,
+    library: &super::cites::Library,
+    info: &mut DocInfo,
+    all: bool,
+) -> Result<()> {
+    let mut cites: Vec<(&model::Cite, Option<usize>)> = Vec::new();
+    let mut noted: HashMap<u32, usize> = HashMap::new();
+    walk(&doc.content.0, &mut |node| match node {
+        Node::Footnote(n) => {
+            if let Some(&id) = info.footnote_ids.get(&n.serial.0) {
+                walk(&n.content.0, &mut |inner| {
+                    if let Node::Cite(c) = inner {
+                        noted.insert(c.serial.0, id as usize + 1);
+                    }
+                });
+            }
+        }
+        Node::Cite(c) => {
+            let own = info
+                .footnote_ids
+                .get(&c.serial.0)
+                .map(|id| *id as usize + 1);
+            cites.push((c, own.or_else(|| noted.get(&c.serial.0).copied())));
+        }
+        _ => {}
+    });
+    let literature = library.write(&cites, all, &mut info.notes)?;
+    for (c, _) in &cites {
+        if let (Some(&id), Some(cited)) = (
+            info.footnote_ids.get(&c.serial.0),
+            literature.cites.get(&c.serial.0),
+        ) && let Some(note) = info.footnotes.get_mut(id as usize)
+        {
+            note.body = vec![Node::Cited(cited.text.clone(), None)];
+        }
+    }
+    info.literature = Some(literature);
+    Ok(())
+}
+
 /// Gathers labels, heading numbers and the outline.
-pub fn analyze(doc: &Document) -> DocInfo {
+/// `in_notes` is whether citations stand in footnotes.
+pub fn analyze(doc: &Document, in_notes: bool) -> DocInfo {
     let mut info = DocInfo {
         lang: doc.style.lang.clone().unwrap_or_else(|| "en".into()),
         ..DocInfo::default()
@@ -406,8 +489,22 @@ pub fn analyze(doc: &Document) -> DocInfo {
     let mut figure_counts: HashMap<String, u64> = HashMap::new();
     let mut index = 0usize;
     let mut equations = 0u64;
+    // Citations that stand in a footnote already.
+    let mut noted: std::collections::HashSet<u32> = std::collections::HashSet::new();
     walk(&doc.content.0, &mut |node| match node {
-        Node::Heading(h) => {
+        Node::Heading(_) | Node::Bibliography(_) => {
+            let own;
+            let h = match node {
+                Node::Heading(h) => h,
+                Node::Bibliography(b) => {
+                    own = heading_of_sources(b, &lang);
+                    match &own {
+                        Some(h) => h,
+                        None => return,
+                    }
+                }
+                _ => return,
+            };
             let level = usize::from(h.level.clamp(1, 6));
             let pattern = h.numbering.as_deref();
             let number = pattern.and_then(|p| counting(&mut info, p)).map(|n| {
@@ -517,7 +614,29 @@ pub fn analyze(doc: &Document) -> DocInfo {
             info.equations
                 .insert(e.serial.0, HeadingInfo { number, anchor });
         }
+        Node::Cite(c)
+            if in_notes
+                && matches!(c.show, model::CiteShow::Normal | model::CiteShow::Prose)
+                && !noted.contains(&c.serial.0)
+                && !info.footnote_ids.contains_key(&c.serial.0) =>
+        {
+            let at = info.footnotes.len();
+            if let Ok(id) = u32::try_from(at) {
+                info.footnote_ids.insert(c.serial.0, id);
+                info.footnotes.push(NoteInfo {
+                    number: (at + 1).to_string(),
+                    anchor: Arc::from(format!("\u{1}note-{at}")),
+                    // It is written when all citations are known.
+                    body: Vec::new(),
+                });
+            }
+        }
         Node::Footnote(n) => {
+            walk(&n.content.0, &mut |inner| {
+                if let Node::Cite(c) = inner {
+                    noted.insert(c.serial.0);
+                }
+            });
             let at = info.footnotes.len();
             if let Ok(id) = u32::try_from(at)
                 && !info.footnote_ids.contains_key(&n.serial.0)
@@ -824,7 +943,24 @@ pub fn layout_document(
     if fonts.fonts().is_empty() {
         return Err(Error::Font("no fonts are available".into()));
     }
-    let info = analyze(doc);
+    let mut notes = Vec::new();
+    let library = super::cites::Library::read(doc, files, &mut notes)?;
+    let mut info = analyze(
+        doc,
+        library
+            .as_ref()
+            .is_some_and(super::cites::Library::in_notes),
+    );
+    info.notes.extend(notes);
+    if let Some(library) = &library {
+        let mut all = false;
+        walk(&doc.content.0, &mut |n| {
+            all |= matches!(n, Node::Bibliography(b) if b.all);
+        });
+        cite(doc, library, &mut info, all)?;
+    }
+    drop(library);
+    let info = info;
     let mut total = 1usize;
     let mut rounds = 0;
     let mut positions = Positions::default();

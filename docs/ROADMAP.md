@@ -48,7 +48,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Quotes, dividers
 - [ ] Counters, numbering patterns in all number systems, document state such as the running chapter in the header
 - [ ] Metadata and document information
-- [ ] Bibliography and citations: BibTeX and JSON sources, CSL styles
+- [x] Bibliography and citations: BibTeX and CSL-JSON sources, works in the document, four own styles, CSL files
 
 ## 5. Drawing and pictures
 - [ ] PNG, JPEG, GIF, WebP, SVG and PDF pages as pictures; fit, scaling, alternative text, colour profiles
