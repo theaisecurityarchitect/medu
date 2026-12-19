@@ -1551,7 +1551,7 @@ pub fn export_pdf(
             };
             let target = match &dest {
                 Destination::Url(url) => {
-                    Target::Action(Action::Link(LinkAction::new(url.to_string())))
+                    Target::Action(Action::Link(LinkAction::new(super::address::ascii(url))))
                 }
                 Destination::Label(label) => match ex.anchors.get(label) {
                     Some((index, pos)) => Target::Destination(KDest::Xyz(XyzDestination::new(

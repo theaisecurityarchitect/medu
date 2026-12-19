@@ -271,9 +271,10 @@ impl Reader<'_> {
                 continue;
             };
             // Most pages have the same as the one before.
-            let all = said(&group.frame, false);
+            let all = said(&group.frame, false, true);
             let is_new = |line: &str| !line.is_empty() && !body.contains(line);
-            if !all.lines().map(plain).any(|l| is_new(&l)) || !seen.insert(all) {
+            let is_said = all.lines().map(plain).any(|l| is_new(&l)) || has_field(&group.frame, 0);
+            if !is_said || !seen.insert(all) {
                 continue;
             }
             let first = self.elements.len();
@@ -321,6 +322,9 @@ impl Reader<'_> {
             if part.is_empty() {
                 break;
             }
+            // What can be filled in is nowhere else.
+            let has_field = part.iter().any(|c| self.has_field(c, depth));
+            is_said |= has_field;
             let is_text = |c: &Child| matches!(c, Child::Words(w) if !w.text.trim().is_empty());
             if !part.iter().any(is_text) {
                 for child in &part {
@@ -331,18 +335,23 @@ impl Reader<'_> {
                 out.append(&mut part);
                 continue;
             }
-            let (mut text, mut counts) = (String::new(), false);
+            let (mut text, mut counts, mut link) = (String::new(), false, None);
             for child in &part {
-                counts |= self.say(child, &mut text, depth);
+                counts |= self.say(child, &mut text, &mut link, depth);
             }
             let text = plain(&text);
             // "Page 1 of 4" says nothing here, but "Page 1, IBAN ..." does.
             let words = text.split(|c: char| !c.is_alphanumeric());
-            let is_count = counts && words.filter(|w| !w.is_empty()).count() <= 2;
+            // Numbers that are not those of pages say something as well.
+            let is_number = |w: &str| w.contains(char::is_numeric);
+            let is_count = counts
+                && !text.contains(is_link)
+                && !words.clone().any(is_number)
+                && words.filter(|w| !w.is_empty()).count() <= 2;
             let is_new = text.contains(char::is_alphanumeric) && !body.contains(&text);
             if is_new && !is_count {
                 is_said = true;
-            } else {
+            } else if !has_field {
                 part.retain(|c| !matches!(c, Child::Words(_) | Child::Element(_)));
             }
             out.append(&mut part);
@@ -352,9 +361,16 @@ impl Reader<'_> {
     }
 
     /// Adds what is said without the numbers of pages. Whether there were any.
-    fn say(&self, child: &Child, out: &mut String, depth: usize) -> bool {
+    fn say<'s>(
+        &'s self,
+        child: &'s Child,
+        out: &mut String,
+        link: &mut Option<&'s str>,
+        depth: usize,
+    ) -> bool {
         match child {
             Child::Words(w) => {
+                leads(w, link, out);
                 if !w.counts {
                     out.push_str(&w.text);
                 }
@@ -364,10 +380,22 @@ impl Reader<'_> {
                 out.push(' ');
                 let mut counts = false;
                 for child in &self.elements[*e].children {
-                    counts |= self.say(child, out, depth + 1);
+                    counts |= self.say(child, out, link, depth + 1);
                 }
                 out.push(' ');
                 counts
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether there is a field in it.
+    fn has_field(&self, child: &Child, depth: usize) -> bool {
+        match child {
+            Child::Field(_) => true,
+            Child::Element(e) if depth < DEPTH => {
+                let mut all = self.elements[*e].children.iter();
+                all.any(|c| self.has_field(c, depth + 1))
             }
             _ => false,
         }
@@ -640,6 +668,8 @@ struct Writer<'a> {
     down: u8,
     /// The places of the notes, and whether a link to them was written.
     notes: HashMap<&'a str, bool>,
+    /// The link that is open around an element.
+    link: Option<u64>,
     clock: Clock,
 }
 
@@ -1068,11 +1098,25 @@ impl<'a> Writer<'a> {
             i += 1;
             // What is not seen needs no link.
             let is_seen = |c: char| !c.is_whitespace() && !matches!(c, '\u{2060}' | '\u{fffc}');
-            let now = match child {
+            let leads = match child {
                 Child::Words(w) if w.ends && link.is_none() && !w.text.contains(is_seen) => None,
-                Child::Words(w) => w.look.link.as_ref().map(|l| l.1),
-                Child::Anchor(_) => link,
+                Child::Words(w) => w.look.link.as_ref(),
+                // A box within a link is part of it.
+                Child::Element(e) if !is_open && self.inline[*e] => {
+                    let after = children[i..]
+                        .iter()
+                        .find(|c| !matches!(c, Child::Anchor(_)));
+                    let is_alone = !(self.is_box(Some(child)) && self.is_box(after));
+                    let mut found = None;
+                    let is_one = is_alone && self.is_linked(*e, &mut found, 0);
+                    found.filter(|_| is_one)
+                }
                 _ => None,
+            };
+            let now = match child {
+                Child::Anchor(_) => link,
+                // The link is open already around all of this.
+                _ => leads.map(|l| l.1).filter(|id| self.link != Some(*id)),
             };
             if matches!(child, Child::Words(w) if !w.ends && !w.text.contains(is_seen)
                 && now != link && now.is_some())
@@ -1090,15 +1134,19 @@ impl<'a> Writer<'a> {
                 if link.take().is_some() {
                     self.out.push_str("</a>");
                 }
-                if let Child::Words(w) = child
-                    && now.is_some()
-                    && let Some((to, id)) = &w.look.link
+                if now.is_some()
+                    && let Some((to, id)) = leads
                     && let Some(address) = self.address(to)
                 {
                     let back = self.back(to);
                     let _ = write!(self.out, "<a href=\"{address}\"{back}>");
                     link = Some(*id);
                 }
+            }
+            // Links do not lie within each other.
+            let outer_link = self.link;
+            if matches!(child, Child::Element(_)) && link.is_some() {
+                self.link = link;
             }
             match child {
                 Child::Anchor(label) => {
@@ -1160,6 +1208,7 @@ impl<'a> Writer<'a> {
                             self.out.push_str("</span>");
                             is_open = false;
                         }
+                        self.link = outer_link;
                         continue;
                     }
                     // A formula and its number stand beside each other.
@@ -1179,11 +1228,32 @@ impl<'a> Writer<'a> {
                     }
                 }
             }
+            self.link = outer_link;
         }
         if link.is_some() {
             self.out.push_str("</a>");
         }
         Ok(())
+    }
+
+    /// Whether all text of an element belongs to one link.
+    fn is_linked(
+        &self,
+        at: usize,
+        link: &mut Option<&'a (Destination, u64)>,
+        depth: usize,
+    ) -> bool {
+        let elements = self.elements;
+        elements[at].children.iter().all(|child| match child {
+            Child::Words(w) if w.text.trim().is_empty() => true,
+            Child::Words(w) => match &w.look.link {
+                Some(one) => link.get_or_insert(one).1 == one.1,
+                None => false,
+            },
+            Child::Element(e) => depth < DEPTH && self.is_linked(*e, link, depth + 1),
+            Child::Drawing(_) | Child::Anchor(_) => true,
+            Child::Field(_) => false,
+        })
     }
 
     /// What a link has if it leads to a note: a name for the way back.
@@ -1855,7 +1925,9 @@ pub fn export_html(
     }
     let mut body: HashSet<String> = HashSet::new();
     for page in &layout.pages {
-        for line in said(&page.frame, true).lines().map(plain) {
+        // What stands there with a link says more than what stands there without.
+        let all = [false, true].map(|links| said(&page.frame, true, links));
+        for line in all.iter().flat_map(|a| a.lines()).map(plain) {
             // A heading is the same without its number.
             let rest = line
                 .split_once(' ')
@@ -1910,6 +1982,7 @@ pub fn export_html(
         forced,
         down: u8::from(has_title),
         notes,
+        link: None,
         clock,
     };
     writer.margin(HEADER, "header", &base)?;
@@ -1992,25 +2065,57 @@ fn margin_of(page: &Page, kind: ArtifactKind) -> Option<&Group> {
     find(&page.frame, &Role::Artifact(kind), 0)
 }
 
+/// The sign before an address in what is said. No text holds it.
+fn is_link(c: char) -> bool {
+    c == '\u{1}'
+}
+
+/// Adds where a link leads, once for each link.
+fn leads<'w>(words: &'w Words, before: &mut Option<&'w str>, out: &mut String) {
+    let now = match &words.look.link {
+        Some((Destination::Url(url), _)) => Some(&**url),
+        _ => None,
+    };
+    if now != *before
+        && let Some(url) = now
+    {
+        let _ = write!(out, "\u{1}{url}\u{1}");
+    }
+    *before = now;
+}
+
 /// The text of all paragraphs, each on a line of its own, without what stands
 /// above and below the text of the page, or without the numbers of pages.
-fn said(frame: &Frame, is_body: bool) -> String {
-    fn add(frame: &Frame, is_body: bool, out: &mut String, depth: usize) {
+/// `links` adds where links lead.
+fn said(frame: &Frame, is_body: bool, links: bool) -> String {
+    fn add<'f>(
+        frame: &'f Frame,
+        is_body: bool,
+        mut link: Option<&mut Option<&'f str>>,
+        out: &mut String,
+        depth: usize,
+    ) {
         for (_, item) in &frame.items {
             match item {
                 Item::Group(g)
                     if depth < DEPTH
                         && !g.tags.iter().any(|t| matches!(t.role, Role::Artifact(_))) =>
                 {
-                    add(&g.frame, is_body, out, depth + 1);
+                    add(&g.frame, is_body, link.as_deref_mut(), out, depth + 1);
                 }
                 Item::Words(w) => {
+                    if let Some(link) = &mut link {
+                        leads(w, link, out);
+                    }
                     // Lines of one paragraph belong together.
                     if is_body || !w.counts {
                         out.push_str(&w.text.replace('\n', " "));
                     }
                     if w.ends {
                         out.push('\n');
+                        if let Some(link) = &mut link {
+                            **link = None;
+                        }
                     }
                 }
                 _ => {}
@@ -2018,8 +2123,17 @@ fn said(frame: &Frame, is_body: bool) -> String {
         }
     }
     let mut out = String::new();
-    add(frame, is_body, &mut out, 0);
+    add(frame, is_body, links.then_some(&mut None), &mut out, 0);
     out
+}
+
+/// Whether something can be filled in there.
+fn has_field(frame: &Frame, depth: usize) -> bool {
+    frame.items.iter().any(|(_, item)| match item {
+        Item::Field(_) => true,
+        Item::Group(g) if depth < DEPTH => has_field(&g.frame, depth + 1),
+        _ => false,
+    })
 }
 
 /// A text with one space between words, and without signs nobody sees.

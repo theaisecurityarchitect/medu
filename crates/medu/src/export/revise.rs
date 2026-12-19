@@ -421,8 +421,10 @@ impl<'a> Revision<'a> {
             spots.dedup();
             // Two numbers for one place would be refused here as well.
             let mut read = BTreeMap::new();
+            let mut left = super::sound::MAX_UNPACKED;
             for (place, id) in &spots {
-                let part = super::sound::part(pdf.get(*place..end_of(*place))?, *id)?;
+                let whole = pdf.get(*place..end_of(*place))?;
+                let part = super::sound::part(whole, *id, &mut left)?;
                 if known.get(id) == Some(&Some(*place)) {
                     read.insert(*id, part);
                 }

@@ -36,6 +36,41 @@ fn render_writes_a_pdf() {
 }
 
 #[test]
+fn a_signed_file_is_not_written_over() {
+    let input = write("sign.json", r#"{"medu":1,"content":["Hello"]}"#);
+    let pdf = scratch("sign.pdf").to_string_lossy().into_owned();
+    assert_eq!(medu(&["render", &input, "-o", &pdf]).status.code(), Some(0));
+    let key = write("sign-key.pem", "none");
+    let output = scratch("signed.pdf");
+    let folder = output.parent().unwrap().to_string_lossy().into_owned();
+    let output = output.to_string_lossy().into_owned();
+    for question in [output.clone(), format!("{folder}/./Signed.pdf")] {
+        let out = medu(&[
+            "sign",
+            &pdf,
+            "-o",
+            &output,
+            "--key",
+            &key,
+            "--certificates",
+            &key,
+            "--time-request",
+            &question,
+        ]);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(said.contains("another file than -o"), "{said}");
+    }
+    // A missing file needs no long explanation.
+    let out = medu(&["render", "/no/such/file.json", "-o", &output]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        said.starts_with("medu: cannot open") && !said.contains("Usage"),
+        "{said}"
+    );
+}
+
+#[test]
 fn render_to_standard_output() {
     let input = write("stdout.json", r#"{"medu":1,"content":["Hello"]}"#);
     let out = medu(&["render", &input, "-o", "-"]);

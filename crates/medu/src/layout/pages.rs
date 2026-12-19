@@ -521,7 +521,9 @@ pub fn phrases(nodes: &[Node]) -> Vec<String> {
             }
             line(&nodes[start..i], out, left);
             start = i + 1;
-            if !matches!(node, Node::Hide(_)) {
+            if matches!(node, Node::Code(_)) {
+                line(std::slice::from_ref(node), out, left);
+            } else if !matches!(node, Node::Hide(_)) {
                 inside!(node, |nodes: &Vec<Node>| add(nodes, out, left), iter);
             }
         }

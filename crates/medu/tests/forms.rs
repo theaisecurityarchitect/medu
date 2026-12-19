@@ -68,7 +68,7 @@ fn fields_can_be_filled_in() {
         "{pay}"
     );
     assert!(pdf.contains("/a#20b "));
-    assert!(part(&pdf, "/T(land)").contains("/Opt[(A)[(d)(D)]]/I[1]/V(d)"));
+    assert!(part(&pdf, "/T(land)").contains("/Opt[[(A)(A)][(d)(D)]]/I[1]/V(d)"));
     // The header is on both pages, and both are one field.
     assert_eq!(part(&pdf, "/T(head)").matches(" 0 R").count(), 2);
     assert_eq!(pdf.matches("/Subtype/Widget").count(), 10);

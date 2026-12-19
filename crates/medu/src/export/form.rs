@@ -67,8 +67,11 @@ fn about(field: &Field, shown: &Placed, chosen: Option<String>) -> String {
                 flags |= 1 << 17 | u32::from(field.editable) << 18;
             }
             out.push_str("/FT/Ch/Opt[");
+            // Some programs read the list by its first entry, so all are
+            // written in the same way.
+            let is_plain = field.options.iter().all(|o| o.value == o.text);
             for option in &field.options {
-                if option.value == option.text {
+                if is_plain {
                     out.push_str(&text(&option.text));
                 } else {
                     let _ = write!(out, "[{}{}]", text(&option.value), text(&option.text));

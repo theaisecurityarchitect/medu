@@ -34,6 +34,8 @@ const PLACES: usize = 1024;
 const FAIR: f64 = 0.2;
 /// How much of a paint has to have a colour for that to count.
 const PAINTED: f64 = 0.1;
+/// The same for one column of a text whose colour changes on the way.
+const STRIPED: f64 = 0.4;
 /// How long a part of a text is that counts on its own, in font sizes, and how
 /// many letters a text has at least that is looked at for such parts.
 const STRETCH: f64 = 4.0;
@@ -302,6 +304,11 @@ const COLUMNS: usize = 24;
 const ROWS: usize = 4;
 const EVERY: Cells = (1 << (COLUMNS * ROWS)) - 1;
 
+/// Columns of the box of a text, one bit for each, and what it is painted with
+/// there.
+type Stripe = (u32, Vec<Parts>);
+const ALL_COLUMNS: u32 = (1 << COLUMNS) - 1;
+
 /// How much of each cell is covered, from 0 to 1.
 type Shares = [f64; COLUMNS * ROWS];
 
@@ -548,6 +555,34 @@ impl Shown {
         }
         longest.max(gap + all.to.x - self.area.to.x)
     }
+
+    /// Adds what of a part is in some columns, and gives how much that is.
+    fn add_in(&mut self, part: Area, columns: u32) -> f64 {
+        let area = self.area;
+        let mut size = 0.0;
+        let mut one = |part: Area| {
+            self.add(part);
+            size += area.weight(part);
+        };
+        if columns == ALL_COLUMNS {
+            one(part);
+            return size;
+        }
+        let (mut first, mut left) = (0, columns);
+        while left != 0 {
+            let skip = left.trailing_zeros();
+            let run = (left >> skip).trailing_ones();
+            (first, left) = (first + skip as usize, left >> skip >> run);
+            let end = first + run as usize;
+            let x = |i| edge(area.from.x, area.to.x, i, COLUMNS);
+            one(Area {
+                from: Point::new(part.from.x.max(x(first)), part.from.y),
+                to: Point::new(part.to.x.min(x(end)), part.to.y),
+            });
+            first = end;
+        }
+        size
+    }
 }
 
 /// Adds what something covers to what others of its colour do. Gives the cells
@@ -753,6 +788,8 @@ struct Seen<'p> {
 struct Asked<'a, 'p> {
     run: &'p TextRun,
     paints: &'a [Parts],
+    /// The same for its columns, as a gradient may change on the way.
+    stripes: &'a [Stripe],
     view: &'a View<'p>,
     own: Own,
     /// The box of it on the page.
@@ -1756,11 +1793,16 @@ impl<'p> Search<'p> {
     /// Whether a paint can be told from a ground, or from some ground if that
     /// is not known.
     fn tells(&self, paint: &Parts, view: &View<'_>, ground: Option<Rgba>) -> bool {
+        self.share_told(paint, view, ground) >= PAINTED
+    }
+
+    /// How much of a paint can be told from it.
+    fn share_told(&self, paint: &Parts, view: &View<'_>, ground: Option<Rgba>) -> f64 {
         let on = |color: Rgba, ground: Rgba| {
             let now = composite(mode_of(view.mix), multiplied(color), ground);
             now.iter().zip(ground).any(|(a, b)| (a - b).abs() > APART)
         };
-        let part = paint.share(|color| {
+        paint.share(|color| {
             let [r, g, b, a] = color.to_rgba();
             let color = [r, g, b, a * view.opacity as f32];
             f64::from(color[3]) > FAINT
@@ -1771,8 +1813,7 @@ impl<'p> Search<'p> {
                         on(color, [one(0), one(1), one(2), 1.0])
                     }),
                 }
-        });
-        part >= PAINTED
+        })
     }
 
     fn text(&mut self, run: &'p TextRun, ts: Transform, view: &View<'p>) {
@@ -1789,7 +1830,7 @@ impl<'p> Search<'p> {
         });
         let paints: Vec<Parts> = std::iter::once(&run.fill)
             .chain(stroke.map(|s| &s.paint))
-            .map(|paint| Parts::on(paint, run, ts, self.size))
+            .map(|paint| Parts::on(paint, run, ts, self.size, None))
             .collect();
         if !self.may(paints.iter().map(Parts::cost).sum()) {
             return;
@@ -1800,7 +1841,7 @@ impl<'p> Search<'p> {
         } else if !on_page.touches(view.seen) {
             Some((Why::CutOff, false))
         } else if let Some(own) = own {
-            self.hidden(run, view, &paints, own, on_page)
+            self.hidden(run, ts, view, &paints, own, on_page)
         } else {
             Some((Why::Small, false))
         };
@@ -1830,6 +1871,7 @@ impl<'p> Search<'p> {
     fn hidden(
         &mut self,
         run: &'p TextRun,
+        ts: Transform,
         view: &View<'p>,
         paints: &[Parts],
         own: Own,
@@ -1900,9 +1942,11 @@ impl<'p> Search<'p> {
         } else {
             STRETCH * run.size
         };
+        let stripes = self.stripes(run, ts, area, paints);
         let asked = Asked {
             run,
             paints,
+            stripes: &stripes,
             view,
             own,
             on_page,
@@ -1952,13 +1996,59 @@ impl<'p> Search<'p> {
         Some((why, is_part))
     }
 
+    /// What a text is painted with in each of its columns.
+    fn stripes(
+        &mut self,
+        run: &TextRun,
+        ts: Transform,
+        area: Area,
+        paints: &[Parts],
+    ) -> Vec<Stripe> {
+        let stroke = run.stroke.as_ref().map(|s| &s.paint);
+        let all = || std::iter::once(&run.fill).chain(stroke).take(paints.len());
+        if all().all(|p| one_color(p).is_some()) || !self.may(COLUMNS * Parts::SPOTS * ROWS) {
+            return vec![(ALL_COLUMNS, paints.to_vec())];
+        }
+        let mut out: Vec<Stripe> = Vec::new();
+        for column in 0..COLUMNS {
+            let part = Area {
+                from: area.cells(0, column, column + 1).from,
+                to: area.cells(ROWS - 1, column, column + 1).to,
+            };
+            let here: Vec<Parts> = all()
+                .map(|p| Parts::on(p, run, ts, self.size, Some(part)))
+                .collect();
+            if !self.may(here.iter().map(Parts::cost).sum()) {
+                return vec![(ALL_COLUMNS, paints.to_vec())];
+            }
+            match out.iter_mut().find(|(_, known)| *known == here) {
+                Some((columns, _)) => *columns |= 1 << column,
+                None => out.push((1 << column, here)),
+            }
+        }
+        out
+    }
+
     /// Whether a text has the colours of what is behind it, and whether only a
     /// part of it has. Once that was asked too often the answer is no, and a
     /// note says so.
     fn is_lost(&mut self, asked: &Asked<'_, 'p>) -> Option<(Why, bool)> {
-        let Asked { paints, view, .. } = *asked;
+        let Asked {
+            paints,
+            stripes,
+            view,
+            ..
+        } = *asked;
         // Mostly a text differs from all there is on a page.
-        let differs = |c: &Rgba| paints.iter().any(|p| self.tells(p, view, Some(*c)));
+        let differs = |c: &Rgba| {
+            let mut all = stripes.iter();
+            all.all(|(columns, paints)| {
+                let is_all = *columns == ALL_COLUMNS;
+                let least = if is_all { PAINTED } else { STRIPED };
+                let mut paints = paints.iter();
+                paints.any(|p| self.share_told(p, view, Some(*c)) >= least)
+            })
+        };
         if self
             .colors
             .as_ref()
@@ -1996,6 +2086,33 @@ impl<'p> Search<'p> {
         (!on_text).then_some(found)
     }
 
+    /// In which columns a piece of a text differs from what is behind it, and
+    /// whether something else than the paper is there where it does not.
+    fn columns_told(
+        &mut self,
+        painted: &[Ground<'_>],
+        behind: &[usize],
+        lights: &HashMap<usize, f32>,
+        stripes: &[Stripe],
+        view: &View<'_>,
+    ) -> (u32, bool) {
+        let (mut told, mut on_ground) = (0, false);
+        for (columns, paints) in stripes {
+            let least = if *columns == ALL_COLUMNS {
+                PAINTED
+            } else {
+                STRIPED
+            };
+            let (tells, other) = self.piece_tells(painted, behind, lights, paints, least, view);
+            if tells {
+                told |= columns;
+            } else {
+                on_ground |= other;
+            }
+        }
+        (told, on_ground)
+    }
+
     /// Whether a piece of a text differs from what is behind it, and whether
     /// something else than the paper is there. The last thing covers all below
     /// it, or the paper is seen.
@@ -2005,6 +2122,7 @@ impl<'p> Search<'p> {
         behind: &[usize],
         lights: &HashMap<usize, f32>,
         paints: &[Parts],
+        least: f64,
         view: &View<'_>,
     ) -> (bool, bool) {
         let on_paper = behind.last().is_none_or(|i| !painted[*i].is_opaque);
@@ -2072,7 +2190,7 @@ impl<'p> Search<'p> {
                 let with = shown(color.to_rgba());
                 with.iter().zip(without).any(|(a, b)| (a - b).abs() > APART)
             };
-            if paints.iter().any(|p| p.share(tells) >= PAINTED) {
+            if paints.iter().any(|p| p.share(tells) >= least) {
                 seen += part;
             }
             on_ground |= !paper.is_empty()
@@ -2085,7 +2203,7 @@ impl<'p> Search<'p> {
 
     fn compared(&mut self, painted: &[Ground<'_>], asked: &Asked<'_, '_>) -> Option<(Why, bool)> {
         let Asked {
-            paints,
+            stripes,
             view,
             own,
             area,
@@ -2146,7 +2264,7 @@ impl<'p> Search<'p> {
                 return None;
             }
             // Pieces with the same things above them look the same.
-            let mut known: Option<(Vec<usize>, bool)> = None;
+            let mut known: Option<(Vec<usize>, u32)> = None;
             for (there, cells) in [(there, cells), (area, filled)] {
                 if cells == 0 {
                     continue;
@@ -2192,15 +2310,14 @@ impl<'p> Search<'p> {
                         Some((same, tells)) if *same == behind => *tells,
                         _ => {
                             let (tells, other) =
-                                self.piece_tells(painted, &behind, &lights, paints, view);
-                            on_ground |= other && !tells;
+                                self.columns_told(painted, &behind, &lights, stripes, view);
+                            on_ground |= other;
                             known = Some((behind, tells));
                             tells
                         }
                     };
-                    if tells {
-                        seen += size;
-                        inside.iter().for_each(|a| shown.add(*a));
+                    for a in inside {
+                        seen += shown.add_in(a, tells);
                     }
                 }
                 rest = next;
@@ -2216,21 +2333,19 @@ impl<'p> Search<'p> {
                 return None;
             }
         }
-        let mut known: Option<(Vec<usize>, bool)> = None;
+        let mut known: Option<(Vec<usize>, u32)> = None;
         for (piece, behind) in rest {
             let tells = match &known {
                 Some((same, tells)) if *same == behind => *tells,
                 _ => {
-                    let (tells, other) = self.piece_tells(painted, &behind, &lights, paints, view);
-                    on_ground |= other && !tells;
+                    let (tells, other) =
+                        self.columns_told(painted, &behind, &lights, stripes, view);
+                    on_ground |= other;
                     known = Some((behind, tells));
                     tells
                 }
             };
-            if tells {
-                seen += area.weight(piece);
-                shown.add(piece);
-            }
+            seen += shown.add_in(piece, tells);
         }
         let why = if on_ground { Why::Ground } else { Why::Paper };
         let is_part = seen >= enough;
@@ -2378,6 +2493,7 @@ fn least_scale(ts: Transform) -> f64 {
 
 /// The colours of a paint and how much of it each has, from 0 to 1. `None`
 /// stands for what was not looked at, and counts as if it were as asked.
+#[derive(Clone, PartialEq)]
 struct Parts {
     all: Vec<(f64, Option<Color>)>,
     /// How many more things in tiles are looked at.
@@ -2387,6 +2503,8 @@ struct Parts {
 impl Parts {
     /// How many things in tiles are looked at for a paint.
     const THINGS: usize = 1000;
+    /// At how many places from left to right one column is looked at.
+    const SPOTS: usize = 4;
 
     fn of(paint: &Paint) -> Self {
         let mut parts = Self {
@@ -2397,13 +2515,15 @@ impl Parts {
         parts
     }
 
-    /// Those that are on the letters of a text, as far as that can be told.
-    fn on(paint: &Paint, run: &TextRun, ts: Transform, page: Size) -> Self {
+    /// Those that are on the letters of a text, or on those in one part of it,
+    /// as far as that can be told.
+    fn on(paint: &Paint, run: &TextRun, ts: Transform, page: Size, part: Option<Area>) -> Self {
         let mut parts = Self {
             all: Vec::new(),
             left: Self::THINGS,
         };
-        if matches!(paint, Paint::Solid(_) | Paint::Pattern(..)) {
+        if matches!(paint, Paint::Solid(_)) || part.is_none() && matches!(paint, Paint::Pattern(..))
+        {
             parts.paint(paint, 1.0, 0);
             return parts;
         }
@@ -2413,7 +2533,9 @@ impl Parts {
             origin: Point::ZERO,
             own: (Point::new(0.0, -run.size), Size::new(run.width(), run.size)),
         };
-        let area = ink_area(run);
+        let area = part.unwrap_or(ink_area(run));
+        let columns = part.map_or(COLUMNS, |_| Self::SPOTS);
+        let wide = Transform::scale(columns as f64 / COLUMNS as f64, 1.0);
         let brush = brush_of(paint, &canvas);
         match &brush {
             Brush::Own { ts, tile } => {
@@ -2447,7 +2569,7 @@ impl Parts {
                     }
                 }
             }
-            _ => match colors_in(&brush, area.grid(), COLUMNS, ROWS) {
+            _ => match colors_in(&brush, wide.pre_concat(area.grid()), columns, ROWS) {
                 Some(colors) => {
                     let each = 1.0 / colors.len() as f64;
                     for [r, g, b, a] in colors {

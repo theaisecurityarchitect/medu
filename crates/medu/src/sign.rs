@@ -624,9 +624,18 @@ pub fn sign_encrypted(
             return Err("the file is signed already; encrypting it would break that".into());
         }
     }
-    let standard = b"pdfaid:part";
-    if pdf.windows(standard.len()).any(|w| w == standard) {
+    // Texts cannot look like this, since the sign at its front is written in
+    // another way there.
+    let standard = b"<pdfaid:part>";
+    let known = file
+        .catalog()
+        .and_then(|root| file.leads_to(root, "Metadata"))
+        .and_then(|id| file.part(id));
+    if known.is_some_and(|a| a.windows(standard.len()).any(|w| w == standard)) {
         return Err("PDF/A files cannot be encrypted".into());
+    }
+    if !pdf.starts_with(b"%PDF-1.7") && !pdf.starts_with(b"%PDF-2") {
+        return Err("an encrypted file needs PDF 1.7 or 2.0".into());
     }
     let blank = prepare(&mut file, signer, about)?;
     let is_new = pdf.starts_with(b"%PDF-2");

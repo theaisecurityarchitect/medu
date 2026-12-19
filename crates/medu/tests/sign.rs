@@ -486,7 +486,7 @@ fn files_that_programs_show_in_different_ways_are_not_signed() {
          /Resources<</XObject<</x 7 0 R>>>>>>",
         "<</Fields[5 0 R]>>",
         "<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(1)/Rect[0 0 9 9]/F 4/AP<</N 7 0 R>>>>",
-        "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4\
+        "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4/Border[0 0 0]\
          /A<</S/URI/URI(https://example.com)>>>>",
         "<</Subtype/Form/BBox[0 0 9 9]/Length 1>>\nstream\nq\nendstream",
         "<</Type/Page/Parent 2 0 R/MediaBox[0 0 90 90]>>",
@@ -532,7 +532,30 @@ fn files_that_programs_show_in_different_ways_are_not_signed() {
         (5, "https://example.com", "javascript:app.alert\\(1\\)"),
         (5, "https://example.com", "file:///x"),
         (5, "/S/URI/URI(https://example.com)", "/S/Launch/F(x)"),
+        (5, "https://example.com", "https://ex\\141mple.com"),
+        (5, "(https://example.com)", "<68747470733A2F2F612E62>"),
         (6, "/Subtype/Form", "/Subtype/PS"),
+        // Lines around links, and layers and colours for paper only.
+        (5, "/Border[0 0 0]", ""),
+        (5, "/Border[0 0 0]", "/Border[0 0 40]"),
+        (5, "/Border[0 0 0]", "/Border[0 0 0]/BS<</W 60>>"),
+        (6, "/Subtype/Form", "/Subtype/Form/Y<</Type/OCG/Usage<<>>>>"),
+        (6, "/Subtype/Form", "/Subtype/Form/Y<</TR 8 0 R>>"),
+        (6, "/Subtype/Form", "/Subtype/Form/Y<</BG 8 0 R>>"),
+        (
+            6,
+            "/Subtype/Form",
+            "/Subtype/Form/Y[/Separation/None/DeviceRGB 8 0 R]",
+        ),
+        // Streams that programs cannot unpack, or only some can.
+        (6, "/Length", "/Filter/FlateDecode/Length"),
+        (6, "/Length", "/Filter/DCTDecode/Length"),
+        (6, "/Length", "/Filter/Unknown/Length"),
+        (6, "/Length", "/Filter[/Crypt]/Length"),
+        (6, "/Length", "/DecodeParms<<>>/Length"),
+        // A box to tick whose look does not go with its value.
+        (4, "/AP<</N 7 0 R>>", "/AP<</N<</Off 7 0 R/On 7 0 R>>>>"),
+        (4, "/AP<</N 7 0 R>>", "/AP<</N 7 0 R>>/AS/On"),
     ] {
         let mut parts = good.to_vec();
         let changed = parts[i].replace(from, to);
@@ -540,11 +563,50 @@ fn files_that_programs_show_in_different_ways_are_not_signed() {
         parts[i] = &changed;
         assert!(sign(&parts).is_err(), "{from} -> {to}");
     }
+    let button = |value: &str, state: &str| {
+        let mut parts = good.to_vec();
+        let part = format!(
+            "<</Type/Annot/Subtype/Widget/FT/Btn/T(a){value}{state}/Rect[0 0 9 9]/F 4\
+             /AP<</N<</Off 7 0 R/On 7 0 R>>>>>>"
+        );
+        parts[4] = &part;
+        sign(&parts).is_ok()
+    };
+    for (value, state, is_good) in [
+        ("/V/On", "/AS/On", true),
+        ("/V/Off", "/AS/Off", true),
+        ("", "/AS/Off", true),
+        ("", "/AS/On", false),
+        ("/V/On", "/AS/Off", false),
+        ("/V/Off", "/AS/On", false),
+        ("/V/On", "/AS/Other", false),
+        ("/V/On", "", false),
+    ] {
+        assert_eq!(button(value, state), is_good, "{value}{state}");
+    }
     // The word that says what it does is kept somewhere else.
     let mut more = parts.to_vec();
-    more[5] = "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4/A<</S 9 0 R/F(x)>>>>";
+    more[5] = "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/F 4/Border[0 0 0]/A<</S 9 0 R/F(x)>>>>";
     more[8] = "/Launch";
     assert!(sign(&more).is_err());
+}
+
+/// What people write in addresses cannot be signed only if it is in ASCII.
+#[test]
+fn links_with_other_letters_can_be_signed() {
+    let link = |to: &str| json!([[{ "type": "link", "to": to, "text": "there" }]]);
+    for (to, written) in [
+        (
+            "https://www.münchen.de/Straße (1)".replace(' ', "%20"),
+            "(https://www.xn--mnchen-3ya.de/Stra%C3%9Fe%20(1))",
+        ),
+        ("mailto:jörg@x.de".into(), "(mailto:j%C3%B6rg@x.de)"),
+        ("HTTP://a.example/:)".into(), "(http://a.example/:\\))"),
+    ] {
+        let pdf = render(json!({}), link(&to));
+        assert!(find(&pdf, written.as_bytes()).is_some(), "{to}");
+        sign(&pdf, &signers()[1].0, &about(None)).unwrap();
+    }
 }
 
 #[test]
@@ -672,6 +734,14 @@ fn a_file_is_signed_and_encrypted_at_once() {
     // What is signed cannot be encrypted any more, nor can an archive.
     let signed = sign(&pdf, signer, &about).unwrap();
     assert!(sign_encrypted(&signed, signer, &about, &setup).is_err());
+    let refused = |pdf: &[u8]| sign_encrypted(pdf, signer, &about, &setup).unwrap_err();
     let archive = render(json!({ "standard": "a-2b" }), json!(["Text"]));
-    assert!(sign_encrypted(&archive, signer, &about, &setup).is_err());
+    assert!(refused(&archive).contains("PDF/A"));
+    let old = render(json!({ "version": "1.4" }), json!(["Text"]));
+    assert!(refused(&old).contains("needs PDF 1.7"));
+    // A title does not make it one.
+    let doc =
+        json!({ "medu": 1, "info": { "title": "What <pdfaid:part> means" }, "content": ["Text"] });
+    let pdf = medu::render_pdf(&doc.to_string(), &FontBook::new(), &Limits::default());
+    assert!(sign_encrypted(&pdf.unwrap().pdf, signer, &about, &setup).is_ok());
 }

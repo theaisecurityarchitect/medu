@@ -1,5 +1,6 @@
 //! Output formats.
 
+mod address;
 pub(crate) mod draw;
 pub mod einvoice;
 #[cfg(feature = "encryption")]

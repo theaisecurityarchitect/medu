@@ -174,7 +174,9 @@ letters or digits; `cjk-latin-spacing` switches it off. Text runs in rows, not
 in columns from top to bottom.
 
 A link leads to a label in the document, or to an `http`, `https`, `mailto`
-or `tel` address. Nothing else leaves the document. From outside, the place of
+or `tel` address. Nothing else leaves the document. An address may hold letters
+such as `ü`; in the PDF they are written the way all programs read them
+(`xn--mnchen-3ya.de`, `%C3%BC`). From outside, the place of
 a label is reached by its name, as in `report.pdf#intro`, in readers that know
 this.
 

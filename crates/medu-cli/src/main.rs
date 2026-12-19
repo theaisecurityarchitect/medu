@@ -513,6 +513,23 @@ fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Whether two names stand for one file. Files that are not there yet are told
+/// apart by their folders and names.
+fn is_same(a: &str, b: &str) -> bool {
+    let place = |name: &str| {
+        let path = std::path::Path::new(name);
+        if let Ok(whole) = path.canonicalize() {
+            return Some(whole);
+        }
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let folder = folder.unwrap_or(std::path::Path::new("."));
+        Some(folder.canonicalize().ok()?.join(path.file_name()?))
+    };
+    // On many computers small and capital letters make no difference.
+    let place = |name: &str| place(name).map(|p| p.to_string_lossy().to_lowercase());
+    a == b || a != "-" && b != "-" && place(a).is_some_and(|a| Some(a) == place(b))
+}
+
 /// Whether a sign could do something to a terminal: move, colour or hide text,
 /// or turn its direction.
 fn acts(c: char) -> bool {
@@ -781,6 +798,13 @@ fn run() -> Result<ExitCode, String> {
             };
             let pdf = read_input(&need(&args.input, "a PDF")?)?;
             let output = need(&args.output, "-o <output.pdf>")?;
+            if args
+                .time_request
+                .as_ref()
+                .is_some_and(|p| is_same(p, &output))
+            {
+                return Err("--time-request needs another file than -o".into());
+            }
             let text = |path: String| {
                 String::from_utf8(read_input(&path)?)
                     .map_err(|_| format!("{path} is not a PEM file"))
@@ -820,10 +844,12 @@ fn run() -> Result<ExitCode, String> {
                 });
             match signed {
                 Ok((pdf, request)) => {
-                    write_output(&output, &pdf)?;
+                    // The question goes first: without it the signed file
+                    // would wait for a time that nobody can ask for.
                     if let (Some(path), Some(request)) = (&args.time_request, request) {
                         write_output(path, &request)?;
                     }
+                    write_output(&output, &pdf)?;
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
@@ -864,7 +890,13 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("medu: {}\n\n{USAGE}", shown(&message));
+            // How Medu is used does not help with a file that is missing.
+            let usage = if message.starts_with("cannot ") {
+                String::new()
+            } else {
+                format!("\n\n{USAGE}")
+            };
+            eprintln!("medu: {}{usage}", shown(&message));
             ExitCode::from(2)
         }
     }

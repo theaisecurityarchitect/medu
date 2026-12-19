@@ -278,6 +278,17 @@ fn boxes_in_a_line_keep_their_text_apart() {
 }
 
 #[test]
+fn a_link_around_a_box_stays_one() {
+    let to = "https://a.example";
+    let boxed = |fill: &str, text: &str| json!({ "type": "box", "fill": fill, "content": [text] });
+    let html = body(json!([["See ", { "type": "link", "to": to,
+        "text": ["click ", boxed("yellow", "here"), " now"] }, boxed("red", "!")]]));
+    let whole =
+        "See <a href=\"https://a.example\">click <span class=\"s0\">here</span> now</a><span";
+    assert!(html.contains(whole), "{html}");
+}
+
+#[test]
 fn what_shapes_in_figures_hold_is_there() {
     let html = body(json!([
         { "type": "figure", "caption": ["Form", { "type": "footnote", "content": "below" }], "content": [
@@ -297,6 +308,9 @@ fn what_shapes_in_figures_hold_is_there() {
     assert_eq!(html.matches("<input").count(), 2);
     assert_eq!(html.matches("role=\"doc-noteref\"").count(), 2);
     assert!(html.contains("aria-label=\"Said\""), "{html}");
+    let html = body(json!([{ "type": "figure", "content": [{ "type": "circle" },
+        { "type": "code", "text": "rm -rf" }] }]));
+    assert!(html.contains("aria-label=\"rm -rf\""), "{html}");
     assert!(!html.contains("Formbelow"));
 }
 
@@ -354,6 +368,26 @@ fn what_stands_on_every_page_is_there_once() {
         assert!(html.contains(what), "{what} in {html}");
     }
     assert!(!html.contains("Page"), "{html}");
+    // Numbers that are not those of pages count, as do fields and links.
+    let two = [
+        ["IBAN DE02 · ", "IBAN DE02 · 1"],
+        ["DE89 · Page ", "DE89 · Page 1"],
+    ];
+    for [text, whole] in two {
+        assert!(footer(json!([text, number])).contains(whole), "{text}");
+    }
+    let field = json!({ "type": "field", "name": "sign" });
+    for text in [json!([field]), json!(["Page ", number, " ", field])] {
+        assert_eq!(footer(text).matches("<input").count(), 1);
+    }
+    let link = json!({ "type": "link", "to": "https://a.example", "text": "Two" });
+    let html = footer(json!([link, ", see Nowhere Ltd"]));
+    assert!(
+        html.contains("<footer>\n<p><a href=\"https://a.example\">Two</a>, see"),
+        "{html}"
+    );
+    let html = body_of(&json!({ "medu": 1, "page": { "footer": [[link]] }, "content": [[link]] }));
+    assert!(!html.contains("<footer>"), "{html}");
     // A heading that runs along is the one that is there with its number.
     let html = body_of(&json!({ "medu": 1, "page": { "header": ["First part"] },
         "styles": { "heading": { "numbering": "1.1" } },

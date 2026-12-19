@@ -5,6 +5,7 @@
 //! show the file, and not from what it says of itself.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 
 use super::revise::{after_blanks, after_value, named, plain_name};
 
@@ -104,9 +105,41 @@ pub fn value(data: &[u8], at: usize, depth: usize) -> Option<(Value<'_>, usize)>
 /// What a part holds, and whether it is a stream.
 pub type Whole<'d> = (Value<'d>, bool);
 
+/// How many bytes all streams of a file may hold once they are unpacked.
+pub const MAX_UNPACKED: u64 = 4_000_000_000;
+
+/// Whether every program gets the same out of a stream: it is packed in one of
+/// the ways Medu knows, without mistakes. `left` is how much may still come
+/// out of the file.
+fn is_readable(about: &Value<'_>, data: &[u8], left: &mut u64) -> bool {
+    if entry(about, "DecodeParms").is_some() || entry(about, "DP").is_some() {
+        return false;
+    }
+    match entry(about, "Filter") {
+        None => true,
+        Some(Name(name)) if name == b"FlateDecode" => {
+            let mut packed = flate2::read::ZlibDecoder::new(data);
+            let read = std::io::copy(&mut (&mut packed).take(*left), &mut std::io::sink());
+            let Ok(n) = read else { return false };
+            *left -= n;
+            // The end is read as well, where it says whether all was right.
+            *left > 0
+                && matches!(packed.read(&mut [0]), Ok(0))
+                && packed.total_in() == data.len() as u64
+        }
+        Some(Name(name)) if name == b"DCTDecode" => {
+            matches!(
+                crate::image::probe(data),
+                Ok((crate::image::ImageFormat::Jpeg, ..))
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Reads a part that holds one value, with the bytes of a stream if it is one,
 /// and nothing else. `whole` goes from its number to the next part.
-pub fn part(whole: &[u8], id: u32) -> Option<Whole<'_>> {
+pub fn part<'d>(whole: &'d [u8], id: u32, left: &mut u64) -> Option<Whole<'d>> {
     let rest = whole.strip_prefix(format!("{id} 0 obj").as_bytes())?;
     let (read, end) = value(rest, after_blanks(rest, 0), 0)?;
     let mut after = rest[end..].trim_ascii_start();
@@ -121,7 +154,11 @@ pub fn part(whole: &[u8], id: u32) -> Option<Whole<'_>> {
         if len.fract() != 0.0 || *len < 0.0 {
             return None;
         }
-        after = stream.get(*len as usize..)?.trim_ascii_start();
+        let (data, behind) = stream.split_at_checked(*len as usize)?;
+        if !is_readable(&read, data, left) {
+            return None;
+        }
+        after = behind.trim_ascii_start();
         after = after.strip_prefix(b"endstream")?.trim_ascii_start();
     }
     let is_all = after.strip_prefix(b"endobj")?.trim_ascii().is_empty();
@@ -270,6 +307,14 @@ const LOOKS: Entries = &[
 const NEVER: &[&str] = &[
     "AA",
     "Alternates",
+    // They change colours on paper only.
+    "BG2",
+    "HalftoneType",
+    "TR",
+    "TR2",
+    "TransferFunction",
+    "UCR",
+    "UCR2",
     "FS",
     "JS",
     "OC",
@@ -438,6 +483,46 @@ impl<'p, 'd> Check<'p, 'd> {
         counts.values().all(|(a, b)| a == b).then_some(())
     }
 
+    /// Whether one look of a field is the one that all programs show, and the
+    /// one that goes with its value.
+    fn has_look(&self, field: &Value<'d>) -> bool {
+        let look = entry(field, "AP").and_then(|a| entry(a, "N"));
+        let (look, is_stream) = match look {
+            Some(Part(id)) => match self.parts.get(id) {
+                Some((look, is_stream)) => (look, *is_stream),
+                None => return false,
+            },
+            Some(look) => (look, false),
+            None => return false,
+        };
+        let now = entry(field, "AS");
+        if is_stream {
+            return now.is_none();
+        }
+        let (Dictionary(states), Some(Name(now))) = (look, now) else {
+            return false;
+        };
+        // The value may stand at the field that this one belongs to.
+        let mut at = field;
+        let mut value = entry(at, "V");
+        for _ in 0..DEPTH {
+            let Some(Part(above)) = entry(at, "Parent").filter(|_| value.is_none()) else {
+                break;
+            };
+            let Some((above, _)) = self.parts.get(above) else {
+                return false;
+            };
+            at = above;
+            value = entry(at, "V");
+        }
+        let wanted = match value {
+            Some(Name(value)) if states.contains_key(value) => &value[..],
+            Some(Name(_)) | None => b"Off",
+            _ => return false,
+        };
+        states.contains_key(now) && now == wanted
+    }
+
     /// An entry of something that has only known ones.
     fn entry(&mut self, name: &[u8], value: &'p Value<'d>, known: Entries) -> Option<()> {
         let (_, role) = known.iter().find(|(n, _)| n.as_bytes() == name)?;
@@ -498,9 +583,12 @@ impl<'p, 'd> Check<'p, 'd> {
                 // the program itself.
                 let is_shown =
                     matches!(entry(value, "F"), Some(Number(f)) if [4.0, 132.0].contains(f));
-                let is_widget = Self::is(value, "Subtype", "Widget")
-                    && entry(value, "AP").is_some_and(|a| entry(a, "N").is_some());
-                if !(is_shown && (is_link || is_widget)) {
+                // Without this entry there is a line around it.
+                let is_bare = matches!(entry(value, "Border"), Some(List(all))
+                    if matches!(all[..], [Number(0.0), Number(0.0), Number(0.0)]))
+                    && entry(value, "BS").is_none();
+                let is_widget = Self::is(value, "Subtype", "Widget") && self.has_look(value);
+                if !(is_shown && (is_link && is_bare || is_widget)) {
                     return None;
                 }
                 FIELD
@@ -556,6 +644,12 @@ impl<'p, 'd> Check<'p, 'd> {
             Part(id) if self.pages.contains(id) => {}
             Part(id) => self.open.push((*id, Role::Other)),
             List(all) => {
+                // Colours of a printer's own inks, which may be seen on paper
+                // only.
+                if matches!(&all[..], [Name(n), ..] if matches!(&n[..], b"Separation" | b"DeviceN"))
+                {
+                    return None;
+                }
                 for one in all {
                     self.other(one, false)?;
                 }
@@ -571,6 +665,9 @@ impl<'p, 'd> Check<'p, 'd> {
                     // A program for printers.
                     || Self::is(value, "Subtype", "PS")
                     || has("Subtype2")
+                    || matches!(entry(value, "BG"), Some(v) if !matches!(v, List(_)))
+                    // Layers that can be switched off.
+                    || ["OCG", "OCMD"].into_iter().any(|t| Self::is(value, "Type", t))
                     || ["Type", "Subtype", "S"].into_iter().any(indirect)
                     || matches!(entry(value, "S"), Some(Name(n)) if ACTIONS.contains(&&n[..]));
                 if is_bad {
@@ -600,10 +697,23 @@ fn is_box(value: &Value<'_>) -> bool {
     matches!(all[..], [Number(a), Number(b), Number(c), Number(d)] if a < c && b < d)
 }
 
-/// Whether an address is of a kind that Medu writes.
+/// Whether an address is of a kind that Medu writes, in signs that all programs
+/// read in the same way.
 fn is_address(text: &[u8]) -> bool {
-    let text = text[1..].to_ascii_lowercase();
+    let Some(inner) = text.strip_prefix(b"(").and_then(|t| t.strip_suffix(b")")) else {
+        return false;
+    };
+    let mut signs = inner.iter();
+    while let Some(b) = signs.next() {
+        let is_plain = match b {
+            b'\\' => matches!(signs.next(), Some(b'(' | b')')),
+            _ => b.is_ascii_graphic(),
+        };
+        if !is_plain {
+            return false;
+        }
+    }
     [&b"http://"[..], b"https://", b"mailto:", b"tel:"]
         .iter()
-        .any(|kind| text.starts_with(kind))
+        .any(|kind| inner.starts_with(kind))
 }
