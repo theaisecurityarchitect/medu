@@ -374,10 +374,18 @@ fn greeted(text: &str) -> Option<String> {
     Some(text[at..].chars().take(45).collect())
 }
 
-/// Whether a notice ends the contract on the 31st of March 2027: the first day
-/// that it is given for, which is not one of the past, has to be this one.
-fn gives_notice(text: &str) -> bool {
-    const DAY: &str = "31. märz 2027";
+/// A date in a text: its day if it has one, its month and its year if it has
+/// one, and the word after it.
+struct Day {
+    day: Option<u32>,
+    month: u32,
+    year: Option<u32>,
+    end: usize,
+}
+
+/// Reads a date that begins with a word: "31. märz 2027", "31.3.27",
+/// "31. 3. 2027", "2027-03-31", "märz 2027".
+fn day_at(words: &[&str], at: usize) -> Option<Day> {
     const MONTHS: [&str; 12] = [
         "januar",
         "februar",
@@ -392,57 +400,119 @@ fn gives_notice(text: &str) -> bool {
         "november",
         "dezember",
     ];
-    let clean = |w: &str| w.trim_matches([',', ';', ':', '.', '(', ')']).to_owned();
+    let word = |i: usize| words.get(i).copied().unwrap_or("");
+    let clean = |i: usize| word(i).trim_matches([',', ';', ':', '.', '(', ')']);
+    let month_of = |i: usize| {
+        let name = clean(i);
+        let is_short = name.chars().count() >= 3;
+        let is = |m: &&str| **m == *name || is_short && m.starts_with(name);
+        MONTHS.iter().position(is).map(|m| m as u32 + 1)
+    };
+    let year_of = |i: usize| clean(i).parse().ok().filter(|y| (2000..2100).contains(y));
+    let numbers = |sign: char| -> Vec<u32> {
+        let all = clean(at).split(sign).map(str::parse);
+        all.collect::<Result<_, _>>().unwrap_or_default()
+    };
+    if let [year, month, day] = numbers('-')[..] {
+        return Some(Day {
+            day: Some(day),
+            month,
+            year: Some(year),
+            end: at + 1,
+        });
+    }
+    let (day, month, year, end) = match numbers('.')[..] {
+        [day, month, year] => (Some(day), month, Some(2000 + year % 100), at + 1),
+        [day, month] => {
+            let year = year_of(at + 1);
+            (Some(day), month, year, at + 1 + usize::from(year.is_some()))
+        }
+        [day] if word(at).ends_with('.') => {
+            let number = clean(at + 1).parse().ok();
+            let number = number.filter(|_| word(at + 1).ends_with('.'));
+            let month = month_of(at + 1).or(number)?;
+            let year = year_of(at + 2);
+            (Some(day), month, year, at + 2 + usize::from(year.is_some()))
+        }
+        _ => {
+            let (month, year) = (month_of(at)?, year_of(at + 1));
+            (None, month, year, at + 1 + usize::from(year.is_some()))
+        }
+    };
+    Some(Day {
+        day,
+        month,
+        year,
+        end,
+    })
+}
+
+/// Whether a notice ends the contract on the 31st of March 2027: the first day
+/// that it is given for has to be this one. Days on which the contract began
+/// or the letter arrives say nothing about that.
+fn gives_notice(text: &str) -> bool {
+    const DAY: &str = "31. märz 2027";
+    const BETWEEN: [&str; 13] = [
+        "den",
+        "dem",
+        "des",
+        "monats",
+        "monatsende",
+        "ende",
+        "ablauf",
+        "montag",
+        "dienstag",
+        "mittwoch",
+        "donnerstag",
+        "freitag",
+        "samstag",
+    ];
     let words: Vec<&str> = text.split_whitespace().collect();
-    for (i, word) in words.iter().enumerate() {
-        let before = i.checked_sub(1).map(|b| words[b]);
-        if !matches!(*word, "zum" | "per") || before == Some("bis") {
+    let clean = |i: usize| words[i].trim_matches([',', ';', ':', '.', '(', ')']);
+    let mut at = 0;
+    while at < words.len() {
+        let Some(found) = day_at(&words, at) else {
+            at += 1;
             continue;
+        };
+        let begun = at;
+        at = found.end;
+        let mut from = begun;
+        while from > 0 && (BETWEEN.contains(&clean(from - 1)) || clean(from - 1) == "sonntag") {
+            from -= 1;
         }
-        let between = [
-            "ende",
-            "ablauf",
-            "des",
-            "monats",
-            "den",
-            "dem",
-            "monatsende",
-        ];
-        let mut rest = words[i + 1..]
+        let word = |back: usize| from.checked_sub(back).map_or("", clean);
+        let is_for = matches!(word(1), "zum" | "per" | "auf" | "termin" | "zeitpunkt")
+            || word(1) == "vom" && word(2) == "wirkung";
+        // "den zum 1. Mai begonnenen Vertrag", "bis zum 3. Januar".
+        let mut near = (at..words.len().min(at + 4))
+            .take_while(|i| !["den", "meinen", "unseren", "diesen"].contains(&clean(*i)));
+        let is_other = near.any(|i| {
+            let w = clean(i);
+            [
+                "geschlossen",
+                "begonnen",
+                "gemietet",
+                "eingezogen",
+                "unterzeichnet",
+                "unterschrieben",
+                "vereinbart",
+            ]
             .iter()
-            .copied()
-            .skip_while(|w| between.contains(w));
-        let is_end = words
-            .get(i + 1)
-            .is_some_and(|w| w.contains("ende") || *w == "ablauf");
-        let Some(first) = rest.next().map(clean) else {
-            continue;
-        };
-        let numbers: Vec<u32> = first.split('.').filter_map(|n| n.parse().ok()).collect();
-        let (day, month, year) = match numbers[..] {
-            [day, month, year] => (Some(day), month, Some(year % 100)),
-            [day, month] => (Some(day), month, None),
-            _ => {
-                let name = if numbers.is_empty() {
-                    Some(first)
-                } else {
-                    rest.next().map(clean)
-                };
-                let month = name.and_then(|n| MONTHS.iter().position(|m| **m == n));
-                let Some(month) = month else { continue };
-                let year = rest.next().and_then(|y| clean(y).parse::<u32>().ok());
-                let year = year.filter(|y| (2000..2100).contains(y)).map(|y| y % 100);
-                (numbers.first().copied(), month as u32 + 1, year)
-            }
-        };
-        if year.is_some_and(|y| y < 26) {
+            .any(|part| w.contains(part))
+                || ["eingeh", "eintreff", "zugeh", "vorlieg"]
+                    .iter()
+                    .any(|part| w.starts_with(part))
+        });
+        if !is_for || is_other || word(2) == "bis" {
             continue;
         }
-        let is_day = day == Some(31) || day.is_none() && is_end;
+        let is_end = (from..begun).any(|i| clean(i).contains("ende") || clean(i) == "ablauf");
+        let is_day = found.day == Some(31) || found.day.is_none() && is_end;
         return is_day
-            && month == 3
-            && year.is_none_or(|y| y == 27)
-            && before != Some("nicht")
+            && found.month == 3
+            && found.year.is_none_or(|y| y == 2027)
+            && word(2) != "nicht"
             && text.contains(DAY);
     }
     text.contains(DAY)

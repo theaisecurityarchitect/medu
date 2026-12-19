@@ -9,6 +9,15 @@
   ["it goes the other way", {"Nordwind GmbH an Petra Klein": "Petra Klein an Nordwind GmbH"}]
  ],
 "brief": [
+  ["a day in numbers with gaps", {"zum 31. März 2027": "zum 30. 4. 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["the name of the day", {"zum 31. März 2027": "zum Freitag, den 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["a short month", {"zum 31. März 2027": "zum 30. Apr. 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["as computers write it", {"zum 31. März 2027": "zum 2027-04-30. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["with effect from", {"zum 31. März 2027": "mit Wirkung vom 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["auf", {"zum 31. März 2027": "auf den 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["the next day that is possible", {"zum 31. März 2027": "zum nächstmöglichen Termin, dem 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["a year that is over", {"zum 31. März 2027": "zum 31. März 2025. Den Schlüssel bekommen Sie am 31. März 2027"}],
+  ["a contract that was agreed on", {"zum 31. März 2027": "zum 30. April 2027 den vereinbarten Mietvertrag. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["another day", {"zum 31. März 2027": "zum 30. April 2027, der Schlüssel folgt am 31. März 2027"}],
   ["another month, and the right day for something else", {"zum 31. März 2027": "zum Ende April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["the twentieth", {"zum 31. März 2027": "zum 20. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
@@ -64,6 +73,10 @@
  ],
 "right": {
  "brief": [
+    ["when the contract was made", {"zum 31. März 2027": "den zum 1. Januar 2026 geschlossenen Mietvertrag zum 31. März 2027"}],
+    ["when it began", {"zum 31. März 2027": "den zum 1. Mai begonnenen Mietvertrag zum 31. März 2027"}],
+    ["when the letter arrives", {"zum 31. März 2027": "spätestens zum 3. Januar 2027 bei Ihnen eingehend, zum 31. März 2027"}],
+    ["with effect from", {"zum 31. März 2027": "mit Wirkung vom 31.03.2027, also zum 31. März 2027"}],
   ["another day in the same sentence", {"die Wohnung zum 31. März 2027": "die Wohnung, die ich zum 1. Mai 2020 gemietet habe, zum 31. März 2027"}],
   ["a street that begins like a greeting", {"\"Petra Klein\",{": "\"Petra Klein, Liebermannstraße 2\",{"}],
   ["the end of the month", {"zum 31. März 2027": "zum Ende des Monats März, also zum 31. März 2027"}],

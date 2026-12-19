@@ -745,6 +745,15 @@ fn values_that_make_no_sense_are_not_signed() {
         ))
     };
     assert!(many("0.5", "0 1 0 1"));
+    // Functions of functions of functions take too long.
+    let one = format!("<</FunctionType 3/Domain[0 1]/Functions[<<{two}>>]/Bounds[]/Encode[0 1]>>");
+    let deep = |inner: &str| {
+        shown(&format!(
+            "{axis}/Function<</FunctionType 3/Domain[0 1]/Functions[{inner}]/Bounds[]/Encode[0 1]>>"
+        ))
+    };
+    assert!(deep(&format!("<<{two}>>")));
+    assert!(!deep(&one));
     for (bounds, encode) in [("", "0 1 0 1"), ("5", "0 1 0 1"), ("0.5", "0 1")] {
         assert!(!many(bounds, encode), "{bounds} {encode}");
     }
@@ -797,6 +806,34 @@ fn values_that_make_no_sense_are_not_signed() {
     let left = ["[/ICCBased 6 0 R]".to_owned(), stream("/N 3", "abc")];
     assert!(sign("", "", &left));
     assert!(!sign("", "", &[stream("/N 3", "abc")]));
+}
+
+/// Gradients that end early, colours of printing machines around a centre, and
+/// lines with many dashes.
+#[test]
+fn unusual_looks_can_be_signed() {
+    let all = signers();
+    let dashes = vec!["2"; 33].join(" ");
+    let drawing = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>\
+         <path d='M0 9h50' stroke='red' stroke-dasharray='{dashes}'/></svg>"
+    );
+    let mut looks = vec![json!({ "type": "image", "alt": "x",
+        "src": format!("data:image/svg+xml;base64,{}", base64(drawing.as_bytes())) })];
+    for last in ["90%", "99.99999%", "100%"] {
+        for (a, b) in [
+            ("red", "blue"),
+            ("cmyk(100%, 0%, 0%, 0%)", "cmyk(0%, 100%, 0%, 0%)"),
+        ] {
+            let stops = json!([a, { "color": b, "at": last }]);
+            looks.push(json!({ "type": "rect", "width": "2cm", "height": "2cm",
+                "fill": { "gradient": "conic", "stops": stops } }));
+        }
+    }
+    for look in looks {
+        let pdf = render(json!({}), json!([look]));
+        assert!(sign(&pdf, &all[1].0, &about(None)).is_ok(), "{look}");
+    }
 }
 
 /// Buttons that stand for the same are chosen together.

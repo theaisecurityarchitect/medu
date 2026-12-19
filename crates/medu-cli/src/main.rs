@@ -509,7 +509,88 @@ fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
             .write_all(bytes)
             .map_err(|e| format!("cannot write standard output: {e}"))
     } else {
-        std::fs::write(output, bytes).map_err(|e| format!("cannot write {output}: {e}"))
+        Waiting::new(output, bytes).and_then(Waiting::finish)
+    }
+}
+
+/// A file that was written beside its place, so that the one that stands there
+/// stays whole until all is there.
+struct Waiting<'b> {
+    name: String,
+    bytes: &'b [u8],
+    /// Where it waits, and where it goes to.
+    beside: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl<'b> Waiting<'b> {
+    fn new(output: &str, bytes: &'b [u8]) -> Result<Self, String> {
+        use std::fs::{self, OpenOptions};
+        let wrong = |e: std::io::Error| format!("cannot write {output}: {e}");
+        let place = std::path::Path::new(output);
+        let mut waiting = Self {
+            name: output.to_owned(),
+            bytes,
+            beside: None,
+        };
+        let to = match fs::metadata(place) {
+            Ok(about) => {
+                // It has to be one that may be written.
+                OpenOptions::new().write(true).open(place).map_err(wrong)?;
+                #[cfg(unix)]
+                let is_alone = std::os::unix::fs::MetadataExt::nlink(&about) == 1;
+                #[cfg(not(unix))]
+                let is_alone = true;
+                if !about.is_file() || !is_alone {
+                    return Ok(waiting);
+                }
+                place.canonicalize().map_err(wrong)?
+            }
+            // A link to a file that is not there yet.
+            Err(_) if place.is_symlink() => return Ok(waiting),
+            Err(_) => place.to_owned(),
+        };
+        let name = to.file_name().unwrap_or_default().to_string_lossy();
+        let short: String = name.chars().take(40).collect();
+        let beside = to.with_file_name(format!(".{short}.{}.part", std::process::id()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&beside);
+        match file {
+            Ok(mut file) => {
+                let mut written = file.write_all(bytes).and_then(|()| file.sync_all());
+                if let Ok(about) = fs::metadata(&to) {
+                    written = written.and_then(|()| file.set_permissions(about.permissions()));
+                }
+                if let Err(e) = written {
+                    let _ = fs::remove_file(&beside);
+                    return Err(wrong(e));
+                }
+                waiting.beside = Some((beside, to));
+            }
+            // Some folders take no new files, but let old ones be changed.
+            Err(e) if !to.exists() => return Err(wrong(e)),
+            Err(_) => {}
+        }
+        Ok(waiting)
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        let done = match self.beside.take() {
+            Some((beside, to)) => std::fs::rename(&beside, to).inspect_err(|_| {
+                let _ = std::fs::remove_file(&beside);
+            }),
+            None => std::fs::write(&self.name, self.bytes),
+        };
+        done.map_err(|e| format!("cannot write {}: {e}", self.name))
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some((beside, _)) = &self.beside {
+            let _ = std::fs::remove_file(beside);
+        }
     }
 }
 
@@ -886,14 +967,20 @@ fn run() -> Result<ExitCode, String> {
                     // The question goes first: without it the signed file
                     // would wait for a time that nobody can ask for.
                     if let (Some(path), Some(request)) = (&args.time_request, request) {
-                        let is_new = !std::path::Path::new(path).exists();
+                        // Whether the signed file can be written shows before
+                        // the question is.
+                        let waiting = match &output[..] {
+                            "-" => None,
+                            output => Some(Waiting::new(output, &pdf)?),
+                        };
+                        let is_new = std::fs::symlink_metadata(path).is_err();
                         write_output(path, &request)?;
                         // Two names that differ for Medu can be one for the
                         // computer, which is known once the file is there.
                         let written = if is_same(path, &output) {
                             Err("--time-request needs another file than -o".into())
                         } else {
-                            write_output(&output, &pdf)
+                            waiting.map_or_else(|| write_output(&output, &pdf), Waiting::finish)
                         };
                         if written.is_err() && is_new && path != "-" {
                             // Nothing is left to ask a time for.

@@ -461,6 +461,33 @@ fn measure(face: &harfrust::Font) -> Option<FontMetrics> {
     })
 }
 
+impl Font {
+    /// Whether all of a glyph can be read. Programs show one that is damaged
+    /// in their own ways.
+    pub(crate) fn has_whole_glyph(&self, id: u16) -> bool {
+        use read_fonts::ps::{cff::CffFontRef, charstring::NullSink};
+        use read_fonts::{FontRef, TableProvider, types::GlyphId};
+        let id = GlyphId::new(u32::from(id));
+        let Ok(font) = FontRef::from_index((**self.data()).as_ref(), self.index()) else {
+            return false;
+        };
+        if let Some(data) = font.table_data(read_fonts::types::Tag::new(b"CFF ")) {
+            let Ok(font) = CffFontRef::new_cff(data.as_bytes(), 0, None) else {
+                return false;
+            };
+            let part = font.subfont(font.subfont_index(id).unwrap_or(0), &[]);
+            return part.is_ok_and(|part| {
+                let drawn = font.evaluate_charstring(&part, id, &[], &mut NullSink);
+                drawn.is_ok()
+            });
+        }
+        match (font.loca(None), font.glyf()) {
+            (Ok(loca), Ok(glyf)) => loca.get_glyf(id, &glyf).is_ok(),
+            _ => true,
+        }
+    }
+}
+
 /// Whether the name that a font gets in a PDF can stand there. A PDF may not
 /// have a zero in a name.
 fn has_sound_name(data: &[u8], index: u32) -> bool {

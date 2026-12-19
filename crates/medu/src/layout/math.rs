@@ -747,6 +747,9 @@ impl<'e, 'a> Setter<'e, 'a> {
                 + sign.glyphs.len() * 4 * std::mem::size_of::<Glyph>()
                 + sign.text.len(),
         )?;
+        for g in &sign.glyphs {
+            self.engine.look_at_glyph(&sign.font, g.id);
+        }
         let glyphs: Vec<Glyph> = sign
             .glyphs
             .iter()

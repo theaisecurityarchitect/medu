@@ -28,8 +28,7 @@ const MAX_CERTIFICATE: usize = 64 * 1024;
 /// The room for the answer of a time service.
 const TIME_ROOM: usize = 16 * 1024;
 
-const FOREIGN: &str =
-    "this is not a PDF just as Medu writes it, or a part of it is damaged; others cannot be signed";
+const FOREIGN: &str = "this is not a PDF just as Medu writes it, or a part of it is damaged, such as a photo that was cut off; others cannot be signed";
 
 /// What signs.
 enum Key {

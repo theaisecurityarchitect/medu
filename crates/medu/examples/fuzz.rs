@@ -77,7 +77,9 @@ fn main() {
 fn keys(file: &Path) -> Option<Signer> {
     file.ancestors().skip(1).find_map(|folder| {
         let read = |name| std::fs::read_to_string(folder.join(name)).ok();
-        Signer::from_pem(&read("key.pem")?, &read("chain.pem")?).ok()
+        let signer = Signer::from_pem(&read("key.pem")?, &read("chain.pem")?);
+        // Without it nothing would be signed, and nobody would notice.
+        Some(signer.expect("a key and certificates that can be used"))
     })
 }
 
@@ -152,6 +154,8 @@ fn run(kind: &str, data: &[u8], signer: &Option<Signer>) -> Result<(), String> {
         _ => Ok(()),
     };
     match (medu::render(&input), signer) {
+        // Where it is said that this is not possible, it need not be.
+        (Ok(made), _) if made.warnings.iter().any(|w| w.contains("cannot be signed")) => {}
         (Ok(made), Some(signer)) if !is_locked(&made.pdf) => signs(&made.pdf, signer)?,
         (Ok(_), _) => {}
         (Err(e), _) => return fine(Some(e)),
@@ -184,13 +188,13 @@ fn sign(pdf: &[u8], signer: &Signer) -> Result<Vec<u8>, String> {
 /// What Medu wrote can be signed, unless it is said why not.
 fn signs(pdf: &[u8], signer: &Signer) -> Result<(), String> {
     match sign(pdf, signer) {
-        Err(e) if e.contains("just as Medu writes") => {
+        Err(e) => {
             if let Ok(place) = std::env::var("FUZZ_PDF") {
                 let _ = std::fs::write(place, pdf);
             }
             Err(format!("its own PDF: {e}"))
         }
-        _ => Ok(()),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -595,9 +599,23 @@ fn look(folder: &Path, time: Duration) {
             .lines()
             .find(|l| l.contains("panicked at"))
             .unwrap_or(what);
-        if complaints.insert(format!("{kind} {}", place.replace(char::is_numeric, ""))) {
-            bad += 1;
-            let name = format!("{kind}-{bad}");
+        // Why a PDF cannot be signed or something takes long is not said, so
+        // that some of them are kept.
+        let is_plain = !what.contains("panicked at");
+        let is_new = (0..if is_plain { 12 } else { 1 }).any(|i| {
+            complaints.insert(format!(
+                "{kind} {i} {}",
+                place.replace(char::is_numeric, "")
+            ))
+        });
+        if is_new {
+            let name = loop {
+                bad += 1;
+                let name = format!("{kind}-{bad}");
+                if !found.join(&name).exists() {
+                    break name;
+                }
+            };
             let _ = std::fs::write(found.join(&name), data);
             let _ = std::fs::write(found.join(format!("{name}.txt")), what);
             println!(
@@ -646,29 +664,43 @@ fn look(folder: &Path, time: Duration) {
                 std::fs::write(file, data).expect("a file to write to");
             }
             tried += BATCH;
-            let is_odd = match start(kind, &files, folder) {
-                End::Fine(counts) => is_new(&mut best, &counts, false),
+            let end = start(kind, &files, folder);
+            let is_odd = match &end {
+                End::Fine(counts) => is_new(&mut best, counts, false),
                 End::Bad(..) => true,
             };
+            let is_bad = matches!(end, End::Bad(..));
+            let mut is_found = false;
             if !is_odd {
                 continue;
             }
-            for (file, data) in files.iter().zip(batch) {
+            for (file, data) in files.iter().zip(&batch) {
                 match start(kind, std::slice::from_ref(file), folder) {
                     End::Fine(counts) if is_new(&mut best, &counts, true) => {
-                        let number = seen.all.len();
-                        let place = folder
-                            .join("seen")
-                            .join(kind)
-                            .join(format!("new-{number:05}"));
+                        let own = folder.join("seen").join(kind);
+                        let mut names = (seen.all.len()..).map(|n| format!("new-{n:05}"));
+                        let name = names.find(|n| !own.join(n).exists());
+                        let place = own.join(name.expect("a free name"));
                         // Long ones make everything slow.
                         if data.len() < 300_000 {
-                            let _ = std::fs::write(place, &data);
-                            seen.add(kind, data);
+                            let _ = std::fs::write(place, data);
+                            seen.add(kind, data.clone());
                         }
                     }
                     End::Fine(_) => {}
-                    bad => keep(kind, &bad, &data),
+                    bad => {
+                        is_found = true;
+                        keep(kind, &bad, data);
+                    }
+                }
+            }
+            if is_bad && !is_found {
+                // Only all of them one after another do it.
+                println!("{kind}: a whole batch fails, but none of it alone");
+                let name = format!("batch-{kind}-{tried}");
+                let _ = std::fs::create_dir_all(found.join(&name));
+                for (i, data) in batch.iter().enumerate() {
+                    let _ = std::fs::write(found.join(&name).join(i.to_string()), data);
                 }
             }
         }

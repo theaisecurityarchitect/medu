@@ -495,7 +495,7 @@ const DESCRIPTOR: Entries = &[
     ("CapHeight", Is::Number, NO),
     ("Descent", Is::Number, NO),
     ("Flags", Is::Number, YES),
-    ("FontBBox", BOX, NO),
+    ("FontBBox", Is::Numbers(Some(4)), NO),
     ("FontFile2", Is::To(Role::FontFile), NO),
     ("FontFile3", Is::To(Role::FontFile), NO),
     ("FontName", ANY, YES),
@@ -714,6 +714,7 @@ struct Check<'p, 'd> {
     /// How many bytes may still be read, and how many of what draws.
     left: usize,
     left_drawn: usize,
+    budget: super::fits::Budget,
 }
 
 /// Looks at all that the end of a file leads to. `None` if something is there
@@ -731,6 +732,7 @@ pub fn check(parts: &BTreeMap<u32, Whole<'_>>, trailer: &[u8]) -> Option<()> {
         names: BTreeSet::new(),
         left: MAX_READ,
         left_drawn: MAX_DRAWN,
+        budget: super::fits::Budget::new(),
     };
     let Part(root) = entry(&trailer, "Root")? else {
         return None;
@@ -758,6 +760,7 @@ pub fn check(parts: &BTreeMap<u32, Whole<'_>>, trailer: &[u8]) -> Option<()> {
             }
             continue;
         }
+        check.budget.is_left().then_some(())?;
         check.now = id;
         check.one(parts.get(&id)?, role)?;
     }
@@ -1024,7 +1027,7 @@ impl<'p, 'd> Check<'p, 'd> {
             Role::FontFile => {
                 let (data, _) = self.unpacked(part)?;
                 let is_read = if is_word(value, "Subtype", "CIDFontType0C") {
-                    super::fits::is_curved_font(&data)
+                    super::fits::is_curved_font(&data, &mut self.budget)
                 } else {
                     super::fits::is_true_font(&data)
                 };
@@ -1283,7 +1286,11 @@ impl<'p, 'd> Check<'p, 'd> {
             _ => None,
         };
         let domain = entry(about, "Domain")?;
-        if !are_pairs(domain) || list("Domain")?.len() != 2 * inputs || depth > 4 {
+        if !are_pairs(domain)
+            || list("Domain")?.len() != 2 * inputs
+            || depth > 1
+            || !self.budget.is_left()
+        {
             return None;
         }
         if inputs == 1 && !matches!(list("Domain")?, [Number(0.0), Number(1.0)]) {
@@ -1550,7 +1557,7 @@ impl<'p, 'd> Check<'p, 'd> {
                                     all.push(Text(b""));
                                 }
                             }
-                            Number(_) if all.len() < 64 => all.push(one),
+                            Number(_) if all.len() < 128 => all.push(one),
                             Number(_) if all.iter().any(|v| matches!(v, Text(_))) => {}
                             _ => return None,
                         }

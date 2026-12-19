@@ -209,9 +209,18 @@ pub fn cleaned(d: &[u8], format: ImageFormat) -> (u8, Option<Vec<u8>>) {
 
 /// Whether the end of a photo is missing, as after a download that broke off.
 pub fn is_cut(d: &[u8], format: ImageFormat) -> bool {
-    let has = |mark: u8| d.windows(2).rposition(|w| w == [0xff, mark]);
-    // Small copies within the file have ends of their own.
-    format == ImageFormat::Jpeg && has(0xda).is_some_and(|begun| has(0xd9) < Some(begun))
+    if format != ImageFormat::Jpeg {
+        return false;
+    }
+    // Small copies at the beginning have ends of their own, and what stands
+    // behind the end is no part of the picture.
+    let (_, parts) = jpeg_parts(d);
+    let is_end = |part: &std::ops::Range<usize>| {
+        let part = d.get(part.clone()).unwrap_or(&[]);
+        part.windows(2).any(|w| w == [0xff, 0xd9])
+    };
+    // The last part is the end, or what is left where the file is broken.
+    !parts.last().is_some_and(is_end)
 }
 
 /// The parts of a JPEG file that are needed to show it.

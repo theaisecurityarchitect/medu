@@ -299,6 +299,8 @@ pub struct Engine<'a> {
     pub drawings: usize,
     /// The pixels of all different pictures so far.
     pub picture_pixels: u64,
+    /// How many pixels of photos may still be read to see if all are there.
+    photo_pixels: u64,
     /// The limits.
     pub limits: &'a Limits,
     /// Notes for the author of the document; layout went on.
@@ -335,6 +337,8 @@ pub struct Engine<'a> {
     note_work: u32,
     hyphens: HashMap<(usize, u64), Option<(u16, Abs)>>,
     missing: BTreeSet<char>,
+    /// The glyphs that were looked at: their fonts and numbers.
+    glyphs: std::collections::HashSet<(usize, u16)>,
     /// How deep block layout is nested right now.
     pub depth: usize,
     /// The lists of font families that were checked already, by their place.
@@ -401,6 +405,7 @@ impl<'a> Engine<'a> {
             pdfs: HashMap::new(),
             drawings: 0,
             picture_pixels: 0,
+            photo_pixels: 60_000_000,
             limits,
             warnings: Vec::new(),
             page: PageCx::default(),
@@ -416,6 +421,7 @@ impl<'a> Engine<'a> {
             note_work: 0,
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
+            glyphs: std::collections::HashSet::new(),
             depth: 0,
             balancing: false,
             caption: None,
@@ -836,13 +842,27 @@ impl<'a> Engine<'a> {
                 self.limits.max_total_image_pixels
             )));
         }
-        if crate::image::is_cut(&data, format) {
+        let is_cut = crate::image::is_cut(&data, format);
+        if is_cut {
             self.warn(format!(
                 "the file of the picture \"{shown}\" has no end, so a part of the picture may be missing"
             ));
         }
         let (turn, clean) = crate::image::cleaned(&data, format);
         let data = clean.map_or(data, std::sync::Arc::new);
+        if format == crate::image::ImageFormat::Jpeg {
+            // Some photos are drawn several times, each time a little sharper.
+            let times = data.windows(2).filter(|w| *w == [0xff, 0xda]).count() as u64;
+            let work = pixels.saturating_mul(times.max(1));
+            if let Some(left) = self.photo_pixels.checked_sub(work) {
+                self.photo_pixels = left;
+                if crate::export::pixels::whole_jpeg(&data).is_none() {
+                    self.warn(format!(
+                        "a part of the picture \"{shown}\" is missing or damaged; programs show it in different ways, and the PDF cannot be signed"
+                    ));
+                }
+            }
+        }
         // Unpacking a profile takes up to some milliseconds.
         self.ticks(500)?;
         let settled = crate::profile::settled(&data, format);
@@ -903,6 +923,16 @@ impl<'a> Engine<'a> {
             self.warn(format!(
                 "no font has a glyph for \"{c}\" (U+{:04X})",
                 c as u32
+            ));
+        }
+    }
+
+    /// Notes that a font has a damaged glyph for something that is written.
+    pub fn look_at_glyph(&mut self, font: &Font, id: u16) {
+        if self.glyphs.insert((font.base(), id)) && !font.has_whole_glyph(id) {
+            self.warn(format!(
+                "the font \"{}\" is damaged: programs show one of its letters in different ways, and the PDF cannot be signed",
+                font.info().family
             ));
         }
     }

@@ -145,8 +145,24 @@ fn is_stop(c: char) -> bool {
     c.is_ascii_punctuation() || "–—…·•".contains(c)
 }
 
+/// Whether a sign that keeps a line together stands on both sides of the space
+/// between a number and what it counts: "10 km".
+fn is_around_space(text: &str, at: usize, c: char) -> bool {
+    let (before, after) = (&text[..at], &text[at + c.len_utf8()..]);
+    let is_number = |t: &str| t.ends_with(|c: char| c.is_ascii_digit());
+    let first = after.strip_prefix(' ').is_some_and(|a| a.starts_with(c)) && is_number(before);
+    let second = before.strip_suffix(' ').and_then(|b| b.strip_suffix(c));
+    first || second.is_some_and(is_number)
+}
+
+/// Whether a letter is a vowel, also with an accent.
+fn is_vowel(c: char) -> bool {
+    "aeiouyäöåαεηιουωάέήίόύώϊϋΐΰ".contains(c.to_lowercase().next().unwrap_or(c))
+}
+
 /// Whether many fonts draw two letters as one.
 fn is_pair(a: char, b: char) -> bool {
+    let b = b.to_ascii_lowercase();
     match a.to_ascii_lowercase() {
         'f' => "bfhijklt".contains(b),
         't' => "tz".contains(b),
@@ -193,10 +209,12 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
         // it after a hyphen.
         0xad => {
             let is_indic = matches!(a, 0x900..=0xdff);
-            let is_part = before.is_ascii_digit() || "-/–—".contains(before);
+            let is_part = before.is_ascii_digit() || "-/–—'’".contains(before);
             let is_letter =
                 before.is_alphabetic() || matches!(a, 0x300..=0x36f) || is_part || is_indic;
-            is_letter && after.is_alphabetic() && (since >= 2 || is_indic && since >= 1)
+            // One vowel is a syllable of its own in Greek and Finnish.
+            let is_short = is_indic || is_vowel(before);
+            is_letter && after.is_alphabetic() && (since >= 2 || is_short && since >= 1)
         }
         0x34f => matches!(b, 0x300..=0x36f | 0x591..=0x5bd | 0x610..=0x65f | 0x1ab0..=0x1aff),
         0x115f..=0x1160 => {
@@ -211,6 +229,8 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
             ) || is_stop(before)
                 || is_stop(after)
                 || before.is_lowercase() && after.is_uppercase()
+                // Some put it between the parts of long words.
+                || before.is_alphabetic() && after.is_alphabetic() && since >= 4
         }
         // They join and part letters, and make one picture of several.
         0x200c..=0x200d => {
@@ -223,10 +243,12 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
                 _ if is_arabic(before) && is_arabic(after) => c == '\u{200c}',
                 _ if is_arabic(before) || is_arabic(after) => true,
                 // It parts letters that would become one, as in "Auflage".
-                0..=0x24f => c == '\u{200c}' && is_pair(before, after),
+                0..=0x24f if before.is_alphabetic() => c == '\u{200c}' && is_pair(before, after),
                 // They say how a letter without its vowel is written.
                 0x900..=0xdff => near(is_virama),
                 0x2600..=0x27bf | 0x2b00..=0x2bff | 0x1f000..=0x1faff => c == '\u{200d}',
+                // Books about a script show how a letter looks that is joined.
+                _ if !before.is_alphanumeric() && matches!(b, 0x900..=0xdff) => true,
                 _ => near(
                     |c| matches!(c, 0xe00..=0x1cff | 0xa800..=0xabff | 0x10a00..=0x11fff | 0x1e900..=0x1e95f),
                 ),
@@ -235,7 +257,8 @@ fn fits(c: char, before: char, after: char, since: usize) -> bool {
         // They say what stands beside each other in a formula: 2a, f(x), sin x.
         0x2061..=0x2064 => {
             let is_part = |c: char| !c.is_whitespace() && !".,;:\"".contains(c);
-            is_part(before) && is_part(after)
+            let are_digits = before.is_ascii_digit() && after.is_ascii_digit();
+            is_part(before) && is_part(after) && !are_digits
         }
         // Lines do not end there. At a space there is another sign for it.
         0x2060 | 0xfeff => {
@@ -317,7 +340,8 @@ pub fn signs(text: &str) -> Option<String> {
     let (mut last, mut before, mut run) = (' ', ' ', 0);
     // How many letters there were since the last place where a word may part.
     let mut since = 2;
-    let (mut odd, mut turns, mut forms, mut marks, mut times) = (0, 0, 0, 0, 0);
+    let (mut odd, mut turns, mut forms, mut marks) = (0, 0, 0, 0);
+    let (mut times, mut letters) = (0, 0);
     let ways = ways(text);
     let mut looks = [0_usize; 16];
     let mut kinds: Vec<char> = Vec::new();
@@ -408,13 +432,15 @@ pub fn signs(text: &str) -> Option<String> {
             Quiet::Other => {
                 // A second one after the first changes nothing.
                 is_odd = !fits(c, before, next, since) || quiet(last) == Some(Quiet::Other);
+                is_odd &= c != '\u{2060}' || !is_around_space(text, at, c);
                 if matches!(c, '\u{2061}'..='\u{2064}') {
-                    // In words there are many places for them, and beside
-                    // numbers and brackets few.
-                    times += usize::from(before.is_alphabetic() && next.is_alphabetic());
-                    is_odd |= times > 3 * MARKS;
+                    // In words there are many places for them. Nobody writes
+                    // formulas with hundreds of them into one text.
+                    letters += usize::from(before.is_alphabetic() && next.is_alphabetic());
+                    times += 1;
+                    is_odd |= letters > 3 * MARKS || times > 8 * MARKS;
                 }
-                if c == '\u{ad}' {
+                if matches!(c, '\u{ad}' | '\u{200b}') {
                     since = 0;
                 }
             }
@@ -440,6 +466,10 @@ mod tests {
     fn signs_that_have_their_place_are_let_pass() {
         for text in [
             "السلام عليكم ورحمة",
+            "10\u{2060} \u{2060}km 11\u{2060} \u{2060}km 12\u{2060} \u{2060}km 13\u{2060} \u{2060}km 14\u{2060} \u{2060}km 15\u{2060} \u{2060}km",
+            "ᠠ\u{200d}, \u{200d}ᠠ\u{200d}, \u{200d}ᠠ ᠡ\u{200d}, \u{200d}ᠡ\u{200d}, \u{200d}ᠡ ᠢ\u{200d}, \u{200d}ᠢ\u{200d}, \u{200d}ᠢ",
+            "α\u{ad}ε\u{ad}ρο\u{ad}δρό\u{ad}μι\u{ad}ο ι\u{ad}δι\u{ad}ο\u{ad}κτη\u{ad}σί\u{ad}α α\u{ad}ε\u{ad}ρο\u{ad}δρό\u{ad}μι\u{ad}ο ι\u{ad}δι\u{ad}ο\u{ad}κτη\u{ad}σί\u{ad}α",
+            "Donau\u{200b}dampf\u{200b}schiff\u{200b}fahrts Donau\u{200b}dampf\u{200b}schiff\u{200b}fahrts Donau\u{200b}dampf\u{200b}schiff\u{200b}fahrts",
             "می\u{200c}خواهم کتاب\u{200c}های خود را \u{200f}(۱۲۳)\u{200f}",
             "❤\u{fe0f}\u{200d}🔥 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} 👨\u{200d}👩\u{200d}👧\u{200d}👦 ✂\u{fe0e}",
             "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f} and 🏴",

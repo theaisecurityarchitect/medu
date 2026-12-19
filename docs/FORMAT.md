@@ -589,7 +589,8 @@ stands.
 - `center`, `radius`, `focus` and `focus-radius` shape a radial gradient, as
   shares of the width and height; a conic one knows `center`.
 - `space` is where colours are mixed: `oklab` (the default, even to the eye),
-  `oklch`, `rgb`, `linear-rgb`, `hsl` or `cmyk`. CMYK colours stay CMYK.
+  `oklch`, `rgb`, `linear-rgb`, `hsl` or `cmyk`. CMYK colours stay CMYK,
+  except in a conic gradient, which a PDF has in RGB.
 - `steps` cuts the gradient into even bands, `repeat` repeats it, and
   `mirror` turns every other repetition around.
 

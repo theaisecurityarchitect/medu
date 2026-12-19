@@ -1015,9 +1015,13 @@ fn shape_with(
                 adv += tracking;
             }
         }
+        let id = u16::try_from(info.glyph_id).unwrap_or(0);
+        if !hidden {
+            engine.look_at_glyph(font, id);
+        }
         out.push(SGlyph {
             font: font.clone(),
-            id: u16::try_from(info.glyph_id).unwrap_or(0),
+            id,
             adv,
             x_off: f64::from(pos.x_offset) * scale,
             y_off: f64::from(pos.y_offset) * scale,

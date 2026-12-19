@@ -126,7 +126,6 @@ fn jpeg_pixels(data: &[u8]) -> Decoded {
 
 /// How wide and high a photo is and how many colours it has, if all of it can
 /// be read.
-#[cfg(feature = "signatures")]
 pub fn whole_jpeg(data: &[u8]) -> Option<(u64, u64, u64)> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::colorspace::ColorSpace;

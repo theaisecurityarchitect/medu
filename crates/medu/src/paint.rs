@@ -494,6 +494,7 @@ impl GradientSpec {
                 };
                 let room = max / self.repeat as usize / count;
                 let parts = match space {
+                    MixSpace::Cmyk if self.gradient == GradientKind::Conic => room.clamp(1, 16),
                     MixSpace::Rgb | MixSpace::Cmyk => 1,
                     MixSpace::Oklab | MixSpace::LinearRgb => room.clamp(1, 16),
                     MixSpace::Oklch | MixSpace::Hsl => room.clamp(1, 32),
@@ -521,8 +522,9 @@ impl GradientSpec {
                 stops.extend(once.iter().map(|(p, c)| (place(*p), *c)));
             }
         }
-        // Everything in one space, as the PDF format wants it.
-        if !all_cmyk || space != MixSpace::Cmyk {
+        // Everything in one space, as the PDF format wants it. The colours of a
+        // conic gradient can only be written in RGB.
+        if !all_cmyk || space != MixSpace::Cmyk || self.gradient == GradientKind::Conic {
             for (_, c) in &mut stops {
                 let [r, g, b, a] = c.to_rgba();
                 *c = Color::Rgb(r, g, b, a);
