@@ -93,7 +93,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 ## 9. Beyond typesetting
 - [x] Form fields to fill in: text, boxes, buttons, choices, lists and room for signatures; also in PDF/A and PDF/UA
 - [x] Digital signatures (PAdES B-B with RSA, P-256 and P-384, several in one file)
-- [ ] Signatures with a time from a trusted source, and in encrypted files
+- [x] Signatures with a time from a trusted source, whose question and answer are files, and in files that are encrypted in the same step
 - [x] Encryption with passwords and permissions (AES with keys of 256 bits)
 - [x] Watermarks
 - [x] Redaction before output: what is blacked out never reaches the file

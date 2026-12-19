@@ -119,7 +119,8 @@ fn signers() -> Vec<(Signer, Public)> {
 }
 
 fn render(pdf: Value, content: Value) -> Vec<u8> {
-    let doc = json!({ "medu": 1, "pdf": pdf, "content": content });
+    let doc =
+        json!({ "medu": 1, "info": { "date": "2026-01-31" }, "pdf": pdf, "content": content });
     medu::render_pdf(&doc.to_string(), &FontBook::new(), &Limits::default())
         .unwrap()
         .pdf
@@ -211,6 +212,7 @@ fn about(field: Option<&str>) -> Signing {
         reason: Some("Read (and) agreed".into()),
         location: Some("Köln".into()),
         contact: None,
+        wants_time: false,
     }
 }
 
@@ -483,4 +485,121 @@ fn a_second_signature_does_not_repeat_the_first_field() {
     let more = &twice[once.len()..];
     assert!(find(more, b"(buyer)").is_some());
     assert!(find(more, b"(seller)").is_none());
+}
+
+/// What a time service answers to a question.
+fn answer(question: &[u8], status: u8) -> Vec<u8> {
+    // The sum is the last but the wish for a certificate.
+    let sum = &question[question.len() - 35..question.len() - 3];
+    let kind = der(0x30, &[b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01"]);
+    let imprint = der(0x30, &[&kind, &der(0x04, &[sum])]);
+    let time = der(0x18, &[b"20260131120000.5Z"]);
+    let info = der(
+        0x30,
+        &[
+            b"\x02\x01\x01",
+            b"\x06\x01\x2a",
+            &imprint,
+            b"\x02\x01\x07",
+            &time,
+        ],
+    );
+    let content = der(
+        0x30,
+        &[
+            b"\x06\x0b\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x01\x04",
+            &der(0xa0, &[&der(0x04, &[&info])]),
+        ],
+    );
+    let data = der(0x30, &[b"\x02\x01\x03", &der(0x31, &[]), &content]);
+    let token = der(
+        0x30,
+        &[
+            b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02",
+            &der(0xa0, &[&data]),
+        ],
+    );
+    der(0x30, &[&der(0x30, &[&[2, 1, status]]), &token])
+}
+
+#[test]
+fn a_time_service_proves_when_it_was() {
+    use medu::sign::{add_time, time_request};
+    let pdf = render(json!({}), json!(["Text"]));
+    assert!(time_request(&pdf).is_err());
+    for signer in signers() {
+        let timed = Signing {
+            wants_time: true,
+            ..about(None)
+        };
+        let signed = sign(&pdf, &signer.0, &timed).unwrap();
+        let question = time_request(&signed).unwrap();
+        // It tells nothing but a sum.
+        assert!(question.len() < 70);
+        let good = answer(&question, 0);
+        let (done, time) = add_time(&signed, &good).unwrap();
+        assert_eq!(time, "2026-01-31T12:00:00Z");
+        // Nothing changes but the signature itself, which is not covered.
+        assert_eq!(done.len(), signed.len());
+        let from = find(&signed, b"/Contents<3082").unwrap();
+        let to = from + signed[from..].iter().position(|b| *b == b'>').unwrap();
+        assert_eq!(done[..from], signed[..from]);
+        assert_eq!(done[to..], signed[to..]);
+        assert!(find(&done[from..to], b"060B2A864886F70D010910020E").is_some());
+        // Once is enough, and others may sign it afterwards.
+        assert!(add_time(&done, &good).is_err());
+        let twice = sign(&done, &signer.0, &timed).unwrap();
+        assert!(add_time(&twice, &good).unwrap_err().contains("another"));
+        assert!(add_time(&signed, &answer(&question, 2)).is_err());
+        // Without room for it there is no place.
+        let small = sign(&pdf, &signer.0, &about(None)).unwrap();
+        let more = answer(&time_request(&small).unwrap(), 0);
+        assert!(add_time(&small, &more).unwrap_err().contains("room"));
+        // Broken answers are refused and break nothing.
+        for i in 0..good.len() {
+            let _ = add_time(&signed, &good[..i]).unwrap_err();
+            for b in [0, 0x7f, 0x84, 0xff] {
+                let mut bad = good.clone();
+                bad[i] = b;
+                let _ = add_time(&signed, &bad);
+            }
+        }
+        // So are broken files.
+        for i in (from..signed.len()).step_by(37) {
+            let mut bad = signed.clone();
+            bad[i] = b'/';
+            let _ = time_request(&bad);
+            let _ = add_time(&bad[..i], &good);
+        }
+    }
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_file_is_signed_and_encrypted_at_once() {
+    use medu::model::Encryption;
+    use medu::sign::sign_encrypted;
+    let setup = Encryption {
+        password: Some("long enough".into()),
+        ..Encryption::default()
+    };
+    let pdf = render(json!({}), json!(["Text"]));
+    let signer = &signers()[0].0;
+    let about = Signing {
+        reason: Some("Grund /ByteRange[0 1".into()),
+        ..about(None)
+    };
+    let done = sign_encrypted(&pdf, signer, &about, &setup).unwrap();
+    assert!(find(&done, b"/Encrypt").is_some());
+    for hidden in [&b"Grund"[..], b"D:2026"] {
+        assert!(find(&done, hidden).is_none());
+    }
+    // It covers all but itself.
+    assert!(medu::sign::time_request(&done).is_ok());
+    assert!(sign(&done, signer, &about).is_err());
+    // What is signed cannot be encrypted any more, nor can an archive.
+    let signed = sign(&pdf, signer, &about).unwrap();
+    assert!(sign_encrypted(&signed, signer, &about, &setup).is_err());
+    let archive = render(json!({ "standard": "a-2b" }), json!(["Text"]));
+    assert!(sign_encrypted(&archive, signer, &about, &setup).is_err());
 }

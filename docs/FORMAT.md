@@ -1558,10 +1558,30 @@ PEM without a password. The certificates are PEM too: that of the signer first,
 then those of the offices that vouch for it. Whether others trust them is for
 their programs to say. The signature follows PAdES (level B-B) and goes together
 with all standards for archives and with `"ua-1"`. Its time is that of the
-computer, or `--date`; a proof of the time from a trusted office is not part of
-it, for Medu never uses the network. Only files can be
-signed that are just as Medu wrote them, not ones that another program saved
-anew, and none that are encrypted.
+computer, or `--date`. Only files can be signed that are just as Medu wrote them,
+not ones that another program saved anew, and none that are encrypted.
+
+A time service can prove when a file was signed (level B-T). Medu never uses the
+network, so you carry the question there and the answer back; the question holds
+only a sum over the signature:
+
+```sh
+medu sign contract.pdf -o signed.pdf --key key.pem --certificates chain.pem \
+     --time-request time.tsq
+curl -H "Content-Type: application/timestamp-query" --data-binary @time.tsq \
+     https://time.example > time.tsr
+medu timestamp signed.pdf -o final.pdf --answer time.tsr
+```
+
+This has to be done before the next person signs. Medu checks that the answer
+belongs to this signature, not whether the service can be trusted. In Rust it is
+`wants_time` in `Signing`, then `medu::sign::time_request` and `add_time`.
+
+A file that is to be signed and encrypted gets both in one step:
+`--password-file` names a file with the password that opens it, and
+`--owner-password-file` one with that of the owner. The document is rendered
+without `encryption` for this. Nobody else can sign such a file afterwards. In
+Rust it is `medu::sign::sign_encrypted`.
 
 ### Attachments
 

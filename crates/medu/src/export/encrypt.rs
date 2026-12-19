@@ -282,7 +282,30 @@ fn plain(text: &[u8]) -> Vec<u8> {
 /// Encrypts a file. `is_new` says that it is PDF 2.0, which knows this way of
 /// encrypting by itself.
 pub fn encrypt(pdf: &[u8], setup: &Encryption, is_new: bool) -> Result<Vec<u8>, String> {
-    let mut file = Revision::read(pdf).ok_or(UNREADABLE)?;
+    let file = Revision::read(pdf).ok_or(UNREADABLE)?;
+    Ok(sealed(file, setup, is_new, None)?.0)
+}
+
+/// The same for a file with an empty signature in the part `signature`, which
+/// stays readable as the signature is written into it later. Also says from
+/// where the places within this part are counted: where it begins, and by how
+/// much what stands before the signature got longer.
+#[cfg(feature = "signatures")]
+pub fn encrypt_signed(
+    file: Revision<'_>,
+    setup: &Encryption,
+    is_new: bool,
+    signature: u32,
+) -> Result<(Vec<u8>, usize), String> {
+    sealed(file, setup, is_new, Some(signature))
+}
+
+fn sealed(
+    mut file: Revision<'_>,
+    setup: &Encryption,
+    is_new: bool,
+    signature: Option<u32>,
+) -> Result<(Vec<u8>, usize), String> {
     let opening = match &setup.password {
         Some(text) => password(text)?,
         None => &[],
@@ -326,8 +349,20 @@ pub fn encrypt(pdf: &[u8], setup: &Encryption, is_new: bool) -> Result<Vec<u8>, 
     // look at it before they have a key.
     let root = file.catalog().ok_or(UNREADABLE)?;
     let ids: Vec<u32> = file.ids().collect();
+    let mut longer = 0;
     for id in ids {
         let part = file.part(id).unwrap_or_default();
+        if Some(id) == signature {
+            // Its signature is never encrypted, only what it says besides.
+            let key = b"/ByteRange[0 ";
+            let at = part.windows(key.len()).rposition(|w| w == key);
+            let (head, tail) = part.split_at(at.ok_or(UNREADABLE)?);
+            let mut part = locker.value(head)?;
+            longer = part.len() - head.len();
+            part.extend_from_slice(tail);
+            file.replace(id, part);
+            continue;
+        }
         let end = after_value(part, 0).ok_or(UNREADABLE)?;
         if id != root && part[end..].trim_ascii().is_empty() {
             small.push((id, part[..end].to_vec()));
@@ -385,8 +420,10 @@ pub fn encrypt(pdf: &[u8], setup: &Encryption, is_new: bool) -> Result<Vec<u8>, 
     let id = text(&random::<16>()?);
     trailer = set(&trailer, "ID", Some(format!("[{id}{id}]").as_bytes()));
     file.trailer = trailer;
-    file.write_packed(&within, packed)
-        .ok_or_else(|| UNREADABLE.into())
+    let (out, place) = file
+        .write_packed(&within, packed, signature)
+        .ok_or(UNREADABLE)?;
+    Ok((out, place + longer))
 }
 
 fn packed(data: &[u8]) -> Result<Vec<u8>, &'static str> {

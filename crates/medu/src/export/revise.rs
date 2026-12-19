@@ -815,24 +815,29 @@ impl<'a> Revision<'a> {
 
     /// Writes the file with a table that is a stream. `within` says which
     /// parts lie in others: their numbers, those of the others, and which one
-    /// within it each is.
+    /// within it each is. Also says where the part `wanted` begins.
     #[cfg(feature = "encryption")]
     pub fn write_packed<E>(
         &self,
         within: &[(u32, u32, u16)],
         pack: impl Fn(&[u8]) -> Result<Vec<u8>, E>,
-    ) -> Option<Vec<u8>> {
+        wanted: Option<u32>,
+    ) -> Option<(Vec<u8>, usize)> {
         let size: usize = self.parts.values().map(|p| p.len() + 48).sum();
         let mut out = Vec::with_capacity(self.header.len() + size + 1024);
         out.extend_from_slice(self.header);
         let last = self.parts.keys().copied();
         let last = last.chain(within.iter().map(|w| w.0)).max()?;
         let table = last + 1;
+        let mut place = 0;
         // The kind, and two numbers for each part. Those not used are free.
         let mut rows = vec![(0_u8, 0_u32, 0_u16); table as usize + 1];
         for (id, part) in &self.parts {
             rows[*id as usize] = (1, u32::try_from(out.len()).ok()?, 0);
             out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            if Some(*id) == wanted {
+                place = out.len();
+            }
             out.extend_from_slice(part);
             out.extend_from_slice(b"\nendobj\n\n");
         }
@@ -864,7 +869,7 @@ impl<'a> Revision<'a> {
         out.extend_from_slice(&data);
         out.extend_from_slice(b"\nendstream\nendobj\n\n");
         out.extend_from_slice(format!("startxref\n{at}\n%%EOF").as_bytes());
-        Some(out)
+        Some((out, place))
     }
 
     /// Writes the file.

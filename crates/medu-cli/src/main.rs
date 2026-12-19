@@ -16,6 +16,8 @@ Usage:
   medu invoice <input.json> -o <invoice.xml> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu sign <input.pdf> -o <output.pdf> --key <key.pem> --certificates <chain.pem> [--field <name>]
               [--reason <text>] [--location <text>] [--contact <text>] [--date <2026-01-31T12:00:00Z>]
+              [--time-request <question.tsq>] [--password-file <file>] [--owner-password-file <file>]
+  medu timestamp <signed.pdf> -o <output.pdf> --answer <answer.tsr>
   medu template [<name>] [--lang <de or en>] [-o <output.json>]
   medu schema [<element or part>]
   medu example [<element or part>]
@@ -46,7 +48,10 @@ expand prints the document with its data filled in, without setting it.
 invoice writes only the XML of an electronic invoice that the document has as data.
 sign puts a digital signature behind a PDF that medu wrote, in the signature field with
 the name given, in the first one that is free, or without a field if there is none. The
-key and the certificates, that of the signer first, are PEM files. --date is now if not given.
+key and the certificates, that of the signer first, are PEM files. --date is now if not given. With --time-request
+it also writes a question for a time service (RFC 3161); timestamp puts the answer that
+you fetched from one into the signature. With --password-file or --owner-password-file the
+signed file is encrypted as well, with the password in that file.
 --file hands over a picture or attachment the document may name, under its file
 name or under the name in front of \"=\". Medu reads no other files and never uses the network.
 --font adds a font file (TTF, OTF, TTC); it may be given several times.
@@ -97,6 +102,10 @@ struct Args {
     key: Option<String>,
     certificates: Option<String>,
     signing: medu::sign::Signing,
+    time_request: Option<String>,
+    answer: Option<String>,
+    password: Option<String>,
+    owner_password: Option<String>,
 }
 
 /// What a document is written as.
@@ -254,6 +263,10 @@ fn parse_args() -> Result<Args, String> {
         key: None,
         certificates: None,
         signing: medu::sign::Signing::default(),
+        time_request: None,
+        answer: None,
+        password: None,
+        owner_password: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -319,6 +332,19 @@ fn parse_args() -> Result<Args, String> {
             "--key" => out.key = Some(args.next().ok_or("--key needs a file name")?),
             "--certificates" => {
                 out.certificates = Some(args.next().ok_or("--certificates needs a file name")?);
+            }
+            "--time-request" => {
+                out.time_request = Some(args.next().ok_or("--time-request needs a file name")?);
+            }
+            "--answer" => out.answer = Some(args.next().ok_or("--answer needs a file name")?),
+            "--password-file" => {
+                out.password = Some(args.next().ok_or("--password-file needs a file name")?);
+            }
+            "--owner-password-file" => {
+                let file = args
+                    .next()
+                    .ok_or("--owner-password-file needs a file name")?;
+                out.owner_password = Some(file);
             }
             "--field" => out.signing.field = Some(args.next().ok_or("--field needs a name")?),
             "--reason" => out.signing.reason = Some(args.next().ok_or("--reason needs a text")?),
@@ -765,15 +791,63 @@ fn run() -> Result<ExitCode, String> {
             if about.date.is_empty() {
                 about.date = now();
             }
+            about.wants_time = args.time_request.is_some();
+            // Passwords come in files, since everybody on the computer can
+            // read a command line.
+            let password = |path: &Option<String>| {
+                let Some(path) = path else { return Ok(None) };
+                String::from_utf8(read_input(path)?)
+                    .map(|p| Some(p.trim_end_matches(['\r', '\n']).to_owned()))
+                    .map_err(|_| format!("{path} is not a text file"))
+            };
+            let setup = medu::model::Encryption {
+                password: password(&args.password)?,
+                owner_password: password(&args.owner_password)?,
+                allow: None,
+            };
+            let is_locked = setup.password.is_some() || setup.owner_password.is_some();
             let signed = medu::sign::Signer::from_pem(&key, &chain)
-                .and_then(|signer| medu::sign::sign(&pdf, &signer, &about));
+                .and_then(|signer| {
+                    if is_locked {
+                        medu::sign::sign_encrypted(&pdf, &signer, &about, &setup)
+                    } else {
+                        medu::sign::sign(&pdf, &signer, &about)
+                    }
+                })
+                .and_then(|pdf| {
+                    let wanted = about.wants_time.then(|| medu::sign::time_request(&pdf));
+                    Ok((pdf, wanted.transpose()?))
+                });
             match signed {
-                Ok(pdf) => {
+                Ok((pdf, request)) => {
                     write_output(&output, &pdf)?;
+                    if let (Some(path), Some(request)) = (&args.time_request, request) {
+                        write_output(path, &request)?;
+                    }
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
                     eprintln!("not signed: {}", shown(&e));
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+        "timestamp" => {
+            let need = |what: &Option<String>, name: &str| {
+                what.clone()
+                    .ok_or_else(|| format!("timestamp needs {name}"))
+            };
+            let pdf = read_input(&need(&args.input, "a signed PDF")?)?;
+            let output = need(&args.output, "-o <output.pdf>")?;
+            let answer = read_input(&need(&args.answer, "--answer <time.tsr>")?)?;
+            match medu::sign::add_time(&pdf, &answer) {
+                Ok((pdf, time)) => {
+                    write_output(&output, &pdf)?;
+                    eprintln!("the time service says {time}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("no time was added: {}", shown(&e));
                     Ok(ExitCode::from(1))
                 }
             }

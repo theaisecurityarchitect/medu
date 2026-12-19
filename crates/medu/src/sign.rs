@@ -2,8 +2,11 @@
 //!
 //! A signature follows PAdES (ETSI EN 319 142, level B-B): it covers the whole
 //! file but itself, and names the certificate it belongs to. It is put behind
-//! the file, so that earlier signatures stay whole. There is no time from a
-//! trusted source in it, since Medu never uses the network.
+//! the file, so that earlier signatures stay whole.
+//!
+//! A time from a trusted source (level B-T) comes in two steps, since Medu
+//! never uses the network: it writes the question for a time service, and puts
+//! the answer that somebody fetched into the signature.
 
 use std::collections::HashSet;
 
@@ -21,6 +24,9 @@ const MAX_BYTES: usize = 4_000_000_000;
 /// The most certificates, and the most bytes of one.
 const MAX_CERTIFICATES: usize = 10;
 const MAX_CERTIFICATE: usize = 64 * 1024;
+
+/// The room for the answer of a time service.
+const TIME_ROOM: usize = 16 * 1024;
 
 const FOREIGN: &str = "this is not a PDF that Medu wrote; others cannot be signed";
 
@@ -61,6 +67,9 @@ pub struct Signing {
     pub location: Option<String>,
     /// How to reach the signer.
     pub contact: Option<String>,
+    /// Whether to leave room for the answer of a time service, see
+    /// [`time_request`] and [`add_time`].
+    pub wants_time: bool,
 }
 
 // The little of DER, the binary form of certificates, that is needed here.
@@ -118,6 +127,8 @@ const DATA: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01";
 const CONTENT_TYPE: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x09\x03";
 const MESSAGE_DIGEST: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x09\x04";
 const SIGNING_CERTIFICATE: &[u8] = b"\x06\x0b\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x2f";
+const TIME_TOKEN: &[u8] = b"\x06\x0b\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x02\x0e";
+const TIME_INFO: &[u8] = b"\x06\x0b\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x01\x04";
 const SHA_256: &[u8] = b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01";
 const SHA_384: &[u8] = b"\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02";
 const RSA: &[u8] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
@@ -587,19 +598,71 @@ fn is_encrypted(pdf: &[u8]) -> bool {
 /// Signs a PDF that Medu wrote, and gives it back with the signature behind
 /// it. It may be signed several times, by one after the other.
 pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, String> {
+    let mut file = read(pdf)?;
+    let blank = prepare(&mut file, signer, about)?;
+    let (out, places) = file.behind(pdf);
+    let place = places.get(&blank.id).ok_or(FAILED)?;
+    blank.fill(out, *place, signer)
+}
+
+/// Signs a PDF that Medu wrote and encrypts it in the same step, because
+/// neither can be done after the other. Nobody has signed it before.
+#[cfg(feature = "encryption")]
+pub fn sign_encrypted(
+    pdf: &[u8],
+    signer: &Signer,
+    about: &Signing,
+    setup: &crate::model::Encryption,
+) -> Result<Vec<u8>, String> {
+    let mut file = read(pdf)?;
+    let form = file
+        .catalog()
+        .and_then(|root| file.leads_to(root, "AcroForm"));
+    if let Some(form) = form {
+        let there = fields(&file, file.part(form).ok_or(FOREIGN)?).ok_or(FOREIGN)?;
+        if !there.iter().all(|(_, _, is_free)| *is_free) {
+            return Err("the file is signed already; encrypting it would break that".into());
+        }
+    }
+    let standard = b"pdfaid:part";
+    if pdf.windows(standard.len()).any(|w| w == standard) {
+        return Err("PDF/A files cannot be encrypted".into());
+    }
+    let blank = prepare(&mut file, signer, about)?;
+    let is_new = pdf.starts_with(b"%PDF-2");
+    let (out, place) = crate::export::encrypt::encrypt_signed(file, setup, is_new, blank.id)?;
+    blank.fill(out, place, signer)
+}
+
+const FAILED: &str = "the signature could not be made";
+
+fn read(pdf: &[u8]) -> Result<Revision<'_>, String> {
+    if pdf.len() > MAX_BYTES / 2 {
+        return Err("the file is too large to be signed".into());
+    }
+    if is_encrypted(pdf) {
+        return Err("a file that is encrypted cannot be signed; sign it with the password from the file that is not encrypted".into());
+    }
+    Ok(Revision::read_strictly(pdf).ok_or(FOREIGN)?)
+}
+
+/// A signature in a file that is still empty.
+struct Blank {
+    id: u32,
+    /// Where what it covers and the signature stand within its part.
+    range_at: usize,
+    contents_at: usize,
+    room: usize,
+}
+
+/// Puts an empty signature into a file.
+fn prepare(file: &mut Revision<'_>, signer: &Signer, about: &Signing) -> Result<Blank, String> {
     use std::fmt::Write;
     let (written, at) = date(&about.date)?;
     let (from, to) = signer.own.good;
     if at < from || at > to {
         return Err("the certificate is not valid at the time of signing".into());
     }
-    if pdf.len() > MAX_BYTES / 2 {
-        return Err("the file is too large to be signed".into());
-    }
-    if is_encrypted(pdf) {
-        return Err("a file that is encrypted cannot be signed".into());
-    }
-    let mut file = Revision::read_strictly(pdf).ok_or(FOREIGN)?;
     let root = file.catalog().ok_or(FOREIGN)?;
     let form = match file.part(root).and_then(|part| get(part, "AcroForm")) {
         Some(form) => named(form).ok_or(FOREIGN)?,
@@ -610,7 +673,7 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
             form
         }
     };
-    let there = fields(&file, file.part(form).ok_or(FOREIGN)?).ok_or(FOREIGN)?;
+    let there = fields(file, file.part(form).ok_or(FOREIGN)?).ok_or(FOREIGN)?;
     let field = match &about.field {
         Some(name) => {
             let wanted = text(name.trim());
@@ -629,7 +692,7 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
         None => match there.iter().find(|(_, _, is_free)| *is_free) {
             Some((id, ..)) => *id,
             None => {
-                let id = add_field(&mut file, root, form).ok_or(FOREIGN)?;
+                let id = add_field(file, root, form).ok_or(FOREIGN)?;
                 let part = file.part(form).ok_or(FOREIGN)?;
                 let all = get(part, "Fields").unwrap_or(b"[]");
                 let inner = all.strip_suffix(b"]").ok_or(FOREIGN)?;
@@ -645,9 +708,9 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
 
     // How long the signature gets is known from one over nothing. Those of
     // curves differ by some bytes.
-    let failed = "the signature could not be made";
     let nothing = signer.key.sum(&[]);
-    let room = signer.message(&nothing).ok_or(failed)?.len() + 32;
+    let time = if about.wants_time { TIME_ROOM } else { 0 };
+    let room = signer.message(&nothing).ok_or(FAILED)?.len() + 32 + time;
     let mut what = String::from("<</Type/Sig/Filter/Adobe.PPKLite/SubFilter/ETSI.CAdES.detached");
     let _ = write!(what, "/M{}", text(&written));
     for (key, value) in [
@@ -674,22 +737,257 @@ pub fn sign(pdf: &[u8], signer: &Signer, about: &Signing) -> Result<Vec<u8>, Str
     let signature = file.add(what.into_bytes());
     file.set(field, "V", &format!("{signature} 0 R"))
         .ok_or(FOREIGN)?;
-    let (mut out, places) = file.behind(pdf);
-    let place = *places.get(&signature).ok_or(failed)?;
-    let (before, after) = (place + contents_at, place + contents_at + 2 * room + 2);
-    if out.len() > MAX_BYTES {
-        return Err("the file is too large to be signed".into());
+    Ok(Blank {
+        id: signature,
+        range_at,
+        contents_at,
+        room,
+    })
+}
+
+impl Blank {
+    /// Signs the file, in which the part of the signature begins at `place`.
+    fn fill(&self, mut out: Vec<u8>, place: usize, signer: &Signer) -> Result<Vec<u8>, String> {
+        let before = place + self.contents_at;
+        let after = before + 2 * self.room + 2;
+        if out.len() > MAX_BYTES {
+            return Err("the file is too large to be signed".into());
+        }
+        let numbers = format!("{before:<10} {after:<10} {:<10}", out.len() - after);
+        out[place + self.range_at..][..32].copy_from_slice(numbers.as_bytes());
+        let sum = signer.key.sum(&[&out[..before], &out[after..]]);
+        let message = signer.message(&sum).ok_or(FAILED)?;
+        write_message(&mut out[before + 1..after - 1], &message).ok_or(FAILED)?;
+        Ok(out)
     }
-    let numbers = format!("{before:<10} {after:<10} {:<10}", out.len() - after);
-    out[place + range_at..][..32].copy_from_slice(numbers.as_bytes());
-    let sum = signer.key.sum(&[&out[..before], &out[after..]]);
-    let message = signer.message(&sum).ok_or(failed)?;
-    if message.len() > room {
-        return Err(failed.into());
+}
+
+/// Writes a message as digits where there is room for it.
+fn write_message(room: &mut [u8], message: &[u8]) -> Option<()> {
+    if 2 * message.len() > room.len() {
+        return None;
     }
-    for (i, b) in message.iter().enumerate() {
-        let digits = format!("{b:02X}");
-        out[before + 1 + 2 * i..][..2].copy_from_slice(digits.as_bytes());
+    room.fill(b'0');
+    for (two, b) in room.as_chunks_mut::<2>().0.iter_mut().zip(message) {
+        two.copy_from_slice(format!("{b:02X}").as_bytes());
     }
-    Ok(out)
+    Some(())
+}
+
+/// The newest signature of a file: where its digits stand, and what they say.
+fn newest(pdf: &[u8]) -> Result<(std::ops::Range<usize>, Vec<u8>), String> {
+    let none = "the file has no signature that Medu made and that is the last one in it";
+    // It is all there: nothing follows what the signature covers. Files that
+    // are encrypted are read in this way too.
+    let key = b"/ByteRange[0 ";
+    let at = pdf.windows(key.len()).rposition(|w| w == key).ok_or(none)?;
+    let text = pdf.get(at + key.len()..).and_then(|t| t.get(..32));
+    let text = std::str::from_utf8(text.ok_or(none)?).map_err(|_| none)?;
+    let all: Vec<usize> = text
+        .split_ascii_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [before, after, rest] = all[..] else {
+        return Err(none.into());
+    };
+    let is_whole = before == at + key.len() + 32 + "]/Contents".len()
+        && before < after
+        && after.checked_add(rest) == Some(pdf.len())
+        && pdf.get(before) == Some(&b'<')
+        && pdf.get(after - 1) == Some(&b'>');
+    if !is_whole {
+        return Err(none.into());
+    }
+    let place = before + 1..after - 1;
+    let digits = pdf.get(place.clone()).ok_or(none)?;
+    let mut data = Vec::with_capacity(digits.len() / 2);
+    for two in digits.chunks(2) {
+        let two = std::str::from_utf8(two).map_err(|_| none)?;
+        data.push(u8::from_str_radix(two, 16).map_err(|_| none)?);
+    }
+    let whole = value(&data).ok_or(none)?.1.len();
+    data.truncate(whole);
+    Ok((place, data))
+}
+
+/// The parts of a message that [`Signer::message`] made.
+struct Message<'m> {
+    /// What stands before the signer in it.
+    head: Vec<&'m [u8]>,
+    /// What is said about the signer, with the signature as the last.
+    signer: &'m [u8],
+    signature: &'m [u8],
+}
+
+impl<'m> Message<'m> {
+    fn read(data: &'m [u8]) -> Option<Self> {
+        let (SEQUENCE, _, all, _) = value(data)? else {
+            return None;
+        };
+        let (0xa0, _, all, []) = value(all.strip_prefix(SIGNED_DATA)?)? else {
+            return None;
+        };
+        let (SEQUENCE, _, mut rest, []) = value(all)? else {
+            return None;
+        };
+        let mut head = Vec::new();
+        for kind in [0x02, SET, SEQUENCE, 0xa0] {
+            let (found, whole, _, after) = value(rest)?;
+            if found != kind {
+                return None;
+            }
+            head.push(whole);
+            rest = after;
+        }
+        let (SET, _, signers, []) = value(rest)? else {
+            return None;
+        };
+        let (SEQUENCE, _, signer, []) = value(signers)? else {
+            return None;
+        };
+        let mut rest = signer;
+        for kind in [0x02, SEQUENCE, SEQUENCE, 0xa0, SEQUENCE] {
+            let (found, _, _, after) = value(rest)?;
+            if found != kind {
+                return None;
+            }
+            rest = after;
+        }
+        // With a time there would be more behind it.
+        let (OCTETS, _, signature, []) = value(rest)? else {
+            return None;
+        };
+        Some(Self {
+            head,
+            signer,
+            signature,
+        })
+    }
+}
+
+const TIMED: &str = "the signature has a time already, or cannot be read";
+
+/// The question for a time service (RFC 3161) about the newest signature of a
+/// file: whoever sends it to one gets an answer for [`add_time`]. It holds a
+/// sum over the signature and nothing of the document.
+pub fn time_request(pdf: &[u8]) -> Result<Vec<u8>, String> {
+    let (_, data) = newest(pdf)?;
+    let message = Message::read(&data).ok_or(TIMED)?;
+    let sum = Sha256::digest(message.signature);
+    let sum = imprint(&sum);
+    // It shall send its certificate with the answer.
+    Ok(der(SEQUENCE, &[b"\x02\x01\x01", &sum, b"\x01\x01\xff"]))
+}
+
+fn imprint(sum: &[u8]) -> Vec<u8> {
+    let kind = der(SEQUENCE, &[SHA_256, b"\x05\x00"]);
+    der(SEQUENCE, &[&kind, &der(OCTETS, &[sum])])
+}
+
+/// Puts the answer of a time service into the newest signature of a file.
+/// Gives back the file, and the time in UTC as the service wrote it. Whether
+/// the service can be trusted is not looked at.
+pub fn add_time(pdf: &[u8], answer: &[u8]) -> Result<(Vec<u8>, String), String> {
+    let (place, data) = newest(pdf)?;
+    let message = Message::read(&data).ok_or(TIMED)?;
+    let unread = "the answer of the time service cannot be read";
+    let (SEQUENCE, _, all, _) = value(answer).ok_or(unread)? else {
+        return Err(unread.into());
+    };
+    let (SEQUENCE, _, status, token) = value(all).ok_or(unread)? else {
+        return Err(unread.into());
+    };
+    // 0 is yes, and 1 is yes with changes.
+    let granted = matches!(value(status), Some((0x02, _, [0 | 1], _)));
+    if !granted || token.is_empty() {
+        return Err("the time service has refused to answer this question".into());
+    }
+    let (SEQUENCE, token, _, []) = value(token).ok_or(unread)? else {
+        return Err(unread.into());
+    };
+    let (sum, time) = told(token).ok_or(unread)?;
+    if sum != Sha256::digest(message.signature).as_slice() {
+        return Err("the answer of the time service belongs to another signature".into());
+    }
+    let more = der(0xa1, &[&der(SEQUENCE, &[TIME_TOKEN, &der(SET, &[token])])]);
+    let signer = der(SEQUENCE, &[message.signer, &more]);
+    let signers = der(SET, &[&signer]);
+    let mut parts = message.head.clone();
+    parts.push(&signers);
+    let all = der(SEQUENCE, &parts);
+    let all = der(SEQUENCE, &[SIGNED_DATA, &der(0xa0, &[&all])]);
+    let mut out = pdf.to_vec();
+    write_message(&mut out[place], &all)
+        .ok_or("there is no room for the answer; the file has to be signed with room for a time")?;
+    Ok((out, time))
+}
+
+/// The sum that the token of a time service is about, and its time.
+fn told(token: &[u8]) -> Option<(&[u8], String)> {
+    let (_, _, all, _) = value(token)?;
+    let (0xa0, _, all, []) = value(all.strip_prefix(SIGNED_DATA)?)? else {
+        return None;
+    };
+    let (SEQUENCE, _, all, []) = value(all)? else {
+        return None;
+    };
+    let (0x02, _, _, rest) = value(all)? else {
+        return None;
+    };
+    let (SET, _, _, rest) = value(rest)? else {
+        return None;
+    };
+    let (SEQUENCE, _, content, _) = value(rest)? else {
+        return None;
+    };
+    let (0xa0, _, content, []) = value(content.strip_prefix(TIME_INFO)?)? else {
+        return None;
+    };
+    let (OCTETS, _, content, []) = value(content)? else {
+        return None;
+    };
+    let (SEQUENCE, _, info, []) = value(content)? else {
+        return None;
+    };
+    let (0x02, _, _, rest) = value(info)? else {
+        return None;
+    };
+    let (0x06, _, _, rest) = value(rest)? else {
+        return None;
+    };
+    let (SEQUENCE, _, about, rest) = value(rest)? else {
+        return None;
+    };
+    let (SEQUENCE, _, kind, sum) = value(about)? else {
+        return None;
+    };
+    let (OCTETS, _, sum, []) = value(sum)? else {
+        return None;
+    };
+    let (0x02, _, _, rest) = value(rest)? else {
+        return None;
+    };
+    let (0x18, _, time, _) = value(rest)? else {
+        return None;
+    };
+    certificate_time(
+        0x18,
+        time.get(..14)?
+            .iter()
+            .chain(b"Z")
+            .copied()
+            .collect::<Vec<_>>()
+            .as_slice(),
+    )?;
+    let t = std::str::from_utf8(time).ok()?;
+    let time = format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &t[..4],
+        &t[4..6],
+        &t[6..8],
+        &t[8..10],
+        &t[10..12],
+        &t[12..14]
+    );
+    kind.starts_with(SHA_256).then_some((sum, time))
 }
