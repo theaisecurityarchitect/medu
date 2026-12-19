@@ -253,6 +253,7 @@ fn parse_here(
             other => cx.key("styles", |cx| cx.expected("an object of styles", other)),
         }
     }
+    cx.lang = map.get("lang").and_then(serde_json::Value::as_str);
     cx.title = map
         .get("info")
         .and_then(|info| info.get("title"))

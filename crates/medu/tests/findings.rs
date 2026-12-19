@@ -128,6 +128,61 @@ fn hidden_content_leaks_nowhere() {
 }
 
 #[test]
+fn what_is_blacked_out_is_nowhere() {
+    let doc = |shown: bool, name: &str| {
+        serde_json::json!({ "medu": 1, "lang": "de", "content": [
+            { "type": "outline" },
+            { "type": "heading", "text": ["Mit ", { "type": "redact", "text": name, "shown": shown }] },
+            ["a ", { "type": "redact", "reason": "Grund", "shown": shown,
+                "text": ["SECRET", { "type": "footnote", "content": "SECRET" }] }],
+            { "type": "redact", "shown": shown, "content": [
+                { "type": "heading", "text": "SECRET" }, { "type": "table", "rows": [["SECRET"]] }] }
+        ] })
+        .to_string()
+    };
+    let layout = layout_of(&doc(false, "SECRET"));
+    assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+    assert!(!format!("{:?}{:?}", layout.pages, layout.outline).contains("SECRET"));
+    let text = all_text(&layout);
+    assert!(
+        text.contains("geschwärzt") && text.contains("Grund"),
+        "{text}"
+    );
+    assert_eq!(layout.outline.len(), 1);
+    // The length of a name cannot be told from the bar.
+    assert_eq!(text, all_text(&layout_of(&doc(false, "SECRET Maximilian"))));
+    let open = all_text(&layout_of(&doc(true, "SECRET")));
+    assert!(
+        open.matches("SECRET").count() >= 5 && !open.contains("geschwärzt"),
+        "{open}"
+    );
+}
+
+#[test]
+fn a_watermark_lies_on_every_page() {
+    let page = |mark: &str, more: &str| {
+        layout_of(&format!(
+            r#"{{"medu":1,"page":{{"watermark":{mark}}},"content":["One",{{"type":"pagebreak"{more}}},"Two"]}}"#
+        ))
+    };
+    let on = |layout: &Layout, i: usize, first: &str| {
+        let all = runs(layout, i);
+        assert!(all.iter().any(|r| r.0.contains("Draft")), "page {i}");
+        assert!(all[0].0.contains(first), "{first}");
+    };
+    for i in 0..2 {
+        on(&page("\"Draft\"", ""), i, "Draft");
+        on(
+            &page(r#"{"text":"Draft","front":true,"size":"9pt"}"#, ""),
+            i,
+            ["One", "Two"][i],
+        );
+    }
+    let gone = page("\"Draft\"", r#","page":{"watermark":null}"#);
+    assert!(runs(&gone, 1).iter().all(|r| !r.0.contains("Draft")));
+}
+
+#[test]
 fn turned_text_keeps_its_line_where_the_height_is_open() {
     let turned = r#"{"type":"rotate","angle":90,"reflow":true,"content":["Set this upright"]}"#;
     for json in [

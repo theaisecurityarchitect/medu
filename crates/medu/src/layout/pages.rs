@@ -1175,6 +1175,7 @@ setup_in_force! {
     number_align: Align,
     background: Option<model::Content>,
     foreground: Option<model::Content>,
+    watermark: Option<model::Watermark>,
 }
 
 fn resolve_page(setup: &Setup, style: &Style, engine: &mut Engine) -> ResolvedPage {
@@ -1706,6 +1707,13 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             let f = layout_marginal(engine, &bg.0, &base, size, VAlign::Top, ArtifactKind::Page)?;
             frame.push_frame(Point::ZERO, f);
         }
+        let mark = match setup.watermark {
+            Some(mark) => Some((mark.0.front, watermark(engine, &mark.0, &base, size)?)),
+            None => None,
+        };
+        if let Some((false, mark)) = &mark {
+            frame.push_frame(Point::ZERO, mark.clone());
+        }
         let body = Size::new(body_w, page_h - margin.vertical());
         let corner = Point::new(margin.left, margin.top);
         lines.on_page = 0;
@@ -1811,6 +1819,9 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
         if let Some(fg) = setup.foreground {
             let f = layout_marginal(engine, &fg.0, &base, size, VAlign::Top, ArtifactKind::Page)?;
             frame.push_frame(Point::ZERO, f);
+        }
+        if let Some((true, mark)) = mark {
+            frame.push_frame(Point::ZERO, mark);
         }
         // The label is the page's own number, without the total.
         let label = setup.numbering.as_deref().map(|pattern| {
@@ -1960,6 +1971,72 @@ impl Lines {
         beside.tag(engine.tag(Role::Artifact(ArtifactKind::Page)));
         Ok(Some(beside))
     }
+}
+
+/// Words that lie across a page, as large as there is room.
+fn watermark(
+    engine: &mut Engine,
+    mark: &model::WatermarkParts,
+    base: &Rc<Style>,
+    page: Size,
+) -> Result<Frame> {
+    let mut style = base.with(|s| {
+        s.weight = 700;
+        // Over the content it has to let that through; behind it, plain grey
+        // also suits files that know no transparency.
+        s.color = crate::paint::Paint::Solid(if mark.front {
+            crate::geom::Color::Luma(0.0, 0.14)
+        } else {
+            crate::geom::Color::Luma(0.87, 1.0)
+        });
+        s.align = HAlign::Center;
+        if mark.style.size.is_none() {
+            s.size = 100.0;
+        }
+    });
+    style = style.apply(&mark.style);
+    let nodes = [Node::Par(model::Par {
+        text: mark.text.clone(),
+        ..model::Par::default()
+    })];
+    let inner = engine
+        .nested(|e| layout_flow(e, &nodes, &style, Regions::unbounded(f64::INFINITY)))?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    engine.spend(inner.weight())?;
+    let Size { w, h } = inner.size;
+    let angle = mark.angle.map_or_else(
+        || -(page.h / page.w).atan().to_degrees(),
+        |a| a.0.rem_euclid(360.0),
+    );
+    let turn = Transform::rotate(crate::geom::Angle(angle));
+    let (sin, cos) = (turn.ky.abs(), turn.sx.abs());
+    let room = |have: f64, need: f64| {
+        if need > 0.0 {
+            mark.cover * have / need
+        } else {
+            1.0
+        }
+    };
+    let scale = if mark.style.size.is_some() {
+        1.0
+    } else {
+        room(page.w, w * cos + h * sin).min(room(page.h, w * sin + h * cos))
+    };
+    let mut turned = Frame::new(page);
+    turned.push_frame(Point::ZERO, inner);
+    turned.transform(
+        Transform::translate(page.w / 2.0, page.h / 2.0)
+            .pre_concat(turn)
+            .pre_concat(Transform::scale(scale, scale))
+            .pre_concat(Transform::translate(-w / 2.0, -h / 2.0)),
+    );
+    let mut frame = Frame::new(page);
+    frame.push_frame(Point::ZERO, turned);
+    let tags = engine.tag(Role::Artifact(ArtifactKind::Page));
+    frame.tag(tags);
+    Ok(frame)
 }
 
 /// Lays out a header, footer, background or foreground into its area. The

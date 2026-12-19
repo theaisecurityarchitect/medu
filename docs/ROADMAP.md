@@ -94,4 +94,5 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Form fields to fill in
 - [ ] Digital signatures
 - [ ] Encryption with passwords and permissions
-- [ ] Watermarks, redaction before output
+- [x] Watermarks
+- [x] Redaction before output: what is blacked out never reaches the file

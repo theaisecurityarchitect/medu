@@ -215,7 +215,7 @@ itself wins.
 ```
 
 `page` also takes `width`, `height`, `landscape`, `columns`, `column-gutter`,
-`fill`, `background`, `foreground`, `numbering` (such as `"1"`, `"i"` or
+`fill`, `background`, `foreground`, `watermark`, `numbering` (such as `"1"`, `"i"` or
 `"1 / 1"`), `number-align`, `binding`, `header-ascent` and `footer-descent`.
 Margins may be given as `inside` and `outside` for double-sided documents.
 
@@ -241,6 +241,13 @@ numbers as the pages do.
 
 `page-number` also works in the text. In the header of a table that repeats
 over pages it shows the number of the first one.
+
+A `watermark` lies large across every page: `"watermark": "Draft"`, or an object
+with `text`, `angle` (clockwise; by default it rises along the diagonal),
+`cover` (how much of the page it fills, 0.7 by default) and text properties
+such as `size` and `color`. It lies behind the content, so filled areas cover
+it; with `"front": true` it lies over everything and lets it through. It is no
+part of the text that is read out, so say it there as well if it matters.
 
 `info` is written into the PDF: `title`, `author`, `subject`, `keywords`,
 `date`.
@@ -393,6 +400,31 @@ Both stay on one page, and neither can stand within the other.
   ]
 }
 ```
+
+## Blacking out
+
+`redact` puts a black bar where `text` would be, or a black box of a `height`
+in place of `content`. What is hidden is dropped as soon as the document is
+read. It is neither in the PDF nor in its bookmarks or a table of contents, and
+a reference to it is an error. The bar grows in coarse steps, so that its length
+does not give a name away; `words` sets it by hand. `reason` is shown on
+the bar. Those who have the text read out hear the word "redacted" in the
+language of the document.
+
+```json
+{
+  "medu": 1,
+  "data": { "internal": false },
+  "content": [
+    ["The buyer, ", { "type": "redact", "text": "Jane Example", "shown": "{{internal}}" },
+     ", pays ", { "type": "redact", "text": "1,000,000", "reason": "Section 7" }, "."]
+  ]
+}
+```
+
+With `"shown": true` the content is shown after all, so that one template serves
+both copies. Keep in mind that the JSON still holds everything, and so does a
+file that is attached, or a picture that shows it.
 
 ## Shapes, gradients, patterns
 

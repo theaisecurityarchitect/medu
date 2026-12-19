@@ -3080,6 +3080,167 @@ object! {
 }
 
 object! {
+    /// Something blacked out. What is hidden is dropped before anything is set, so it is nowhere in the file that is written.
+    pub struct Redact {
+        /// The words that are blacked out.
+        pub text: Option<Inline>,
+        /// Whole blocks that are blacked out, instead of text.
+        pub content: Option<Content>,
+        /// Why, shown on the bar, such as a section of a law.
+        pub reason: Option<String>,
+        /// How long the bar is, in words. By default it grows with the text in coarse steps, so that its length does not give the words away.
+        pub words: Option<usize>,
+        /// The height of the box that takes the place of blocks. By default 4cm.
+        pub height: Sizing,
+        /// The colour of the bar. Black by default.
+        pub fill: Option<Paint>,
+        /// Whether to show what is hidden after all, for the copy of those who may read it.
+        pub shown: bool,
+    }
+    flatten(style: StyleProps)
+}
+
+/// The word that stands under a bar, for those who have the text read out.
+fn redacted_word(lang: Option<&str>) -> &'static str {
+    match lang.unwrap_or("en").split(['-', '_']).next() {
+        Some("de") => "geschwärzt",
+        Some("fr") => "caviardé",
+        Some("es") => "tachado",
+        Some("it") => "oscurato",
+        Some("nl") => "zwartgelakt",
+        Some("pt") => "rasurado",
+        Some("pl") => "zaczerniono",
+        _ => "redacted",
+    }
+}
+
+impl Redact {
+    /// The element that is shown instead.
+    fn shown_as(self, cx: &mut Cx) -> Option<Node> {
+        let Self {
+            text,
+            content,
+            reason,
+            words,
+            height,
+            fill,
+            shown,
+            mut style,
+        } = self;
+        if text.is_some() == content.is_some() {
+            cx.error("\"redact\" needs either \"text\" or \"content\"", None);
+            return None;
+        }
+        if words.is_some_and(|n| !(1..=1000).contains(&n)) {
+            cx.key("words", |cx| {
+                cx.error("a bar is 1 to 1000 words long", None)
+            });
+        }
+        let span = |nodes, style| {
+            Node::Span(Span {
+                text: Inline(nodes),
+                kind: "span".into(),
+                style,
+            })
+        };
+        if shown {
+            return Some(match content {
+                Some(content) => Node::Block(Block {
+                    content,
+                    style,
+                    ..Block::default()
+                }),
+                None => span(text.unwrap_or_default().0, style),
+            });
+        }
+        let fill = fill.unwrap_or(Paint::Solid(Color::BLACK));
+        let reason = reason.filter(|r| !r.trim().is_empty());
+        if reason.is_none() {
+            style.color = Some(fill.clone());
+        } else if style.color.is_none() {
+            style.color = Some(Paint::Solid(Color::WHITE));
+        }
+        let word = redacted_word(cx.lang);
+        let mut words = words.unwrap_or_else(|| {
+            let nodes = text.as_ref().map_or(&[][..], |t| &t.0);
+            let long = crate::layout::pages::plain_text(nodes, None)
+                .chars()
+                .count();
+            3 * long.div_ceil(30).max(1)
+        });
+        if content.is_some() {
+            words = 1;
+        }
+        let shown = match reason {
+            Some(reason) => format!("\u{a0}{}\u{a0}", reason.trim()),
+            None => vec![word; words.min(1000)].join(" "),
+        };
+        if content.is_some() {
+            return Some(Node::Block(Block {
+                content: Content(vec![Node::Text(shown)]),
+                height: if height == Sizing::Auto {
+                    Sizing::Rel(Rel::pt(4.0 * 72.0 / 2.54))
+                } else {
+                    height
+                },
+                fill: Fill::Paint(fill),
+                inset: Sides::splat(Rel::em(0.4)),
+                clip: true,
+                style,
+                ..Block::default()
+            }));
+        }
+        style.highlight = Some(Highlight::On(std::sync::Arc::new(HighlightParts {
+            fill: Fill::Paint(fill),
+            ..HighlightParts::default()
+        })));
+        Some(span(vec![Node::Text(shown)], style))
+    }
+}
+
+object! {
+    /// Words that lie large across the page, such as "Draft".
+    pub struct WatermarkParts {
+        /// The words.
+        pub text: Inline,
+        /// How far they are turned, clockwise. By default they rise along the diagonal of the page.
+        pub angle: Option<Angle>,
+        /// How much of the page they cover if no size is given.
+        pub cover: f64 = 0.7,
+        /// Whether they lie over the content instead of behind it.
+        pub front: bool,
+    }
+    flatten(style: StyleProps)
+    required(text)
+}
+
+/// Words that lie across the page: a text, or an object with more to say.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Watermark(pub WatermarkParts);
+
+impl Decode for Watermark {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let parts = match v {
+            Value::Object(m) if !m.contains_key("type") => WatermarkParts::decode(v, cx)?,
+            _ => WatermarkParts {
+                text: Inline::decode(v, cx)?,
+                ..WatermarkParts::default()
+            },
+        };
+        if !(0.05..=1.0).contains(&parts.cover) {
+            cx.key("cover", |cx| {
+                cx.error("a watermark covers 0.05 to 1 of the page", None)
+            });
+        }
+        Some(Self(parts))
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [Inline::schema(defs), WatermarkParts::schema(defs)] })
+    }
+}
+
+object! {
     /// A formula in a line of text.
     pub struct InlineMath {
         /// The formula in the notation of LaTeX, such as "\\frac{a}{b}".
@@ -3323,6 +3484,7 @@ const ELEMENTS: &[(&str, &str)] = &[
     ("fit", "Content made smaller until it fits."),
     ("choose", "The first of several versions that fits."),
     ("hide", "Content that keeps its room but is not shown."),
+    ("redact", "Something blacked out, which is not in the file."),
 ];
 
 /// Other spellings of element names.
@@ -3922,6 +4084,7 @@ impl Node {
                 Self::Choose(c)
             }
             "hide" => Self::Hide(decode_map(m, cx)),
+            "redact" => return decode_map::<Redact>(m, cx).shown_as(cx),
             _ => {
                 let mut names: Vec<&str> = ELEMENTS.iter().map(|(n, _)| *n).collect();
                 names.extend(SPAN_KINDS);
@@ -4113,6 +4276,7 @@ impl Decode for Node {
             el!("fit", Fit);
             el!("choose", Choose);
             el!("hide", Hide);
+            el!("redact", Redact);
             defs.refine("Choose", "options", json!({ "minItems": 1, "maxItems": 16 }));
             let one = |a: &str, b: &str| json!({ "required": [a], "not": { "required": [b] } });
             // Null is the same as nothing.
@@ -4309,6 +4473,8 @@ object! {
         pub background: Option<Content>,
         /// Content in front of the page.
         pub foreground: Option<Content>,
+        /// Words that lie large across the page, such as "Draft": a text, or an object with text, angle, front and text properties.
+        pub watermark: Option<Watermark>,
     }
 }
 
