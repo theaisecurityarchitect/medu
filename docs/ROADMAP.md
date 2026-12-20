@@ -88,7 +88,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] File attachments
 - [x] Electronic invoices (ZUGFeRD, Factur-X, XRechnung): from data, calculated and checked, or from XML handed over; samples of every kind of tax pass the validator of KoSIT (XRechnung 3.0.2, EN 16931) and the PDFs pass veraPDF
 - [x] PNG and SVG pages: every kind of content, gradients, patterns, pictures and colour glyphs; without the colour profiles of pictures, and text in SVG as outlines
-- [x] HTML: one file without scripts whose text finds its own lines; structure, links, notes, tables, fields, pictures and formulas as drawings. Layout that belongs to a page (columns, grids, headers, free placing) is not kept
+- [x] HTML: one file without scripts whose text finds its own lines; structure, links, notes, tables, fields, pictures and formulas as drawings. Layout that belongs to a page (headers, free placing) is not kept
 
 ## 9. Beyond typesetting
 - [x] Form fields to fill in: text, boxes, buttons, choices, lists and room for signatures; also in PDF/A and PDF/UA
@@ -100,7 +100,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 
 ## 10. What the first nine left open
 - [x] Data Matrix as a rectangle, in the six sizes of ISO/IEC 16022
-- [ ] HTML: columns and grids for layout keep their form where the screen is wide enough; shapes without text; a group of radio buttons with equal values
+- [x] HTML: columns and grids for layout keep their form where the screen is wide enough; shapes without text; radio buttons with equal values
 - [ ] CMYK colours in PNG and SVG as a printing profile shows them, also one handed over
 - [ ] Signatures: whether a certificate is trusted or was revoked, with anchors, lists and answers handed over by the caller; a check of signed files
 - [ ] Form fields of a foreign PDF whose look differs from their value are found and reported

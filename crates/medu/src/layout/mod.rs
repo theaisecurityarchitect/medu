@@ -287,6 +287,8 @@ pub struct Engine<'a> {
     /// Whether paragraphs also say what their text is, for output that breaks
     /// the lines itself.
     pub says_words: bool,
+    /// Whether what is laid out is placed freely over the page.
+    pub is_placed: bool,
     /// The fonts.
     pub fonts: &'a FontBook,
     /// The files the document may name.
@@ -401,6 +403,7 @@ impl<'a> Engine<'a> {
     ) -> Self {
         Self {
             says_words: false,
+            is_placed: false,
             fonts,
             files,
             pictures: HashMap::new(),
@@ -527,6 +530,17 @@ impl<'a> Engine<'a> {
             id: self.element(),
             role,
         }]
+    }
+
+    /// Says that a shape holds no text. What is placed freely over the page
+    /// has no place where there are no pages.
+    pub fn ornament(&mut self, frame: &mut Frame, width: Abs) {
+        if self.says_words && !self.is_placed {
+            let tags = self.tag(crate::frame::Role::Ornament {
+                wide: frame.size.w > 0.99 * width,
+            });
+            frame.tag(tags);
+        }
     }
 
     /// Where a link leads, with a number of its own.

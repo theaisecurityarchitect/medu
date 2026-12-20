@@ -270,9 +270,10 @@ fn boxes_in_a_line_keep_their_text_apart() {
         let parts = html.split('<').filter_map(|t| t.split_once('>'));
         parts.map(|p| p.1).collect()
     };
-    for what in ["In 100|200 end", "100 200", "3|4", "due 5 EUR now"] {
+    for what in ["In 100|200 end", "100 200", "due 5 EUR now"] {
         assert!(text.contains(what), "{what} in {text}");
     }
+    assert!(html.contains("3</span></span><span"), "{html}");
     assert!(html.contains("role=\"listitem\""), "{html}");
     assert!(!html.contains("\"></a>"), "{html}");
 }
@@ -418,4 +419,70 @@ fn tables_and_lists_run_their_own_way() {
     ]));
     assert!(html.contains("<table dir=\"rtl\">"), "{html}");
     assert!(html.contains("<ul role=\"list\" dir=\"rtl\">"), "{html}");
+}
+
+#[test]
+fn columns_and_grids_keep_their_form() {
+    let html = made(&json!({ "medu": 1, "content": [
+        { "type": "columns", "count": 3, "content": ["One.", "Two.", "Three."] },
+        { "type": "grid", "columns": ["2cm", "1fr", "25%"], "row_gutter": "4pt", "header": [["Top", "", ""]], "rows": [
+            [{ "type": "cell", "colspan": 2, "fill": "#123456", "color": "#ffffff", "content": ["Wide"] }, "Last"],
+            ["a", "b", "c"]
+        ] },
+        { "type": "stack", "dir": "ltr", "spacing": "1fr", "items": ["Left", "Right"] }
+    ] }))
+    .html;
+    assert!(html.contains("rem 3;column-gap:"), "{html}");
+    assert!(html.contains("grid-template-columns:5.154rem minmax(0,1fr) calc(25% + 0rem)"));
+    assert!(html.contains("grid-area:2 / 1 / span 1 / span 2;background:#123456"));
+    assert!(html.contains("justify-content:space-between"));
+    assert_eq!(html.matches("<div class=\"cols ").count(), 1);
+    assert_eq!(html.matches("<div class=\"grid wide-only ").count(), 1);
+    assert_eq!(html.matches("<div class=\"row ").count(), 1);
+    // The order of the text is that of the document.
+    let at = |text: &str| {
+        html.find(text)
+            .unwrap_or_else(|| panic!("{text} is missing"))
+    };
+    let order = ["One.", "Three.", "Top", "Wide", "Last", ">Left", ">Right"].map(at);
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+#[test]
+fn columns_over_pages_are_one_element() {
+    let text = "Words that fill the page in two columns. ".repeat(40);
+    let html = body_of(&json!({ "medu": 1, "page": { "columns": 2 },
+        "content": [text, { "type": "grid", "header": [["Again"]], "rows": vec![[&text]; 12] }, "End."] }));
+    assert_eq!(html.matches("class=\"cols long ").count(), 1);
+    assert_eq!(html.matches("class=\"grid").count(), 1);
+    assert_eq!(html.matches("Again").count(), 1);
+}
+
+#[test]
+fn shapes_without_text_are_drawn() {
+    let shape = json!({ "type": "rect", "width": "2cm", "height": "1cm", "fill": "#ff0000" });
+    let html = body(json!([shape, { "type": "divider" }, "Text"]));
+    assert_eq!(html.matches("<div class=\"shape\">").count(), 2);
+    assert!(html.contains("fill=\"#ff0000\""));
+    assert!(html.contains("width:100%;min-height:1px"));
+    // Over the page there is no place for it.
+    let html = body(json!([{ "type": "place", "content": [shape] }, "Text"]));
+    assert!(!html.contains("<svg"), "{html}");
+}
+
+#[test]
+fn equal_radio_buttons_are_chosen_together() {
+    let radio = |value: &str, checked: bool| json!([{ "type": "field", "kind": "radio", "name": "a", "value": value, "checked": checked }, " x"]);
+    let html = made(
+        &json!({ "medu": 1, "content": [radio("1", false), radio("2", false), radio("1", true)] }),
+    )
+    .html;
+    assert_eq!(html.matches("type=\"radio\"").count(), 2);
+    assert_eq!(html.matches("for=\"q0\"").count(), 1);
+    let first = html.split("id=\"q0\"").nth(1).unwrap();
+    assert!(
+        first.split('>').next().unwrap().ends_with("checked"),
+        "{html}"
+    );
+    assert!(html.contains("body:has(#q0:checked) .q0{"));
 }

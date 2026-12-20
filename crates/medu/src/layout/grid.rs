@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::flow::{layout_flow, layout_inline_block};
 use super::{Engine, Error, Regions, Result};
-use crate::frame::{ArtifactKind, Frame, Item, Role, Shape, Tag};
+use crate::frame::{Area, ArtifactKind, Frame, Item, Role, Shape, Tag};
 use crate::geom::{Abs, Point, Sides, Size, Sizing, Stroke};
 use crate::model::{Heads, Node};
 use crate::paint::Paint;
@@ -987,6 +987,45 @@ impl<'a, 'g> Layouter<'a, 'g> {
         }
     }
 
+    /// The lines around a cell of a grid: its own, or those of the grid.
+    fn edges(&self, cell: &GCell, columns: usize, rows: usize) -> Sides<Option<Stroke>> {
+        let l = &self.g.lines;
+        let pick = |own: &Option<Option<Stroke>>, at_edge: bool, outer, inner| {
+            let usual: &Option<Stroke> = if at_edge { outer } else { inner };
+            own.clone().unwrap_or_else(|| usual.clone())
+        };
+        let last = |from: usize, n: usize, of: usize| from + n == of;
+        // Between two cells there is one line, that of the later one.
+        // With space between them each has its own.
+        let none = None;
+        let beside = if self.g.col_gutter > 0.0 {
+            &l.columns
+        } else {
+            &none
+        };
+        let under = if self.g.row_gutter > 0.0 {
+            &l.rows
+        } else {
+            &none
+        };
+        Sides {
+            left: pick(&cell.stroke.left, cell.x == 0, &l.left, &l.columns),
+            top: pick(&cell.stroke.top, cell.y == 0, &l.top, &l.rows),
+            right: pick(
+                &cell.stroke.right,
+                last(cell.x, columns, self.g.cols.len()),
+                &l.right,
+                beside,
+            ),
+            bottom: pick(
+                &cell.stroke.bottom,
+                last(cell.y, rows, self.g.rows),
+                &l.bottom,
+                under,
+            ),
+        }
+    }
+
     /// The elements a cell stands in.
     fn tags(&self, ci: usize, says_words: bool) -> Vec<Tag> {
         let g = self.g;
@@ -996,14 +1035,39 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let tag = |id: u64, role: Role| Tag { id, role };
         match g.role {
             GridRole::Layout if says_words => {
-                let none = Sides::splat(None);
-                let inset = cell.inset;
+                let body_end = g.rows - g.footer_rows.min(g.rows);
+                if self.done[cell.y] && (cell.y < g.header_rows || cell.y >= body_end) {
+                    return vec![tag(0, Role::Artifact(ArtifactKind::Page))];
+                }
+                let (columns, rows) = (
+                    cell.colspan.min(g.cols.len() - cell.x),
+                    cell.rowspan.min(g.rows - cell.y),
+                );
                 let round = crate::geom::Corners::splat(0.0);
-                let size = (None, None);
-                crate::frame::Panel::new(cell.fill.as_ref(), &none, round, inset, size)
-                    .map(|p| tag(own, Role::Panel(p.into())))
-                    .into_iter()
-                    .collect()
+                let panel = crate::frame::Panel::new(
+                    cell.fill.as_ref(),
+                    &self.edges(cell, columns, rows),
+                    round,
+                    Sides::splat(0.0),
+                    (None, None),
+                );
+                let grid = Area::Grid {
+                    tracks: g.cols.clone(),
+                    gaps: (g.col_gutter, g.row_gutter),
+                    em: g.font_size,
+                    width: g.width,
+                    rtl: g.rtl,
+                };
+                let slot = Area::Slot {
+                    place: Some([cell.x, cell.y, columns, rows]),
+                    align: cell.style.valign,
+                    inset: cell.inset,
+                    panel,
+                };
+                vec![
+                    tag(self.first_element, Role::Area(grid.into())),
+                    tag(own, Role::Area(slot.into())),
+                ]
             }
             GridRole::Layout => Vec::new(),
             GridRole::List | GridRole::Entries => {

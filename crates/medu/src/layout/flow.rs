@@ -1796,12 +1796,12 @@ impl Flow<'_, '_, '_> {
                     expand: false,
                     ..Regions::one(self.regions.width, self.regions.full)
                 };
-                let frame = self
+                let was = std::mem::replace(&mut self.engine.is_placed, true);
+                let frames = self
                     .engine
-                    .nested(|e| layout_flow(e, &p.content.0, &st, regions))?
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
+                    .nested(|e| layout_flow(e, &p.content.0, &st, regions));
+                self.engine.is_placed = was;
+                let frame = frames?.into_iter().next().unwrap_or_default();
                 let mut marks = Vec::new();
                 if self.notes.is_some() {
                     note_marks(&frame, &mut marks, 0);
@@ -1899,7 +1899,8 @@ impl Flow<'_, '_, '_> {
                 self.single(frame, &st, above, below, false, idx)?;
             }
             Node::Line(l) => {
-                let frame = layout_line(l, style, self.regions.width);
+                let mut frame = layout_line(l, style, self.regions.width);
+                self.engine.ornament(&mut frame, self.regions.width);
                 let above = spacing_of(l.above, style);
                 let below = spacing_of(l.below, style);
                 self.single(frame, style, above, below, false, idx)?;
@@ -1911,12 +1912,13 @@ impl Flow<'_, '_, '_> {
                     Node::Curve(c) => (c.above, c.below),
                     _ => (None, None),
                 };
-                let frame = layout_outline(
+                let mut frame = layout_outline(
                     self.engine,
                     node,
                     style,
                     Size::new(regions.width, regions.full),
                 )?;
+                self.engine.ornament(&mut frame, regions.width);
                 let above = spacing_of(above, style);
                 let below = spacing_of(below, style);
                 self.single(frame, style, above, below, false, idx)?;
@@ -3484,6 +3486,16 @@ fn layout_columns(
         }
         out.push(set);
     }
+    if engine.says_words && count > 1 {
+        let area = crate::frame::Area::Columns {
+            count,
+            width,
+            gap: gutter,
+            long: out.len() > 1,
+        };
+        let tags = engine.tag(Role::Area(area.into()));
+        tag_all(&mut out, &tags);
+    }
     Ok(out)
 }
 
@@ -4514,7 +4526,17 @@ fn layout_stack(
                     ..Regions::unbounded(regions.width)
                 };
                 let frames = layout_flow(engine, &c.0, style, r)?;
-                if let Some(f) = frames.into_iter().next() {
+                if let Some(mut f) = frames.into_iter().next() {
+                    if engine.says_words && horizontal {
+                        let slot = crate::frame::Area::Slot {
+                            place: None,
+                            align: VAlign::Top,
+                            inset: Sides::splat(0.0),
+                            panel: None,
+                        };
+                        let tags = engine.tag(Role::Area(slot.into()));
+                        f.tag(tags);
+                    }
                     pieces.push(Piece::Frame(f));
                 }
                 prev_content = true;
@@ -4556,6 +4578,10 @@ fn layout_stack(
     let mut frame = Frame::new(size);
     let mut pos = 0.0;
     let positive = s.dir.is_positive();
+    let gap = pieces.iter().find_map(|p| match p {
+        Piece::Abs(a) => Some(*a),
+        _ => None,
+    });
     let hfactor = halign_factor(style);
     let vfactor = style.valign.factor();
     for p in pieces {
@@ -4578,6 +4604,16 @@ fn layout_stack(
                 pos += len;
             }
         }
+    }
+    if engine.says_words && horizontal {
+        let row = crate::frame::Area::Row {
+            gap: gap.unwrap_or(0.0),
+            spread: fr_total > 0.0,
+            turned: positive == style.rtl(),
+            align: style.valign,
+        };
+        let tags = engine.tag(Role::Area(row.into()));
+        frame.tag(tags);
     }
     Ok(frame)
 }
@@ -4799,7 +4835,9 @@ fn layout_shape(
             let radius = r.radius.map(|x| x.resolve(fs, size.w.min(size.h)));
             let panel = (fill_paint.clone(), stroke.clone(), radius);
             frame.fill_and_stroke(fill_paint, &stroke, outset, radius);
-            if engine.says_words && has_content {
+            if !has_content {
+                engine.ornament(&mut frame, regions.width);
+            } else if engine.says_words {
                 let (fill, stroke, radius) = panel;
                 let size = (fixed_w, fixed_h);
                 let panel = crate::frame::Panel::new(fill.as_ref(), &stroke, radius, inset, size);
@@ -4826,7 +4864,9 @@ fn layout_shape(
                     stroke,
                 }),
             );
-            if engine.says_words && has_content {
+            if !has_content {
+                engine.ornament(&mut frame, regions.width);
+            } else if engine.says_words {
                 frame.tag_panel(engine.element(), panel);
             }
         }

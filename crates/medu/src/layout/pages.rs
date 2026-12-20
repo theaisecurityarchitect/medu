@@ -1580,6 +1580,8 @@ impl Geometry {
 
 /// A page whose text is set: its columns and the setup it follows.
 struct Sheet<'a> {
+    /// What the columns are, for output that arranges them itself.
+    area: Option<crate::frame::Tag>,
     columns: Vec<Frame>,
     /// Content that floats over all columns.
     wide: Vec<super::flow::Wide>,
@@ -1677,6 +1679,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 let here = wide.extract_if(.., |w| w.page == page).collect();
                 page += 1;
                 page_columns.push(Sheet {
+                    area: None,
                     columns: frames.by_ref().take(g.columns).collect(),
                     wide: here,
                     setup,
@@ -1690,6 +1693,18 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                     )));
                 }
             }
+            if engine.says_words && g.columns > 1 {
+                let area = crate::frame::Area::Columns {
+                    count: g.columns,
+                    width: g.col_w,
+                    gap: g.gutter,
+                    long: page > 1,
+                };
+                let tag = engine.tag(crate::frame::Role::Area(area.into())).pop();
+                for sheet in page_columns.iter_mut().rev().take(page) {
+                    sheet.area.clone_from(&tag);
+                }
+            }
         }
         if let Some(pb) = brk {
             // The next page is number len + 1.
@@ -1701,6 +1716,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             };
             if need_blank && !page_columns.is_empty() {
                 page_columns.push(Sheet {
+                    area: None,
                     columns: Vec::new(),
                     wide: Vec::new(),
                     setup,
@@ -1719,6 +1735,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     }
     if page_columns.is_empty() {
         page_columns.push(Sheet {
+            area: None,
             columns: Vec::new(),
             wide: Vec::new(),
             setup,
@@ -1734,6 +1751,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     for (i, sheet) in page_columns.into_iter().enumerate() {
         engine.tick()?;
         let Sheet {
+            area,
             columns: cols,
             wide,
             setup,
@@ -1810,7 +1828,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             }
             frame.push_frame(corner, around);
         }
-        for (c, col) in cols.into_iter().enumerate() {
+        for (c, mut col) in cols.into_iter().enumerate() {
             let last = columns > 1 && c + 1 == columns;
             let numbers = lines.number(engine, &col, &base, rp.size.w, last)?;
             let x = if base.rtl() {
@@ -1820,6 +1838,9 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             };
             let at = Point::new(x, margin.top + above);
             beside.extend(numbers.map(|f| (at, f)));
+            if let Some(tag) = &area {
+                col.tag(vec![tag.clone()]);
+            }
             frame.push_frame(at, col);
         }
         if let Some(under) = under {

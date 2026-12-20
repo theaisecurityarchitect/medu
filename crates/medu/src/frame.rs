@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::border::Border;
 use crate::font::Font;
-use crate::geom::{Abs, Corners, Point, Sides, Size, Stroke, Transform};
+use crate::geom::{Abs, Corners, Point, Sides, Size, Sizing, Stroke, Transform, VAlign};
 use crate::paint::Paint;
 
 /// A positioned glyph of a text run.
@@ -503,6 +503,14 @@ pub enum Role {
     /// Content on a ground or within a border. It is only there if the
     /// document was laid out for output that draws them itself.
     Panel(Arc<Panel>),
+    /// Content that stands beside other content. Like a panel, it is only
+    /// there for output that arranges things itself.
+    Area(Arc<Area>),
+    /// A shape that says nothing, for the same kind of output.
+    Ornament {
+        /// Whether it is as wide as the text.
+        wide: bool,
+    },
     /// A picture or drawing, and what it shows in words.
     Figure(Option<Arc<str>>),
     /// A formula, in plain characters or words.
@@ -523,6 +531,58 @@ pub enum Role {
     Field,
     /// Nothing that is part of the text.
     Artifact(ArtifactKind),
+}
+
+/// How content stands beside other content.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Area {
+    /// Text that runs through columns.
+    Columns {
+        /// How many there are.
+        count: usize,
+        /// The width of one.
+        width: Abs,
+        /// The space between two.
+        gap: Abs,
+        /// Whether they go on over a page.
+        long: bool,
+    },
+    /// A grid for layout, which holds slots.
+    Grid {
+        /// The widths of its columns.
+        tracks: Vec<Sizing>,
+        /// The space between columns and between rows.
+        gaps: (Abs, Abs),
+        /// The size of the text, which `em` refers to.
+        em: Abs,
+        /// The width, if it was given.
+        width: Option<Abs>,
+        /// Whether its first column is the rightmost one.
+        rtl: bool,
+    },
+    /// Things in a row, which holds slots.
+    Row {
+        /// The space between them.
+        gap: Abs,
+        /// Whether they spread over the width.
+        spread: bool,
+        /// Whether the first is at the end of the line.
+        turned: bool,
+        /// Where they stand across the row.
+        align: VAlign,
+    },
+    /// A place in a grid or a row.
+    Slot {
+        /// The column and the row, both from 0, and how many of them it
+        /// covers; none in a row.
+        place: Option<[usize; 4]>,
+        /// Where its content stands.
+        align: VAlign,
+        /// The space within it.
+        inset: Sides<Abs>,
+        /// What is behind and around it.
+        panel: Option<Panel>,
+    },
 }
 
 /// The ground and the border of some content.
@@ -756,7 +816,11 @@ impl Frame {
 
     /// Says which elements of the document the content belongs to.
     pub fn tag(&mut self, tags: Vec<Tag>) {
-        let cell = matches!(tags.last().map(|t| &t.role), Some(Role::Cell { .. }));
+        let cell = match tags.last().map(|t| &t.role) {
+            Some(Role::Cell { .. }) => true,
+            Some(Role::Area(area)) => matches!(**area, Area::Slot { panel: Some(_), .. }),
+            _ => false,
+        };
         if self.items.is_empty() && !cell {
             return;
         }

@@ -429,8 +429,7 @@ All have a `name`, which a program finds the answer by, a `description` that is
 shown and read out, `value`, `required`, `read_only`, `width` (`"1fr"` is the rest of
 the line), `height`, `fill` and `stroke`. Fields of the same name show the same
 value, on as many pages as they like. Radio buttons of the same name and `value`
-are chosen together: if one is `checked`, all of them are. In HTML browsers show
-only one of them as chosen.
+are chosen together: if one is `checked`, all of them are.
 
 ```json
 {
@@ -1724,13 +1723,20 @@ A web page has no pages, so some things are not there or differ:
   words beside them, watermarks and line numbers are
   left out, also the pages in a table of contents. "See page 3" still
   names the page of the PDF.
-- Columns, grids for layout and things placed freely follow each other in the
-  order of the document. Turned, scaled and slanted text stands upright.
+- Columns, grids for layout and rows of a `stack` keep their form. On a small
+  screen there are fewer columns, and the cells of a grid stand below each
+  other, unless there are two of them and one is narrow, such as a symbol beside
+  its text. The heights of rows follow from what is in them. Columns that go on over several pages
+  would have to be read up and down the whole web page; they are kept only in
+  browsers that can cut them into pieces as high as the screen, and are one
+  column in others.
+- Things placed freely follow in the order of the document, and shapes among
+  them that hold no text are left out. Turned, scaled and slanted text stands
+  upright.
 - In a `figure` with a drawing the text beside it is drawn as well; it is also
   a part of what the drawing says in words, and its links follow below.
-- Boxes, cells and shapes that hold text keep their ground, blocks and boxes
-  also their border; shapes without text are left out unless they stand in a
-  `figure`. Tables get thin lines of their own instead of those you chose.
+- Boxes, cells and shapes that hold text keep their ground and border, with
+  one colour for a gradient; shapes without text are drawn as they are. Tables get thin lines of their own instead of those you chose.
 - The paper is that of most of the text. Text in the colour of what is behind
   it, or from pages with another paper, becomes black or white where it would
   be hard to read, and tiny text gets larger, so that everything that is in the

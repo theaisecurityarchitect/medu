@@ -13,9 +13,9 @@ use super::draw::{Clock, Glyphs};
 use super::svg::{self, escape, nums};
 use crate::field::{FieldKind, Placed};
 use crate::frame::{
-    ArtifactKind, Destination, Frame, Group, Item, Look, Page, Panel, Role, Tag, Words,
+    Area, ArtifactKind, Destination, Frame, Group, Item, Look, Page, Panel, Role, Tag, Words,
 };
-use crate::geom::{Color, HAlign, Point, Size, Transform};
+use crate::geom::{Color, HAlign, Point, Size, Sizing, Transform, VAlign};
 use crate::layout::pages::Layout;
 use crate::model::{Heads, Info};
 
@@ -215,6 +215,11 @@ impl Reader<'_> {
         for tag in &group.tags {
             match &tag.role {
                 Role::Artifact(_) => return Ok(()),
+                Role::Ornament { .. } => {
+                    self.loose = None;
+                    let node = self.enter(node, tag);
+                    return self.drawing(group, at, line, None, node, depth);
+                }
                 role @ (Role::Figure(_) | Role::Formula(_)) => {
                     let alt = match role {
                         Role::Figure(alt) => alt.clone(),
@@ -241,12 +246,7 @@ impl Reader<'_> {
                 }
                 _ => node = self.enter(node, tag),
             }
-            let ground = match &tag.role {
-                Role::Cell { ground, .. } => *ground,
-                Role::Panel(panel) => panel.ground,
-                _ => None,
-            };
-            if let Some(ground) = ground {
+            if let Some(ground) = ground_of(&tag.role) {
                 self.ground = over(ground, self.ground);
                 self.is_own |= ground.to_rgba()[3] > 0.99;
             }
@@ -457,6 +457,14 @@ impl Reader<'_> {
                     nums(&[-slack / self.unit], 4),
                     nums(&[-below / self.unit], 4)
                 );
+            } else if matches!(
+                self.elements[node].role,
+                Some(Role::Ornament { wide: true })
+            ) {
+                style = format!(
+                    "width:100%;min-height:1px;{}",
+                    style.split_once(';').map_or("", |s| s.1)
+                );
             } else {
                 let _ = write!(style, ";max-height:{h}rem");
             }
@@ -646,6 +654,9 @@ fn around(a: Point, b: Point, ts: Transform) -> (Point, Point) {
 
 /// Writes the elements.
 struct Writer<'a> {
+    /// Radio buttons that are there more than once with the same name and
+    /// value: their number, whether one is chosen, and whether one was written.
+    twins: HashMap<(String, String), (usize, bool, bool)>,
     elements: &'a [Element],
     out: String,
     /// The names of styles by what they say.
@@ -671,6 +682,19 @@ struct Writer<'a> {
     /// The link that is open around an element.
     link: Option<u64>,
     clock: Clock,
+}
+
+/// What is behind an element.
+fn ground_of(role: &Role) -> Option<Color> {
+    match role {
+        Role::Cell { ground, .. } => *ground,
+        Role::Panel(panel) => panel.ground,
+        Role::Area(area) => match &**area {
+            Area::Slot { panel, .. } => panel.as_ref()?.ground,
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn css_color(c: Color) -> String {
@@ -773,6 +797,7 @@ fn lines(elements: &[Element]) -> (Vec<bool>, Vec<bool>) {
                     | Role::Panel(_)
                     | Role::Formula(_)
                     | Role::Figure(_)
+                    | Role::Ornament { .. }
             )
         ) && inner(element).iter().all(|e| fits[*e]);
     }
@@ -793,7 +818,8 @@ fn lines(elements: &[Element]) -> (Vec<bool>, Vec<bool>) {
                 Some(Role::Link | Role::Field | Role::Label)
             );
             inline[e] = fits[e] && (is_line || is_small);
-            forced[e] = !inline[e] && (is_title || forced[at]);
+            let is_area = matches!(elements[e].role, Some(Role::Area(_)));
+            forced[e] = !inline[e] && (is_title || forced[at] || is_line && is_area);
         }
     }
     (inline, forced)
@@ -809,7 +835,11 @@ impl<'a> Writer<'a> {
         let Some(Child::Element(at)) = child else {
             return false;
         };
+        // What stands in a grid or a row has a place of its own.
+        let is_slot =
+            matches!(self.role(*at), Some(Role::Area(a)) if matches!(**a, Area::Slot { .. }));
         (self.inline[*at] || self.forced[*at])
+            && !is_slot
             && !matches!(self.role(*at), Some(Role::Link | Role::Field | Role::Label))
     }
 
@@ -944,8 +974,8 @@ impl<'a> Writer<'a> {
         self.block_on(look, outer, "")
     }
 
-    /// The ground, the border and the space of a panel.
-    fn panel(&self, panel: &Panel, is_line: bool) -> String {
+    /// The ground and the border of a panel.
+    fn seen(&self, panel: &Panel) -> String {
         let mut out = String::new();
         let rem = |v: f64| format!("{}rem", nums(&[v.clamp(0.0, 1e5) / self.base.size], 3));
         if let Some(ground) = panel.ground {
@@ -968,6 +998,13 @@ impl<'a> Writer<'a> {
         if round.iter().any(|r| *r > 0.0) {
             let _ = write!(out, "border-radius:{};", round.map(rem).join(" "));
         }
+        out
+    }
+
+    /// The ground, the border and the space of a panel.
+    fn panel(&self, panel: &Panel, is_line: bool) -> String {
+        let mut out = self.seen(panel);
+        let rem = |v: f64| format!("{}rem", nums(&[v.clamp(0.0, 1e5) / self.base.size], 3));
         let i = &panel.inset;
         let space = [i.top, i.right, i.bottom, i.left];
         if space.iter().any(|s| *s > 0.0) {
@@ -986,6 +1023,120 @@ impl<'a> Writer<'a> {
             "max-width:100%;margin-bottom:.9rem;"
         });
         out
+    }
+
+    /// The class and the rules for something that stands beside another.
+    fn area(&self, area: &Area) -> (&'static str, String) {
+        let rem = |v: f64| format!("{}rem", nums(&[v.clamp(-1e5, 1e5) / self.base.size], 3));
+        let stand = |align: VAlign| match align {
+            VAlign::Top => "",
+            VAlign::Horizon => "center",
+            VAlign::Bottom => "end",
+        };
+        let mut css = String::new();
+        match area {
+            Area::Columns {
+                count,
+                width,
+                gap,
+                long,
+            } => {
+                // A browser makes fewer of them where they would be narrower.
+                let least = (0.75 * width / self.base.size).clamp(4.0, 16.0);
+                let _ = write!(
+                    css,
+                    "columns:{}rem {count};column-gap:{};",
+                    nums(&[least], 2),
+                    rem(*gap)
+                );
+                (if *long { "cols long" } else { "cols" }, css)
+            }
+            Area::Grid {
+                tracks,
+                gaps,
+                em,
+                width,
+                ..
+            } => {
+                css.push_str("grid-template-columns:");
+                for (i, track) in tracks.iter().enumerate() {
+                    if i > 0 {
+                        css.push(' ');
+                    }
+                    match track {
+                        Sizing::Auto => css.push_str("auto"),
+                        Sizing::Fr(f) => {
+                            let f = nums(&[f.clamp(0.0, 1e4)], 3);
+                            let _ = write!(css, "minmax(0,{f}fr)");
+                        }
+                        Sizing::Rel(rel) => {
+                            let fixed = rem(rel.resolve(*em, 0.0).max(0.0));
+                            let share = rel.ratio.clamp(0.0, 100.0) * 100.0;
+                            if share > 0.0 {
+                                let share = nums(&[share], 3);
+                                let _ = write!(css, "calc({share}% + {fixed})");
+                            } else {
+                                css.push_str(&fixed);
+                            }
+                        }
+                    }
+                }
+                let _ = write!(css, ";gap:{} {};", rem(gaps.1), rem(gaps.0));
+                if let Some(width) = width {
+                    let _ = write!(css, "width:{};max-width:100%;", rem(*width));
+                }
+                // A picture or a number beside a text stays there.
+                let is_small = |t: &Sizing| matches!(t, Sizing::Rel(r) if r.ratio == 0.0 && r.resolve(*em, 0.0) <= 72.0);
+                let stays = tracks.len() == 2 && tracks.iter().any(is_small);
+                (if stays { "grid" } else { "grid wide-only" }, css)
+            }
+            Area::Row {
+                gap,
+                spread,
+                turned,
+                align,
+            } => {
+                let _ = write!(css, "column-gap:{};", rem(gap.max(0.0)));
+                if *spread {
+                    css.push_str("justify-content:space-between;");
+                }
+                if *turned {
+                    css.push_str("flex-direction:row-reverse;justify-content:flex-end;");
+                }
+                let stand = stand(*align);
+                if !stand.is_empty() {
+                    let _ = write!(css, "align-items:{stand};");
+                }
+                ("row", css)
+            }
+            Area::Slot {
+                place,
+                align,
+                inset,
+                panel,
+            } => {
+                if let Some([x, y, columns, rows]) = place {
+                    let _ = write!(
+                        css,
+                        "grid-area:{} / {} / span {rows} / span {columns};",
+                        y + 1,
+                        x + 1
+                    );
+                }
+                if let Some(panel) = panel {
+                    css.push_str(&self.seen(panel));
+                }
+                let space = [inset.top, inset.right, inset.bottom, inset.left];
+                if space.iter().any(|s| *s > 0.0) {
+                    let _ = write!(css, "padding:{};", space.map(rem).join(" "));
+                }
+                let stand = stand(*align);
+                if !stand.is_empty() {
+                    let _ = write!(css, "align-content:{stand};");
+                }
+                ("", css)
+            }
+        }
     }
 
     /// The same with more to say.
@@ -1422,18 +1573,17 @@ impl<'a> Writer<'a> {
             return Ok(());
         };
         let children: &'a [Child] = &self.elements[at].children;
-        if children.is_empty() && !matches!(role, Role::Cell { .. } | Role::Panel(_)) {
+        let is_seen = match role {
+            Role::Cell { .. } | Role::Panel(_) => true,
+            Role::Area(area) => matches!(**area, Area::Slot { panel: Some(_), .. }),
+            _ => false,
+        };
+        if children.is_empty() && !is_seen {
             return Ok(());
         }
         // What is behind the text.
         let before = self.ground;
-        match role {
-            Role::Cell {
-                ground: Some(c), ..
-            } => self.ground = over(*c, before),
-            Role::Panel(p) => self.ground = p.ground.map_or(before, |c| over(c, before)),
-            _ => {}
-        }
+        self.ground = ground_of(role).map_or(before, |c| over(c, before));
         let done = self.element_on(at, parent, role, outer, depth);
         self.ground = before;
         done
@@ -1460,12 +1610,17 @@ impl<'a> Writer<'a> {
         }
         // Tables and lists say themselves which way they run.
         let turned = match role {
-            Role::Table { rtl } | Role::List { rtl, .. } if *rtl != outer.rtl => Some(Look {
-                rtl: *rtl,
-                ..outer.clone()
-            }),
+            Role::Table { rtl } | Role::List { rtl, .. } => Some(*rtl),
+            Role::Area(area) => match **area {
+                Area::Grid { rtl, .. } => Some(rtl),
+                _ => None,
+            },
             _ => None,
         };
+        let turned = turned.filter(|rtl| *rtl != outer.rtl).map(|rtl| Look {
+            rtl,
+            ..outer.clone()
+        });
         let dir = match &turned {
             Some(l) if l.rtl => " dir=\"rtl\"",
             Some(_) => " dir=\"ltr\"",
@@ -1491,6 +1646,21 @@ impl<'a> Writer<'a> {
                 let tag = if is_line { "span" } else { "div" };
                 (tag, self.block_on(block, outer, &css), block)
             }
+            Role::Area(area) => {
+                let (class, css) = self.area(area);
+                let mut attributes = self.class(css);
+                if !class.is_empty() {
+                    attributes = match attributes.strip_prefix(" class=\"") {
+                        Some(rest) => format!(" class=\"{class} {rest}"),
+                        None => format!(" class=\"{class}\""),
+                    };
+                }
+                ("div", attributes + dir, outer)
+            }
+            Role::Ornament { .. } if self.inline[at] => {
+                return self.children(at, outer, false, depth);
+            }
+            Role::Ornament { .. } => ("div", " class=\"shape\"".into(), outer),
             Role::Paragraph if is_simple => ("p", self.block(block, outer), block),
             Role::Title => ("h1", self.block(block, outer), block),
             Role::Heading(level, _) => {
@@ -1670,6 +1840,14 @@ impl<'a> Writer<'a> {
         if let Role::Panel(panel) = role {
             css = self.panel(panel, true);
         }
+        if let Role::Area(area) = role {
+            css = self.area(area).1;
+            css.push_str(match **area {
+                Area::Grid { .. } => "display:inline-grid;",
+                Area::Row { .. } => "display:inline-flex;",
+                _ => "display:inline-block;",
+            });
+        }
         let class = self.class(css);
         let role_is = if name.is_empty() {
             String::new()
@@ -1722,6 +1900,22 @@ impl<'a> Writer<'a> {
         let style = format!(" style=\"width:{wide}rem\"");
         let _ = match field.kind {
             FieldKind::Checkbox | FieldKind::Radio => {
+                // Browsers have only one button of a name chosen at a time.
+                // The others are pictures of the first one.
+                let mut is_chosen = field.checked;
+                if field.kind == FieldKind::Radio
+                    && let Some((n, chosen, is_there)) = self.twins.get_mut(&radio(placed))
+                {
+                    if std::mem::replace(is_there, true) {
+                        let _ = write!(
+                            self.out,
+                            "<label class=\"twin q{n}\" for=\"q{n}\" title=\"{words}\"></label>"
+                        );
+                        return;
+                    }
+                    is_chosen = *chosen;
+                    let _ = write!(about, " id=\"q{n}\"");
+                }
                 let kind = if field.kind == FieldKind::Radio {
                     "radio"
                 } else {
@@ -1736,7 +1930,7 @@ impl<'a> Writer<'a> {
                     self.out,
                     "<input type=\"{kind}\"{about} value=\"{}\"{}>",
                     escape(value),
-                    if placed.field.checked { " checked" } else { "" }
+                    if is_chosen { " checked" } else { "" }
                 )
             }
             FieldKind::Text if field.lines > 1 => {
@@ -1799,6 +1993,12 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// What radio buttons have in common that are chosen together.
+fn radio(placed: &Placed) -> (String, String) {
+    let value = placed.field.value.as_deref().unwrap_or("");
+    (placed.field.name.trim().into(), value.trim().into())
+}
+
 /// Text whose lines stay as they are.
 fn escape_lines(text: &str) -> String {
     let lines: Vec<String> = text.lines().map(escape).collect();
@@ -1830,6 +2030,19 @@ table{border-collapse:collapse}\
 th,td{padding:.35rem .6rem;text-align:start;vertical-align:top;font-weight:inherit;border-bottom:1px solid #8886}\
 header{margin-bottom:2rem}\
 footer{margin-top:2.5rem}\
+.shape{margin:0 0 .9rem}\
+.shape svg{display:block}\
+.cols,.grid,.row{margin:0 0 .9rem}\
+.cols>:is(figure,.wide,.shape,.grid,.row,div[class]),.cols li{break-inside:avoid}\
+.cols>:is(h1,h2,h3,h4,h5,h6){break-after:avoid}\
+.cols>:first-child{margin-top:0}\
+.grid{display:grid}\
+.grid>*,.row>*{min-width:0}\
+.grid>*>:last-child,.row>*>:last-child{margin-bottom:0}\
+.row{display:flex;flex-wrap:wrap;row-gap:.5rem}\
+.long{column-height:80vh;column-wrap:wrap;row-gap:2rem}\
+@supports not (column-wrap:wrap){body .cols.long{columns:auto}}\
+@media(max-width:34rem){body .wide-only.grid{display:block}.wide-only>*{margin-bottom:.9rem}}\
 .formula{margin:0 0 .9rem;overflow-x:auto}\
 .formula svg{display:block;margin:auto}\
 .equation{display:flex;align-items:center;gap:.5rem;margin:0 0 .9rem}\
@@ -1843,6 +2056,7 @@ sup,sub{font-size:inherit;line-height:0}\
 .notes>div{margin-bottom:.4rem}\
 .label{flex:none}\
 input,select,textarea{font:inherit;max-width:100%}\
+.twin{display:inline-block;width:.8em;height:.8em;border:1px solid;border-radius:50%}\
 .sign{display:inline-block;height:3rem;max-width:100%;border-bottom:1px solid}\
 @media print{body{max-width:none;padding:0}}";
 
@@ -1973,7 +2187,25 @@ pub fn export_html(
     }
     let (inline, forced) = lines(&elements);
     let has_title = elements.iter().any(|e| e.role == Some(Role::Title));
+    let mut seen: HashMap<(String, String), bool> = HashMap::new();
+    let mut twins = HashMap::new();
+    for child in elements.iter().flat_map(|e| &e.children) {
+        if let Child::Field(f) = child
+            && f.field.kind == FieldKind::Radio
+        {
+            let key = radio(f);
+            let is_chosen = f.field.checked;
+            if let Some(before) = seen.get_mut(&key) {
+                *before |= is_chosen;
+                let next = twins.len();
+                twins.entry(key).or_insert((next, false, false)).1 = *before;
+            } else {
+                seen.insert(key, is_chosen);
+            }
+        }
+    }
     let mut writer = Writer {
+        twins,
         elements: &elements,
         out: String::new(),
         styles: HashMap::new(),
@@ -2045,6 +2277,12 @@ pub fn export_html(
             ""
         },
     );
+    for n in 0..writer.twins.len() {
+        let _ = writeln!(
+            out,
+            "body:has(#q{n}:checked) .q{n}{{background:radial-gradient(currentColor 45%,transparent 50%)}}"
+        );
+    }
     let mut styles: Vec<(&String, &usize)> = writer.styles.iter().collect();
     styles.sort_by_key(|s| s.1);
     for (css, n) in styles {
