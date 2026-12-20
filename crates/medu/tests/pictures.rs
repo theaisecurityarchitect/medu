@@ -953,7 +953,7 @@ fn a_profile_that_is_no_good_is_left_out() {
     for (profile, why) in [
         (&p3[..200], "its length is wrong"),
         (&lab[..], "it is of a kind that is not read"),
-        (&grey[..], "it is for other colours than the picture has"),
+        (&grey[..], "it is not for RGB colours"),
         (&huge[..], "it is too large"),
         (&future[..], "its version is not known"),
     ] {

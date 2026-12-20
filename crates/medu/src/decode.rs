@@ -362,6 +362,21 @@ pub fn decode_object<T: Object>(v: &Value, cx: &mut Cx) -> Option<T> {
     Some(decode_map(map, cx))
 }
 
+/// What the space between things is called here, if it was asked for by a name
+/// from elsewhere.
+fn between(key: &str, names: &[&str]) -> Option<String> {
+    if !matches!(key, "gap" | "gutter" | "spacing") {
+        return None;
+    }
+    if names.contains(&"column_gutter") {
+        return Some("write \"column_gutter\" and \"row_gutter\"".into());
+    }
+    let word = ["spacing", "gutter"]
+        .into_iter()
+        .find(|w| names.contains(w));
+    word.map(|w| format!("write \"{w}\""))
+}
+
 /// Decodes an [`Object`] from the entries of a JSON object.
 pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
     let mut out = T::default();
@@ -391,6 +406,8 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
                         "write \"numbering\" with how the numbers look, such as \"1.1\" or \"(1)\""
                             .into(),
                     )
+                } else if let Some(hint) = between(k, &names) {
+                    Some(hint)
                 } else {
                     suggest(k, &names)
                 }

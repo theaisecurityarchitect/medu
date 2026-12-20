@@ -334,8 +334,9 @@ pub struct Own {
     pub genders: HashMap<String, Gender>,
     /// Terms that go with words of one gender.
     pub gendered: HashMap<(String, Gender), String>,
-    /// Which digits an ending is for, if the style says so.
-    pub digits: HashMap<String, Digits>,
+    /// Which digits an ending for words of a gender is for, if the style says
+    /// so.
+    pub digits: HashMap<(String, Option<Gender>), Digits>,
     /// Dates by "text" or "numeric".
     pub dates: HashMap<String, (Vec<DatePart>, String)>,
     pub punctuation_in_quote: Option<bool>,
@@ -872,7 +873,8 @@ fn own(x: Xml) -> Own {
                         _ => None,
                     };
                     if let Some(digits) = digits {
-                        out.digits.insert(name.to_owned(), digits);
+                        let of = Gender::read(t.attribute("gender-form"));
+                        out.digits.insert((name.to_owned(), of), digits);
                     }
                     let key = (name.to_owned(), form(t, "form").unwrap_or_default());
                     if t.has_attribute("gender-form") {

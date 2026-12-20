@@ -1740,6 +1740,29 @@ impl Flow<'_, '_, '_> {
                 if self.regions.can_break && !(c.weak && !self.has_frames()) {
                     // Marks in front of the break belong in front of it.
                     self.place_marks(idx);
+                    if self.engine.says_words {
+                        let area = crate::frame::Area::Break;
+                        let mut frame = Frame::new(Size::ZERO);
+                        let tags = self.engine.tag(Role::Area(area.into()));
+                        frame.push(
+                            Point::ZERO,
+                            Item::Group(crate::frame::Group {
+                                frame: Frame::default(),
+                                transform: Transform::IDENTITY,
+                                clip: None,
+                                tags,
+                                effect: None,
+                            }),
+                        );
+                        self.items.push(FItem::Placed {
+                            frame,
+                            x: 0.0,
+                            y: None,
+                            dx: crate::geom::Rel::default(),
+                            dy: crate::geom::Rel::default(),
+                            size: self.style.size,
+                        });
+                    }
                     self.finish_region()?;
                 }
             }

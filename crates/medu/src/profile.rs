@@ -417,7 +417,11 @@ impl Reader {
             _ => return Err(BROKEN),
         };
         if profile.color_space != space {
-            return Err("it is for other colours than the picture has");
+            return Err(match colors {
+                1 => "it is not for shades of grey",
+                3 => "it is not for RGB colours",
+                _ => "it is not for CMYK colours",
+            });
         }
         // The others join two devices or name single inks.
         if !matches!(

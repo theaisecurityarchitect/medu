@@ -185,10 +185,26 @@ impl<'a> Language<'a> {
     /// A term for what has this gender. One for another gender does only if
     /// none is known.
     fn gendered<'o>(own: &'o Own, name: &str, gender: Option<Gender>) -> Option<&'o String> {
-        let of = |g| own.gendered.get(&(name.to_owned(), g));
+        Self::gendered_as(own, name, gender).map(|(term, _)| term)
+    }
+
+    /// The same with the gender the term was written for.
+    fn gendered_as<'o>(
+        own: &'o Own,
+        name: &str,
+        gender: Option<Gender>,
+    ) -> Option<(&'o String, Option<Gender>)> {
+        let of = |g| {
+            let term = own.gendered.get(&(name.to_owned(), g));
+            term.map(|t| (t, Some(g)))
+        };
         gender
             .and_then(of)
-            .or_else(|| own.terms.get(&(name.to_owned(), Form::Long)).map(|t| &t.0))
+            .or_else(|| {
+                own.terms
+                    .get(&(name.to_owned(), Form::Long))
+                    .map(|t| (&t.0, None))
+            })
             .or_else(|| match gender {
                 None => of(Gender::Feminine).or_else(|| of(Gender::Masculine)),
                 Some(_) => None,
@@ -205,7 +221,7 @@ impl<'a> Language<'a> {
         let words: Option<[&str; 10]> = match (self.lang.as_str(), gender) {
             ("fr", Some(Gender::Masculine)) if n == 1 => return Some("premier".into()),
             ("es", Some(Gender::Masculine)) => Some([
-                "primero", "segundo", "tercero", "cuarto", "quinto", "sexto", "séptimo", "octavo",
+                "primer", "segundo", "tercer", "cuarto", "quinto", "sexto", "séptimo", "octavo",
                 "noveno", "décimo",
             ]),
             ("it", Some(Gender::Masculine)) => Some([
@@ -255,8 +271,9 @@ impl<'a> Language<'a> {
     fn own_ordinal(&self, n: u64, gender: Option<Gender>) -> Option<&str> {
         let find = |name: &str, is: Digits, by_default: Digits| -> Option<&str> {
             self.own.iter().find_map(|o| {
-                let found = Self::gendered(o, name, gender)?;
-                let digits = o.digits.get(name).copied().unwrap_or(by_default);
+                let (found, of) = Self::gendered_as(o, name, gender)?;
+                let digits = o.digits.get(&(name.to_owned(), of));
+                let digits = digits.copied().unwrap_or(by_default);
                 (digits == is).then_some(found.as_str())
             })
         };

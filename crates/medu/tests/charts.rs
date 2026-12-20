@@ -106,6 +106,57 @@ fn histograms_count_what_was_measured() {
 }
 
 #[test]
+fn histograms_can_show_shares() {
+    let more =
+        json!({ "bin_width": 1, "show_values": true, "value_axis": { "format": "percent" } });
+    let (texts, _) = drawn(&document(measured(more)));
+    let texts: Vec<&str> = texts.iter().map(|(t, _, _)| t.as_str()).collect();
+    // One, two and one of four.
+    assert_eq!(
+        texts.iter().filter(|t| **t == "50%").count(),
+        2,
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&"25%") && !texts.contains(&"100%"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn numbers_at_odd_ends_stay_short() {
+    let odd = json!({ "bins": 11, "series": [{ "values": [1, 2, 1.5] }] });
+    let chart = measured(odd);
+    let (texts, _) = drawn(&document(chart.clone()));
+    assert!(texts.iter().all(|(t, _, _)| t.len() <= 6), "{texts:?}");
+    let pdf = render(&document(chart)).expect("pdf").pdf;
+    // Such a text is written as numbers of two bytes.
+    let told = "1\u{2013}1.0909: 1".encode_utf16();
+    let told: String = told.map(|n| format!("{n:04X}")).collect();
+    assert!(String::from_utf8_lossy(&pdf).contains(&told));
+    let tiny = json!({ "series": [{ "values": [1e-12, 2e-12, 7e-12] }] });
+    let (texts, _) = drawn(&document(measured(tiny)));
+    assert!(
+        texts.iter().any(|(t, _, _)| t == "2e\u{2212}12"),
+        "{texts:?}"
+    );
+}
+
+/// A value far away does not press the others flat onto zero, and those that
+/// are equal stand side by side.
+#[test]
+fn values_beyond_are_told_and_do_not_move_the_axis() {
+    let far = json!({ "series": [{ "name": "n", "samples": [
+        [98, 98.2, 97.6, 98.8, 98.3, 98.1, 98.4, 98.2, 97.9, 98, 150, 150], [99, 99, 99], []] }] });
+    let boxes = chart("box-plot", far);
+    let (texts, points) = drawn(&document(boxes.clone()));
+    assert!(texts.iter().all(|(t, _, _)| t != "0"), "{texts:?}");
+    assert!(points.len() > 20);
+    let pdf = render(&document(boxes)).expect("pdf").pdf;
+    assert!(String::from_utf8_lossy(&pdf).contains("98.8 (150, 150)"));
+}
+
+#[test]
 fn boxes_show_the_median_and_what_lies_beyond() {
     let more = json!({ "show_values": true, "series": [{ "name": "n", "samples": [
         [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 40], [5, 6, 7], [null]] }] });
@@ -199,6 +250,12 @@ fn wrong_charts_say_what_is_wrong() {
             "not both",
         ),
         (measured(json!({ "bins": 0 })), "bins", "1 to 100"),
+        (measured(json!({ "bins": 3.5 })), "bins", "1 to 100"),
+        (
+            measured(json!({ "value_axis": { "min": -5 } })),
+            "value_axis",
+            "counts from zero",
+        ),
         (measured(json!({ "bins": 101 })), "bins", "1 to 100"),
         (
             measured(json!({ "bin_width": 0 })),
@@ -208,7 +265,7 @@ fn wrong_charts_say_what_is_wrong() {
         (
             measured(json!({ "bin_width": 1e-3 })),
             "bin_width",
-            "at most 100",
+            "0.05 wide",
         ),
         (measured(json!({ "labels": ["a"] })), "labels", "no labels"),
         (

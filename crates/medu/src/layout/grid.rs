@@ -160,6 +160,16 @@ pub struct GridInput<'a> {
     pub serial: u32,
 }
 
+impl GridInput<'_> {
+    /// Whether a row can be shown again on further pages.
+    fn repeats(&self, row: usize) -> bool {
+        let heading = self.headers.partition_point(|h| h.end <= row);
+        row < self.header_rows
+            || row >= self.rows - self.footer_rows.min(self.rows)
+            || self.headers.get(heading).is_some_and(|h| h.start <= row)
+    }
+}
+
 /// The most cells a grid may have.
 pub const MAX_CELLS: usize = 200_000;
 
@@ -935,10 +945,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 let valign = cell.style.valign.factor();
                 self.cell_frame(engine, ci)?;
                 // What cannot be repeated on another page is not kept.
-                let repeats = p.row < g.header_rows
-                    || p.row >= g.rows - g.footer_rows.min(g.rows)
-                    || g.headers.iter().any(|h| (h.start..h.end).contains(&p.row));
-                let f = if repeats {
+                let f = if g.repeats(p.row) {
                     self.frames[ci].clone()
                 } else {
                     self.frames[ci].take()
@@ -948,7 +955,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 content.push((
                     Point::new(pos.x + inset.left, pos.y + inset.top + free * valign),
                     f,
-                    self.tags(ci, engine.says_words),
+                    self.tags(ci, engine.says_words, self.done[p.row]),
                 ));
             }
         }
@@ -978,7 +985,8 @@ impl<'a, 'g> Layouter<'a, 'g> {
             content.push((
                 Point::new(x + cell.inset.left, y + cell.inset.top),
                 f,
-                self.tags(ci, engine.says_words),
+                // A row that goes on is not one that is shown again.
+                self.tags(ci, engine.says_words, false),
             ));
         }
 
@@ -1048,8 +1056,9 @@ impl<'a, 'g> Layouter<'a, 'g> {
         }
     }
 
-    /// The elements a cell stands in.
-    fn tags(&self, ci: usize, says_words: bool) -> Vec<Tag> {
+    /// The elements a cell stands in. Those of a row that was shown before
+    /// stand in none.
+    fn tags(&self, ci: usize, says_words: bool, again: bool) -> Vec<Tag> {
         let g = self.g;
         let cell = &g.cells[ci];
         let row = self.first_element + 3 + cell.y as u64;
@@ -1057,8 +1066,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let tag = |id: u64, role: Role| Tag { id, role };
         match g.role {
             GridRole::Layout if says_words => {
-                let body_end = g.rows - g.footer_rows.min(g.rows);
-                if self.done[cell.y] && (cell.y < g.header_rows || cell.y >= body_end) {
+                if again && g.repeats(cell.y) {
                     return vec![tag(0, Role::Artifact(ArtifactKind::Page))];
                 }
                 let (columns, rows) = (
@@ -1110,9 +1118,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 } else {
                     (2, Role::Foot)
                 };
-                let heading = g.headers.partition_point(|h| h.end <= cell.y);
-                let heading = g.headers.get(heading).is_some_and(|h| h.start <= cell.y);
-                if self.done[cell.y] && (section != 1 || heading) {
+                if again && g.repeats(cell.y) {
                     return vec![tag(0, Role::Artifact(ArtifactKind::Page))];
                 }
                 let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);

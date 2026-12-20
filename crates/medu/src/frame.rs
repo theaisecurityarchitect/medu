@@ -547,6 +547,8 @@ pub enum Area {
         /// Whether they go on over a page.
         long: bool,
     },
+    /// What follows begins in the next column.
+    Break,
     /// A grid for layout, which holds slots.
     Grid {
         /// The widths of its columns.

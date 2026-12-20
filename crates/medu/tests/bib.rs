@@ -1277,7 +1277,7 @@ fn ordinals_follow_the_gender_of_what_is_counted() {
         list[0].trim().to_owned()
     };
     assert_eq!(with("", "fr", one), "1ʳᵉ 1ᵉʳ première premier");
-    assert_eq!(with("", "es", one), "1ª 1º primera primero");
+    assert_eq!(with("", "es", one), "1ª 1º primera primer");
     assert_eq!(with("", "it", one), "1ª 1º prima primo");
     assert_eq!(with("", "pt", one), "1ª 1º primeira primeiro");
     assert_eq!(with("", "pl", one), "1. 1. pierwsze pierwszy");
@@ -1295,6 +1295,12 @@ fn ordinals_follow_the_gender_of_what_is_counted() {
     assert_eq!(with(own, "fr", one), "1er 1re PREMIER première");
     let more = "@book{a, author={A. Bo}, title={T}, edition={21}, volume={11}}";
     assert_eq!(with(own, "fr", more), "21e 11e 21e 11e");
+    // Each gender has its own digits.
+    let each = r#"<locale><terms><term name="volume" gender="feminine">x</term><term name="ordinal">e</term>
+        <term name="ordinal-01" gender-form="feminine" match="whole-number">F</term>
+        <term name="ordinal-01" match="last-digit">N</term></terms></locale>"#;
+    let many = "@book{a, author={A. Bo}, title={T}, edition={21}, volume={1}}";
+    assert_eq!(with(each, "en", many), "21N 1F 21N first");
     // Without a word on the digits, the last one counts below ten.
     let plain = r#"<locale><terms><term name="ordinal">th</term>
         <term name="ordinal-01">st</term><term name="ordinal-11">th!</term></terms></locale>"#;
@@ -1316,7 +1322,8 @@ fn a_style_may_refer_to_another() {
     files.insert("child.csl", child.as_bytes().to_vec());
     let e = layout(&doc, &files).unwrap_err().to_string();
     assert!(e.contains("hand over \"parent.csl\" too"), "{e}");
-    files.insert("parent.csl", parent.into_bytes());
+    let parent = parent.into_bytes();
+    files.insert("parent.csl", parent.clone());
     let text = shown(&layout(&doc, &files).unwrap());
     assert!(text.contains("«Two notes on notation»"), "{text}");
     // Its own language counts.
@@ -1324,7 +1331,18 @@ fn a_style_may_refer_to_another() {
     // One that refers to itself comes to an end.
     files.insert("parent.csl", child.as_bytes().to_vec());
     let e = layout(&doc, &files).unwrap_err().to_string();
-    assert!(e.contains("which it refers to"), "{e}");
+    assert!(e.contains("in a circle"), "{e}");
+    // One may refer to one that refers on.
+    let next = child.replace("styles/parent", "styles/last");
+    files.insert("parent.csl", next.into_bytes());
+    let e = layout(&doc, &files).unwrap_err().to_string();
+    assert!(e.contains("hand over \"last.csl\" too"), "{e}");
+    files.insert("last.csl", parent);
+    let text = shown(&layout(&doc, &files).unwrap());
+    assert!(
+        text.contains("«Two notes on notation»") && text.contains("99ᵉ"),
+        "{text}"
+    );
 }
 
 /// Where each text stands.

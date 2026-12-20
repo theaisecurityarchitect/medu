@@ -2094,6 +2094,26 @@ object! {
     }
 }
 
+/// How many ranges a histogram has, from 1 to 100.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinCount(pub u32);
+
+impl Decode for BinCount {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let count = v
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && (1.0..=100.0).contains(n));
+        if count.is_none() {
+            cx.error("a histogram has 1 to 100 ranges, as a whole number", None);
+        }
+        count.map(|n| Self(n as u32))
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "type": "integer", "minimum": 1, "maximum": 100 })
+    }
+}
+
 object! {
     /// A chart of numbers.
     pub struct Chart {
@@ -2104,7 +2124,7 @@ object! {
         /// The numbers.
         pub series: Vec<ChartSeries>,
         /// For "histogram": how many ranges the values are sorted into, 1 to 100. By default as many as suit them.
-        pub bins: Option<u32>,
+        pub bins: Option<BinCount>,
         /// For "histogram": how wide each range is, instead of `bins`.
         pub bin_width: Option<f64>,
         /// Whether columns, bars or areas of several series stand on each other.
@@ -2268,25 +2288,35 @@ impl Chart {
                     "give \"bins\" or \"bin_width\", not both".into(),
                 ));
             }
-            let most = crate::spread::MAX_BINS;
-            if self.bins.is_some_and(|n| n == 0 || n as usize > most) {
-                return Err(("bins", format!("a histogram has 1 to {most} ranges")));
-            }
-            if self.bin_width.is_some_and(|w| w <= 0.0 || w > LARGEST) {
-                return Err((
-                    "bin_width",
-                    "the width of a range has to be above zero".into(),
-                ));
+            if let Some(width) = self.bin_width {
+                if width <= 0.0 {
+                    return Err((
+                        "bin_width",
+                        "the width of a range has to be above zero".into(),
+                    ));
+                }
+                if self.ranges().is_none() {
+                    let most = crate::spread::MAX_BINS;
+                    let least = crate::spread::narrowest(&only.values);
+                    return Err((
+                        "bin_width",
+                        format!(
+                            "a histogram has at most {most} ranges; for these values each has to be about {least} wide or more"
+                        ),
+                    ));
+                }
             }
             if self.ranges().is_none() {
-                let key = if self.bins.is_some() {
-                    "bins"
-                } else {
-                    "bin_width"
-                };
                 return Err((
-                    key,
-                    format!("these values cannot be sorted that way into at most {most} ranges"),
+                    "bins",
+                    "these values lie too close together for so many ranges".into(),
+                ));
+            }
+            let counts = &self.value_axis;
+            if counts.min.is_some_and(|m| m != 0.0) || counts.max.is_some_and(|m| m <= 0.0) {
+                return Err((
+                    "value_axis",
+                    "a histogram counts from zero; leave out \"min\"".into(),
                 ));
             }
             let axis = &self.label_axis;
@@ -2395,7 +2425,11 @@ impl Chart {
                         .filter_map(move |p| p.get(usize::from(key == "value_axis")).copied());
                     let samples = s.samples.iter().flatten().flatten().copied();
                     // The axis of a histogram counts them.
-                    let how_many = histogram.then_some(s.values.len() as f64);
+                    let how_many = histogram.then_some(if self.shows_shares() {
+                        1.0
+                    } else {
+                        s.values.len() as f64
+                    });
                     let values = s.values.iter().flatten().copied();
                     (values.filter(move |_| !histogram))
                         .chain(how_many)
@@ -2435,9 +2469,19 @@ impl Chart {
         Ok(())
     }
 
+    /// Whether a histogram shows which share of all values each range has.
+    pub(crate) fn shows_shares(&self) -> bool {
+        self.kind == ChartKind::Histogram
+            && matches!(self.value_axis.format, Some(ValueFormat::Percent(_)))
+    }
+
     /// The ranges of a histogram with how many values fall into each.
     pub(crate) fn ranges(&self) -> Option<crate::spread::Bins> {
-        crate::spread::Bins::of(&self.series.first()?.values, self.bins, self.bin_width)
+        crate::spread::Bins::of(
+            &self.series.first()?.values,
+            self.bins.map(|n| n.0),
+            self.bin_width,
+        )
     }
 
     /// All its numbers in words, as far as they fit into a description.
@@ -2463,24 +2507,43 @@ impl Chart {
                 .zip(&s.values)
                 .filter_map(|(l, v)| v.map(|v| format!("{l} {v}")));
             let counted = ranges.iter().flat_map(|r| {
-                r.counts.iter().zip(r.edges.windows(2)).map(|(n, e)| {
+                let places = r.places();
+                let near = move |v: f64| crate::spread::rounded(v, places);
+                r.counts.iter().zip(r.edges.windows(2)).map(move |(n, e)| {
                     if r.single {
                         format!("{}: {n}", e[0])
                     } else {
-                        format!("{}\u{2013}{}: {n}", e[0], e[1])
+                        format!("{}\u{2013}{}: {n}", near(e[0]), near(e[1]))
                     }
                 })
             });
             let boxes = self.labels.iter().zip(&s.samples).map(|(l, values)| {
-                let numbers = match crate::spread::Spread::of(values) {
+                let spread = crate::spread::Spread::of(values);
+                let (numbers, beyond) = match spread {
                     Some(s) => {
                         let [first, median, third] = s.quarters;
-                        vec![s.low, first, median, third, s.high]
+                        (vec![s.low, first, median, third, s.high], s.outside)
                     }
-                    None => values.iter().flatten().copied().collect(),
+                    None => (values.iter().flatten().copied().collect(), Vec::new()),
                 };
-                let numbers: Vec<_> = numbers.iter().map(f64::to_string).collect();
-                format!("{l} {}", numbers.join(" / "))
+                let ends = numbers
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |e, v| {
+                        (e.0.min(*v), e.1.max(*v))
+                    });
+                // Quarters may lie between two values that were measured.
+                let places = crate::spread::places(&numbers, (ends.1 - ends.0) * 1e-2);
+                let near = |v: &f64| crate::spread::rounded(*v, places).to_string();
+                let mut out = format!("{l} ");
+                out.push_str(&numbers.iter().map(near).collect::<Vec<_>>().join(" / "));
+                if !beyond.is_empty() {
+                    let mut all: Vec<_> = beyond.iter().take(12).map(f64::to_string).collect();
+                    if beyond.len() > all.len() {
+                        all.push("\u{2026}".into());
+                    }
+                    out.push_str(&format!(" ({})", all.join(", ")));
+                }
+                out
             });
             let points = s.points.iter().filter_map(|p| match p[..] {
                 [x, y] => Some(format!("{x} / {y}")),

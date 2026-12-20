@@ -82,6 +82,44 @@ impl Bins {
     }
 }
 
+impl Bins {
+    /// How many decimal places tell the ends apart. Ends that are not round
+    /// need no more than a hundredth of a range.
+    pub fn places(&self) -> i32 {
+        let width = self.edges[1] - self.edges[0];
+        places(&self.edges, width)
+    }
+}
+
+/// How many decimal places show these values to within a hundredth of `span`.
+pub fn places(values: &[f64], span: f64) -> i32 {
+    let fits = |p: &i32| {
+        let by = 10f64.powi(*p);
+        let near = |v: &f64| ((v * by).round() / by - v).abs() <= span * 5e-3;
+        !by.is_finite() || values.iter().all(near)
+    };
+    (0..=300).find(fits).unwrap_or(0)
+}
+
+/// A value with so many decimal places.
+pub fn rounded(value: f64, places: i32) -> f64 {
+    let by = 10f64.powi(places);
+    let near = (value * by).round() / by;
+    if near.is_finite() { near } else { value }
+}
+
+/// The narrowest round width that gives few enough ranges.
+pub fn narrowest(values: &[Option<f64>]) -> f64 {
+    let all = values.iter().flatten().copied();
+    let (low, high) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| {
+        (l.min(v), h.max(v))
+    });
+    round_up(
+        (high - low).max(1e-290) / (MAX_BINS as f64 - 2.0),
+        &[1.0, 2.0, 2.5, 5.0],
+    )
+}
+
 fn grow(edges: &[f64]) -> bool {
     edges.len() > 1 && edges.windows(2).all(|e| e[0] < e[1])
 }
@@ -107,7 +145,15 @@ fn of_width(low: f64, high: f64, width: f64, whole: bool) -> Option<Vec<f64>> {
     if !(1.0..=MAX_BINS as f64).contains(&count) {
         return None;
     }
-    let all = (0..=count as u32).map(|i| tidy((first + f64::from(i)) * width));
+    let all = (0..=count as u32).map(|i| {
+        let edge = (first + f64::from(i)) * width;
+        // Whole numbers are exact as they are.
+        if width.fract() == 0.0 {
+            edge
+        } else {
+            tidy(edge)
+        }
+    });
     Some(all.collect())
 }
 
@@ -209,8 +255,7 @@ impl Spread {
         let low = v.iter().find(|x| within(x)).map_or(first, |x| x.min(first));
         let high = v.iter().rev().find(|x| within(x));
         let high = high.map_or(third, |x| x.max(third));
-        let mut outside: Vec<f64> = v.into_iter().filter(|x| !within(x)).collect();
-        outside.dedup();
+        let outside: Vec<f64> = v.into_iter().filter(|x| !within(x)).collect();
         Some(Self {
             low,
             high,

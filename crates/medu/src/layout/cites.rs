@@ -339,23 +339,36 @@ impl Library {
 /// Reads a style, or the one it refers to if that was handed over too. Medu
 /// fetches nothing by itself.
 fn referred(text: &str, files: &Files) -> std::result::Result<csl::Style, String> {
-    let Some((name, lang)) = csl::refers_to(text) else {
-        return csl::parse(text);
-    };
-    let file = files
-        .get(&format!("{name}.csl"))
-        .or_else(|| files.get(&name));
-    let Some(file) = file else {
-        return csl::parse(text);
-    };
-    let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
-    let text = std::str::from_utf8(file)
-        .map_err(|_| format!("the file of \"{name}\", which it refers to, is not UTF-8 text"))?;
-    let mut style = csl::parse(text).map_err(|e| format!("\"{name}\", which it refers to: {e}"))?;
-    if lang.is_some() {
-        style.default_lang = lang;
+    const MOST: usize = 8;
+    let mut text = text;
+    let mut lang = None;
+    let mut name: Option<String> = None;
+    for _ in 0..MOST {
+        let within = |e: String| match &name {
+            Some(name) => format!("\"{name}\", which it refers to: {e}"),
+            None => e,
+        };
+        let next = csl::refers_to(text);
+        let file = next.as_ref().and_then(|(next, _)| {
+            let named = files.get(&format!("{next}.csl"));
+            named.or_else(|| files.get(next))
+        });
+        let (Some((next, its_lang)), Some(file)) = (next, file) else {
+            let mut style = csl::parse(text).map_err(within)?;
+            if lang.is_some() {
+                style.default_lang = lang;
+            }
+            return Ok(style);
+        };
+        // The first one to name a language wins.
+        lang = lang.or(its_lang);
+        let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
+        text = std::str::from_utf8(file).map_err(|_| {
+            format!("the file of \"{next}\", which it refers to, is not UTF-8 text")
+        })?;
+        name = Some(next);
     }
-    Ok(style)
+    Err("the style refers to others that only refer on, perhaps in a circle; hand over the one that says how things are written".into())
 }
 
 /// Adds what was written to a line of text.

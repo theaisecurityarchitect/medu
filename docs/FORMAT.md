@@ -680,7 +680,7 @@ the `series` gives one number for each label, or `null` where there is none.
   with more series or slices, combine the small ones.
 - `alt` describes the chart for those who cannot see it. Without one, all its
   numbers are the description; of a histogram how many values each range has,
-  and of a box the ends and quarters.
+  and of a box the ends and quarters, then in brackets what lies beyond.
 
 Two kinds take values as they were measured, in any order, and work out the
 rest; `null` is passed over:
@@ -707,16 +707,19 @@ rest; `null` is passed over:
   fall into each. `bins` says how many ranges there are, up to 100, or
   `bin_width` how wide each is; without them it chooses some that suit the
   values, with round ends. A value at an end belongs to the range that begins
-  there, and only the last range keeps both of its ends. Where each range is one
-  whole number, it stands below the middle. `format` is for what was measured,
-  that of `value_axis` for how many there are.
+  there, and the last range keeps both of its ends. Where each range is one
+  whole number, it stands below the middle. Whole numbers that reach an end
+  begin a range of their own: 0 to 100 in steps of 10 are 11 ranges, the last
+  one from 100 to 109. `format` is for what was measured,
+  that of `value_axis` for how many there are; `"percent"` there shows shares of
+  all values.
 - A `box-plot` shows how the values of each label spread. `samples` has one list
   for each label and takes the place of `values`. The box is the middle half of
   them, the thick line the median, and the thin lines reach to the last values
   within one and a half times the length of the box; what lies beyond is a dot
   of its own. Quarters are counted as `QUARTILE.EXC` does in spreadsheets. Fewer
   than five values say nothing about that and are shown as dots. The axis begins
-  near the values, not at zero, unless zero is near. `show_values` writes the
+  near the values, not at zero, unless zero is near the boxes. `show_values` writes the
   median beside the box if there is one series.
 
 ## Diagrams
@@ -1858,7 +1861,8 @@ A web page has no pages, so some things are not there or differ:
 - Columns, grids for layout and rows of a `stack` keep their form. On a small
   screen there are fewer columns, and the cells of a grid stand below each
   other, unless there are two of them and one is narrow, such as a symbol beside
-  its text. The heights of rows follow from what is in them. Columns that go on over several pages
+  its text. The heights of rows follow from what is in them. Columns are about
+  equally long, whatever `balance` says, and a `colbreak` ends them. Columns that go on over several pages
   would have to be read up and down the whole web page; they are kept only in
   browsers that can cut them into pieces as high as the screen, and are one
   column in others.

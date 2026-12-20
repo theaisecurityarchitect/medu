@@ -486,3 +486,32 @@ fn equal_radio_buttons_are_chosen_together() {
     );
     assert!(html.contains("body:has(#q0:checked) .q0{"));
 }
+
+/// Only what is shown again is left out, not what goes on.
+#[test]
+fn headings_of_tables_are_there_once_and_whole() {
+    let lines: Vec<Value> = (0..20).map(|i| json!(format!("Line {i:02}x"))).collect();
+    let page = json!({ "width": "8cm", "height": "6cm", "margin": "1cm" });
+    let split = json!({ "medu": 1, "page": page, "content": [{ "type": "table", "columns": ["1fr"],
+        "rows": [["a"], { "type": "row", "header": 1, "cells": [lines] }] }] });
+    let html = body_of(&split);
+    for i in 0..20 {
+        assert_eq!(html.matches(&format!("Line {i:02}x")).count(), 1, "{i}");
+    }
+    for kind in ["grid", "table"] {
+        let mut rows = vec![json!({ "type": "row", "header": 1, "cells": ["HEADING"] })];
+        rows.extend((0..60).map(|i| json!([format!("row {i}")])));
+        let doc = json!({ "medu": 1, "page": page,
+            "content": [{ "type": kind, "columns": ["1fr"], "rows": rows }] });
+        assert_eq!(body_of(&doc).matches("HEADING").count(), 1, "{kind}");
+    }
+}
+
+#[test]
+fn a_break_of_columns_is_one_on_the_web() {
+    let doc = json!([{ "type": "columns", "count": 2,
+        "content": ["LEFT", { "type": "colbreak" }, "RIGHT"] }]);
+    let html = body(doc);
+    let at = |t: &str| html.find(t).unwrap_or_else(|| panic!("{t}: {html}"));
+    assert!(at("LEFT") < at("class=\"next\"") && at("class=\"next\"") < at("RIGHT"));
+}

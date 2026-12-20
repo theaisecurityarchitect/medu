@@ -1035,6 +1035,7 @@ impl<'a> Writer<'a> {
         };
         let mut css = String::new();
         match area {
+            Area::Break => ("next", css),
             Area::Columns {
                 count,
                 width,
@@ -1575,7 +1576,7 @@ impl<'a> Writer<'a> {
         let children: &'a [Child] = &self.elements[at].children;
         let is_seen = match role {
             Role::Cell { .. } | Role::Panel(_) => true,
-            Role::Area(area) => matches!(**area, Area::Slot { panel: Some(_), .. }),
+            Role::Area(area) => matches!(**area, Area::Break | Area::Slot { panel: Some(_), .. }),
             _ => false,
         };
         if children.is_empty() && !is_seen {
@@ -2036,6 +2037,7 @@ footer{margin-top:2.5rem}\
 .cols>:is(figure,.wide,.shape,.grid,.row,div[class]),.cols li{break-inside:avoid}\
 .cols>:is(h1,h2,h3,h4,h5,h6){break-after:avoid}\
 .cols>:first-child{margin-top:0}\
+.next{break-after:column}\
 .grid{display:grid}\
 .grid>*,.row>*{min-width:0}\
 .grid>*>:last-child,.row>*>:last-child{margin-bottom:0}\
