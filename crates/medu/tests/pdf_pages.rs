@@ -62,7 +62,8 @@ fn packed(data: &[u8]) -> Vec<u8> {
     to.finish().unwrap()
 }
 
-const HELVETICA: &str = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>";
+const HELVETICA: &str =
+    "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>>>";
 
 fn doc(number: u32) -> Value {
     json!({ "medu": 1, "page": { "width": 200, "height": 100, "margin": 0 },
@@ -1548,4 +1549,533 @@ fn a_pattern_with_a_huge_step_gets_a_smaller_one() {
     let made = pdf(&doc(1), file);
     let has = |what: &[u8]| made.windows(what.len()).any(|w| w == what);
     assert!(has(b"/XStep 1000000000"));
+}
+
+/// A page with fields, each given by what stands in its object and by what its
+/// look draws.
+fn form(fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut objects = Vec::new();
+    let mut names = String::new();
+    for (i, (about, look)) in fields.iter().enumerate() {
+        let (at, number) = (10 + 30 * i, 5 + 2 * i);
+        names.push_str(&format!("{number} 0 R "));
+        let ap = if look.is_empty() {
+            String::new()
+        } else {
+            format!("/AP<</N {} 0 R>>", number + 1)
+        };
+        objects.push(
+            format!(
+                "<</Type/Annot/Subtype/Widget/Rect[10 {at} 110 {}]{ap}{about}>>",
+                at + 20
+            )
+            .into_bytes(),
+        );
+        objects.push(part(
+            &format!("/Subtype/Form/BBox[0 0 50 10]/Resources<<{HELVETICA}>>"),
+            look.as_bytes(),
+        ));
+    }
+    page_with(b"", "", &format!("/Annots[{names}]"), &objects)
+}
+
+fn with_fields(data: Vec<u8>) -> (String, Vec<String>) {
+    let mut doc = doc(1);
+    doc["content"][0]["fields"] = json!(true);
+    let (svg, warnings) = draw(&doc, data, PageFormat::Svg).unwrap();
+    (String::from_utf8(svg).unwrap(), warnings)
+}
+
+#[test]
+fn filled_fields_are_shown_if_asked_for() {
+    let look = "1 0 0 rg 0 0 50 10 re f BT /F 8 Tf 0 g 2 2 Td (Er) Tj 12 0 Td (ika) Tj ET";
+    let data = form(&[("/FT/Tx/T(name)/V(Erika )", look), ("/FT/Tx/T(more)", "")]);
+    // Left out unless asked for, which is said.
+    let (found, warnings) = pixels(data.clone());
+    assert_eq!(at(&found, 60, 80), [255; 3]);
+    assert!(warnings[0].contains("has 1 fields of a form that are filled in"));
+    let mut doc = doc(1);
+    doc["content"][0]["fields"] = json!(true);
+    let (png, warnings) = draw(&doc, data.clone(), PageFormat::Png { ppi: 72.0 }).unwrap();
+    assert_eq!(warnings, [""; 0]);
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let each = reader.next_frame(&mut buf).unwrap().color_type.samples();
+    let pixel = |x: usize, y: usize| buf[(y * 200 + x) * each..][..3].to_vec();
+    // It is stretched into its place.
+    assert_eq!(pixel(108, 88), [255, 0, 0]);
+    assert_eq!(pixel(112, 88), [255; 3]);
+    assert_eq!(pixel(108, 68), [255; 3]);
+    // Its words stay words.
+    let text = pdf(&doc, data);
+    assert!(text.windows(10).any(|w| w == b"/ToUnicode"));
+}
+
+#[test]
+fn fields_that_look_other_than_they_are_worth_are_reported() {
+    let says = |about: &str, look: &str| with_fields(form(&[(about, look)])).1.join("; ");
+    let text = |t: &str| format!("BT /F 8 Tf ({t}) Tj ET");
+    let found = says("/FT/Tx/T(sum)/V(100)", &text("900"));
+    assert!(
+        found.contains("shows \"900\" in the field \"sum\", while its value is \"100\""),
+        "{found}"
+    );
+    // In two bytes, in pieces and in other kinds of text.
+    assert_eq!(says("/FT/Tx/T(a)/V<FEFF00410042>", &text("A B")), "");
+    assert_eq!(says("/FT/Tx/T(a)/V<EFBBBF4142>", &text("AB")), "");
+    assert_eq!(says("/FT/Tx/T(a)/V<80>", &text("\\225")), "");
+    // With a value and no look, or the other way round.
+    let found = says("/FT/Tx/T(a)/V(Yes)", "");
+    assert!(found.contains("does not say how it looks; its value is \"Yes\""));
+    assert!(says("/FT/Tx/T(a)", &text("Yes")).contains("while its value is \"\""));
+    assert_eq!(says("/FT/Tx/T(a)", ""), "");
+    // A secret is not told.
+    assert_eq!(says("/FT/Tx/Ff 8192/T(a)/V(secret)", &text("***")), "");
+    // Lists, whose entries may have two names.
+    let two = "/FT/Ch/T(c)/Opt[[(de)(Germany)][(fr)(France)]]";
+    assert_eq!(
+        says(&format!("{two}/Ff 131072/V(de)"), &text("Germany")),
+        ""
+    );
+    assert!(says(&format!("{two}/Ff 131072/V(de)"), &text("France")).contains("\"Germany\""));
+    // Where none is marked, nobody can see which one it is.
+    let found = says(&format!("{two}/V[(de)]"), &text("Germany France"));
+    assert!(found.contains("does not mark in the list \"c\" that \"Germany\""));
+    assert_eq!(says(&format!("{two}/V[(de)]"), &text("Germany")), "");
+    assert!(says(&format!("{two}/V[(de)]"), &text("France")).contains("does not show \"Germany\""));
+    // Letters nobody sees do not count, and what hides is not shown.
+    let unseen = "BT /F 8 Tf 3 Tr (100) Tj ET";
+    assert!(says("/FT/Tx/T(a)/V(100)", unseen).contains("shows no letters"));
+    // What the file hides is told at the end.
+    assert!(says("/FT/Tx/T(a)/F 2/V(100)", &text("900")).contains("that the file hides"));
+    assert_eq!(says("/FT/Tx/T(a)/F 2", &text("900")), "");
+}
+
+/// Each way to show something else than the value that can be found.
+#[test]
+fn looks_that_hide_the_value_are_reported() {
+    let says = |fields: &[(&str, &str)]| with_fields(form(fields)).1.join("; ");
+    let text = |t: &str| format!("0 g BT /F 8 Tf 2 2 Td ({t}) Tj ET");
+    let sum = "/FT/Tx/T(sum)/V(100)";
+    let one = |look: String| says(&[(sum, &look)]);
+    let hundred = text("100");
+    // Beside the field, behind something, and cut off.
+    assert!(one(hundred.replace("2 2 Td", "2 50 Td")).contains("no letters"));
+    assert!(one(format!("{hundred} 1 g 0 0 50 10 re f")).contains("no letters"));
+    assert!(one(format!("q 40 0 5 5 re W n {hundred} Q")).contains("no letters"));
+    // Part of it.
+    let end = format!("{} 1 g 15.2 0 30 10 re f", text("1000"));
+    assert_eq!(one(end), "");
+    // Another number drawn with lines, over nothing or beside the letters.
+    let lines = "0 G 20 2 m 20 8 l 25 8 l 25 5 l 20 5 l S";
+    assert!(one(format!("{hundred} {lines}")).contains("something else than letters"));
+    assert!(says(&[("/FT/Tx/T(sum)", lines)]).contains("something else than letters"));
+    // Frames, grounds and the lines between the places of letters are usual.
+    for usual in [
+        "0.9 g 0 0 50 10 re f 0 G 0.5 0.5 49 9 re S",
+        "0 G 10 0 m 10 10 l 20 0 m 20 10 l S",
+        "0.5 g 1 1 m 1 9 l 49 9 l 48 8 l 2 8 l 2 2 l f",
+        "0 G 1 0.5 m 49 0.5 l S",
+        "1 g 1 1 48 8 re f",
+    ] {
+        assert_eq!(one(format!("{usual} {hundred}")), "", "{usual}");
+        assert_eq!(says(&[("/FT/Tx/T(sum)", usual)]), "", "{usual}");
+    }
+    // Nine as large as the field, and a line so wide that it hides all.
+    let nine =
+        "0 g 0 0 .1 .1 re 49.9 9.9 .1 .1 re 20 2 5 1 re 24 2 1 6 re 20 7 5 1 re 20 4 1 4 re f";
+    assert!(one(format!("{hundred} {nine}")).contains("something else than letters"));
+    assert!(one(format!("{hundred} 1 G 20 w 0 5 m 50 5 l S")).contains("no letters"));
+    // Two areas that leave a narrow line of it.
+    assert!(one(format!("{hundred} 1 g 0 0 50 4.6 re 0 4.8 50 6 re f")).contains("no letters"));
+    // A field that comes later lies over it.
+    let over = form(&[(sum, &hundred), ("/FT/Sig/T(s)", "1 g 0 0 50 10 re f")]);
+    let over = String::from_utf8_lossy(&over).replace("[10 40 110 60]", "[10 10 110 30]");
+    let found = with_fields(over.into_bytes()).1.join("; ");
+    assert!(found.contains("no letters in the field \"sum\""), "{found}");
+    // Which entry of a list is marked.
+    let list = |value: &str| {
+        let about = format!("/FT/Ch/T(l)/Opt[(A)(B)]{value}");
+        let look = format!(
+            "0.6 0.7 1 rg 25 0 20 10 re f {} BT /F 8 Tf 30 2 Td (B) Tj ET",
+            text("A")
+        );
+        says(&[(&about, &look)])
+    };
+    assert_eq!(list("/V(B)"), "");
+    assert!(list("/V(A)").contains("marks \"B\" in the list \"l\", while its value is \"A\""));
+    assert!(list("").contains("marks \"B\""));
+    let marked = |look: &str, value: &str, at: &str| {
+        let about = format!("/FT/Ch/T(l)/Opt[(1)(10)(1000)]{value}");
+        let text = format!("0 g BT /F 8 Tf 2 2 Td (10) Tj ET BT /F 8 Tf {at} Td (1000) Tj ET");
+        says(&[(&about, &format!("{look} {text}"))])
+    };
+    for look in [
+        "0.6 g 25 0 25 10 re f",
+        "0.6 g 27 0 m 50 0 l 50 10 l 25 10 l 25 2 l 25 1 26 0 27 0 c f",
+        "0 G 25 1 24 8 re S",
+    ] {
+        assert!(
+            marked(look, "/V(10)", "30 2").contains("marks \"1000\""),
+            "{look}"
+        );
+        assert_eq!(marked(look, "/V(1000)", "30 2"), "", "{look}");
+    }
+    assert!(marked("0.6 g 2 0 44 10 re f", "/V(10)", "30 2").contains("marks \"101000\""));
+    // Numbers that a script writes in another way, and letters that stand from
+    // right to left or have accents of their own.
+    let number = "/FT/Tx/T(n)/V(1234.5)";
+    let script = "/AA<</F<</S/JavaScript/JS(x)>>>>";
+    let shown = |t: &str| says(&[(&format!("{number}{script}"), &text(t))]);
+    for good in ["1.234,50", "1,234.50", "1 234,5", "EUR 1234.5", "1235"] {
+        assert_eq!(shown(good), "", "{good}");
+    }
+    for bad in [
+        "1.334,50",
+        "-1.234,50",
+        "12,345",
+        "1234.5 not paid",
+        "1236",
+        "",
+    ] {
+        assert!(shown(bad).contains("value is \"1234.5\""), "{bad}");
+    }
+    assert!(says(&[(number, &text("1.234,50"))]).contains("1.234,50"));
+    assert_eq!(says(&[("/FT/Tx/T(n)/V<FEFF00750308>", &text("\\374"))]), "");
+    // The arrow of a list that opens.
+    let arrow = format!("{} 0 g 44 6 m 48 6 l 46 4 l h f", text("A"));
+    assert_eq!(
+        says(&[("/FT/Ch/Ff 131072/Opt[(A)(B)]/T(n)/V(A)", &arrow)]),
+        ""
+    );
+    assert!(says(&[("/FT/Tx/T(n)/V(A)", &arrow)]).contains("something else"));
+    // A password that can be read.
+    let secret = "/FT/Tx/Ff 8192/T(a)/V(x)";
+    assert!(says(&[(secret, &text("PAID"))]).contains("for a password"));
+    // A value that is too long to compare, and one that many fields name.
+    let long = format!("/FT/Tx/T(a)/V({})", "a".repeat(100_001));
+    assert!(says(&[(&long, &text("a"))]).contains("not compared"));
+}
+
+/// Letters that are all there, and still say something else.
+#[test]
+fn letters_that_look_like_others_are_reported() {
+    let says = |about: &str, look: &str| with_fields(form(&[(about, look)])).1.join("; ");
+    let text = |t: &str| format!("0 g BT /F 8 Tf 2 2 Td ({t}) Tj ET");
+    let at = |t: &str, x: f64| format!("0 g BT /F 8 Tf {x} 2 Td ({t}) Tj ET ");
+    let one = |value: &str, look: &str| says(&format!("/FT/Tx/T(a)/V({value})"), look);
+    // In another order, over each other, upside down, mirrored, blurred.
+    let turned = at("1", 12.0) + &at("9", 2.0);
+    assert!(one("19", &turned).contains("shows \"91\""));
+    assert_eq!(one("91", &turned), "");
+    let over = at("1", 2.0) + &at("0", 8.0).repeat(3);
+    for look in [
+        over.as_str(),
+        "0 g BT /F 8 Tf -1 0 0 -1 20 8 Tm (6) Tj ET",
+        "0 g BT /F 8 Tf -1 0 0 1 20 2 Tm (6) Tj ET",
+        "0 g 14 w BT 1 Tr /F 8 Tf 2 2 Td (6) Tj ET",
+    ] {
+        let value = if look == over { "1000" } else { "6" };
+        assert!(one(value, look).contains("look like others"), "{look}");
+    }
+    // Covered or cut off in part, also by many areas that hide a little each.
+    let eight = format!("{} 1 g 2 2 1.4 6 re f", text("8"));
+    assert!(one("8", &eight).contains("covered in part"));
+    let cut = format!(
+        "{} q 20 0 9 2.5 re W n BT /F 14 Tf 20 -2 Td (8) Tj ET Q",
+        text("8")
+    );
+    assert!(one("8", &cut).contains("cut off in part"));
+    // Small pieces, the sign of a list that opens, and the place for a hyphen.
+    let point = format!("{} 0 g 12 2 1 1 re f", text("10 00"));
+    assert!(one("1000", &point).contains("something else than letters"));
+    let list = "/FT/Ch/Ff 131072/Opt[(1)(2)]/T(a)/V(1)";
+    let ring = format!("{} 0 g 40 2 6 6 re 41 3 4 4 re f*", text("1"));
+    assert!(says(list, &ring).contains("something else"));
+    assert!(one("100", &text("\\255100")).contains("shows \"-100\""));
+    // Digits are never put into other groups.
+    let number = |value: &str, shown: &str| {
+        let about = format!("/FT/Tx/T(a)/V({value})/AA<</F<</S/JavaScript/JS(x)>>>>");
+        says(&about, &text(shown).replace("F 8 Tf", "F 5 Tf"))
+    };
+    for (value, shown) in [
+        ("1000", "10,00"),
+        ("100000", "1000,00"),
+        ("1234567", "1.2.3.4.5.67"),
+        ("5551234567", "555-123-4568"),
+        ("100", "-100"),
+    ] {
+        assert!(!number(value, shown).is_empty(), "{shown}");
+    }
+    for (value, shown) in [
+        ("1234567", "1,234,567.00"),
+        ("1234567", "12,34,567"),
+        ("5551234567", "\\(555\\) 123-4567"),
+        ("123456789", "123-45-6789"),
+    ] {
+        assert_eq!(number(value, shown), "", "{shown}");
+    }
+    // A light mark is one too, and the frame of a list is none.
+    let list = |look: &str| says("/FT/Ch/T(l)/Opt[(A)(B)]/V(A)", look);
+    let (a, b) = (text("A"), at("B", 30.0));
+    assert!(list(&format!("1 1 .4 rg 25 0 20 10 re f {a} {b}")).contains("marks \"B\""));
+    let bevel = "0.5 g 49 9 m 49 1 l 1 1 l 2 2 l 48 2 l 48 8 l f 0 G 1 1 48 8 re s";
+    let look = format!("{bevel} 1 1 .4 rg 0 0 20 10 re f {a} {b}");
+    assert_eq!(list(&look), "");
+}
+
+#[test]
+fn what_fields_hold_is_read_with_limits() {
+    let mut doc = doc(1);
+    let start = std::time::Instant::now();
+    let options: String = (0..10_000).map(|i| format!("[(k{i})(v)]")).collect();
+    let values = "(zz)".repeat(1000);
+    for (about, part_) in [
+        (
+            "/FT/Tx/T 5 0 R/V 5 0 R",
+            part("/Filter/FlateDecode", &packed(&vec![b' '; 30 << 20])),
+        ),
+        (
+            "/FT/Ch/T(a)/Opt 5 0 R/V 6 0 R",
+            format!("[{options}]").into_bytes(),
+        ),
+        (
+            "/FT/Btn/T(a)/V/x/AP<</N 5 0 R>>",
+            format!(
+                "<<{}>>",
+                (0..20_000)
+                    .map(|i| format!("/k{i} 1 0 R"))
+                    .collect::<String>()
+            )
+            .into_bytes(),
+        ),
+        (
+            "/FT/Tx/T(a)/V 5 0 R",
+            format!("({})", "a".repeat(3 << 20)).into_bytes(),
+        ),
+    ] {
+        let widget = format!("<</Subtype/Widget/Rect[0 0 9 9]{about}>>");
+        let data = page_with(
+            b"",
+            "",
+            &format!("/Annots[{}]", "7 0 R ".repeat(3000)),
+            &[
+                part_,
+                format!("[{values}]").into_bytes(),
+                widget.into_bytes(),
+            ],
+        );
+        for fields in [false, true] {
+            doc["content"][0]["fields"] = json!(fields);
+            assert!(
+                !draw(&doc, data.clone(), PageFormat::Svg)
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+        }
+    }
+    // Many letters under an outline with many pieces.
+    doc["content"][0]["fields"] = json!(true);
+    let letters = format!("BT /F 8 Tf 2 2 Td ({}) Tj ET", "1".repeat(40_000));
+    let outline = format!("0 0 m {} f", "50 10 l 0 0 l ".repeat(20_000));
+    let data = form(&[("/FT/Tx/T(a)/V(1)", &format!("0 Tc {letters} {outline}"))]);
+    let _ = draw(&doc, data, PageFormat::Svg);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn boxes_that_look_other_than_they_are_worth_are_reported() {
+    let boxed = |value: &str, state: &str| {
+        let widget = format!(
+            "<</Type/Annot/Subtype/Widget/Rect[10 10 30 30]/Parent 8 0 R{state}\
+             /AP<</N<</Yes 6 0 R/Off 7 0 R>>>>>>"
+        );
+        let more = "/Annots[5 0 R]";
+        let objects = [
+            widget.into_bytes(),
+            part("/Subtype/Form/BBox[0 0 10 10]", b"0 0 10 10 re f"),
+            part("/Subtype/Form/BBox[0 0 10 10]", b""),
+            format!("<</FT/Btn/T(agree){value}/Kids[5 0 R]>>").into_bytes(),
+        ];
+        with_fields(page_with(b"", "", more, &objects)).1.join("; ")
+    };
+    assert_eq!(boxed("/V/Yes", "/AS/Yes"), "");
+    assert_eq!(boxed("/V/Off", "/AS/Off"), "");
+    assert_eq!(boxed("", ""), "");
+    // Another button of the same group.
+    assert_eq!(boxed("/V/Other", "/AS/Off"), "");
+    assert!(boxed("/V/Yes", "/AS/Off").contains("\"agree\" without a tick"));
+    assert!(boxed("/V/Off", "/AS/Yes").contains("\"agree\" with a tick"));
+    // Buttons that do something have no value.
+    assert_eq!(boxed("/Ff 65536", "/AS/Yes"), "");
+}
+
+/// The value and the name of the look agree, but not what it draws.
+#[test]
+fn boxes_whose_looks_are_wrong_are_reported() {
+    let boxed = |state: &str, on: &str, off: &str| {
+        let widget = format!(
+            "<</Type/Annot/Subtype/Widget/Rect[10 10 30 30]/FT/Btn/T(agree)/V/{state}/AS/{state}\
+             /AP<</N<</Yes 6 0 R/Off 7 0 R>>>>>>"
+        );
+        let about = format!("/Subtype/Form/BBox[0 0 10 10]/Resources<<{HELVETICA}>>");
+        let looks = [on, off].map(|l| part(&about, l.as_bytes()));
+        let [on, off] = looks;
+        let objects = [widget.into_bytes(), on, off];
+        with_fields(page_with(b"", "", "/Annots[5 0 R]", &objects))
+            .1
+            .join("; ")
+    };
+    let frame = "0.5 0.5 9 9 re S";
+    let circle = "9 5 m 9 7.2 7.2 9 5 9 c 2.8 9 1 7.2 1 5 c 1 2.8 2.8 1 5 1 c 7.2 1 9 2.8 9 5 c s";
+    let dot = "0 g 3 3 4 4 re f";
+    let tick = "2 5 m 4 3 l 8 8 l S";
+    let cross = "0 0 m 10 10 l 0 10 m 10 0 l S";
+    let letter = "0 g BT /F 8 Tf 2 2 Td (4) Tj ET";
+    let arcs =
+        "9 5 m 9 7.2 7.2 9 5 9 c 2.8 9 1 7.2 1 5 c S 1 5 m 1 2.8 2.8 1 5 1 c 7.2 1 9 2.8 9 5 c S";
+    let bevel = "0.9 g 0 0 10 10 re f 1 g 1 1 m 1 9 l 9 9 l 8 8 l 2 8 l 2 2 l f\
+                 0.5 g 9 9 m 9 1 l 1 1 l 2 2 l 8 2 l 8 8 l f 0 G .5 .5 9 9 re s";
+    let sides = "0 g 0 0 10 1 re f 0 9 10 1 re f 0 0 1 10 re f 9 0 1 10 re f";
+    let ground = "1 g 0 0 10 10 re f 0 G 0 0 10 10 re S";
+    for plain in [frame, circle, "", ground, arcs, bevel, sides] {
+        for mark in [dot, tick, cross, letter] {
+            let on = format!("{plain} {mark}");
+            assert_eq!(boxed("Yes", &on, plain), "", "{on}");
+            assert_eq!(boxed("Off", &on, plain), "", "{on}");
+            assert!(boxed("Off", plain, &on).contains("may be a tick"), "{on}");
+        }
+        if !plain.is_empty() {
+            assert!(boxed("Yes", plain, plain).contains("looks the same"));
+            let spaced = format!("{plain} ");
+            assert!(
+                boxed("Yes", &spaced, plain).contains("nothing in the box"),
+                "{plain}"
+            );
+        }
+    }
+    assert!(boxed("Yes", "", tick).contains("shows nothing in the box"));
+    // A small box at the side, and something that moves the middle.
+    let aside = "0 G .5 .5 4 4 re S 1 2.5 m 2 1 l 4 4 l S";
+    for more in ["1 g 9.5 0 .5 10 re f", "0 g 9.8 0 .2 .2 re f"] {
+        let look = format!("{aside} {more}");
+        assert!(boxed("Off", "", &look).contains("may be a tick"), "{more}");
+    }
+    assert_eq!(boxed("Off", "", "0 G .5 .5 4 4 re S"), "");
+}
+
+#[test]
+fn fields_cannot_do_harm() {
+    let doc = {
+        let mut doc = doc(1);
+        doc["content"][0]["fields"] = json!(true);
+        doc
+    };
+    // A look that draws itself, one that is far too large, circles of parents.
+    let own = page_with(
+        b"",
+        "/XObject<</X 6 0 R>>",
+        "/Annots[5 0 R]",
+        &[
+            b"<</Subtype/Widget/FT/Tx/Parent 5 0 R/Rect[0 0 9 9]/AP<</N 6 0 R>>>>".to_vec(),
+            part("/Subtype/Form/BBox[0 0 9 9]", b"/X Do"),
+        ],
+    );
+    assert!(
+        draw(&doc, own, PageFormat::Svg)
+            .unwrap_err()
+            .contains("draws itself")
+    );
+    let bomb = packed(&vec![b' '; 40 << 20]);
+    let large = page_with(
+        b"",
+        "",
+        "/Annots[5 0 R]",
+        &[
+            b"<</Subtype/Widget/FT/Tx/Rect[0 0 9 9]/AP<</N 6 0 R>>>>".to_vec(),
+            part("/Subtype/Form/BBox[0 0 9 9]/Filter/FlateDecode", &bomb),
+        ],
+    );
+    assert!(
+        draw(&doc, large, PageFormat::Svg)
+            .unwrap_err()
+            .contains("too large")
+    );
+    // Many that differ are not all named, and none breaks anything.
+    let names: Vec<_> = (0..50).map(|i| format!("/FT/Tx/T(a{i})/V(1)")).collect();
+    let many: Vec<_> = names.iter().map(|n| (n.as_str(), "q q q")).collect();
+    let warnings = with_fields(form(&many)).1;
+    assert_eq!(warnings.len(), 11);
+    assert!(warnings[10].contains("40 more"));
+    let good = form(&[(
+        "/FT/Tx/T(name)/V(Erika)",
+        "0 0 5 5 re f BT /F 8 Tf (E) Tj ET",
+    )]);
+    let from = good.windows(6).position(|w| w == b"/Annot").unwrap();
+    for i in from..good.len() {
+        for by in *b"0/< " {
+            let mut bad = good.clone();
+            bad[i] = by;
+            let _ = draw(&doc, bad, PageFormat::Svg);
+        }
+    }
+}
+
+#[test]
+fn several_pages_follow_each_other() {
+    let mut all = vec![
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Kids[3 0 R 4 0 R 5 0 R]/Count 3>>".to_vec(),
+    ];
+    for i in 0..3 {
+        let page = format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Contents {} 0 R>>",
+            6 + i
+        );
+        all.push(page.into_bytes());
+    }
+    for color in ["1 0 0", "0 1 0", "0 0 1"] {
+        all.push(part("", format!("{color} rg 0 0 200 100 re f").as_bytes()));
+    }
+    let data = file(&all);
+    let pages = |pages: &str| {
+        let mut doc = doc(1);
+        doc["content"][0] =
+            json!({ "type": "image", "src": "a.pdf", "pages": pages, "alt": "Page" });
+        let mut files = Files::new();
+        files.insert("a.pdf", data.clone());
+        let mut seen = Vec::new();
+        let (fonts, limits) = (FontBook::new(), Limits::default());
+        let input = Input {
+            json: &doc.to_string(),
+            data: None,
+            fonts: &fonts,
+            files: &files,
+            limits: &limits,
+        };
+        let options = PageOptions {
+            format: PageFormat::Svg,
+            ..PageOptions::default()
+        };
+        medu::render_pages(&input, &options, &mut |_, _, file| {
+            let svg = String::from_utf8(file).unwrap();
+            let has = |c: &str| svg.contains(c);
+            seen.push(
+                [has("#ff0000"), has("#00ff00"), has("#0000ff")]
+                    .iter()
+                    .position(|h| *h),
+            );
+            Ok(())
+        })
+        .map(|_| seen)
+        .map_err(|e| e.to_string())
+    };
+    assert_eq!(pages("all").unwrap(), [Some(0), Some(1), Some(2)]);
+    assert_eq!(pages("3, 1-2").unwrap(), [Some(2), Some(0), Some(1)]);
+    assert_eq!(pages("2-").unwrap(), [Some(1), Some(2)]);
+    assert!(pages("4").unwrap_err().contains("has no page 4, only 3"));
+    assert!(pages("2-5").unwrap_err().contains("has no page 5, only 3"));
 }

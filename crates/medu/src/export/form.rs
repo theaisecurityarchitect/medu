@@ -148,14 +148,21 @@ pub fn make(pdf: &[u8], fields: &[Arc<Placed>]) -> Option<Vec<u8>> {
 
     // What was a page becomes a picture of a field.
     let mut drawn = Vec::with_capacity(looks);
-    let sizes = fields.iter().flat_map(|f| f.looks.iter().map(|_| f.size));
-    for (page, size) in extra.iter().zip(sizes) {
+    let shown = fields.iter().flat_map(|f| f.looks.iter().map(move |_| f));
+    for (page, shown) in extra.iter().zip(shown) {
+        let size = shown.size;
         let about = file.part(*page)?.to_vec();
         let content = named(get(&about, "Contents")?)?;
         let mut part = set(file.part(content)?, "Type", Some(b"/XObject"));
         part = set(&part, "Subtype", Some(b"/Form"));
         let area = format!("[0 0 {:.3} {:.3}]", size.w, size.h);
         part = set(&part, "BBox", Some(area.as_bytes()));
+        // It is put into the space it takes on the page, which is larger if it
+        // is turned.
+        if let Some([a, b, c, d]) = shown.turn {
+            let turn = format!("[{a:.5} {:.5} {:.5} {d:.5} 0 0]", -b, -c);
+            part = set(&part, "Matrix", Some(turn.as_bytes()));
+        }
         for key in ["Resources", "Group"] {
             if let Some(value) = get(&about, key) {
                 part = set(&part, key, Some(value));
@@ -265,6 +272,14 @@ pub fn make(pdf: &[u8], fields: &[Arc<Placed>]) -> Option<Vec<u8>> {
             } else {
                 "/CA(4)"
             });
+        }
+        if let Some([a, b, ..]) = shown.turn {
+            // Programs turn what is typed later by quarters only.
+            let quarters = (-b).atan2(a) / std::f64::consts::FRAC_PI_2;
+            let turn = (quarters.round() as i64).rem_euclid(4) * 90;
+            if turn != 0 {
+                let _ = write!(colors, "/R {turn}");
+            }
         }
         if !colors.is_empty() {
             let _ = write!(own, "/MK<<{colors}>>");

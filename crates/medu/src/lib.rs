@@ -34,10 +34,12 @@ pub mod math;
 pub mod model;
 pub mod numbering;
 pub mod paint;
+mod press;
 pub(crate) mod profile;
 pub mod quotes;
 #[cfg(feature = "signatures")]
 pub mod sign;
+mod spread;
 pub mod style;
 pub mod templates;
 pub mod theme;
@@ -468,12 +470,50 @@ pub fn render(input: &Input) -> Result<Rendered, Error> {
     roomy(|| render_here(input))
 }
 
+/// Reads the document and has its colours for print look as its profile says,
+/// for as long as the second part lives.
+fn opened(input: &Input) -> Result<(Document, Option<press::Press>), Error> {
+    let read = || parse_with_data(input.json, input.data, input.limits);
+    let doc = read()?;
+    let Some(press) = press_of(&doc, input.files)? else {
+        return Ok((doc, None));
+    };
+    // Some colours are mixed while the document is read.
+    Ok((read()?, Some(press)))
+}
+
+fn press_of(doc: &Document, files: &Files) -> Result<Option<press::Press>, Error> {
+    let Some(name) = &doc.pdf.cmyk_profile else {
+        return Ok(None);
+    };
+    let data = files.resolve(name);
+    let press = data.and_then(|d| {
+        press::Press::set(&d).map_err(|why| format!("the colour profile cannot be used: {why}"))
+    });
+    press.map(Some).map_err(|message| {
+        Error::Invalid(vec![decode::Problem {
+            path: "/pdf/cmyk_profile".into(),
+            message,
+            hint: None,
+        }])
+    })
+}
+
 fn render_here(input: &Input) -> Result<Rendered, Error> {
-    let doc = parse_with_data(input.json, input.data, input.limits)?;
+    let (doc, _press) = opened(input)?;
     render_document_here(&doc, input.fonts, input.files, input.limits)
 }
 
-/// What is known about a document whose pages became pictures.
+/// Sets a document as [`render`] does and tells what that says, without
+/// keeping the PDF.
+pub fn check(input: &Input) -> Result<RenderedPages, Error> {
+    render(input).map(|made| RenderedPages {
+        pages: made.pages,
+        warnings: made.warnings,
+    })
+}
+
+/// What is known about a document whose pages were set, but not as a PDF.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedPages {
     /// The number of pages of the whole document.
@@ -499,7 +539,7 @@ pub fn render_pages(
 ) -> Result<RenderedPages, Error> {
     options.check().map_err(Error::Options)?;
     roomy(|| {
-        let doc = parse_with_data(input.json, input.data, input.limits)?;
+        let (doc, _press) = opened(input)?;
         let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
         let count = layout.pages.len();
         options.chosen(count).map_err(Error::Options)?;
@@ -535,7 +575,7 @@ pub struct RenderedHtml {
 /// nothing and runs nothing.
 pub fn render_html(input: &Input) -> Result<RenderedHtml, Error> {
     roomy(|| {
-        let doc = parse_with_data(input.json, input.data, input.limits)?;
+        let (doc, _press) = opened(input)?;
         let Input {
             fonts,
             files,

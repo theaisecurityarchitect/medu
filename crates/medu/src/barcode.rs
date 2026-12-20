@@ -36,8 +36,12 @@ pub enum Kind {
     Gs1128,
     /// Data Matrix.
     DataMatrix,
+    /// Data Matrix, lying: for pipes, circuit boards and narrow labels.
+    WideDataMatrix,
     /// Data Matrix with marked parts of GS1, as on packs of medicine.
     Gs1DataMatrix,
+    /// The same, lying.
+    WideGs1DataMatrix,
     /// Aztec, as on tickets.
     Aztec,
     /// PDF417, as on boarding passes.
@@ -90,13 +94,23 @@ impl Symbol {
         let mut whole = None;
         let (name, mut symbol) = match kind {
             Kind::Qr => ("QR code", matrix(qr(value, level)?, 4)),
-            Kind::DataMatrix => (
+            Kind::DataMatrix | Kind::WideDataMatrix => (
                 "Data Matrix code",
-                matrix(data_matrix::data_matrix(value, false)?, 1),
+                matrix(
+                    data_matrix::data_matrix(value, false, kind == Kind::WideDataMatrix)?,
+                    1,
+                ),
             ),
-            Kind::Gs1DataMatrix => (
+            Kind::Gs1DataMatrix | Kind::WideGs1DataMatrix => (
                 "GS1 Data Matrix code",
-                matrix(data_matrix::data_matrix(&gs1(value)?.0, true)?, 1),
+                matrix(
+                    data_matrix::data_matrix(
+                        &gs1(value)?.0,
+                        true,
+                        kind == Kind::WideGs1DataMatrix,
+                    )?,
+                    1,
+                ),
             ),
             Kind::Aztec => ("Aztec code", matrix(aztec::aztec(value, level)?, 1)),
             Kind::Pdf417 => ("PDF417 code", matrix(pdf417::pdf417(value, level)?, 2)),
@@ -1338,6 +1352,9 @@ mod tests {
             (Kind::Itf14, "1540014128876"),
             (Kind::UpcA, "03600029145"),
             (Kind::Gs1128, "(01)04012345678901(10)AB1(17)271231"),
+            (Kind::WideDataMatrix, "SN 2026"),
+            (Kind::WideDataMatrix, &long[..40]),
+            (Kind::WideGs1DataMatrix, "(01)04012345678901(17)271231"),
         ]
         .into_iter()
         .map(|(kind, text)| print_of(kind, text))
@@ -1358,6 +1375,9 @@ mod tests {
             (135, 0, 12359433870404715256),
             (95, 0, 648682172355087787),
             (255, 0, 13120283609431622936),
+            (18, 8, 5175197587408588509),
+            (48, 16, 14358898887002410709),
+            (26, 12, 377129920738211795),
         ];
         assert_eq!(found, known);
     }
@@ -1448,9 +1468,22 @@ mod tests {
 
     #[test]
     fn separators_are_text_outside_gs1() {
-        let plain = data_matrix::data_matrix("\u{1d}01", false).expect("code");
-        let marked = data_matrix::data_matrix("01", true).expect("code");
+        let plain = data_matrix::data_matrix("\u{1d}01", false, false).expect("code");
+        let marked = data_matrix::data_matrix("01", true, false).expect("code");
         assert_ne!(plain.dark, marked.dark);
+    }
+
+    #[test]
+    fn a_rectangle_holds_less() {
+        let code = |n: usize| Symbol::new(Kind::WideDataMatrix, Level::Low, &"7".repeat(n));
+        let size = |n: usize| code(n).map(|s| (s.width, s.height)).expect("fits");
+        assert_eq!(size(10), (18, Some(8)));
+        assert_eq!(size(20), (32, Some(8)));
+        assert_eq!(size(32), (26, Some(12)));
+        assert_eq!(size(44), (36, Some(12)));
+        assert_eq!(size(64), (36, Some(16)));
+        assert_eq!(size(98), (48, Some(16)));
+        assert!(code(99).expect_err("too long").contains("a square one"));
     }
 
     #[test]

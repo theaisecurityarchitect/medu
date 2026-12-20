@@ -8,6 +8,13 @@
 //! never uses the network: it writes the question for a time service, and puts
 //! the answer that somebody fetched into the signature.
 
+mod look;
+mod verify;
+mod x509;
+
+pub use look::draw_look;
+pub use verify::{Checked, Status, Trust, Verdict, verify};
+
 use std::collections::HashSet;
 
 use p256::ecdsa::signature::hazmat::PrehashSigner;
@@ -70,6 +77,10 @@ pub struct Signing {
     /// Whether to leave room for the answer of a time service, see
     /// [`time_request`] and [`add_time`].
     pub wants_time: bool,
+    /// What the signature looks like in its field: a PDF of one page that Medu
+    /// made, such as [`draw_look`] gives. It is put over what the document
+    /// shows there.
+    pub look: Option<Vec<u8>>,
 }
 
 // The little of DER, the binary form of certificates, that is needed here.
@@ -746,6 +757,9 @@ fn prepare(file: &mut Revision<'_>, signer: &Signer, about: &Signing) -> Result<
     let signature = file.add(what.into_bytes());
     file.set(field, "V", &format!("{signature} 0 R"))
         .ok_or(FOREIGN)?;
+    if let Some(look) = &about.look {
+        look::put(file, field, look)?;
+    }
     Ok(Blank {
         id: signature,
         range_at,

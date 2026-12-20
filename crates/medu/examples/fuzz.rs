@@ -15,18 +15,20 @@
 //! own; `/tmp/fuzz/found` gets what broke something. With `key.pem` and
 //! `chain.pem` in the folder each PDF is signed as well; `FUZZ_PDF` names a file
 //! for one that cannot be, `FUZZ_KINDS` the kinds to look at, such as `page,font`.
+//! `FUZZ_TRUST` names a folder for `checked` and `list`: with `trust.pem`, and
+//! `good.pdf`, which is looked at with each changed list or answer.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use medu::sign::{Signer, Signing};
+use medu::sign::{Signer, Signing, Trust, verify};
 use medu::{Error, Files, FontBook, Input, Limits, PageFormat, PageOptions};
 use serde_json::{Value, json};
 
 /// What is read: documents, and the files that they may name.
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 13] = [
     "document",
     "template",
     "drawing",
@@ -37,6 +39,9 @@ const KINDS: [&str; 10] = [
     "table",
     "signed",
     "time",
+    "form",
+    "checked",
+    "list",
 ];
 
 /// How long one input may take in this slow build.
@@ -136,6 +141,12 @@ fn run(kind: &str, data: &[u8], signer: &Option<Signer>) -> Result<(), String> {
             };
         }
         "time" => return times(data, signer),
+        "form" => {
+            let mut image = image("x.pdf");
+            image[0]["fields"] = json!(true);
+            with("x.pdf", image)
+        }
+        "checked" | "list" => return checks(kind, data),
         _ => return Err("no such kind".into()),
     };
     let limits = Limits {
@@ -797,6 +808,24 @@ fn seed(folder: &Path) {
     put("table", b"a,b\r\n1,\"x\"\"y\"\r\n");
     put("time", &answer());
     println!("{count} files");
+}
+
+/// Looks at a signed file, or at a good one with a list or an answer.
+fn checks(kind: &str, data: &[u8]) -> Result<(), String> {
+    let mut trust = Trust::new();
+    let folder = std::env::var("FUZZ_TRUST").unwrap_or_default();
+    let read = |name: &str| std::fs::read(Path::new(&folder).join(name)).unwrap_or_default();
+    let _ = trust.add_anchors(&read("trust.pem"));
+    let good = if kind == "list" {
+        if trust.add_list(data).is_err() && trust.add_answer(data).is_err() {
+            return Ok(());
+        }
+        read("good.pdf")
+    } else {
+        data.to_vec()
+    };
+    let _ = verify(&good, &trust, "2026-12-20T12:00:00Z");
+    Ok(())
 }
 
 /// The answer of a time service (RFC 3161). The place of the sum is marked.

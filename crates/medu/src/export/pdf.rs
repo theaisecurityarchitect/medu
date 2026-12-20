@@ -1123,7 +1123,8 @@ impl Exporter {
                         .or_insert(self.fields.len());
                     let node = self.structure.field(place);
                     self.found_fields.push((corners, self.fields.len(), node));
-                    self.fields.push(field.clone());
+                    let turned = field.turned(ts).map(Arc::new);
+                    self.fields.push(turned.unwrap_or_else(|| field.clone()));
                 }
                 Item::Anchor(_) | Item::Note(_) | Item::Line(..) | Item::Words(_) => {}
             }
@@ -1605,9 +1606,20 @@ fn write(
 ) -> Result<Vec<u8>, PdfError> {
     use crate::model::PdfStandard;
     let configuration = configuration(setup)?;
+    let cmyk_profile = match &setup.cmyk_profile {
+        Some(name) => {
+            let data = files.resolve(name).map_err(PdfError)?;
+            let data = crate::profile::whole(&data).unwrap_or(&data);
+            let own = krilla::icc::ICCProfile::new(data);
+            Some(own.ok_or_else(|| PdfError("the profile for CMYK cannot be used".into()))?)
+        }
+        None => None,
+    };
     let mut document = krilla::Document::new_with(krilla::SerializeSettings {
         configuration,
         enable_tagging: setup.tagged,
+        no_device_cs: cmyk_profile.is_some(),
+        cmyk_profile,
         ..Default::default()
     });
     let tagged = setup.tagged
@@ -1850,7 +1862,7 @@ fn write(
                     E::MissingDocumentDate => "it has no date; set info.date",
                     E::NoDocumentTitle => "it has no title; set info.title",
                     E::NoDocumentLanguage => "it has no language; set lang",
-                    E::MissingCMYKProfile => "it uses CMYK colours without a colour profile",
+                    E::MissingCMYKProfile => "it uses CMYK colours without a colour profile; name one in pdf.cmyk_profile",
                     E::RestrictedLicense(_) => "a font does not allow embedding",
                     E::ImageInterpolation(_) => {
                         "a picture is smoothed, which the standard does not allow"

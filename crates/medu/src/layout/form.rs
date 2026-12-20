@@ -90,7 +90,7 @@ pub fn layout_field(
             let mut shape = Shape::rect(size, Paint::default());
             shape.path = ellipse_path(size);
             shape.fill = fill.clone();
-            shape.stroke = stroke.clone();
+            shape.stroke = stroke.clone().map(Box::new);
             look.prepend(Point::ZERO, Item::Shape(shape));
         } else {
             look.fill_and_stroke(
@@ -118,6 +118,7 @@ pub fn layout_field(
         align: st.align,
         ground: fill.as_ref().map(Paint::color),
         border: stroke.as_ref().map(|s| (s.paint.color(), s.thickness)),
+        turn: None,
     };
     let mut frame = Frame::new(size);
     frame.push(Point::ZERO, Item::Field(Arc::new(placed)));
@@ -222,10 +223,10 @@ fn tick(size: Size, color: &Paint) -> Item {
         PathItem::Line(at(0.42, 0.74)),
         PathItem::Line(at(0.79, 0.26)),
     ];
-    shape.stroke = Some(Stroke {
+    shape.stroke = Some(Box::new(Stroke {
         paint: color.clone(),
         thickness: 0.12 * size.w.min(size.h),
         ..Stroke::default()
-    });
+    }));
     Item::Shape(shape)
 }

@@ -11,13 +11,15 @@ Usage:
   medu render <input.json> -o <output.pdf, .svg, .png or .html> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
               [--separator <sign or tab>] [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
               [--format <pdf, svg, png or html>] [--pages <1,3-5>] [--ppi <number>] [--transparent]
-  medu check  <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
+  medu check  <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]... [--font <file>]... [--file [name=]<file>]... [--json]
   medu expand <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu invoice <input.json> -o <invoice.xml> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu sign <input.pdf> -o <output.pdf> --key <key.pem> --certificates <chain.pem> [--field <name>]
               [--reason <text>] [--location <text>] [--contact <text>] [--date <2026-01-31T12:00:00Z>]
-              [--time-request <question.tsq>] [--password-file <file>] [--owner-password-file <file>]
+              [--look <look.json or picture>] [--file [name=]<file>]... [--time-request <question.tsq>] [--password-file <file>] [--owner-password-file <file>]
   medu timestamp <signed.pdf> -o <output.pdf> --answer <answer.tsr>
+  medu verify <signed.pdf> [--trust <roots.pem>]... [--certificates <more.pem>] [--crl <list.crl>]... [--ocsp <answer.der>]...
+              [--date <2026-01-31T12:00:00Z>] [--json] [--version <number> -o <as-signed.pdf>]
   medu template [<name>] [--lang <de or en>] [-o <output.json>]
   medu schema [<element or part>]
   medu example [<element or part>]
@@ -48,10 +50,19 @@ expand prints the document with its data filled in, without setting it.
 invoice writes only the XML of an electronic invoice that the document has as data.
 sign puts a digital signature behind a PDF that medu wrote, in the signature field with
 the name given, in the first one that is free, or without a field if there is none. The
-key and the certificates, that of the signer first, are PEM files. --date is now if not given. With --time-request
+key and the certificates, that of the signer first, are PEM files. --look is what the field
+then shows: a picture, or a document of Medu that gets the size of the field and may name
+{{signer}}, {{date}}, {{reason}}, {{location}} and {{contact}}. --date is now if not given. With --time-request
 it also writes a question for a time service (RFC 3161); timestamp puts the answer that
 you fetched from one into the signature. With --password-file or --owner-password-file the
 signed file is encrypted as well, with the password in that file.
+verify looks at the signatures of any PDF: whether what they cover is as it was signed,
+who signed it, and whether that can be trusted. Whom to trust you say with --trust: the
+certificates of offices you know, or of persons, as PEM or DER. --crl and --ocsp hand over
+the lists and answers of offices about certificates that were withdrawn, which you fetched;
+with one of them, this has to be known for each certificate. --date is the time to look from,
+now if not given. --version writes the file as it was when that signature was made, so that
+you can look at it. The status is 0 only if all signatures are good and cover the whole file.
 --file hands over a picture or attachment the document may name, under its file
 name or under the name in front of \"=\". Medu reads no other files and never uses the network.
 --font adds a font file (TTF, OTF, TTC); it may be given several times.
@@ -103,6 +114,11 @@ struct Args {
     certificates: Option<String>,
     signing: medu::sign::Signing,
     time_request: Option<String>,
+    look: Option<String>,
+    trust: Vec<String>,
+    lists: Vec<String>,
+    answers: Vec<String>,
+    version: Option<usize>,
     answer: Option<String>,
     password: Option<String>,
     owner_password: Option<String>,
@@ -264,6 +280,11 @@ fn parse_args() -> Result<Args, String> {
         certificates: None,
         signing: medu::sign::Signing::default(),
         time_request: None,
+        look: None,
+        trust: Vec::new(),
+        lists: Vec::new(),
+        answers: Vec::new(),
+        version: None,
         answer: None,
         password: None,
         owner_password: None,
@@ -336,6 +357,24 @@ fn parse_args() -> Result<Args, String> {
             "--time-request" => {
                 out.time_request = Some(args.next().ok_or("--time-request needs a file name")?);
             }
+            "--trust" => out
+                .trust
+                .push(args.next().ok_or("--trust needs a file name")?),
+            "--crl" => out
+                .lists
+                .push(args.next().ok_or("--crl needs a file name")?),
+            "--ocsp" => out
+                .answers
+                .push(args.next().ok_or("--ocsp needs a file name")?),
+            "--version" => {
+                out.version = Some(
+                    args.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|v| *v > 0)
+                        .ok_or("--version needs the number of a signature")?,
+                );
+            }
+            "--look" => out.look = Some(args.next().ok_or("--look needs a file name")?),
             "--answer" => out.answer = Some(args.next().ok_or("--answer needs a file name")?),
             "--password-file" => {
                 out.password = Some(args.next().ok_or("--password-file needs a file name")?);
@@ -780,6 +819,134 @@ fn render_pictures(
     }
 }
 
+/// Says what there is to know about the signatures of a PDF.
+fn verify(args: &Args) -> Result<ExitCode, String> {
+    use medu::sign::Status;
+    let pdf = read_input(args.input.as_ref().ok_or("verify needs a signed PDF")?)?;
+    if args.version.is_some() != args.output.is_some() {
+        return Err("verify needs --version <number> and -o <output.pdf> together".into());
+    }
+    let mut trust = medu::sign::Trust::new();
+    type Add = fn(&mut medu::sign::Trust, &[u8]) -> Result<(), String>;
+    let given: [(&[String], Add); 4] = [
+        (&args.trust, medu::sign::Trust::add_anchors),
+        (
+            args.certificates.as_slice(),
+            medu::sign::Trust::add_certificates,
+        ),
+        (&args.lists, medu::sign::Trust::add_list),
+        (&args.answers, medu::sign::Trust::add_answer),
+    ];
+    for (paths, add) in given {
+        for path in paths {
+            add(&mut trust, &read_input(path)?).map_err(|e| format!("cannot use {path}: {e}"))?;
+            if let Some(output) = &args.output {
+                keep(output, "-o", &[(&Some(path.clone()), "a file handed over")])?;
+            }
+        }
+    }
+    let date = if args.signing.date.is_empty() {
+        now()
+    } else {
+        args.signing.date.clone()
+    };
+    let verdict =
+        medu::sign::verify(&pdf, &trust, &date).map_err(|e| format!("cannot verify it: {e}"))?;
+    if let (Some(number), Some(output)) = (args.version, &args.output) {
+        let part = verdict
+            .signed(&pdf, number)
+            .ok_or_else(|| format!("cannot write it: there is no signature {number}"))?;
+        keep(output, "-o", &[(&args.input, "the PDF")])?;
+        Waiting::new(output, part)?.finish()?;
+    }
+    let status = |s: &Status| match s {
+        Status::Good => ("good", None),
+        Status::Withdrawn(why) => ("withdrawn", Some(why.clone())),
+        Status::Unknown(why) => ("unknown", Some(why.clone())),
+    };
+    // What goes to the output is the file itself if that is asked for.
+    let say = |text: String| {
+        if args.output.as_deref() == Some("-") {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+    };
+    if args.json {
+        let all: Vec<_> = verdict
+            .signatures
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "kind": if s.is_time_mark { "time" } else { "signature" },
+                    "signer": s.signer,
+                    "issuer": s.issuer,
+                    "intact": s.intact.is_ok(),
+                    "intact_why_not": s.intact.as_ref().err(),
+                    "trusted": s.trusted.is_ok(),
+                    "trusted_why_not": s.trusted.as_ref().err(),
+                    "status": status(&s.status).0,
+                    "status_why": status(&s.status).1,
+                    "covers": s.covers,
+                    "covers_whole_file": s.is_last,
+                    "proven_time": s.proven_time,
+                    "claimed_time": s.claimed_time,
+                    "notes": s.notes,
+                })
+            })
+            .collect();
+        let about = serde_json::json!({
+            "good": verdict.is_good, "why_not": verdict.why, "signatures": all,
+        });
+        say(safe_json(&about.to_string()));
+    } else {
+        for (i, s) in verdict.signatures.iter().enumerate() {
+            let what = if s.is_time_mark {
+                "time mark"
+            } else {
+                "signature"
+            };
+            say(format!("{what} {} by {}", i + 1, shown(&s.signer)));
+            say(format!("  certificate given out by {}", shown(&s.issuer)));
+            let line = |name: &str, r: &Result<(), String>| match r {
+                Ok(()) => format!("  {name}: yes"),
+                Err(why) => format!("  {name}: no, {}", shown(why)),
+            };
+            say(line("as it was signed", &s.intact));
+            say(line("trusted", &s.trusted));
+            say(match &s.status {
+                Status::Good => "  withdrawn: no".into(),
+                Status::Withdrawn(why) => format!("  withdrawn: yes, {}", shown(why)),
+                Status::Unknown(why) => format!("  withdrawn: not known, {}", shown(why)),
+            });
+            match (&s.proven_time, &s.claimed_time) {
+                (Some(t), _) => say(format!("  time: {t}, as a time service says")),
+                (None, Some(t)) => say(format!("  time: {t}, as the signer says")),
+                _ => {}
+            }
+            say(if s.is_last {
+                "  covers the whole file".into()
+            } else {
+                format!("  covers the first {} of {} bytes", s.covers, pdf.len())
+            });
+            for note in &s.notes {
+                say(format!("  note: {}", shown(note)));
+            }
+        }
+        for why in &verdict.why {
+            say(format!("not good: {}", shown(why)));
+        }
+        if verdict.is_good {
+            say("all signatures are good".into());
+        }
+    }
+    Ok(if verdict.is_good {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
 fn run() -> Result<ExitCode, String> {
     let args = parse_args()?;
     match args.command.as_str() {
@@ -842,20 +1009,23 @@ fn run() -> Result<ExitCode, String> {
                 });
             }
             if args.command == "check" {
-                let files = load_files(&args.files)?;
-                return Ok(match medu::parse_with_data(&text, data.as_ref(), &limits) {
-                    Ok(doc) => {
-                        let warnings = medu::check_literature(&doc, &files, &limits);
+                let (fonts, files) = (load_fonts(&args.fonts)?, load_files(&args.files)?);
+                let input = medu::Input {
+                    json: &text,
+                    data: data.as_ref(),
+                    fonts: &fonts,
+                    files: &files,
+                    limits: &limits,
+                };
+                return Ok(match medu::check(&input) {
+                    Ok(seen) => {
                         if args.json {
-                            println!(
-                                "{}",
-                                safe_json(
-                                    &serde_json::json!({ "ok": true, "warnings": warnings })
-                                        .to_string()
-                                )
-                            );
+                            let about = serde_json::json!({
+                                "ok": true, "pages": seen.pages, "warnings": seen.warnings
+                            });
+                            println!("{}", safe_json(&about.to_string()));
                         } else {
-                            for w in &warnings {
+                            for w in &seen.warnings {
                                 eprintln!("warning: {}", shown(w));
                             }
                         }
@@ -978,8 +1148,44 @@ fn run() -> Result<ExitCode, String> {
                 allow: None,
             };
             let is_locked = setup.password.is_some() || setup.owner_password.is_some();
+            let look = match &args.look {
+                Some(path) => {
+                    keep(&output, "-o", &[(&args.look, "--look")])?;
+                    Some((path, read_input(path)?))
+                }
+                None => None,
+            };
+            let mut files = load_files(&args.files)?;
+            let fonts = load_fonts(&args.fonts)?;
             let signed = medu::sign::Signer::from_pem(&key, &chain)
                 .and_then(|signer| {
+                    if let Some((path, data)) = look {
+                        let json = if data.trim_ascii_start().starts_with(b"{") {
+                            String::from_utf8(data).map_err(|_| format!("{path} is not UTF-8"))?
+                        } else {
+                            if !files.insert("the look", data) {
+                                return Err(format!("{path} is too large"));
+                            }
+                            serde_json::json!({ "medu": 1, "content": [{
+                                "type": "image", "src": "the look", "alt": "",
+                                "width": "100%", "height": "100%", "fit": "contain"
+                            }] })
+                            .to_string()
+                        };
+                        let input = medu::Input {
+                            json: &json,
+                            data: None,
+                            fonts: &fonts,
+                            files: &files,
+                            limits: &medu::Limits::default(),
+                        };
+                        let (look, warnings) =
+                            medu::sign::draw_look(&pdf, &signer, &about, &input)?;
+                        for w in warnings {
+                            eprintln!("warning: {}", shown(&w));
+                        }
+                        about.look = Some(look);
+                    }
                     if is_locked {
                         medu::sign::sign_encrypted(&pdf, &signer, &about, &setup)
                     } else {
@@ -1044,6 +1250,7 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
         }
+        "verify" => verify(&args),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)

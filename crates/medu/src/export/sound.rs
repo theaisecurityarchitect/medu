@@ -351,6 +351,7 @@ const MARK: Entries = &[
     ("BC", Is::Numbers(None), NO),
     ("BG", Is::Numbers(None), NO),
     ("CA", Is::Text, NO),
+    ("R", Is::Number, NO),
 ];
 const BORDER: Entries = &[("S", Is::Word(&["S"]), NO), ("W", Is::Number, YES)];
 const SIGNATURE: Entries = &[
@@ -711,6 +712,8 @@ struct Check<'p, 'd> {
     ways: BTreeSet<(u32, u32)>,
     /// The names of fields.
     names: BTreeSet<Vec<u16>>,
+    /// The looks of fields, which alone may be turned by themselves.
+    looks: BTreeSet<u32>,
     /// How many bytes may still be read, and how many of what draws.
     left: usize,
     left_drawn: usize,
@@ -730,6 +733,7 @@ pub fn check(parts: &BTreeMap<u32, Whole<'_>>, trailer: &[u8]) -> Option<()> {
         now: 0,
         ways: BTreeSet::new(),
         names: BTreeSet::new(),
+        looks: BTreeSet::new(),
         left: MAX_READ,
         left_drawn: MAX_DRAWN,
         budget: super::fits::Budget::new(),
@@ -1013,6 +1017,11 @@ impl<'p, 'd> Check<'p, 'd> {
                 let is_empty = part.stream.as_ref().is_some_and(|s| s.size == 0);
                 (is_empty || is_box(entry(value, "BBox")?)).then_some(())?;
                 self.draws(part, entry(value, "Resources"), false)?;
+                if let Some(turn) = entry(value, "Matrix") {
+                    let is_look = self.looks.contains(&self.now) && is_turn(turn);
+                    let own: Entries = &[("Matrix", TURN, YES)];
+                    return is_look.then(|| self.entries(value, &[DRAWING, own], &[]))?;
+                }
                 DRAWING
             }
             Role::Pattern if part.stream.is_some() => {
@@ -1087,6 +1096,12 @@ impl<'p, 'd> Check<'p, 'd> {
                     Part(_) => None,
                     look => Some(look),
                 };
+                let states_or_one = states.or(Some(value)).and_then(dictionary)?;
+                for look in states_or_one.values() {
+                    if let Part(id) = look {
+                        self.looks.insert(*id);
+                    }
+                }
                 let Some(states) = states else {
                     return self.entries(value, &[LOOKS], &[]);
                 };
@@ -1927,6 +1942,27 @@ fn is_dash(all: &[Value<'_>]) -> bool {
             .map(|v| if let Number(n) = v { *n } else { -1.0 })
     };
     all.is_empty() || numbers().all(|n| n >= 0.0) && numbers().sum::<f64>() > 0.0
+}
+
+/// Whether numbers turn something around without moving or squeezing it.
+fn is_turn(value: &Value<'_>) -> bool {
+    let List(all) = value else {
+        return false;
+    };
+    let [
+        Number(a),
+        Number(b),
+        Number(c),
+        Number(d),
+        Number(x),
+        Number(y),
+    ] = all[..]
+    else {
+        return false;
+    };
+    let area = a * d - b * c;
+    let reach: f64 = [a, b, c, d].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    x == 0.0 && y == 0.0 && (1e-3..=1e3).contains(&reach) && area > 1e-3 * reach * reach
 }
 
 /// Four numbers that make a box.

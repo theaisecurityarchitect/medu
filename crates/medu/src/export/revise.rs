@@ -487,7 +487,7 @@ impl<'a> Revision<'a> {
     }
 
     /// The numbers of all parts.
-    #[cfg(feature = "encryption")]
+    #[cfg(any(feature = "encryption", feature = "signatures"))]
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.parts.keys().copied()
     }

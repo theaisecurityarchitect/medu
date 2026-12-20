@@ -566,7 +566,8 @@ pub fn plain_text_with(
             return;
         }
         match n {
-            Node::Text(s) | Node::Code(crate::model::Code { text: s, .. }) => out.push_str(s),
+            Node::Text(s) => out.push_str(s),
+            Node::Code(c) => out.push_str(&c.text),
             Node::Math(m, f) => out.push_str(m.alt.as_deref().unwrap_or(&f.words)),
             Node::Cited(runs, _) => runs.iter().for_each(|r| out.push_str(&r.text)),
             Node::Counter(c) if !c.hidden => {
@@ -1562,6 +1563,11 @@ impl Geometry {
         let body_w = rp.size.w - rp.margin.horizontal();
         let gutter = setup.column_gutter.resolve(base.size, body_w).max(0.0);
         let col_w = ((body_w - gutter * (columns - 1) as f64) / columns as f64).max(1.0);
+        engine.beside = match columns {
+            // Inside and outside may swap.
+            1 => rp.margin.left.min(rp.margin.right),
+            _ => 0.0,
+        };
         let body_h = if rp.auto_height {
             f64::INFINITY
         } else {
@@ -1580,6 +1586,8 @@ impl Geometry {
 
 /// A page whose text is set: its columns and the setup it follows.
 struct Sheet<'a> {
+    /// What the columns are, for output that arranges them itself.
+    area: Option<crate::frame::Tag>,
     columns: Vec<Frame>,
     /// Content that floats over all columns.
     wide: Vec<super::flow::Wide>,
@@ -1677,6 +1685,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                 let here = wide.extract_if(.., |w| w.page == page).collect();
                 page += 1;
                 page_columns.push(Sheet {
+                    area: None,
                     columns: frames.by_ref().take(g.columns).collect(),
                     wide: here,
                     setup,
@@ -1690,6 +1699,18 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
                     )));
                 }
             }
+            if engine.says_words && g.columns > 1 {
+                let area = crate::frame::Area::Columns {
+                    count: g.columns,
+                    width: g.col_w,
+                    gap: g.gutter,
+                    long: page > 1,
+                };
+                let tag = engine.tag(crate::frame::Role::Area(area.into())).pop();
+                for sheet in page_columns.iter_mut().rev().take(page) {
+                    sheet.area.clone_from(&tag);
+                }
+            }
         }
         if let Some(pb) = brk {
             // The next page is number len + 1.
@@ -1701,6 +1722,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             };
             if need_blank && !page_columns.is_empty() {
                 page_columns.push(Sheet {
+                    area: None,
                     columns: Vec::new(),
                     wide: Vec::new(),
                     setup,
@@ -1719,6 +1741,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     }
     if page_columns.is_empty() {
         page_columns.push(Sheet {
+            area: None,
             columns: Vec::new(),
             wide: Vec::new(),
             setup,
@@ -1734,6 +1757,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
     for (i, sheet) in page_columns.into_iter().enumerate() {
         engine.tick()?;
         let Sheet {
+            area,
             columns: cols,
             wide,
             setup,
@@ -1810,7 +1834,7 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             }
             frame.push_frame(corner, around);
         }
-        for (c, col) in cols.into_iter().enumerate() {
+        for (c, mut col) in cols.into_iter().enumerate() {
             let last = columns > 1 && c + 1 == columns;
             let numbers = lines.number(engine, &col, &base, rp.size.w, last)?;
             let x = if base.rtl() {
@@ -1820,6 +1844,9 @@ fn layout_pages(engine: &mut Engine, doc: &Document) -> Result<Vec<Page>> {
             };
             let at = Point::new(x, margin.top + above);
             beside.extend(numbers.map(|f| (at, f)));
+            if let Some(tag) = &area {
+                col.tag(vec![tag.clone()]);
+            }
             frame.push_frame(at, col);
         }
         if let Some(under) = under {
@@ -2067,10 +2094,10 @@ fn watermark(
         }
     });
     style = style.apply(&mark.style);
-    let nodes = [Node::Par(model::Par {
+    let nodes = [Node::Par(Box::new(model::Par {
         text: mark.text.clone(),
         ..model::Par::default()
-    })];
+    }))];
     let inner = engine
         .nested(|e| layout_flow(e, &nodes, &style, Regions::unbounded(f64::INFINITY)))?
         .into_iter()

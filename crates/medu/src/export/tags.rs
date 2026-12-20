@@ -342,7 +342,9 @@ impl Structure {
 
 fn kind(role: Role) -> TagKind {
     match role {
-        Role::Part | Role::Panel(_) | Role::Artifact(_) => KTag::Div.into(),
+        Role::Part | Role::Panel(_) | Role::Area(_) | Role::Ornament { .. } | Role::Artifact(_) => {
+            KTag::Div.into()
+        }
         Role::Paragraph => KTag::P.into(),
         Role::Title => KTag::Title.into(),
         Role::Code => KTag::Code.into(),

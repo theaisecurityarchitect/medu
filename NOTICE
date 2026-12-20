@@ -35,4 +35,7 @@ fonts from PDFium (Copyright 2014 PDFium Authors and Foxit Software Inc.,
 BSD licence, crates/medu/fonts/LICENSE-FoxitFonts.txt) and tables of letters
 from Adobe (BSD licence, crates/medu/fonts/LICENSE-AdobeCMaps.txt).
 
+The colour profile for CMYK comes from the Compact ICC Profiles by Clinton
+Ingram (CC0 1.0); see crates/medu/profiles/README.md.
+
 The bundled fonts have their own licences; see crates/medu/fonts/README.md.

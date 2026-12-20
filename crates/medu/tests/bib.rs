@@ -1256,3 +1256,171 @@ fn sources_are_checked_without_a_layout() {
         layout.warnings
     );
 }
+
+#[test]
+fn ordinals_follow_the_gender_of_what_is_counted() {
+    let number = |variable: &str, form: &str| {
+        format!(r#"<number variable="{variable}" form="{form}"/><text value=" "/>"#)
+    };
+    let list = format!(
+        "><layout>{}{}{}{}</layout>",
+        number("edition", "ordinal"),
+        number("volume", "ordinal"),
+        number("edition", "long-ordinal"),
+        number("volume", "long-ordinal"),
+    );
+    let one = "@book{a, author={A. Bo}, title={T}, edition={1}, volume={1}}";
+    let with = |head: &str, lang: &str, source: &str| {
+        let style = small(head, r#"><layout><text variable="title"/></layout>"#, &list);
+        let style = csl::parse(&style).unwrap();
+        let (_, list) = all_of(&bib(source), &style, lang, Show::Normal);
+        list[0].trim().to_owned()
+    };
+    assert_eq!(with("", "fr", one), "1ʳᵉ 1ᵉʳ première premier");
+    assert_eq!(with("", "es", one), "1ª 1º primera primer");
+    assert_eq!(with("", "it", one), "1ª 1º prima primo");
+    assert_eq!(with("", "pt", one), "1ª 1º primeira primeiro");
+    assert_eq!(with("", "pl", one), "1. 1. pierwsze pierwszy");
+    assert_eq!(with("", "en", one), "1st 1st first first");
+    assert_eq!(with("", "de", one), "1. 1. erste erste");
+    // What the style says wins, with genders of its own.
+    let own = r#"<locale xml:lang="fr"><terms>
+        <term name="edition" gender="masculine">x</term>
+        <term name="volume" gender="feminine">x</term>
+        <term name="ordinal">e</term>
+        <term name="ordinal-01" gender-form="feminine" match="whole-number">re</term>
+        <term name="ordinal-01" gender-form="masculine" match="whole-number">er</term>
+        <term name="long-ordinal-01" gender-form="masculine">PREMIER</term>
+    </terms></locale>"#;
+    assert_eq!(with(own, "fr", one), "1er 1re PREMIER première");
+    let more = "@book{a, author={A. Bo}, title={T}, edition={21}, volume={11}}";
+    assert_eq!(with(own, "fr", more), "21e 11e 21e 11e");
+    // Each gender has its own digits.
+    let each = r#"<locale><terms><term name="volume" gender="feminine">x</term><term name="ordinal">e</term>
+        <term name="ordinal-01" gender-form="feminine" match="whole-number">F</term>
+        <term name="ordinal-01" match="last-digit">N</term></terms></locale>"#;
+    let many = "@book{a, author={A. Bo}, title={T}, edition={21}, volume={1}}";
+    assert_eq!(with(each, "en", many), "21N 1F 21N first");
+    // Without a word on the digits, the last one counts below ten.
+    let plain = r#"<locale><terms><term name="ordinal">th</term>
+        <term name="ordinal-01">st</term><term name="ordinal-11">th!</term></terms></locale>"#;
+    assert_eq!(with(plain, "en", more), "21st 11th! 21st 11th!");
+}
+
+#[test]
+fn a_style_may_refer_to_another() {
+    let parent = small(
+        "",
+        r#"><layout prefix="«" suffix="»"><text variable="title"/></layout>"#,
+        r#"><layout><number variable="volume" form="ordinal"/></layout>"#,
+    );
+    let child = r#"<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" default-locale="fr-FR">
+        <info><title>C</title><link href="http://www.zotero.org/styles/parent" rel="independent-parent"/></info></style>"#;
+    let doc = document(json!([["x ", cite("notes")],
+        { "type": "bibliography", "sources": SOURCES, "citation_style": "child.csl", "title": "" }]));
+    let mut files = Files::new();
+    files.insert("child.csl", child.as_bytes().to_vec());
+    let e = layout(&doc, &files).unwrap_err().to_string();
+    assert!(e.contains("hand over \"parent.csl\" too"), "{e}");
+    let parent = parent.into_bytes();
+    files.insert("parent.csl", parent.clone());
+    let text = shown(&layout(&doc, &files).unwrap());
+    assert!(text.contains("«Two notes on notation»"), "{text}");
+    // Its own language counts.
+    assert!(text.contains("99ᵉ"), "{text}");
+    // One that refers to itself comes to an end.
+    files.insert("parent.csl", child.as_bytes().to_vec());
+    let e = layout(&doc, &files).unwrap_err().to_string();
+    assert!(e.contains("in a circle"), "{e}");
+    // One may refer to one that refers on.
+    let next = child.replace("styles/parent", "styles/last");
+    files.insert("parent.csl", next.into_bytes());
+    let e = layout(&doc, &files).unwrap_err().to_string();
+    assert!(e.contains("hand over \"last.csl\" too"), "{e}");
+    files.insert("last.csl", parent);
+    let text = shown(&layout(&doc, &files).unwrap());
+    assert!(
+        text.contains("«Two notes on notation»") && text.contains("99ᵉ"),
+        "{text}"
+    );
+}
+
+/// Where each text stands.
+fn placed(layout: &Layout) -> Vec<(String, f64, f64)> {
+    fn visit(frame: &Frame, x: f64, y: f64, out: &mut Vec<(String, f64, f64)>) {
+        for (at, item) in &frame.items {
+            match item {
+                Part::Text(run) => out.push((run.text.clone(), x + at.x, y + at.y)),
+                Part::Group(g) => visit(&g.frame, x + at.x, y + at.y, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(&layout.pages[0].frame, 0.0, 0.0, &mut out);
+    out
+}
+
+#[test]
+fn styles_say_how_far_entries_stand_apart() {
+    let with = |list: &str, more: Value, setup: Value| {
+        let source = small(
+            "",
+            r#"><layout><text variable="title"/></layout>"#,
+            &format!(
+                r#" {list}><sort><key variable="title"/></sort><layout><text value="[8]"/><text variable="title"/></layout>"#
+            ),
+        );
+        let mut files = Files::new();
+        files.insert("s.csl", source.into_bytes());
+        let mut entry = json!({ "type": "bibliography", "sources": SOURCES, "all": true,
+            "citation_style": "s.csl", "title": "" });
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let mut doc = json!({ "medu": 1, "content": ["Start", entry] });
+        doc.as_object_mut()
+            .unwrap()
+            .extend(setup.as_object().unwrap().clone());
+        let laid = layout(&doc.to_string(), &files).unwrap();
+        let all = placed(&laid);
+        let find = |t: &str| all.iter().find(|(s, ..)| s.contains(t)).unwrap().clone();
+        let step = find("Formulare").2 - find("Computers").2;
+        (step, find("[8]").1, find("Computers").1, find("Start").1)
+    };
+    let none = json!({});
+    let usual = with("", none.clone(), none.clone()).0;
+    let near = with(r#"entry-spacing="0""#, none.clone(), none.clone()).0;
+    let far = with(r#"entry-spacing="2""#, none.clone(), none.clone()).0;
+    assert!(near < usual && usual < far, "{near} {usual} {far}");
+    assert!((far - 3.0 * near).abs() < 0.5, "{near} {far}");
+    let double = with(
+        r#"entry-spacing="0" line-spacing="2""#,
+        none.clone(),
+        none.clone(),
+    )
+    .0;
+    assert!((double - 2.0 * near).abs() < 0.5, "{near} {double}");
+    // The document wins.
+    let own = with(
+        r#"entry-spacing="2""#,
+        json!({ "spacing": "1pt" }),
+        none.clone(),
+    )
+    .0;
+    assert!(own < near);
+    // Numbers in a column of their own, or beside the text if there is room.
+    let (_, number, text, start) =
+        with(r#"second-field-align="flush""#, none.clone(), none.clone());
+    assert!((number - start).abs() < 0.1 && text > start + 10.0);
+    let (_, number, text, start) =
+        with(r#"second-field-align="margin""#, none.clone(), none.clone());
+    assert!(
+        (text - start).abs() < 0.1 && number < start - 10.0,
+        "{number} {text} {start}"
+    );
+    let narrow = json!({ "page": { "margin": 10 } });
+    let (_, number, _, start) = with(r#"second-field-align="margin""#, none, narrow);
+    assert!((number - start).abs() < 0.1);
+}

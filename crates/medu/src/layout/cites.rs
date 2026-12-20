@@ -45,6 +45,12 @@ pub struct Literature {
     pub entries: Vec<Entry>,
     /// Whether lines after the first are indented.
     pub hanging: bool,
+    /// Whether the numbers stand beside the text area.
+    pub in_margin: bool,
+    /// How far entries stand apart, in lines, if the style says so.
+    pub entry_spacing: Option<f64>,
+    /// The same for the lines of an entry.
+    pub line_spacing: Option<f64>,
 }
 
 /// The anchor at the entry of a work.
@@ -122,7 +128,7 @@ impl Library {
                 }
                 let data = files.resolve(name).map_err(Error::Source)?;
                 match std::str::from_utf8(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data)) {
-                    Ok(text) => csl::parse(text),
+                    Ok(text) => referred(text, files),
                     Err(_) => Err("the file is not UTF-8 text".into()),
                 }
             }
@@ -302,6 +308,9 @@ impl Library {
         let mut out = Literature {
             entries: written.entries,
             hanging: self.style.hanging,
+            in_margin: self.style.in_margin,
+            entry_spacing: self.style.entry_spacing,
+            line_spacing: self.style.line_spacing,
             ..Literature::default()
         };
         for (i, (mut runs, (serial, names))) in
@@ -325,6 +334,41 @@ impl Library {
         }
         Ok(out)
     }
+}
+
+/// Reads a style, or the one it refers to if that was handed over too. Medu
+/// fetches nothing by itself.
+fn referred(text: &str, files: &Files) -> std::result::Result<csl::Style, String> {
+    const MOST: usize = 8;
+    let mut text = text;
+    let mut lang = None;
+    let mut name: Option<String> = None;
+    for _ in 0..MOST {
+        let within = |e: String| match &name {
+            Some(name) => format!("\"{name}\", which it refers to: {e}"),
+            None => e,
+        };
+        let next = csl::refers_to(text);
+        let file = next.as_ref().and_then(|(next, _)| {
+            let named = files.get(&format!("{next}.csl"));
+            named.or_else(|| files.get(next))
+        });
+        let (Some((next, its_lang)), Some(file)) = (next, file) else {
+            let mut style = csl::parse(text).map_err(within)?;
+            if lang.is_some() {
+                style.default_lang = lang;
+            }
+            return Ok(style);
+        };
+        // The first one to name a language wins.
+        lang = lang.or(its_lang);
+        let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
+        text = std::str::from_utf8(file).map_err(|_| {
+            format!("the file of \"{next}\", which it refers to, is not UTF-8 text")
+        })?;
+        name = Some(next);
+    }
+    Err("the style refers to others that only refer on, perhaps in a circle; hand over the one that says how things are written".into())
 }
 
 /// Adds what was written to a line of text.

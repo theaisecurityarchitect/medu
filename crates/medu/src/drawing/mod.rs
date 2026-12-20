@@ -6,11 +6,15 @@
 //! handed over to Medu by name. Scripts and animations are ignored.
 
 mod css;
+#[cfg(feature = "pdf-pages")]
+mod fields;
 mod filter;
 mod paint;
 #[cfg(feature = "pdf-pages")]
 pub mod pdf;
 mod text;
+#[cfg(feature = "pdf-pages")]
+mod watch;
 #[cfg(feature = "pdf-pages")]
 mod weigh;
 
@@ -1157,7 +1161,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 path,
                 fill,
                 even_odd: look.even_odd,
-                stroke,
+                stroke: stroke.map(Box::new),
             })
         };
         match (fill, stroke) {
@@ -1243,7 +1247,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                     path: rest,
                     fill: None,
                     even_odd: false,
-                    stroke: Some(stroke),
+                    stroke: Some(Box::new(stroke)),
                 }),
             );
         }

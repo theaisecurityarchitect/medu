@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::curve::{CurvePath, RelPoint};
-use crate::decode::{Cx, Decode, Defs, Object, OneOrMany, decode_map, suggest};
+use crate::decode::{Blank, Cx, Decode, Defs, Lean, Object, OneOrMany, decode_map, suggest};
 use crate::geom::{
     Align, Angle, Color, Corners, Dir, Length, LineCap, LineJoin, Rel, Sides, Sizing, Spacing,
 };
@@ -895,6 +895,20 @@ object! {
     }
 }
 
+impl Blank for StyleProps {
+    fn blank() -> &'static Self {
+        static NOTHING: std::sync::OnceLock<StyleProps> = std::sync::OnceLock::new();
+        NOTHING.get_or_init(Self::default)
+    }
+}
+
+impl Blank for Sides<StrokeSpec> {
+    fn blank() -> &'static Self {
+        static NOTHING: std::sync::OnceLock<Sides<StrokeSpec>> = std::sync::OnceLock::new();
+        NOTHING.get_or_init(Self::default)
+    }
+}
+
 impl StyleProps {
     /// Whether no property is set.
     pub fn is_empty(&self) -> bool {
@@ -968,10 +982,10 @@ fn decode_block(v: &Value, cx: &mut Cx) -> Option<Node> {
     match v {
         Value::String(_) | Value::Number(_) | Value::Array(_) => {
             let text = Inline::decode(v, cx)?;
-            Some(Node::Par(Par {
+            Some(Node::Par(Box::new(Par {
                 text,
                 ..Default::default()
-            }))
+            })))
         }
         Value::Object(_) => Node::decode(v, cx),
         _ => {
@@ -1025,7 +1039,7 @@ object! {
         /// The space below, in place of the paragraph spacing.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -1038,7 +1052,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -1063,7 +1077,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(text)
 }
 
@@ -1087,7 +1101,7 @@ object! {
         /// The space below the heading.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial)
 }
 
 /// The kinds of styled runs that have their own element name.
@@ -1116,7 +1130,7 @@ object! {
         /// Set by the element name.
         pub kind: String,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -1127,7 +1141,7 @@ object! {
         /// The text shown. The target itself by default.
         pub text: Inline,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(to)
 }
 
@@ -1243,7 +1257,7 @@ object! {
         /// The space between the blocks inside.
         pub spacing: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -1270,7 +1284,7 @@ object! {
         /// Whether content is cut off at the box's edge.
         pub clip: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -1287,7 +1301,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 /// An entry of a stack: content, or space.
@@ -1365,7 +1379,7 @@ object! {
         /// The background.
         pub fill: Fill,
         /// The lines around the cell.
-        pub stroke: Sides<StrokeSpec>,
+        pub stroke: Lean<Sides<StrokeSpec>>,
         /// The space between the cell's edge and its content.
         pub inset: Option<Sides<Rel>>,
         /// Whether the cell may continue on the next page.
@@ -1375,7 +1389,7 @@ object! {
         /// What the cell is a heading of, for those who have the table read out. By default header rows name columns, and header-columns name rows.
         pub heads: Option<Heads>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 keyword! {
@@ -1441,7 +1455,7 @@ object! {
         /// The background of its cells.
         pub fill: Fill,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 /// A row: an array of cells, or `{"type": "row", ...}` with settings.
@@ -1720,7 +1734,7 @@ object! {
         /// Set by the element name: a grid has no lines and no padding by default.
         pub grid: bool,
     }
-    flatten(style: StyleProps, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial)
 }
 
 object! {
@@ -1743,7 +1757,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 /// An item of a numbered list: content alone, or an object with a number and
@@ -1818,7 +1832,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -1851,7 +1865,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -1884,13 +1898,57 @@ keyword! {
     pub enum ImageScaling { Smooth = "smooth", Pixelated = "pixelated" }
 }
 
+/// Pages of a file: each the first and the last of a range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRanges(pub Vec<(u32, u32)>);
+
+impl PageRanges {
+    fn read(text: &str) -> Option<Self> {
+        if text.trim() == "all" {
+            return Some(Self(vec![(1, u32::MAX)]));
+        }
+        let number = |s: &str| {
+            let s = s.trim();
+            let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| s.parse::<u32>().ok())?.filter(|n| *n > 0)
+        };
+        let range = |part: &str| match part.split_once('-') {
+            None => number(part).map(|n| (n, n)),
+            Some((from, to)) if to.trim().is_empty() => number(from).map(|n| (n, u32::MAX)),
+            Some((from, to)) => Some((number(from)?, number(to)?)).filter(|(a, b)| a <= b),
+        };
+        text.split(',').map(range).collect::<Option<_>>().map(Self)
+    }
+}
+
+impl Decode for PageRanges {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let found = v.as_str().filter(|t| t.len() <= 1000).and_then(Self::read);
+        if found.is_none() {
+            cx.error(
+                "pages are \"all\", or numbers and ranges such as \"1, 3-5, 8-\"",
+                None,
+            );
+        }
+        found
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "type": "string", "description": "\"all\", or numbers and ranges such as \"1, 3-5, 8-\"." })
+    }
+}
+
 object! {
-    /// A picture: PNG, JPEG, GIF, WebP or SVG.
+    /// A picture: PNG, JPEG, GIF, WebP, SVG or a page of a PDF.
     pub struct Image {
         /// The name of a file handed over by the caller, or a `data:` address with base64 content. Medu opens no files and no web addresses on its own.
         pub src: String,
         /// The page of a PDF file that is shown, counted from 1. By default the first.
         pub page: Option<u32>,
+        /// Several pages of a PDF file, one after the other, instead of `page`: "all", or numbers and ranges such as "1, 3-5, 8-".
+        pub pages: Option<PageRanges>,
+        /// Whether the fields of a form in a PDF file are shown as they are filled in. Links and notes never are.
+        pub fields: bool,
         /// The width. By default the picture's own, at most the width available.
         pub width: Sizing,
         /// The height. By default it follows from the width.
@@ -1922,13 +1980,18 @@ keyword! {
 }
 
 keyword! {
+    /// The form of a Data Matrix code.
+    pub enum BarcodeShape { Square = "square", Rectangle = "rectangle" }
+}
+
+keyword! {
     /// How much of a QR code may be damaged: about 7, 15, 25 or 30 percent.
     pub enum BarcodeLevel { Medium = "medium", Low = "low", Quartile = "quartile", High = "high" }
 }
 
 keyword! {
     /// The form of a chart.
-    pub enum ChartKind { Column = "column", Bar = "bar", Line = "line", Area = "area", Pie = "pie", Donut = "donut", Scatter = "scatter" }
+    pub enum ChartKind { Column = "column", Bar = "bar", Line = "line", Area = "area", Pie = "pie", Donut = "donut", Scatter = "scatter", Histogram = "histogram", BoxPlot = "box-plot" }
 }
 
 impl ChartKind {
@@ -2002,8 +2065,10 @@ object! {
     pub struct ChartSeries {
         /// What they are called in the legend.
         pub name: String,
-        /// One number for each of the labels; null where there is none.
+        /// One number for each of the labels; null where there is none. For "histogram" all that was measured, in any order.
         pub values: Vec<Option<f64>>,
+        /// For "box-plot": all that was measured, one list of numbers for each of the labels.
+        pub samples: Vec<Vec<Option<f64>>>,
         /// For "scatter": the dots, each as [x, y].
         pub points: Vec<Vec<f64>>,
         /// The colour. By default one that is easy to tell from its neighbours.
@@ -2029,20 +2094,44 @@ object! {
     }
 }
 
+/// How many ranges a histogram has, from 1 to 100.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinCount(pub u32);
+
+impl Decode for BinCount {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let count = v
+            .as_f64()
+            .filter(|n| n.fract() == 0.0 && (1.0..=100.0).contains(n));
+        if count.is_none() {
+            cx.error("a histogram has 1 to 100 ranges, as a whole number", None);
+        }
+        count.map(|n| Self(n as u32))
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "type": "integer", "minimum": 1, "maximum": 100 })
+    }
+}
+
 object! {
     /// A chart of numbers.
     pub struct Chart {
-        /// The form: "column", "bar", "line", "area", "pie", "donut" or "scatter".
+        /// The form: "column", "bar", "line", "area", "pie", "donut", "scatter", "histogram" (how often values occur) or "box-plot" (how values spread).
         pub kind: ChartKind,
         /// What the numbers belong to: months, products, parts. All series share them.
         pub labels: Vec<String>,
         /// The numbers.
         pub series: Vec<ChartSeries>,
+        /// For "histogram": how many ranges the values are sorted into, 1 to 100. By default as many as suit them.
+        pub bins: Option<BinCount>,
+        /// For "histogram": how wide each range is, instead of `bins`.
+        pub bin_width: Option<f64>,
         /// Whether columns, bars or areas of several series stand on each other.
         pub stacked: bool,
         /// The axis of the numbers.
         pub value_axis: ChartAxis,
-        /// The axis of the labels; for "scatter" that of the first number of each dot.
+        /// The axis of the labels; for "scatter" that of the first number of each dot, for "histogram" that of what was measured.
         pub label_axis: ChartAxis,
         /// Where the names of the series stand. By default there is a legend as soon as there is more than one.
         pub legend: LegendPlace,
@@ -2063,7 +2152,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 impl Chart {
@@ -2072,19 +2161,26 @@ impl Chart {
         /// Larger numbers are no longer exact.
         const LARGEST: f64 = 1e15;
         let scatter = self.kind == ChartKind::Scatter;
+        let (histogram, boxes) = (
+            self.kind == ChartKind::Histogram,
+            self.kind == ChartKind::BoxPlot,
+        );
         if self.series.is_empty() {
             return Err((
                 "series",
                 "a chart needs at least one series of numbers".into(),
             ));
         }
-        if self.labels.is_empty() && !scatter {
+        if self.labels.is_empty() && !scatter && !histogram {
             return Err(("labels", "a chart needs labels, one for each value".into()));
         }
         let marks: usize = self
             .series
             .iter()
-            .map(|s| s.values.len().max(s.points.len()))
+            .map(|s| {
+                let samples: usize = s.samples.iter().map(Vec::len).sum();
+                s.values.len().max(s.points.len()).max(samples)
+            })
             .sum();
         if marks > 20_000 || self.labels.len() > 5000 || self.series.len() > 50 {
             return Err((
@@ -2094,7 +2190,32 @@ impl Chart {
         }
         for s in &self.series {
             let name = s.name.chars().take(40).collect::<String>();
-            if scatter {
+            if !boxes && !s.samples.is_empty() {
+                return Err((
+                    "series",
+                    format!("\"{name}\": \"samples\" are for a \"box-plot\""),
+                ));
+            }
+            if boxes {
+                if !s.values.is_empty() || !s.points.is_empty() {
+                    return Err((
+                        "series",
+                        format!(
+                            "\"{name}\": a box plot takes \"samples\", one list of numbers for each label"
+                        ),
+                    ));
+                }
+                if s.samples.len() != self.labels.len() {
+                    return Err((
+                        "series",
+                        format!(
+                            "\"{name}\" has {} lists in \"samples\" for {} labels; write [] where nothing was measured",
+                            s.samples.len(),
+                            self.labels.len()
+                        ),
+                    ));
+                }
+            } else if scatter {
                 if !s.values.is_empty() || s.points.iter().any(|p| p.len() != 2) {
                     return Err((
                         "series",
@@ -2108,7 +2229,7 @@ impl Chart {
                         "\"{name}\": \"points\" are for scatter charts; this one takes \"values\""
                     ),
                 ));
-            } else if s.values.len() != self.labels.len() {
+            } else if !histogram && s.values.len() != self.labels.len() {
                 return Err((
                     "series",
                     format!(
@@ -2118,7 +2239,9 @@ impl Chart {
                     ),
                 ));
             }
-            let mut all = s.values.iter().flatten().chain(s.points.iter().flatten());
+            let mut all = (s.values.iter().flatten())
+                .chain(s.points.iter().flatten())
+                .chain(s.samples.iter().flatten().flatten());
             if all.any(|v| v.abs() > LARGEST) {
                 return Err((
                     "series",
@@ -2133,6 +2256,84 @@ impl Chart {
                 "labels",
                 "a scatter chart has no labels; its points say where they are".into(),
             ));
+        }
+        if !histogram && (self.bins.is_some() || self.bin_width.is_some()) {
+            let key = if self.bins.is_some() {
+                "bins"
+            } else {
+                "bin_width"
+            };
+            return Err((key, format!("\"{key}\" is for a \"histogram\"")));
+        }
+        if histogram {
+            let [only] = &self.series[..] else {
+                return Err((
+                    "series",
+                    "a histogram shows the values of one series; to compare some, take a \"box-plot\" or a chart for each"
+                        .into(),
+                ));
+            };
+            if !self.labels.is_empty() {
+                return Err((
+                    "labels",
+                    "a histogram has no labels; its ranges follow from the values".into(),
+                ));
+            }
+            if only.values.iter().flatten().next().is_none() {
+                return Err(("series", "a histogram needs at least one value".into()));
+            }
+            if self.bins.is_some() && self.bin_width.is_some() {
+                return Err((
+                    "bin_width",
+                    "give \"bins\" or \"bin_width\", not both".into(),
+                ));
+            }
+            if let Some(width) = self.bin_width {
+                if width <= 0.0 {
+                    return Err((
+                        "bin_width",
+                        "the width of a range has to be above zero".into(),
+                    ));
+                }
+                if self.ranges().is_none() {
+                    let most = crate::spread::MAX_BINS;
+                    let least = crate::spread::narrowest(&only.values);
+                    return Err((
+                        "bin_width",
+                        format!(
+                            "a histogram has at most {most} ranges; for these values each has to be about {least} wide or more"
+                        ),
+                    ));
+                }
+            }
+            if self.ranges().is_none() {
+                return Err((
+                    "bins",
+                    "these values lie too close together for so many ranges".into(),
+                ));
+            }
+            let counts = &self.value_axis;
+            if counts.min.is_some_and(|m| m != 0.0) || counts.max.is_some_and(|m| m <= 0.0) {
+                return Err((
+                    "value_axis",
+                    "a histogram counts from zero; leave out \"min\"".into(),
+                ));
+            }
+            let axis = &self.label_axis;
+            if axis.min.is_some() || axis.max.is_some() || axis.step.is_some() {
+                return Err((
+                    "label_axis",
+                    "the ranges of a histogram follow from \"bins\" or \"bin_width\"".into(),
+                ));
+            }
+        }
+        if boxes
+            && self
+                .series
+                .iter()
+                .all(|s| s.samples.iter().flatten().flatten().next().is_none())
+        {
+            return Err(("series", "a box plot needs at least one value".into()));
         }
         if self.kind.round() {
             let [only] = &self.series[..] else {
@@ -2193,7 +2394,7 @@ impl Chart {
         }
         for (key, axis, numbers) in [
             ("value_axis", &self.value_axis, true),
-            ("label_axis", &self.label_axis, scatter),
+            ("label_axis", &self.label_axis, scatter || histogram),
         ] {
             let (min, max) = (axis.min, axis.max);
             if [min, max, axis.step]
@@ -2222,7 +2423,18 @@ impl Chart {
                         .points
                         .iter()
                         .filter_map(move |p| p.get(usize::from(key == "value_axis")).copied());
-                    s.values.iter().flatten().copied().chain(points)
+                    let samples = s.samples.iter().flatten().flatten().copied();
+                    // The axis of a histogram counts them.
+                    let how_many = histogram.then_some(if self.shows_shares() {
+                        1.0
+                    } else {
+                        s.values.len() as f64
+                    });
+                    let values = s.values.iter().flatten().copied();
+                    (values.filter(move |_| !histogram))
+                        .chain(how_many)
+                        .chain(points)
+                        .chain(samples)
                 });
                 let reach = if self.stacked {
                     self.series.len() as f64
@@ -2242,7 +2454,7 @@ impl Chart {
         // A bar that does not begin at zero shows a wrong proportion.
         let grows = matches!(
             self.kind,
-            ChartKind::Column | ChartKind::Bar | ChartKind::Area
+            ChartKind::Column | ChartKind::Bar | ChartKind::Area | ChartKind::Histogram
         );
         if grows
             && (self.value_axis.min.is_some_and(|m| m > 0.0)
@@ -2257,10 +2469,30 @@ impl Chart {
         Ok(())
     }
 
+    /// Whether a histogram shows which share of all values each range has.
+    pub(crate) fn shows_shares(&self) -> bool {
+        self.kind == ChartKind::Histogram
+            && matches!(self.value_axis.format, Some(ValueFormat::Percent(_)))
+    }
+
+    /// The ranges of a histogram with how many values fall into each.
+    pub(crate) fn ranges(&self) -> Option<crate::spread::Bins> {
+        crate::spread::Bins::of(
+            &self.series.first()?.values,
+            self.bins.map(|n| n.0),
+            self.bin_width,
+        )
+    }
+
     /// All its numbers in words, as far as they fit into a description.
     pub fn words(&self) -> String {
         const LONGEST: usize = 1500;
         let mut out = String::new();
+        let ranges = if self.kind == ChartKind::Histogram {
+            self.ranges()
+        } else {
+            None
+        };
         'all: for s in &self.series {
             if !out.is_empty() {
                 out.push_str("; ");
@@ -2274,11 +2506,50 @@ impl Chart {
                 .iter()
                 .zip(&s.values)
                 .filter_map(|(l, v)| v.map(|v| format!("{l} {v}")));
+            let counted = ranges.iter().flat_map(|r| {
+                let places = r.places();
+                let near = move |v: f64| crate::spread::rounded(v, places);
+                r.counts.iter().zip(r.edges.windows(2)).map(move |(n, e)| {
+                    if r.single {
+                        format!("{}: {n}", e[0])
+                    } else {
+                        format!("{}\u{2013}{}: {n}", near(e[0]), near(e[1]))
+                    }
+                })
+            });
+            let boxes = self.labels.iter().zip(&s.samples).map(|(l, values)| {
+                let spread = crate::spread::Spread::of(values);
+                let (numbers, beyond) = match spread {
+                    Some(s) => {
+                        let [first, median, third] = s.quarters;
+                        (vec![s.low, first, median, third, s.high], s.outside)
+                    }
+                    None => (values.iter().flatten().copied().collect(), Vec::new()),
+                };
+                let ends = numbers
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |e, v| {
+                        (e.0.min(*v), e.1.max(*v))
+                    });
+                // Quarters may lie between two values that were measured.
+                let places = crate::spread::places(&numbers, (ends.1 - ends.0) * 1e-2);
+                let near = |v: &f64| crate::spread::rounded(*v, places).to_string();
+                let mut out = format!("{l} ");
+                out.push_str(&numbers.iter().map(near).collect::<Vec<_>>().join(" / "));
+                if !beyond.is_empty() {
+                    let mut all: Vec<_> = beyond.iter().take(12).map(f64::to_string).collect();
+                    if beyond.len() > all.len() {
+                        all.push("\u{2026}".into());
+                    }
+                    out.push_str(&format!(" ({})", all.join(", ")));
+                }
+                out
+            });
             let points = s.points.iter().filter_map(|p| match p[..] {
                 [x, y] => Some(format!("{x} / {y}")),
                 _ => None,
             });
-            for (i, part) in values.chain(points).enumerate() {
+            for (i, part) in values.chain(points).chain(counted).chain(boxes).enumerate() {
                 if out.len() > LONGEST {
                     out.push_str(" \u{2026}");
                     break 'all;
@@ -2323,9 +2594,11 @@ object! {
         pub kind: BarcodeKind,
         /// How much of a code may be damaged or covered: "low", "medium", "quartile" or "high". Only for "qr", "aztec" and "pdf417"; others have it fixed.
         pub level: BarcodeLevel,
+        /// The form of "datamatrix" and "gs1-datamatrix". A "rectangle" is for narrow places and holds less: 98 digits or 47 bytes.
+        pub shape: BarcodeShape,
         /// The width, with the free space around. By default large enough to be scanned from close by.
         pub width: Option<Rel>,
-        /// The length of the bars, 2 cm by default and 32 mm for "itf14". A square code is as high as it is wide.
+        /// The length of the bars, 2 cm by default and 32 mm for "itf14". For a code of squares, how high it is with its free space, if there is no `width`.
         pub height: Option<Rel>,
         /// Whether what it says stands below the bars for people to read. By default only for "ean13", "ean8", "upca" and "itf14".
         pub show_value: Option<bool>,
@@ -2350,7 +2623,10 @@ object! {
 impl Barcode {
     fn symbol(&self) -> Result<crate::barcode::Symbol, String> {
         use crate::barcode::{Kind, Level};
+        let wide = self.shape == BarcodeShape::Rectangle;
         let kind = match self.kind {
+            BarcodeKind::Gs1DataMatrix if wide => Kind::WideGs1DataMatrix,
+            BarcodeKind::DataMatrix if wide => Kind::WideDataMatrix,
             BarcodeKind::Qr => Kind::Qr,
             BarcodeKind::Code128 => Kind::Code128,
             BarcodeKind::Ean13 => Kind::Ean13,
@@ -2399,7 +2675,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -2426,7 +2702,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 keyword! {
@@ -2489,7 +2765,7 @@ object! {
         /// The space between two copies.
         pub gap: Length,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 keyword! {
@@ -2541,7 +2817,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial)
 }
 
 keyword! {
@@ -2559,7 +2835,7 @@ object! {
         /// "page" refers to the page the target is on.
         pub form: Option<RefForm>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(to)
 }
 
@@ -2577,7 +2853,7 @@ object! {
         /// What fills the line between title and page number: dots by default, an empty text for nothing.
         pub fill: Option<Inline>,
     }
-    flatten(style: StyleProps, heading: TitleStyle)
+    flatten(style: Lean<StyleProps>, heading: TitleStyle)
 }
 
 /// How the heading looks that an element brings along: as the styles of the
@@ -2589,7 +2865,7 @@ impl TitleStyle {
     fn of(level: u8, cx: &mut Cx) -> Self {
         let map = json!({ "type": "heading", "text": "", "level": level });
         match Node::decode(&map, cx) {
-            Some(Node::Heading(h)) => Self(Some(Box::new(h))),
+            Some(Node::Heading(h)) => Self(Some(h)),
             _ => Self(None),
         }
     }
@@ -2685,7 +2961,7 @@ object! {
         /// A name by which the list can be referenced.
         pub label: Option<String>,
     }
-    flatten(style: StyleProps, heading: TitleStyle, serial: Serial)
+    flatten(style: Lean<StyleProps>, heading: TitleStyle, serial: Serial)
     required(sources)
 }
 
@@ -2780,7 +3056,7 @@ object! {
         /// What is shown: as the style says ("normal"), for use in a sentence ("prose": Knuth (1984)), only the "author" or the "year", the "full" entry, or "none" to only list the work.
         pub show: CiteShow,
     }
-    flatten(style: StyleProps, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial)
     required(to)
 }
 
@@ -2812,7 +3088,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 /// The place of an element among those of its kind, given when the
@@ -2839,7 +3115,7 @@ object! {
         /// How many levels of heading numbers the notes are counted within: with 1 they start anew in each chapter. The chapter is not shown.
         pub within: u8,
     }
-    flatten(style: StyleProps, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial)
 }
 
 object! {
@@ -2866,7 +3142,7 @@ object! {
         /// The word in front of the number in references.
         pub supplement: Option<String>,
     }
-    flatten(style: StyleProps, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial)
     required(name)
 }
 
@@ -2897,7 +3173,7 @@ object! {
         /// Text before it, shown only if there is a mark.
         pub prefix: Option<String>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(name)
 }
 
@@ -2930,7 +3206,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -2949,7 +3225,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -2970,7 +3246,7 @@ object! {
         /// The space between floating content and the text, "1.5em" by default.
         pub clearance: Option<Length>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -2989,7 +3265,7 @@ object! {
         /// How far down.
         pub dy: Rel,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -3004,7 +3280,7 @@ object! {
         /// Whether the turned content takes the room it covers. By default it keeps the room it would have unturned.
         pub reflow: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -3021,7 +3297,7 @@ object! {
         /// Whether the scaled content takes the room it covers.
         pub reflow: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -3036,7 +3312,7 @@ object! {
         /// Whether smaller content is made larger to fill the room.
         pub grow: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -3049,7 +3325,7 @@ object! {
         /// The height there has to be room for. By default that of the page or the box around.
         pub height: Option<Rel>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(options)
 }
 
@@ -3067,7 +3343,7 @@ object! {
         /// Whether the slanted content takes the room it covers.
         pub reflow: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -3076,7 +3352,7 @@ object! {
         /// What is hidden.
         pub content: Content,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -3097,7 +3373,7 @@ object! {
         /// Whether to show what is hidden after all, for the copy of those who may read it.
         pub shown: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 /// The word that stands under a bar, for those who have the text read out.
@@ -3147,19 +3423,19 @@ impl Redact {
             });
         }
         let span = |nodes, style| {
-            Node::Span(Span {
+            Node::Span(Box::new(Span {
                 text: Inline(nodes),
                 kind: "span".into(),
                 style,
-            })
+            }))
         };
         if shown {
             return Some(match content {
-                Some(content) => Node::Block(Block {
+                Some(content) => Node::Block(Box::new(Block {
                     content,
                     style,
                     ..Block::default()
-                }),
+                })),
                 None => span(text.unwrap_or_default().0, style),
             });
         }
@@ -3186,7 +3462,7 @@ impl Redact {
             None => vec![word; words.min(1000)].join(" "),
         };
         if content.is_some() {
-            return Some(Node::Block(Block {
+            return Some(Node::Block(Box::new(Block {
                 content: Content(vec![Node::Text(shown)]),
                 height: if height == Sizing::Auto {
                     Sizing::Rel(Rel::pt(4.0 * 72.0 / 2.54))
@@ -3198,7 +3474,7 @@ impl Redact {
                 clip: true,
                 style,
                 ..Block::default()
-            }));
+            })));
         }
         style.highlight = Some(Highlight::On(std::sync::Arc::new(HighlightParts {
             fill: Fill::Paint(fill),
@@ -3220,7 +3496,7 @@ object! {
         /// Whether they lie over the content instead of behind it.
         pub front: bool,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(text)
 }
 
@@ -3260,7 +3536,7 @@ object! {
         /// The formula in words, for those who cannot see it. By default it is written in plain characters.
         pub alt: Option<String>,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
 }
 
 object! {
@@ -3289,7 +3565,7 @@ object! {
         /// The space below.
         pub below: Option<Length>,
     }
-    flatten(style: StyleProps, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial)
 }
 
 /// Reads the formula of an element.
@@ -3336,47 +3612,45 @@ fn read_formula(
 
 /// An element of a document.
 #[derive(Debug, Clone, PartialEq)]
-// Nodes live in vectors that are built once; boxing the large ones would
-// cost an allocation each and save nothing that matters.
-#[allow(missing_docs, clippy::large_enum_variant)]
+#[allow(missing_docs)]
 pub enum Node {
     /// Plain text.
     Text(String),
-    Par(Par),
-    Heading(Heading),
-    Title(Title),
-    Code(Code),
+    Par(Box<Par>),
+    Heading(Box<Heading>),
+    Title(Box<Title>),
+    Code(Box<Code>),
     /// Pieces of code; made while a page is laid out, never read from JSON.
     Pieces(crate::highlight::Line),
-    Span(Span),
-    Link(Link),
+    Span(Box<Span>),
+    Link(Box<Link>),
     Linebreak(Linebreak),
-    Space(Space),
-    Pagebreak(Pagebreak),
+    Space(Box<Space>),
+    Pagebreak(Box<Pagebreak>),
     Colbreak(Colbreak),
     Flush(Flush),
-    Block(Block),
-    InlineBox(InlineBox),
-    Stack(Stack),
-    Table(Table),
-    List(List),
-    Enum(Enum),
-    Terms(Terms),
-    Line(Line),
-    Rect(Rect),
-    Ellipse(Ellipse),
-    Polygon(Polygon),
-    Curve(Curve),
-    Image(Image),
-    Barcode(Barcode, std::sync::Arc<crate::barcode::Symbol>),
+    Block(Box<Block>),
+    InlineBox(Box<InlineBox>),
+    Stack(Box<Stack>),
+    Table(Box<Table>),
+    List(Box<List>),
+    Enum(Box<Enum>),
+    Terms(Box<Terms>),
+    Line(Box<Line>),
+    Rect(Box<Rect>),
+    Ellipse(Box<Ellipse>),
+    Polygon(Box<Polygon>),
+    Curve(Box<Curve>),
+    Image(Box<Image>),
+    Barcode(Box<Barcode>, std::sync::Arc<crate::barcode::Symbol>),
     Chart(Box<Chart>),
-    Diagram(Diagram, std::sync::Arc<crate::diagram::Parsed>),
-    Math(InlineMath, std::sync::Arc<crate::math::Formula>),
+    Diagram(Box<Diagram>, std::sync::Arc<crate::diagram::Parsed>),
+    Math(Box<InlineMath>, std::sync::Arc<crate::math::Formula>),
     Equation(Box<Equation>, std::sync::Arc<crate::math::Formula>),
-    Repeat(Repeat),
-    Figure(Figure),
-    Ref(Ref),
-    Cite(Cite),
+    Repeat(Box<Repeat>),
+    Figure(Box<Figure>),
+    Ref(Box<Ref>),
+    Cite(Box<Cite>),
     /// A citation or entry as it was written, and the anchor at it; made
     /// while a page is laid out, never read from JSON.
     Cited(
@@ -3384,27 +3658,27 @@ pub enum Node {
         Option<std::sync::Arc<str>>,
     ),
     Bibliography(Box<Bibliography>),
-    Outline(Outline),
-    RunningHeading(RunningHeading),
-    Counter(Counter),
-    Mark(Mark),
-    Running(Running),
-    Quote(Quote),
-    Footnote(Footnote),
+    Outline(Box<Outline>),
+    RunningHeading(Box<RunningHeading>),
+    Counter(Box<Counter>),
+    Mark(Box<Mark>),
+    Running(Box<Running>),
+    Quote(Box<Quote>),
+    Footnote(Box<Footnote>),
     PageNumber(PageNumber),
     PageCount(PageCount),
-    Pad(Pad),
-    Columns(Columns),
-    Place(Place),
-    Move(Move),
-    Rotate(Rotate),
-    Scale(Scale),
-    Skew(Skew),
+    Pad(Box<Pad>),
+    Columns(Box<Columns>),
+    Place(Box<Place>),
+    Move(Box<Move>),
+    Rotate(Box<Rotate>),
+    Scale(Box<Scale>),
+    Skew(Box<Skew>),
     /// A field of a form.
     Field(Box<crate::field::Field>),
-    Fit(Fit),
-    Choose(Choose),
-    Hide(Hide),
+    Fit(Box<Fit>),
+    Choose(Box<Choose>),
+    Hide(Box<Hide>),
 }
 
 impl Node {
@@ -3745,10 +4019,10 @@ impl Node {
         if SPAN_KINDS.contains(&tag) {
             let mut span: Span = decode_map(m, cx);
             span.kind = tag.to_owned();
-            return Some(Self::Span(span));
+            return Some(Self::Span(Box::new(span)));
         }
         Some(match tag {
-            "paragraph" => Self::Par(decode_map(m, cx)),
+            "paragraph" => Self::Par(Box::new(decode_map(m, cx))),
             "heading" => {
                 let mut h: Heading = decode_map(m, cx);
                 h.serial = Serial(cx.serial());
@@ -3758,23 +4032,23 @@ impl Node {
                     });
                     return None;
                 }
-                Self::Heading(h)
+                Self::Heading(Box::new(h))
             }
             "link" => {
                 let mut l: Link = decode_map(m, cx);
                 if l.text.0.is_empty() {
                     l.text = Inline(vec![Self::Text(l.to.clone())]);
                 }
-                Self::Link(l)
+                Self::Link(Box::new(l))
             }
             "linebreak" => Self::Linebreak(decode_map(m, cx)),
-            "space" => Self::Space(decode_map(m, cx)),
-            "pagebreak" => Self::Pagebreak(decode_map(m, cx)),
+            "space" => Self::Space(Box::new(decode_map(m, cx))),
+            "pagebreak" => Self::Pagebreak(Box::new(decode_map(m, cx))),
             "colbreak" => Self::Colbreak(decode_map(m, cx)),
             "flush" => Self::Flush(decode_map(m, cx)),
-            "block" => Self::Block(decode_map(m, cx)),
-            "box" => Self::InlineBox(decode_map(m, cx)),
-            "stack" => Self::Stack(decode_map(m, cx)),
+            "block" => Self::Block(Box::new(decode_map(m, cx))),
+            "box" => Self::InlineBox(Box::new(decode_map(m, cx))),
+            "stack" => Self::Stack(Box::new(decode_map(m, cx))),
             "table" | "grid" => {
                 let mut t: Table = decode_map(m, cx);
                 for (key, rows) in [("header", &t.header), ("footer", &t.footer)] {
@@ -3804,22 +4078,30 @@ impl Node {
                         );
                     });
                 }
-                Self::Table(t)
+                Self::Table(Box::new(t))
             }
-            "list" => Self::List(decode_map(m, cx)),
+            "list" => Self::List(Box::new(decode_map(m, cx))),
             "enum" => {
                 let l: Enum = decode_map(m, cx);
                 let below = |n: i64| n < 0;
                 if below(l.start) || l.items.iter().filter_map(|i| i.number).any(below) {
                     cx.error("the items of a list are numbered from 0 upwards", None);
                 }
-                Self::Enum(l)
+                Self::Enum(Box::new(l))
             }
-            "terms" => Self::Terms(decode_map(m, cx)),
-            "line" => Self::Line(decode_map(m, cx)),
-            "divider" => Self::Line(decode_map(m, cx)),
-            "rect" => Self::Rect(decode_map(m, cx)),
-            "image" => Self::Image(decode_map(m, cx)),
+            "terms" => Self::Terms(Box::new(decode_map(m, cx))),
+            "line" => Self::Line(Box::new(decode_map(m, cx))),
+            "divider" => Self::Line(Box::new(decode_map(m, cx))),
+            "rect" => Self::Rect(Box::new(decode_map(m, cx))),
+            "image" => {
+                let image: Image = decode_map(m, cx);
+                if image.page.is_some() && image.pages.is_some() {
+                    cx.key("pages", |cx| {
+                        cx.error("a picture has either `page` or `pages`", None)
+                    });
+                }
+                Self::Image(Box::new(image))
+            }
             "chart" => {
                 let chart: Chart = decode_map(m, cx);
                 if let Err((key, message)) = chart.check() {
@@ -3834,7 +4116,7 @@ impl Node {
                     return None;
                 }
                 match crate::diagram::Parsed::read(&d.source) {
-                    Ok(parsed) => Self::Diagram(d, std::sync::Arc::new(parsed)),
+                    Ok(parsed) => Self::Diagram(Box::new(d), std::sync::Arc::new(parsed)),
                     Err(message) => {
                         cx.key("source", |cx| cx.error(message, None));
                         return None;
@@ -3845,6 +4127,13 @@ impl Node {
                 let b: Barcode = decode_map(m, cx);
                 // A value that is missing or no text was reported already.
                 if !m.get("value").is_some_and(Value::is_string) {
+                    return None;
+                }
+                if b.shape == BarcodeShape::Rectangle
+                    && !matches!(b.kind, BarcodeKind::DataMatrix | BarcodeKind::Gs1DataMatrix)
+                {
+                    let text = "only \"datamatrix\" and \"gs1-datamatrix\" can be a rectangle";
+                    cx.key("shape", |cx| cx.error(text, None));
                     return None;
                 }
                 // That there are too many was said already.
@@ -3862,7 +4151,7 @@ impl Node {
                     return None;
                 };
                 cx.barcode_room = Some(left);
-                Self::Barcode(b, std::sync::Arc::new(symbol))
+                Self::Barcode(Box::new(b), std::sync::Arc::new(symbol))
             }
             "title" => {
                 let mut t: Title = decode_map(m, cx);
@@ -3875,7 +4164,7 @@ impl Node {
                         ),
                     }
                 }
-                Self::Title(t)
+                Self::Title(Box::new(t))
             }
             "code" => {
                 let c: Code = decode_map(m, cx);
@@ -3883,7 +4172,7 @@ impl Node {
                     cx.key("tab", |cx| cx.error("a tab is 1 to 32 columns wide", None));
                     return None;
                 }
-                Self::Code(c)
+                Self::Code(Box::new(c))
             }
             "math" => {
                 let e: InlineMath = decode_map(m, cx);
@@ -3898,7 +4187,7 @@ impl Node {
                         Some("use an \"equation\"".into()),
                     );
                 }
-                Self::Math(e, formula)
+                Self::Math(Box::new(e), formula)
             }
             "equation" => {
                 let mut e: Equation = decode_map(m, cx);
@@ -3927,18 +4216,18 @@ impl Node {
                 }
                 Self::Equation(Box::new(e), formula)
             }
-            "repeat" => Self::Repeat(decode_map(m, cx)),
+            "repeat" => Self::Repeat(Box::new(decode_map(m, cx))),
             "figure" => {
                 let mut f: Figure = decode_map(m, cx);
                 f.serial = Serial(cx.serial());
                 within_at_most_6(f.within, cx);
-                Self::Figure(f)
+                Self::Figure(Box::new(f))
             }
-            "ref" => Self::Ref(decode_map(m, cx)),
+            "ref" => Self::Ref(Box::new(decode_map(m, cx))),
             "outline" => {
                 let mut o: Outline = decode_map(m, cx);
                 o.heading = TitleStyle::of(1, cx);
-                Self::Outline(o)
+                Self::Outline(Box::new(o))
             }
             "cite" => {
                 let mut c: Cite = decode_map(m, cx);
@@ -3962,7 +4251,7 @@ impl Node {
                     }
                     _ => {}
                 }
-                Self::Cite(c)
+                Self::Cite(Box::new(c))
             }
             "bibliography" => {
                 let mut b: Bibliography = decode_map(m, cx);
@@ -3976,7 +4265,7 @@ impl Node {
                 }
                 Self::Bibliography(Box::new(b))
             }
-            "running_heading" => Self::RunningHeading(decode_map(m, cx)),
+            "running_heading" => Self::RunningHeading(Box::new(decode_map(m, cx))),
             "counter" => {
                 let mut c: Counter = decode_map(m, cx);
                 c.serial = Serial(cx.serial());
@@ -3997,25 +4286,25 @@ impl Node {
                 if c.total && (c.set.is_some() || c.label.is_some()) {
                     cx.error("a total neither counts nor has a label", None);
                 }
-                Self::Counter(c)
+                Self::Counter(Box::new(c))
             }
             "mark" => {
                 let mut mark: Mark = decode_map(m, cx);
                 mark.serial = Serial(cx.serial());
-                Self::Mark(mark)
+                Self::Mark(Box::new(mark))
             }
-            "running" => Self::Running(decode_map(m, cx)),
-            "quote" => Self::Quote(decode_map(m, cx)),
+            "running" => Self::Running(Box::new(decode_map(m, cx))),
+            "quote" => Self::Quote(Box::new(decode_map(m, cx))),
             "footnote" => {
                 let mut note: Footnote = decode_map(m, cx);
                 note.serial = Serial(cx.serial());
                 within_at_most_6(note.within, cx);
-                Self::Footnote(note)
+                Self::Footnote(Box::new(note))
             }
             "ellipse" | "circle" => {
                 let mut e: Ellipse = decode_map(m, cx);
                 e.circle = tag == "circle";
-                Self::Ellipse(e)
+                Self::Ellipse(Box::new(e))
             }
             "polygon" => {
                 let p: Polygon = decode_map(m, cx);
@@ -4042,7 +4331,7 @@ impl Node {
                         return None;
                     }
                 }
-                Self::Polygon(p)
+                Self::Polygon(Box::new(p))
             }
             "curve" => {
                 let c: Curve = decode_map(m, cx);
@@ -4054,7 +4343,7 @@ impl Node {
                     });
                     return None;
                 }
-                Self::Curve(c)
+                Self::Curve(Box::new(c))
             }
             "page_number" => {
                 let mut n: PageNumber = decode_map(m, cx);
@@ -4062,31 +4351,31 @@ impl Node {
                 Self::PageNumber(n)
             }
             "page_count" => Self::PageCount(decode_map(m, cx)),
-            "pad" => Self::Pad(decode_map(m, cx)),
+            "pad" => Self::Pad(Box::new(decode_map(m, cx))),
             "columns" => {
                 let c: Columns = decode_map(m, cx);
                 if !(1..=16).contains(&c.count) {
                     cx.key("count", |cx| cx.error("there can be 1 to 16 columns", None));
                     return None;
                 }
-                Self::Columns(c)
+                Self::Columns(Box::new(c))
             }
-            "place" => Self::Place(decode_map(m, cx)),
-            "move" => Self::Move(decode_map(m, cx)),
-            "rotate" => Self::Rotate(decode_map(m, cx)),
+            "place" => Self::Place(Box::new(decode_map(m, cx))),
+            "move" => Self::Move(Box::new(decode_map(m, cx))),
+            "rotate" => Self::Rotate(Box::new(decode_map(m, cx))),
             "scale" => {
                 let s: Scale = decode_map(m, cx);
                 if s.x.is_none() && s.y.is_none() {
                     cx.error("scale needs \"x\", \"y\" or both", None);
                     return None;
                 }
-                Self::Scale(s)
+                Self::Scale(Box::new(s))
             }
-            "skew" => Self::Skew(decode_map(m, cx)),
+            "skew" => Self::Skew(Box::new(decode_map(m, cx))),
             "fit" => {
                 let f: Fit = decode_map(m, cx);
                 tried_once(&f.content, cx);
-                Self::Fit(f)
+                Self::Fit(Box::new(f))
             }
             "choose" => {
                 let c: Choose = decode_map(m, cx);
@@ -4098,9 +4387,9 @@ impl Node {
                     tried_once(option, cx);
                     only_here(option, "one of several versions", cx);
                 }
-                Self::Choose(c)
+                Self::Choose(Box::new(c))
             }
-            "hide" => Self::Hide(decode_map(m, cx)),
+            "hide" => Self::Hide(Box::new(decode_map(m, cx))),
             "field" => {
                 let field: crate::field::Field = decode_map(m, cx);
                 if cx.is_ok() {
@@ -4601,6 +4890,8 @@ object! {
         pub flat_fields: bool,
         /// Encrypts the file, so that it opens only with a password or allows only some uses. Not for archives.
         pub encryption: Option<Encryption>,
+        /// A colour profile for CMYK colours, as an ICC file handed over or a data: address: what they look like on the press the document is for. It goes into the PDF, also as one for archives, and pages as pictures and web pages show the colours by it. Without one, those show them as on common coated paper, and a PDF leaves it to the program that shows it.
+        pub cmyk_profile: Option<String>,
         /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a", "a-4f" and "a-4e" allow them.
         pub attachments: OneOrMany<Attachment>,
         /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML; or the invoice as an object, which Medu calculates, checks and writes as XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The data have to say the same as the pages; give total to have at least the sum compared.
@@ -4627,6 +4918,6 @@ object! {
         /// The content.
         pub content: Content,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(medu, content)
 }

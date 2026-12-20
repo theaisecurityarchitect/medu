@@ -287,6 +287,8 @@ pub struct Engine<'a> {
     /// Whether paragraphs also say what their text is, for output that breaks
     /// the lines itself.
     pub says_words: bool,
+    /// Whether what is laid out is placed freely over the page.
+    pub is_placed: bool,
     /// The fonts.
     pub fonts: &'a FontBook,
     /// The files the document may name.
@@ -319,6 +321,8 @@ pub struct Engine<'a> {
     pub page: PageCx,
     /// Facts gathered from the document before layout.
     pub info: &'a pages::DocInfo,
+    /// The room beside the text, at its start, if it stands in one column.
+    pub beside: Abs,
     /// How deep lists are nested right now.
     pub list_depth: usize,
     /// The numbers of the enclosing numbered lists.
@@ -356,6 +360,11 @@ pub struct Engine<'a> {
     outlines: HashMap<(usize, u16), Arc<[crate::frame::PathItem]>>,
     /// Variable fonts at the places that were asked for.
     instances: HashMap<Vec<u64>, Font>,
+    /// How text is shaped with a font in a script, language and direction. The
+    /// plans used last come first.
+    plans: Vec<(Font, Arc<harfrust::ShapePlan>)>,
+    /// Room for shaping, which is used again and again.
+    pub shaping: Option<harfrust::Buffer>,
     /// How many more bytes may be spent on outlines and repeated content.
     drawing_room: usize,
     /// Whether hidden content is being laid out.
@@ -401,6 +410,7 @@ impl<'a> Engine<'a> {
     ) -> Self {
         Self {
             says_words: false,
+            is_placed: false,
             fonts,
             files,
             pictures: HashMap::new(),
@@ -413,6 +423,7 @@ impl<'a> Engine<'a> {
             warnings: Vec::new(),
             page: PageCx::default(),
             info,
+            beside: 0.0,
             list_depth: 0,
             enum_parents: Vec::new(),
             used_total: false,
@@ -442,10 +453,40 @@ impl<'a> Engine<'a> {
             trying: false,
             words: HashMap::new(),
             instances: HashMap::new(),
+            plans: Vec::new(),
+            shaping: None,
             outlines: HashMap::new(),
             drawing_room: DRAWING_ROOM,
             hidden: false,
         }
+    }
+
+    /// How to shape what is in a buffer. Finding this out takes longer than
+    /// shaping a word, so it is remembered.
+    pub fn plan(
+        &mut self,
+        font: &Font,
+        buffer: &harfrust::Buffer,
+        features: &[harfrust::Feature],
+    ) -> Arc<harfrust::ShapePlan> {
+        const MOST: usize = 32;
+        let (way, script) = (buffer.direction(), buffer.script());
+        let key = harfrust::ShapePlanKey::new(font.parsed(), script, way)
+            .language(buffer.language())
+            .features(features);
+        let known = self
+            .plans
+            .iter()
+            .position(|(f, plan)| f == font && key.matches(plan));
+        if let Some(at) = known {
+            self.plans[..=at].rotate_right(1);
+        } else {
+            let language = buffer.language();
+            let plan = harfrust::ShapePlan::new(font.parsed(), way, script, language, features);
+            self.plans.truncate(MOST - 1);
+            self.plans.insert(0, (font.clone(), Arc::new(plan)));
+        }
+        self.plans[0].1.clone()
     }
 
     /// The key under which the natural width of content is remembered.
@@ -527,6 +568,17 @@ impl<'a> Engine<'a> {
             id: self.element(),
             role,
         }]
+    }
+
+    /// Says that a shape holds no text. What is placed freely over the page
+    /// has no place where there are no pages.
+    pub fn ornament(&mut self, frame: &mut Frame, width: Abs) {
+        if self.says_words && !self.is_placed {
+            let tags = self.tag(crate::frame::Role::Ornament {
+                wide: frame.size.w > 0.99 * width,
+            });
+            frame.tag(tags);
+        }
     }
 
     /// Where a link leads, with a number of its own.
@@ -731,19 +783,10 @@ impl<'a> Engine<'a> {
         shown: String,
         data: crate::image::FileBytes,
         page: u32,
+        fields: bool,
     ) -> Result<crate::image::Picture> {
-        let source = match self.pdfs.get(src) {
-            Some(source) => source.clone(),
-            None => {
-                let source = crate::drawing::pdf::open(&data).map_err(|e| {
-                    Error::Image(format!("the PDF \"{shown}\" cannot be read: {e}"))
-                })?;
-                let source = std::rc::Rc::new(source);
-                self.pdfs.insert(src.to_owned(), source.clone());
-                source
-            }
-        };
-        let drawing = crate::drawing::pdf::read(self, &source, page, &shown)?;
+        let source = self.pdf_source(src, &shown, &data)?;
+        let drawing = crate::drawing::pdf::read(self, &source, page, fields, &shown)?;
         let size = drawing.frame.size;
         Ok(crate::image::Picture {
             name: shown,
@@ -758,6 +801,65 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// The numbers of the pages that ranges name in a PDF file.
+    #[cfg(feature = "pdf-pages")]
+    pub fn pdf_numbers(&mut self, src: &str, ranges: &[(u32, u32)]) -> Result<Vec<u32>> {
+        let shown: String = src.chars().take(60).collect();
+        let data = self.files.resolve(src).map_err(Error::Image)?;
+        if !crate::image::is_pdf(&data) {
+            return Err(Error::Image(format!(
+                "\"{shown}\" has no pages; `pages` is for PDF files"
+            )));
+        }
+        let source = self.pdf_source(src, &shown, &data)?;
+        let count = u32::try_from(crate::drawing::pdf::pages(&source)).unwrap_or(u32::MAX);
+        let mut all = Vec::new();
+        for (from, to) in ranges {
+            if *from > count || (*to > count && *to != u32::MAX) {
+                let wrong = if *from > count { from } else { to };
+                return Err(Error::Image(format!(
+                    "the PDF \"{shown}\" has no page {wrong}, only {count}"
+                )));
+            }
+            all.extend(*from..=(*to).min(count));
+            if all.len() > self.limits.max_pages {
+                return Err(Error::Limit(format!(
+                    "more than {} pages of the PDF \"{shown}\" are asked for",
+                    self.limits.max_pages
+                )));
+            }
+        }
+        Ok(all)
+    }
+
+    /// Gives the error that says what is missing.
+    #[cfg(not(feature = "pdf-pages"))]
+    pub fn pdf_numbers(&mut self, src: &str, _: &[(u32, u32)]) -> Result<Vec<u32>> {
+        self.picture_page(src, Some(1), false)?;
+        Ok(vec![1])
+    }
+
+    /// Opens a PDF file, or gives it back if it is open.
+    #[cfg(feature = "pdf-pages")]
+    fn pdf_source(
+        &mut self,
+        src: &str,
+        shown: &str,
+        data: &crate::image::FileBytes,
+    ) -> Result<std::rc::Rc<crate::drawing::pdf::Source>> {
+        Ok(match self.pdfs.get(src) {
+            Some(source) => source.clone(),
+            None => {
+                let source = crate::drawing::pdf::open(data).map_err(|e| {
+                    Error::Image(format!("the PDF \"{shown}\" cannot be read: {e}"))
+                })?;
+                let source = std::rc::Rc::new(source);
+                self.pdfs.insert(src.to_owned(), source.clone());
+                source
+            }
+        })
+    }
+
     #[cfg(not(feature = "pdf-pages"))]
     fn pdf_page(
         &mut self,
@@ -765,6 +867,7 @@ impl<'a> Engine<'a> {
         shown: String,
         _: crate::image::FileBytes,
         _: u32,
+        _: bool,
     ) -> Result<crate::image::Picture> {
         Err(Error::Image(format!(
             "\"{shown}\" is a PDF; this build of Medu needs the feature \"pdf-pages\" for it"
@@ -798,7 +901,7 @@ impl<'a> Engine<'a> {
     /// The picture a source names: a file handed over, or a `data:`
     /// address.
     pub fn picture(&mut self, src: &str) -> Result<std::sync::Arc<crate::image::Picture>> {
-        self.picture_page(src, None)
+        self.picture_page(src, None, false)
     }
 
     /// The same, or a page of a PDF file, counted from 1.
@@ -806,10 +909,11 @@ impl<'a> Engine<'a> {
         &mut self,
         src: &str,
         page: Option<u32>,
+        fields: bool,
     ) -> Result<std::sync::Arc<crate::image::Picture>> {
         let key = match page {
-            Some(n) => format!("\u{1}page {n} {src}"),
-            None => src.to_owned(),
+            None if !fields => src.to_owned(),
+            n => format!("\u{1}page {} {fields} {src}", n.unwrap_or(1)),
         };
         if let Some(p) = self.pictures.get(&key) {
             return Ok(p.clone());
@@ -817,14 +921,15 @@ impl<'a> Engine<'a> {
         let shown: String = src.chars().take(60).collect();
         let data = self.files.resolve(src).map_err(Error::Image)?;
         if crate::image::is_pdf(&data) {
-            let picture = self.pdf_page(src, shown, data, page.unwrap_or(1))?;
+            let picture = self.pdf_page(src, shown, data, page.unwrap_or(1), fields)?;
             let picture = std::sync::Arc::new(picture);
             self.pictures.insert(key, picture.clone());
             return Ok(picture);
         }
-        if page.is_some() {
+        if page.is_some() || fields {
+            let word = if fields { "fields" } else { "page" };
             return Err(Error::Image(format!(
-                "\"{shown}\" has no pages; `page` is for PDF files"
+                "\"{shown}\" has no pages; `{word}` is for PDF files"
             )));
         }
         if crate::drawing::is_svg(&data) {

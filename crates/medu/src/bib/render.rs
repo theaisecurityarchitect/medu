@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::csl::{
-    Case, DatePart, Display, Form, Format, Inverted, Match, NameSet, Names, Node, NumberForm,
-    Pages, Particle, Plural, Precedes, SameRule, Source, Style, Test,
+    Case, DatePart, Display, Form, Format, Gender, Inverted, Match, NameSet, Names, Node,
+    NumberForm, Pages, Particle, Plural, Precedes, SameRule, Source, Style, Test,
 };
 use super::terms::Language;
 use super::text::{BOLD, ITALIC, LOWERED, PROTECT, RAISED, SMALL, bare};
@@ -313,7 +313,12 @@ impl<'a> Cx<'a> {
                     && is_numeric(&run.text)
                     && *form != NumberForm::Numeric
                 {
-                    run.text = self.number(&run.text, *form);
+                    // It follows the gender of what is counted.
+                    let word = match &self.place.locator {
+                        Some((kind, _)) if variable == "locator" => kind.as_str(),
+                        _ => variable.as_str(),
+                    };
+                    run.text = self.number(&run.text, *form, self.lang.gender(word));
                 }
                 out.runs = self.finish(out.runs, format);
                 Ok(out)
@@ -677,7 +682,7 @@ impl<'a> Cx<'a> {
 
     // -- Numbers -----------------------------------------------------------
 
-    fn number(&self, text: &str, form: NumberForm) -> String {
+    fn number(&self, text: &str, form: NumberForm, gender: Option<Gender>) -> String {
         let mut out = String::new();
         let mut digits = String::new();
         let flush = |digits: &mut String, out: &mut String| {
@@ -698,20 +703,17 @@ impl<'a> Cx<'a> {
                     }
                     NumberForm::Roman => out.push_str(digits),
                     NumberForm::LongOrdinal if (1..=10).contains(&n) => {
-                        match self
-                            .lang
-                            .term(&format!("long-ordinal-{n:02}"), Form::Long, false)
-                        {
+                        match self.lang.long_ordinal(n, gender) {
                             Some(word) => out.push_str(&word),
                             None => {
                                 out.push_str(digits);
-                                out.push_str(&self.lang.ordinal(n));
+                                out.push_str(&self.lang.ordinal(n, gender));
                             }
                         }
                     }
                     _ => {
                         out.push_str(digits);
-                        out.push_str(&self.lang.ordinal(n));
+                        out.push_str(&self.lang.ordinal(n, gender));
                     }
                 },
                 Err(_) => out.push_str(digits),
@@ -922,7 +924,7 @@ impl<'a> Cx<'a> {
             }
             _ => match p.form.as_str() {
                 "numeric-leading-zeros" => format!("{:02}", d.day),
-                "ordinal" => format!("{}{}", d.day, self.lang.day_ordinal(d.day)),
+                "ordinal" => format!("{}{}", d.day, self.lang.day_ordinal(d.day, d.month)),
                 _ => d.day.to_string(),
             },
         }

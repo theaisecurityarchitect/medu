@@ -1287,3 +1287,30 @@ fn numbers_of_turned_lines_have_their_size() {
     assert_eq!(sizes.len(), 2);
     assert_eq!(sizes[0], sizes[1]);
 }
+
+/// Other programs call the space between things by other names.
+#[test]
+fn the_space_between_things_is_named() {
+    for (what, hint) in [
+        (
+            r#"{"type":"grid","gap":"1cm","rows":[["a"]]}"#,
+            "\"column_gutter\" and \"row_gutter\"",
+        ),
+        (
+            r#"{"type":"table","gutter":"1cm","rows":[["a"]]}"#,
+            "column_gutter",
+        ),
+        (
+            r#"{"type":"stack","gap":"1cm","items":["a"]}"#,
+            "write \"spacing\"",
+        ),
+        (
+            r#"{"type":"columns","gap":"1cm","content":["a"]}"#,
+            "write \"gutter\"",
+        ),
+    ] {
+        let doc = format!(r#"{{"medu":1,"content":[{what}]}}"#);
+        let e = medu::parse(&doc, &medu::Limits::default()).unwrap_err();
+        assert!(e.to_string().contains(hint), "{e}");
+    }
+}

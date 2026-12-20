@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::border::Border;
 use crate::font::Font;
-use crate::geom::{Abs, Corners, Point, Sides, Size, Stroke, Transform};
+use crate::geom::{Abs, Corners, Point, Sides, Size, Sizing, Stroke, Transform, VAlign};
 use crate::paint::Paint;
 
 /// A positioned glyph of a text run.
@@ -32,7 +32,7 @@ pub struct TextRun {
     /// The fill.
     pub fill: Paint,
     /// An outline around the glyphs.
-    pub stroke: Option<Stroke>,
+    pub stroke: Option<Box<Stroke>>,
     /// The language, for tagged output.
     pub lang: Arc<str>,
     /// The text the glyphs stand for.
@@ -121,7 +121,7 @@ pub struct Shape {
     /// Whether the fill follows the even-odd rule.
     pub even_odd: bool,
     /// The stroke.
-    pub stroke: Option<Stroke>,
+    pub stroke: Option<Box<Stroke>>,
 }
 
 impl Shape {
@@ -141,7 +141,7 @@ impl Shape {
             path: vec![PathItem::Move(Point::ZERO), PathItem::Line(to)],
             fill: None,
             even_odd: false,
-            stroke: Some(stroke),
+            stroke: Some(Box::new(stroke)),
         }
     }
 }
@@ -503,6 +503,14 @@ pub enum Role {
     /// Content on a ground or within a border. It is only there if the
     /// document was laid out for output that draws them itself.
     Panel(Arc<Panel>),
+    /// Content that stands beside other content. Like a panel, it is only
+    /// there for output that arranges things itself.
+    Area(Arc<Area>),
+    /// A shape that says nothing, for the same kind of output.
+    Ornament {
+        /// Whether it is as wide as the text.
+        wide: bool,
+    },
     /// A picture or drawing, and what it shows in words.
     Figure(Option<Arc<str>>),
     /// A formula, in plain characters or words.
@@ -523,6 +531,60 @@ pub enum Role {
     Field,
     /// Nothing that is part of the text.
     Artifact(ArtifactKind),
+}
+
+/// How content stands beside other content.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Area {
+    /// Text that runs through columns.
+    Columns {
+        /// How many there are.
+        count: usize,
+        /// The width of one.
+        width: Abs,
+        /// The space between two.
+        gap: Abs,
+        /// Whether they go on over a page.
+        long: bool,
+    },
+    /// What follows begins in the next column.
+    Break,
+    /// A grid for layout, which holds slots.
+    Grid {
+        /// The widths of its columns.
+        tracks: Vec<Sizing>,
+        /// The space between columns and between rows.
+        gaps: (Abs, Abs),
+        /// The size of the text, which `em` refers to.
+        em: Abs,
+        /// The width, if it was given.
+        width: Option<Abs>,
+        /// Whether its first column is the rightmost one.
+        rtl: bool,
+    },
+    /// Things in a row, which holds slots.
+    Row {
+        /// The space between them.
+        gap: Abs,
+        /// Whether they spread over the width.
+        spread: bool,
+        /// Whether the first is at the end of the line.
+        turned: bool,
+        /// Where they stand across the row.
+        align: VAlign,
+    },
+    /// A place in a grid or a row.
+    Slot {
+        /// The column and the row, both from 0, and how many of them it
+        /// covers; none in a row.
+        place: Option<[usize; 4]>,
+        /// Where its content stands.
+        align: VAlign,
+        /// The space within it.
+        inset: Sides<Abs>,
+        /// What is behind and around it.
+        panel: Option<Arc<Panel>>,
+    },
 }
 
 /// The ground and the border of some content.
@@ -672,7 +734,15 @@ impl Frame {
     }
 
     /// Adds an item on top.
-    pub fn push(&mut self, pos: Point, item: Item) {
+    pub fn push(&mut self, pos: Point, mut item: Item) {
+        if let Item::Text(run) = &mut item {
+            run.glyphs.shrink_to_fit();
+            run.text.shrink_to_fit();
+        }
+        if self.items.is_empty() {
+            // Most frames hold a single item and are kept for long.
+            self.items.reserve_exact(1);
+        }
         self.items.push((pos, item));
     }
 
@@ -686,8 +756,7 @@ impl Frame {
         if frame.items.is_empty() {
             return;
         }
-        // A frame with a single plain item is inlined to keep trees shallow.
-        self.items.push((
+        self.push(
             pos,
             Item::Group(Group {
                 frame,
@@ -696,7 +765,7 @@ impl Frame {
                 tags: Vec::new(),
                 effect: None,
             }),
-        ));
+        );
     }
 
     /// Takes out everything that is drawn, and the calls of footnotes. Places
@@ -756,13 +825,17 @@ impl Frame {
 
     /// Says which elements of the document the content belongs to.
     pub fn tag(&mut self, tags: Vec<Tag>) {
-        let cell = matches!(tags.last().map(|t| &t.role), Some(Role::Cell { .. }));
+        let cell = match tags.last().map(|t| &t.role) {
+            Some(Role::Cell { .. }) => true,
+            Some(Role::Area(area)) => matches!(**area, Area::Slot { panel: Some(_), .. }),
+            _ => false,
+        };
         if self.items.is_empty() && !cell {
             return;
         }
         let mut inner = Frame::new(self.size);
         inner.items = std::mem::take(&mut self.items);
-        self.items.push((
+        self.push(
             Point::ZERO,
             Item::Group(Group {
                 frame: inner,
@@ -771,7 +844,7 @@ impl Frame {
                 tags,
                 effect: None,
             }),
-        ));
+        );
     }
 
     /// Puts all items into a group with this transformation.
@@ -779,7 +852,7 @@ impl Frame {
         let mut inner = Frame::new(self.size);
         inner.items = std::mem::take(&mut self.items);
         if !inner.items.is_empty() {
-            self.items.push((
+            self.push(
                 Point::ZERO,
                 Item::Group(Group {
                     frame: inner,
@@ -788,7 +861,7 @@ impl Frame {
                     tags: Vec::new(),
                     effect: None,
                 }),
-            ));
+            );
         }
     }
 
@@ -850,7 +923,7 @@ impl Frame {
         self.baseline = inner.baseline.take();
         inner.translate(at);
         inner.size = size;
-        self.items.push((
+        self.push(
             Point::new(-at.x, -at.y),
             Item::Group(Group {
                 frame: inner,
@@ -859,7 +932,7 @@ impl Frame {
                 tags: Vec::new(),
                 effect: None,
             }),
-        ));
+        );
     }
 }
 
@@ -877,4 +950,19 @@ pub struct Page {
     pub numbering: Option<String>,
     /// The page number as shown, for page labels.
     pub label: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A large document holds hundreds of thousands of these.
+    #[test]
+    fn what_there_is_much_of_is_small() {
+        use std::mem::size_of;
+        assert!(size_of::<crate::model::Node>() <= 40);
+        assert!(size_of::<crate::model::Cell>() <= 240);
+        assert!(size_of::<Item>() <= 168);
+        assert!(size_of::<Glyph>() <= 40);
+    }
 }

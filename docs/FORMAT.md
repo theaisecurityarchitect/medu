@@ -429,8 +429,7 @@ All have a `name`, which a program finds the answer by, a `description` that is
 shown and read out, `value`, `required`, `read_only`, `width` (`"1fr"` is the rest of
 the line), `height`, `fill` and `stroke`. Fields of the same name show the same
 value, on as many pages as they like. Radio buttons of the same name and `value`
-are chosen together: if one is `checked`, all of them are. In HTML browsers show
-only one of them as chosen.
+are chosen together: if one is `checked`, all of them are.
 
 ```json
 {
@@ -452,7 +451,9 @@ Times or Courier, whichever is nearest to the font of the field. Pictures of the
 pages show the fields as they are, and so does a PDF with
 `"pdf": { "flat_fields": true }`, which nobody can fill in any more. Forms go
 together with all standards for archives and with `"ua-1"`. A field that is
-turned keeps its place but stands upright. Programs show fields over everything
+turned with what is around it is shown turned. What somebody types into it later
+is turned by quarters only, and some programs, such as Preview on a Mac, set it
+upright all the same. Programs show fields over everything
 else on the page, whatever lies on top in the document. Where a field is cut
 off by a block, it is therefore only drawn, and a warning says so. A signature in a header or footer can be signed on the first
 page it stands on; on the others it is drawn. The value of a `password` cannot be
@@ -558,7 +559,9 @@ most 48 characters. `width` counts with the free space around that scanners
 need; `"quiet": false` leaves that space to you, except for digits that stand
 beside the bars. `level` says how
 much of a `"qr"`, `"aztec"` or `"pdf417"` code may be covered (`"low"`,
-`"medium"`, `"quartile"`, `"high"`). `show_value` writes below the bars what
+`"medium"`, `"quartile"`, `"high"`). With `"shape": "rectangle"` a
+`"datamatrix"` or `"gs1-datamatrix"` is two to four times as wide as high, for
+narrow places; it holds at most 98 digits or 47 bytes. `show_value` writes below the bars what
 they say; `"ean13"`, `"ean8"`, `"upca"` and `"itf14"` do it anyway, unless it is
 `false`. An `"itf14"` is as large as it has to be on a box, with a bar above
 and below.
@@ -569,7 +572,8 @@ and below.
   "content": [
     { "type": "barcode", "value": "https://example.org/invoice/2026-0001", "width": "3cm" },
     { "type": "barcode", "kind": "ean13", "value": "4006381333931", "height": "1.5cm" },
-    { "type": "barcode", "kind": "code128", "value": "PARCEL-0042", "align": "center", "show_value": true }
+    { "type": "barcode", "kind": "code128", "value": "PARCEL-0042", "align": "center", "show_value": true },
+    { "type": "barcode", "kind": "datamatrix", "shape": "rectangle", "value": "SN 2026-0417" }
   ]
 }
 ```
@@ -658,8 +662,8 @@ the `series` gives one number for each label, or `null` where there is none.
 ```
 
 - `kind`: `column`, `bar` (lying, good for long names), `line`, `area`, `pie`,
-  `donut` or `scatter`. A scatter chart has no labels; its series hold
-  `points`, each as `[x, y]`. A pie takes one series.
+  `donut`, `scatter`, `histogram` or `box-plot`. A scatter chart has no labels;
+  its series hold `points`, each as `[x, y]`. A pie takes one series.
 - `stacked` puts columns, bars or areas on each other.
 - `value-axis` and `label-axis` take a `title`, `grid`, and where there are
   numbers `min`, `max`, `step` and a `format` of their own. Columns, bars and
@@ -675,7 +679,48 @@ the `series` gives one number for each label, or `null` where there is none.
   are eight, in an order that people who do not see all colours can follow;
   with more series or slices, combine the small ones.
 - `alt` describes the chart for those who cannot see it. Without one, all its
-  numbers are the description.
+  numbers are the description; of a histogram how many values each range has,
+  and of a box the ends and quarters, then in brackets what lies beyond.
+
+Two kinds take values as they were measured, in any order, and work out the
+rest; `null` is passed over:
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "chart", "kind": "histogram", "height": "4cm", "bin_width": 10,
+      "series": [{ "name": "Colleagues", "values": [23, 31, 34, 35, 38, 41, 42, 42, 47, 58] }],
+      "label_axis": { "title": "Age" } },
+    { "type": "chart", "kind": "box-plot", "height": "5cm",
+      "labels": ["Line A", "Line B"],
+      "series": [{ "name": "Weight", "samples": [
+        [101.2, 99.8, 100.4, 102.0, 100.9, 107.5],
+        [98.1, 99.0, 97.6, 98.8, 98.3, 98.4]
+      ] }],
+      "value_axis": { "title": "Grams" } }
+  ]
+}
+```
+
+- A `histogram` sorts the `values` of one series into ranges and shows how many
+  fall into each. `bins` says how many ranges there are, up to 100, or
+  `bin_width` how wide each is; without them it chooses some that suit the
+  values, with round ends. A value at an end belongs to the range that begins
+  there, and the last range keeps both of its ends. Where each range is one
+  whole number, it stands below the middle. Whole numbers that reach an end
+  begin a range of their own: 0 to 100 in steps of 10 are 11 ranges, the last
+  one from 100 to 109. `format` is for what was measured,
+  that of `value_axis` for how many there are; `"percent"` there shows shares of
+  all values.
+- A `box-plot` shows how the values of each label spread. `samples` has one list
+  for each label and takes the place of `values`. The box is the middle half of
+  them, the thick line the median, and the thin lines reach to the last values
+  within one and a half times the length of the box; what lies beyond is a dot
+  of its own. Quarters are counted as `QUARTILE.EXC` does in spreadsheets. Fewer
+  than five values say nothing about that and are shown as dots. The axis begins
+  near the values, not at zero, unless zero is near the boxes. `show_values` writes the
+  median beside the box if there is one series.
 
 ## Diagrams
 
@@ -920,14 +965,39 @@ caller handed over:
 It stays a drawing, sharp at every size, and its letters stay text that can be
 searched and copied, as far as the file says which letters they are. Nothing
 is copied from the file as it is; what the page shows is drawn anew. So links,
-the fields of forms, notes, scripts, hidden layers and words that cannot be seen
-(such as those a scanner puts under its picture) are left behind; the last with
-a warning. Words in patterns, and signs without a meaning of their own, become
+notes, scripts, hidden layers and words that cannot be seen (such as those a
+scanner puts under its picture) are left behind; the last with a warning. Words in patterns, and signs without a meaning of their own, become
 outlines. Their description for people who cannot see it is gone as well:
 `alt` has to say what matters. Shown is the part of the page a reader shows,
 turned as it turns it. Fonts that the file does not bring along are replaced
 by similar ones. Encrypted files are refused, even those that open without a
 password.
+
+`pages` takes several pages instead, which follow each other as pictures of their
+own: `"all"`, or numbers and ranges such as `"1, 3-5, 8-"`. With `"fields": true`
+the fields of a form are drawn as they are filled in; otherwise a warning says
+that filled ones are missing. A file says twice what is in a field, as a value
+for programs and as a look for people, and the two can differ, by mistake or on
+purpose. Medu draws the look and warns of every field whose look is not its
+value: another text, text that is covered or cut off, also in part, or beside the
+field, letters that are turned or lie over each other, lines or pictures instead
+of letters, a missing look, a tick that is not there or that
+looks like none, another entry marked in a list or none at all, a password that can be read. It
+also says how many filled fields the file hides. Where a script of the file
+writes the number of a field in its own way, such as `1.234,50` for `1234.5`, that
+is the same value, also if it is rounded; a share in percent and telephone
+numbers with their signs as well. Dates written in another way are named, and so
+are negative numbers that only a red colour marks. Some things it cannot find: a
+font whose letters look other than the file says, a drawing that passes as the
+frame of a field, and what buttons and the looks of signatures say, for which
+there is no value. Text from right to left in several lines is named too, since
+the order of its letters is not known there. The warnings help to find what is
+wrong; they prove nothing. If it matters, look at the page.
+
+```jsonc
+{ "type": "image", "src": "application.pdf", "pages": "all", "fields": true,
+  "width": "100%", "alt": "The application as it was sent" }
+```
 
 Without a size a picture has its own, by the resolution the file states (72
 dpi if it states none), and is made smaller if it does not fit. With `width`
@@ -1087,15 +1157,21 @@ language.
 `"alphanumeric"`, `"notes"` (citations become footnotes, numbered together with
 the others), or the name of a file in CSL, the Citation Style Language, handed
 over like a picture. The thousands of public CSL styles have their own licence
-(CC BY-SA) and do not come with Medu. Of CSL 1.0.2 these parts are missing:
+(CC BY-SA) and do not come with Medu. All of CSL 1.0.2 is read; these things
+are good to know:
 
-- A style that only refers to another one is refused; hand over the one it
-  refers to.
-- `line-spacing` and `entry-spacing` are not used; `spacing` is. With
-  `second-field-align` the numbers always stand in a column of their own inside
-  the text area.
-- Ordinal endings and words do not follow the gender of what they count.
-- An attribute or term longer than 4096 bytes is refused.
+- Many files only refer to another style. Hand over that one too, under its own
+  name, such as `nature.csl`; Medu says which one it is and fetches nothing.
+- `entry-spacing` and `line-spacing` count in lines of the text. `spacing` in the
+  document wins over the first. A style that says nothing gets the space between
+  paragraphs.
+- With `second-field-align="margin"` the numbers stand beside the text. If there
+  is no room, as with a narrow margin, in columns or within a box, they stand in
+  a column of their own inside the text area.
+- Ordinal numbers follow the gender of what they count: "1ʳᵉ édition", "1ᵉʳ
+  volume". The genders of words are built in, and a style may say others.
+- An attribute or term longer than 4096 bytes is refused, as a limit against
+  hostile files.
 
 Words are built in for English, German, French, Spanish, Italian, Dutch,
 Portuguese, Polish, Swedish and Danish; for other languages the style must
@@ -1506,6 +1582,27 @@ if it is decoration. A figure drawn with shapes is described by its caption.
 }
 ```
 
+### Colours for print
+
+What a colour in CMYK looks like depends on the press and its paper. A colour
+profile says so. `cmyk_profile` names one that was handed over, as you get it
+from the printer:
+
+```jsonc
+{
+  "medu": 1,
+  "info": { "title": "Flyer", "date": "2026-01-31" },
+  "pdf": { "standard": "a-2b", "cmyk_profile": "coated.icc" },
+  "content": [{ "type": "rect", "width": "4cm", "height": "2cm", "fill": "cmyk(100%, 60%, 0%, 10%)" }]
+}
+```
+
+The profile goes into the PDF, so that the colours look the same everywhere, and
+it is what PDF/A needs to hold such colours. Pages as PNG and SVG and
+web pages show them by the same profile. Without one, these show them as on
+common coated paper (SWOP), and in a PDF each program decides. A picture keeps the
+profile it brings. Gradients between such colours are mixed as amounts of ink.
+
 ### Passwords
 
 With `encryption` a file opens only with a `password`, or allows only some uses.
@@ -1555,14 +1652,32 @@ medu sign contract.pdf -o signed.pdf --key key.pem --certificates chain.pem \
 From Rust it is `medu::sign::sign`. The document only says where there is room
 for it, with a `field` of the kind `signature`; without one the signature is in
 the file, but nowhere on the page. Several people sign one after the other, each
-the file as they got it, and the earlier signatures stay good. Medu draws no
-picture of a signature: what stands in the field is what the document puts there,
-and programs show who signed in a list of their own.
+the file as they got it, and the earlier signatures stay good. Programs show who
+signed in a list of their own.
+
+The field shows what the document puts there, unless you say what it should look
+like once it is signed. `--look` takes a picture, such as a scan of a signature,
+or a document of its own:
+
+```jsonc
+{ "medu": 1, "size": 7, "content": [
+  "Signed by {{signer}}", "{{date}}", "{{reason}}"
+] }
+```
+
+It gets the size of the field as its page, has no margins unless it sets some,
+and has to fit on that one page. The placeholders `signer` (the name in the
+certificate), `date`, `reason`, `location` and `contact` say what the signature
+says. `--file` hands over pictures that it names. Fields in it are drawn as they
+are, and links lead nowhere, which a warning says. The look is put over what the
+document shows in the field, and is covered by the signature. It proves nothing:
+anybody can draw a picture of a signature, so look at it with `medu verify`. In
+Rust it is `medu::sign::draw_look`, whose result goes into `look` of `Signing`.
 
 The key is RSA with at least 2048 bits, or one of the curves P-256 and P-384, as
 PEM without a password. The certificates are PEM too: that of the signer first,
 then those of the offices that vouch for it. Whether others trust them is for
-their programs to say. The signature follows PAdES (level B-B) and goes together
+them to say; `medu verify`, further below, does it for you. The signature follows PAdES (level B-B) and goes together
 with all standards for archives and with `"ua-1"`. Its time is that of the
 computer, or `--date`. Only files can be signed that are just as Medu wrote them,
 not ones that another program saved anew, and none that are encrypted: Medu has
@@ -1593,6 +1708,51 @@ A file that is to be signed and encrypted gets both in one step:
 `--owner-password-file` one with that of the owner. The document is rendered
 without `encryption` for this. Nobody else can sign such a file afterwards. In
 Rust it is `medu::sign::sign_encrypted`.
+
+#### Looking at signatures
+
+`medu verify` looks at the signatures of a PDF, also of one that another program
+wrote or that is encrypted:
+
+```sh
+medu verify signed.pdf --trust roots.pem --crl office.crl --crl root.crl
+```
+
+For each signature it says whether what it covers is as it was signed, who signed
+it and who gave out the certificate, whether that can be trusted, whether a
+certificate was withdrawn, when it was signed, and whether something was added to
+the file later. `--json` gives the same for programs. The exit status is 0 only if
+all signatures are good and the last one covers the whole file.
+
+Medu trusts nobody by itself and fetches nothing. You say whom to trust with
+`--trust`: the certificates of offices, or of single persons, as PEM or DER.
+`--certificates` hands over more that may be needed on the way to one of them.
+`--crl` takes a list of withdrawn certificates and `--ocsp` the answer of an
+office about one; with any of them, this has to be known for each certificate on
+the way, and without them the signature can be good while it says "not known". That
+includes the one you trust, unless it is an office that gave out its own
+certificate: trust a person's certificate, and hand over the list of the office
+that gave it out with the certificate of that office. The reasons in a list count:
+if the key of a time service may have been stolen, its marks prove nothing, also
+older ones. Times are compared to the minute.
+What counts is the time that a trusted time service proves, or else now, or
+`--date`. The time that only the signer names is shown as such.
+
+If something was added after a signature, look at the file as it was signed:
+`--version 1 -o as-signed.pdf` writes it. Signatures of others that were added
+later are fine, since each of them vouches for all before it; a note says how many
+bytes were added and who can vouch for them. A mark that a time
+service put on the whole file vouches for nothing but the time, so a file with
+additions that only such a mark covers is not good, although some programs add
+certificates to a file in this way.
+
+Read are signatures with SHA-256, SHA-384 and SHA-512 by RSA (also PSS, and
+with keys that are meant for PSS alone) with 2048 bits or more, and by the curves P-256 and P-384. Older kinds count as not good,
+and other curves are not read. A rule in a certificate that Medu does not know,
+such as one that limits the names an office may vouch for, is never passed over:
+that certificate does not count. Certificates that name their purposes have to name
+documents or mail, and so have the offices above them; those for web servers do not
+count. In Rust it is `medu::sign::verify` with a `Trust`.
 
 ### Attachments
 
@@ -1696,9 +1856,8 @@ goes: `{p}` is the number of the page, `{0p}` the same with zeros in front and
 In an SVG, letters are outlines: it looks the same everywhere and needs no
 font, but its text cannot be selected. Links work in it, those inside the
 document only within the page. Attachments, bookmarks and the structure for
-reading aloud exist only in the PDF. Colours for print (`cmyk`) are turned into
-screen colours by a simple rule and look brighter than in a PDF viewer, except
-in a picture that brings a profile. Lines thinner than half a pixel are
+reading aloud exist only in the PDF. Colours for print (`cmyk`) look as the profile of the
+document says, or as on common coated paper ([Colours for print](#colours-for-print)). Lines thinner than half a pixel are
 drawn half a pixel wide in a PNG.
 
 ## As a web page
@@ -1721,13 +1880,21 @@ A web page has no pages, so some things are not there or differ:
   words beside them, watermarks and line numbers are
   left out, also the pages in a table of contents. "See page 3" still
   names the page of the PDF.
-- Columns, grids for layout and things placed freely follow each other in the
-  order of the document. Turned, scaled and slanted text stands upright.
+- Columns, grids for layout and rows of a `stack` keep their form. On a small
+  screen there are fewer columns, and the cells of a grid stand below each
+  other, unless there are two of them and one is narrow, such as a symbol beside
+  its text. The heights of rows follow from what is in them. Columns are about
+  equally long, whatever `balance` says, and a `colbreak` ends them. Columns that go on over several pages
+  would have to be read up and down the whole web page; they are kept only in
+  browsers that can cut them into pieces as high as the screen, and are one
+  column in others.
+- Things placed freely follow in the order of the document, and shapes among
+  them that hold no text are left out. Turned, scaled and slanted text stands
+  upright.
 - In a `figure` with a drawing the text beside it is drawn as well; it is also
   a part of what the drawing says in words, and its links follow below.
-- Boxes, cells and shapes that hold text keep their ground, blocks and boxes
-  also their border; shapes without text are left out unless they stand in a
-  `figure`. Tables get thin lines of their own instead of those you chose.
+- Boxes, cells and shapes that hold text keep their ground and border, with
+  one colour for a gradient; shapes without text are drawn as they are. Tables get thin lines of their own instead of those you chose.
 - The paper is that of most of the text. Text in the colour of what is behind
   it, or from pages with another paper, becomes black or white where it would
   be hard to read, and tiny text gets larger, so that everything that is in the
@@ -1749,14 +1916,16 @@ tell, the fix:
 /content/1/color: "blu" is not a colour; did you mean "blue"? ...
 ```
 
-`medu check --json` and `Error::to_json` give the same as data.
+`medu check` sets the document as `medu render` would and says what is wrong,
+but writes nothing; it needs the same files, data and fonts. `--json` and
+`Error::to_json` give the same as data.
 
 A document that worked may still bring warnings, for things that are probably
 not as meant: a label that does not exist, a word wider than its column, or
 text that is in the file but cannot be seen on the page, because it stands
 outside of it, is cut off, see-through, smaller than one point or in the colour
-of what is behind it. Look at them before the document goes out; `medu render --json`
-gives them as data.
+of what is behind it. Look at them before the document goes out; `medu check --json`
+and `medu render --json` give them as data.
 
 ## Limits
 

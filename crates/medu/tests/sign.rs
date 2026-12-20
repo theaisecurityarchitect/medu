@@ -1,8 +1,8 @@
 //! Digital signatures.
 #![cfg(all(feature = "bundled-fonts", feature = "signatures"))]
 
-use medu::sign::{Signer, Signing, sign};
-use medu::{FontBook, Limits};
+use medu::sign::{Signer, Signing, Trust, draw_look, sign, verify};
+use medu::{Files, FontBook, Input, Limits};
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha384};
@@ -213,6 +213,7 @@ fn about(field: Option<&str>) -> Signing {
         location: Some("Köln".into()),
         contact: None,
         wants_time: false,
+        look: None,
     }
 }
 
@@ -914,6 +915,132 @@ fn a_second_signature_does_not_repeat_the_first_field() {
     assert!(find(more, b"(seller)").is_none());
 }
 
+/// The look of a signature from a document, for a file.
+fn look(pdf: &[u8], about: &Signing, doc: &Value) -> Result<(Vec<u8>, Vec<String>), String> {
+    let input = Input {
+        json: &doc.to_string(),
+        data: None,
+        fonts: &FontBook::new(),
+        files: &Files::default(),
+        limits: &Limits::default(),
+    };
+    draw_look(pdf, &signers()[1].0, about, &input)
+}
+
+#[test]
+fn a_signature_shows_a_look_of_its_own() {
+    let field = |name: &str| {
+        json!({ "type": "field", "name": name, "kind": "signature",
+            "width": "5cm", "height": "2cm" })
+    };
+    let turned = json!({ "type": "rotate", "angle": 90, "content": [field("side")] });
+    let signer = &signers()[1].0;
+    let doc = json!({ "medu": 1, "size": 8,
+        "content": ["By {{signer}}", "{{reason}}", "{{location}}{{contact}}", "{{date}}"] });
+    for setup in [
+        json!({}),
+        json!({ "standard": "a-2b" }),
+        json!({ "standard": "a-4" }),
+        json!({ "version": "1.4" }),
+    ] {
+        let mut file = render(setup, json!([field("buyer"), field("seller"), turned]));
+        for name in ["seller", "buyer", "side"] {
+            let mut about = about(Some(name));
+            let (made, warnings) = look(&file, &about, &doc).unwrap();
+            assert_eq!(warnings, Vec::<String>::new());
+            about.look = Some(made);
+            let signed = sign(&file, signer, &about).unwrap();
+            assert!(signed.starts_with(&file));
+            assert_eq!(sign(&file, signer, &about).unwrap(), signed);
+            let more = &signed[file.len()..];
+            assert!(find(more, b"/x1 Do").is_some());
+            // It is turned like the field.
+            assert_eq!(find(more, b"/Matrix [0.0").is_some(), name == "side");
+            file = signed;
+        }
+        let seen = verify(&file, &Trust::default(), "2026-06-01T12:00:00Z").unwrap();
+        assert_eq!(seen.signatures.len(), 3);
+        assert!(seen.signatures.iter().all(|s| s.intact.is_ok()));
+    }
+}
+
+#[test]
+fn looks_that_cannot_be_are_refused() {
+    let field = json!({ "type": "field", "name": "buyer", "kind": "signature" });
+    let pdf = render(json!({}), json!([field]));
+    let signer = &signers()[1].0;
+    let simple = json!({ "medu": 1, "size": 5, "content": ["x"] });
+    let with = |look: &[u8]| Signing {
+        look: Some(look.to_vec()),
+        ..about(None)
+    };
+    let good = look(&pdf, &about(None), &simple).unwrap().0;
+    sign(&pdf, signer, &with(&good)).unwrap();
+    // Nowhere to show it.
+    let plain = render(json!({}), json!(["Text"]));
+    assert!(
+        look(&plain, &about(None), &simple)
+            .unwrap_err()
+            .contains("field")
+    );
+    assert!(
+        sign(&plain, signer, &with(&good))
+            .unwrap_err()
+            .contains("place")
+    );
+    let missing = look(&pdf, &about(Some("nobody")), &simple);
+    assert!(missing.unwrap_err().contains("field"));
+    // Fields are drawn as they are, and links are told to be gone.
+    let filled = json!({ "medu": 1, "size": 5, "content": [
+        { "type": "field", "name": "a", "value": "X" },
+        { "type": "link", "to": "https://example.org", "text": "y" }] });
+    let (filled, warnings) = look(&pdf, &about(None), &filled).unwrap();
+    assert!(find(&filled, b"/Widget").is_none());
+    assert!(warnings.iter().any(|w| w.contains("links")), "{warnings:?}");
+    sign(&pdf, signer, &with(&filled)).unwrap();
+    // More than fits.
+    let long = json!({ "medu": 1, "content": ["a", { "type": "pagebreak" }, "b"] });
+    let long = look(&pdf, &about(None), &long).unwrap().0;
+    assert!(
+        sign(&pdf, signer, &with(&long))
+            .unwrap_err()
+            .contains("one page")
+    );
+    // Mistakes in it are named.
+    for (doc, what) in [
+        (json!([1]), "document"),
+        (
+            json!({ "medu": 1, "content": [{ "type": "nothing" }] }),
+            "nothing",
+        ),
+        (json!({ "medu": 1, "content": ["{{nobody}}"] }), "nobody"),
+    ] {
+        let e = look(&pdf, &about(None), &doc).unwrap_err();
+        assert!(e.contains(what), "{e}");
+    }
+    // Nothing gets in that Medu did not write.
+    for (from, to) in [
+        (&b"/MediaBox"[..], &b"/AA 1 0 R"[..]),
+        (b"/Type/Page/", b"/Type/Pxge/"),
+        (b"endobj", b"endxbj"),
+    ] {
+        let mut bad = good.clone();
+        let at = find(&bad, from).unwrap_or_else(|| panic!("{from:?}"));
+        bad[at..at + to.len()].copy_from_slice(to);
+        assert!(sign(&pdf, signer, &with(&bad)).is_err(), "{to:?}");
+    }
+    assert!(sign(&pdf, signer, &with(b"%PDF-1.7")).is_err());
+    for i in (0..good.len()).step_by(23) {
+        let mut bad = good.clone();
+        bad[i] = b'<';
+        // It can only be refused or give a file that can be signed again.
+        if let Ok(done) = sign(&pdf, signer, &with(&bad)) {
+            sign(&done, signer, &about(None)).unwrap();
+        }
+        assert!(sign(&pdf, signer, &with(&good[..i])).is_err());
+    }
+}
+
 /// What a time service answers to a question.
 fn answer(question: &[u8], status: u8) -> Vec<u8> {
     // The sum is the last but the wish for a certificate.
@@ -1023,6 +1150,14 @@ fn a_file_is_signed_and_encrypted_at_once() {
     }
     // It covers all but itself.
     assert!(medu::sign::time_request(&done).is_ok());
+    let field = json!({ "type": "field", "name": "buyer", "kind": "signature" });
+    let form = render(json!({}), json!([field]));
+    let shown = json!({ "medu": 1, "size": 5, "content": ["{{signer}}"] });
+    let seen = Signing {
+        look: Some(look(&form, &about, &shown).unwrap().0),
+        ..about.clone()
+    };
+    assert!(sign_encrypted(&form, signer, &seen, &setup).is_ok());
     assert!(sign(&done, signer, &about).is_err());
     // What is signed cannot be encrypted any more, nor can an archive.
     let signed = sign(&pdf, signer, &about).unwrap();

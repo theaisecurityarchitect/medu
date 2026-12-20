@@ -70,6 +70,106 @@ fn dots(points: Value) -> Value {
     json!({ "type": "chart", "kind": "scatter", "series": [{ "name": "s", "points": points }] })
 }
 
+fn measured(more: Value) -> Value {
+    let mut chart = json!({
+        "type": "chart", "kind": "histogram",
+        "series": [{ "name": "Days", "values": [1.5, 2.5, null, 2.6, 4.0] }]
+    });
+    for (k, v) in more.as_object().expect("object") {
+        chart[k] = v.clone();
+    }
+    chart
+}
+
+#[test]
+fn histograms_count_what_was_measured() {
+    let more = json!({ "bin_width": 1, "show_values": true, "format": "currency:EUR" });
+    let (texts, _) = drawn(&document(measured(more)));
+    let all: Vec<&str> = texts.iter().map(|(t, _, _)| t.as_str()).collect();
+    for edge in ["€1", "€2", "€3", "€4"] {
+        assert_eq!(all.iter().filter(|t| **t == edge).count(), 1, "{all:?}");
+    }
+    // Once at the axis, and at their columns; nobody counts halves.
+    assert_eq!(all.iter().filter(|t| **t == "1").count(), 3, "{all:?}");
+    assert_eq!(all.iter().filter(|t| **t == "2").count(), 2, "{all:?}");
+    assert!(all.iter().all(|t| !t.contains("0.5")), "{all:?}");
+    // Whole numbers stand below their columns.
+    let whole = json!({ "series": [{ "values": [3, 4, 4, 6] }] });
+    let (texts, _) = drawn(&document(measured(whole)));
+    let x = |t: &str| {
+        let found = texts.iter().rfind(|(x, _, _)| x == t);
+        found.map(|(_, p, w)| p.x + w / 2.0).expect(t)
+    };
+    let step = x("4") - x("3");
+    assert!(step > 50.0 && (x("6") - x("5") - step).abs() < 0.1);
+    assert!(texts.iter().all(|(t, _, _)| t != "7"));
+}
+
+#[test]
+fn histograms_can_show_shares() {
+    let more =
+        json!({ "bin_width": 1, "show_values": true, "value_axis": { "format": "percent" } });
+    let (texts, _) = drawn(&document(measured(more)));
+    let texts: Vec<&str> = texts.iter().map(|(t, _, _)| t.as_str()).collect();
+    // One, two and one of four.
+    assert_eq!(
+        texts.iter().filter(|t| **t == "50%").count(),
+        2,
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&"25%") && !texts.contains(&"100%"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn numbers_at_odd_ends_stay_short() {
+    let odd = json!({ "bins": 11, "series": [{ "values": [1, 2, 1.5] }] });
+    let chart = measured(odd);
+    let (texts, _) = drawn(&document(chart.clone()));
+    assert!(texts.iter().all(|(t, _, _)| t.len() <= 6), "{texts:?}");
+    let pdf = render(&document(chart)).expect("pdf").pdf;
+    // Such a text is written as numbers of two bytes.
+    let told = "1\u{2013}1.0909: 1".encode_utf16();
+    let told: String = told.map(|n| format!("{n:04X}")).collect();
+    assert!(String::from_utf8_lossy(&pdf).contains(&told));
+    let tiny = json!({ "series": [{ "values": [1e-12, 2e-12, 7e-12] }] });
+    let (texts, _) = drawn(&document(measured(tiny)));
+    assert!(
+        texts.iter().any(|(t, _, _)| t == "2e\u{2212}12"),
+        "{texts:?}"
+    );
+}
+
+/// A value far away does not press the others flat onto zero, and those that
+/// are equal stand side by side.
+#[test]
+fn values_beyond_are_told_and_do_not_move_the_axis() {
+    let far = json!({ "series": [{ "name": "n", "samples": [
+        [98, 98.2, 97.6, 98.8, 98.3, 98.1, 98.4, 98.2, 97.9, 98, 150, 150], [99, 99, 99], []] }] });
+    let boxes = chart("box-plot", far);
+    let (texts, points) = drawn(&document(boxes.clone()));
+    assert!(texts.iter().all(|(t, _, _)| t != "0"), "{texts:?}");
+    assert!(points.len() > 20);
+    let pdf = render(&document(boxes)).expect("pdf").pdf;
+    assert!(String::from_utf8_lossy(&pdf).contains("98.8 (150, 150)"));
+}
+
+#[test]
+fn boxes_show_the_median_and_what_lies_beyond() {
+    let more = json!({ "show_values": true, "series": [{ "name": "n", "samples": [
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 40], [5, 6, 7], [null]] }] });
+    let boxes = chart("box_plot", more);
+    let (texts, points) = drawn(&document(boxes.clone()));
+    assert!(texts.iter().any(|(t, _, _)| t == "6.5"), "{texts:?}");
+    assert!(points.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+    let pdf = render(&document(boxes)).expect("pdf").pdf;
+    let pdf = String::from_utf8_lossy(&pdf);
+    // The ends and the quarters are told to those who cannot see it.
+    assert!(pdf.contains("a 1 / 3.25 / 6.5 / 9.75 / 11"));
+}
+
 #[test]
 fn wrong_charts_say_what_is_wrong() {
     let nine: Vec<Value> = (0..9)
@@ -144,6 +244,82 @@ fn wrong_charts_say_what_is_wrong() {
         ),
         (dots(json!([[1, 2, 3]])), "series", "[x, y]"),
         (chart("scatter", json!({})), "series", "points"),
+        (
+            measured(json!({ "bins": 2, "bin_width": 1 })),
+            "bin_width",
+            "not both",
+        ),
+        (measured(json!({ "bins": 0 })), "bins", "1 to 100"),
+        (measured(json!({ "bins": 3.5 })), "bins", "1 to 100"),
+        (
+            measured(json!({ "value_axis": { "min": -5 } })),
+            "value_axis",
+            "counts from zero",
+        ),
+        (measured(json!({ "bins": 101 })), "bins", "1 to 100"),
+        (
+            measured(json!({ "bin_width": 0 })),
+            "bin_width",
+            "above zero",
+        ),
+        (
+            measured(json!({ "bin_width": 1e-3 })),
+            "bin_width",
+            "0.05 wide",
+        ),
+        (measured(json!({ "labels": ["a"] })), "labels", "no labels"),
+        (
+            measured(json!({ "series": [{ "values": [null] }] })),
+            "series",
+            "at least one value",
+        ),
+        (
+            measured(json!({ "series": [{ "values": [1] }, { "values": [1] }] })),
+            "series",
+            "one series",
+        ),
+        (
+            measured(json!({ "label_axis": { "step": 1 } })),
+            "label_axis",
+            "follow",
+        ),
+        (
+            measured(json!({ "value_axis": { "min": 1 } })),
+            "value_axis",
+            "zero",
+        ),
+        (measured(json!({ "stacked": true })), "stacked", "stacked"),
+        (chart("column", json!({ "bins": 3 })), "bins", "histogram"),
+        (chart("box-plot", json!({})), "series", "samples"),
+        (
+            chart("box-plot", json!({ "series": [{ "samples": [[1]] }] })),
+            "series",
+            "1 lists",
+        ),
+        (
+            chart(
+                "box-plot",
+                json!({ "series": [{ "samples": [[], [null], []] }] }),
+            ),
+            "series",
+            "at least one value",
+        ),
+        (
+            chart(
+                "box-plot",
+                json!({ "series": [{ "samples": [[1], [1e16], []] }] }),
+            ),
+            "series",
+            "too large",
+        ),
+        (
+            chart(
+                "column",
+                json!({ "series": [{ "values": [1, 2, 3], "samples": [[1]] }] }),
+            ),
+            "series",
+            "box-plot",
+        ),
         (
             chart("line", json!({ "format": "euro" })),
             "format",
@@ -274,7 +450,16 @@ fn charts_are_described_and_fit_archives() {
 #[test]
 fn odd_numbers_and_sizes_do_no_harm() {
     let started = Instant::now();
-    let kinds = ["column", "bar", "line", "area", "pie", "donut"];
+    let kinds = [
+        "column",
+        "bar",
+        "line",
+        "area",
+        "pie",
+        "donut",
+        "histogram",
+        "box-plot",
+    ];
     let numbers = [
         json!([0, 0, 0]),
         json!([1e15, 1e-15, 1]),
@@ -301,6 +486,13 @@ fn odd_numbers_and_sizes_do_no_harm() {
                 ] {
                     let mut c = chart(kind, more);
                     c["series"] = json!([{ "name": "a name", "values": values }]);
+                    if kind == "histogram" {
+                        c["labels"] = json!([]);
+                    }
+                    if kind == "box-plot" {
+                        let twice = [values.as_array().unwrap().as_slice(); 2].concat();
+                        c["series"] = json!([{ "samples": [twice, values, []] }]);
+                    }
                     c["width"] = width.into();
                     c["height"] = height.into();
                     let json = document(c);

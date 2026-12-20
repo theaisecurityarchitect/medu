@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use super::flow::{layout_flow, layout_inline_block};
 use super::{Engine, Error, Regions, Result};
-use crate::frame::{ArtifactKind, Frame, Item, Role, Shape, Tag};
+use crate::decode::{Blank, Lean};
+use crate::frame::{Area, ArtifactKind, Frame, Item, Role, Shape, Tag};
 use crate::geom::{Abs, Point, Sides, Size, Sizing, Stroke};
 use crate::model::{Heads, Node};
 use crate::paint::Paint;
@@ -27,6 +28,17 @@ pub enum Body<'a> {
     Empty,
 }
 
+/// The lines a cell has of its own: nothing if it says nothing, and within
+/// that `None` if there is to be none.
+pub type OwnLines = Sides<Option<Option<Stroke>>>;
+
+impl Blank for OwnLines {
+    fn blank() -> &'static Self {
+        static NOTHING: std::sync::OnceLock<OwnLines> = std::sync::OnceLock::new();
+        NOTHING.get_or_init(Self::default)
+    }
+}
+
 /// A cell with its place in the grid.
 pub struct GCell<'a> {
     /// Column of the left edge.
@@ -46,7 +58,7 @@ pub struct GCell<'a> {
     /// Background.
     pub fill: Option<Paint>,
     /// Lines the cell sets itself; `None` leaves the grid's line.
-    pub stroke: Sides<Option<Option<Stroke>>>,
+    pub stroke: Lean<OwnLines>,
     /// Whether the content may continue in the next region.
     pub breakable: bool,
     /// What the cell is a heading of, in a table.
@@ -146,6 +158,16 @@ pub struct GridInput<'a> {
     /// The number of the table in the document, under which the widths of its
     /// cells are remembered; 0 for grids made during layout.
     pub serial: u32,
+}
+
+impl GridInput<'_> {
+    /// Whether a row can be shown again on further pages.
+    fn repeats(&self, row: usize) -> bool {
+        let heading = self.headers.partition_point(|h| h.end <= row);
+        row < self.header_rows
+            || row >= self.rows - self.footer_rows.min(self.rows)
+            || self.headers.get(heading).is_some_and(|h| h.start <= row)
+    }
 }
 
 /// The most cells a grid may have.
@@ -921,12 +943,19 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 }
                 let inset = cell.inset;
                 let valign = cell.style.valign.factor();
-                let f = self.cell_frame(engine, ci)?.clone();
+                self.cell_frame(engine, ci)?;
+                // What cannot be repeated on another page is not kept.
+                let f = if g.repeats(p.row) {
+                    self.frames[ci].clone()
+                } else {
+                    self.frames[ci].take()
+                };
+                let f = f.unwrap_or_default();
                 let free = (h - inset.vertical() - f.size.h).max(0.0);
                 content.push((
                     Point::new(pos.x + inset.left, pos.y + inset.top + free * valign),
                     f,
-                    self.tags(ci, engine.says_words),
+                    self.tags(ci, engine.says_words, self.done[p.row]),
                 ));
             }
         }
@@ -956,7 +985,8 @@ impl<'a, 'g> Layouter<'a, 'g> {
             content.push((
                 Point::new(x + cell.inset.left, y + cell.inset.top),
                 f,
-                self.tags(ci, engine.says_words),
+                // A row that goes on is not one that is shown again.
+                self.tags(ci, engine.says_words, false),
             ));
         }
 
@@ -987,8 +1017,48 @@ impl<'a, 'g> Layouter<'a, 'g> {
         }
     }
 
-    /// The elements a cell stands in.
-    fn tags(&self, ci: usize, says_words: bool) -> Vec<Tag> {
+    /// The lines around a cell of a grid: its own, or those of the grid.
+    fn edges(&self, cell: &GCell, columns: usize, rows: usize) -> Sides<Option<Stroke>> {
+        let l = &self.g.lines;
+        let pick = |own: &Option<Option<Stroke>>, at_edge: bool, outer, inner| {
+            let usual: &Option<Stroke> = if at_edge { outer } else { inner };
+            own.clone().unwrap_or_else(|| usual.clone())
+        };
+        let last = |from: usize, n: usize, of: usize| from + n == of;
+        // Between two cells there is one line, that of the later one.
+        // With space between them each has its own.
+        let none = None;
+        let beside = if self.g.col_gutter > 0.0 {
+            &l.columns
+        } else {
+            &none
+        };
+        let under = if self.g.row_gutter > 0.0 {
+            &l.rows
+        } else {
+            &none
+        };
+        Sides {
+            left: pick(&cell.stroke.left, cell.x == 0, &l.left, &l.columns),
+            top: pick(&cell.stroke.top, cell.y == 0, &l.top, &l.rows),
+            right: pick(
+                &cell.stroke.right,
+                last(cell.x, columns, self.g.cols.len()),
+                &l.right,
+                beside,
+            ),
+            bottom: pick(
+                &cell.stroke.bottom,
+                last(cell.y, rows, self.g.rows),
+                &l.bottom,
+                under,
+            ),
+        }
+    }
+
+    /// The elements a cell stands in. Those of a row that was shown before
+    /// stand in none.
+    fn tags(&self, ci: usize, says_words: bool, again: bool) -> Vec<Tag> {
         let g = self.g;
         let cell = &g.cells[ci];
         let row = self.first_element + 3 + cell.y as u64;
@@ -996,14 +1066,39 @@ impl<'a, 'g> Layouter<'a, 'g> {
         let tag = |id: u64, role: Role| Tag { id, role };
         match g.role {
             GridRole::Layout if says_words => {
-                let none = Sides::splat(None);
-                let inset = cell.inset;
+                if again && g.repeats(cell.y) {
+                    return vec![tag(0, Role::Artifact(ArtifactKind::Page))];
+                }
+                let (columns, rows) = (
+                    cell.colspan.min(g.cols.len() - cell.x),
+                    cell.rowspan.min(g.rows - cell.y),
+                );
                 let round = crate::geom::Corners::splat(0.0);
-                let size = (None, None);
-                crate::frame::Panel::new(cell.fill.as_ref(), &none, round, inset, size)
-                    .map(|p| tag(own, Role::Panel(p.into())))
-                    .into_iter()
-                    .collect()
+                let panel = crate::frame::Panel::new(
+                    cell.fill.as_ref(),
+                    &self.edges(cell, columns, rows),
+                    round,
+                    Sides::splat(0.0),
+                    (None, None),
+                )
+                .map(std::sync::Arc::new);
+                let grid = Area::Grid {
+                    tracks: g.cols.clone(),
+                    gaps: (g.col_gutter, g.row_gutter),
+                    em: g.font_size,
+                    width: g.width,
+                    rtl: g.rtl,
+                };
+                let slot = Area::Slot {
+                    place: Some([cell.x, cell.y, columns, rows]),
+                    align: cell.style.valign,
+                    inset: cell.inset,
+                    panel,
+                };
+                vec![
+                    tag(self.first_element, Role::Area(grid.into())),
+                    tag(own, Role::Area(slot.into())),
+                ]
             }
             GridRole::Layout => Vec::new(),
             GridRole::List | GridRole::Entries => {
@@ -1023,9 +1118,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 } else {
                     (2, Role::Foot)
                 };
-                let heading = g.headers.partition_point(|h| h.end <= cell.y);
-                let heading = g.headers.get(heading).is_some_and(|h| h.start <= cell.y);
-                if self.done[cell.y] && (section != 1 || heading) {
+                if again && g.repeats(cell.y) {
                     return vec![tag(0, Role::Artifact(ArtifactKind::Page))];
                 }
                 let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
