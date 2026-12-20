@@ -172,3 +172,36 @@ fn fields_of_all_page_setups_belong_together() {
     let labels = part(&pdf, "/Nums");
     assert_eq!(labels.matches(" 0 R").count(), 2, "{labels}");
 }
+
+/// A field stands on the page the way the text around it does.
+#[test]
+fn turned_fields_are_turned() {
+    let field = json!({ "type": "field", "name": "a", "value": "1", "width": "3cm" });
+    let made = |angle: f64| {
+        let turn = json!({ "type": "rotate", "angle": angle, "reflow": true, "content": [field] });
+        render(&json!({ "medu": 1, "content": [turn] }))
+    };
+    for (angle, matrix, quarters) in [
+        (
+            90.0,
+            "/Matrix [0.00000 -1.00000 1.00000 0.00000 0 0]",
+            "/R 270",
+        ),
+        (
+            -90.0,
+            "/Matrix [0.00000 1.00000 -1.00000 0.00000 0 0]",
+            "/R 90",
+        ),
+        (180.0, "/Matrix [-1.00000 ", "/R 180"),
+        (30.0, "/Matrix [0.86603 -0.50000 0.50000 0.86603 0 0]", ""),
+        (0.0, "", ""),
+    ] {
+        let pdf = made(angle);
+        let pdf = pdf.replace("-0.00000", "0.00000");
+        assert!(pdf.contains(matrix), "{angle}");
+        assert_eq!(pdf.contains("/Matrix ["), !matrix.is_empty(), "{angle}");
+        let about = part(&pdf, "/T(a)");
+        assert!(about.contains(quarters), "{angle}: {about}");
+        assert_eq!(about.contains("/R "), !quarters.is_empty(), "{about}");
+    }
+}

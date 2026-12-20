@@ -106,7 +106,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Form fields of a foreign PDF are shown on request; those whose look differs from their value are found and reported
 - [x] CSL: styles that refer to another one, gender of ordinals, `line-spacing` and `entry-spacing`, `second-field-align` in the margin
 - [ ] Large and deeply nested documents: less time and less memory
-- [ ] Form fields that stand turned; a picture in a signature
+- [x] Form fields that stand turned; a picture in a signature
 - [x] All pages of a PDF, or some of them, shown one after the other
 - [ ] Charts: histogram and box plot
 - [ ] `medu check` gives the warnings of the layout too

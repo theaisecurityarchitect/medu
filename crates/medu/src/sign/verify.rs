@@ -690,7 +690,7 @@ impl<'d> Answer<'d> {
 }
 
 /// A time in minutes as people write it, in UTC.
-fn written(time: i64) -> String {
+pub(super) fn written(time: i64) -> String {
     let (days, rest) = (time.div_euclid(1440), time.rem_euclid(1440));
     // The days since March 1st of the year 0, in cycles of 400 years.
     let z = days + 719_468;

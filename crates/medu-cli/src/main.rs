@@ -16,7 +16,7 @@ Usage:
   medu invoice <input.json> -o <invoice.xml> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu sign <input.pdf> -o <output.pdf> --key <key.pem> --certificates <chain.pem> [--field <name>]
               [--reason <text>] [--location <text>] [--contact <text>] [--date <2026-01-31T12:00:00Z>]
-              [--time-request <question.tsq>] [--password-file <file>] [--owner-password-file <file>]
+              [--look <look.json or picture>] [--file [name=]<file>]... [--time-request <question.tsq>] [--password-file <file>] [--owner-password-file <file>]
   medu timestamp <signed.pdf> -o <output.pdf> --answer <answer.tsr>
   medu verify <signed.pdf> [--trust <roots.pem>]... [--certificates <more.pem>] [--crl <list.crl>]... [--ocsp <answer.der>]...
               [--date <2026-01-31T12:00:00Z>] [--json] [--version <number> -o <as-signed.pdf>]
@@ -50,7 +50,9 @@ expand prints the document with its data filled in, without setting it.
 invoice writes only the XML of an electronic invoice that the document has as data.
 sign puts a digital signature behind a PDF that medu wrote, in the signature field with
 the name given, in the first one that is free, or without a field if there is none. The
-key and the certificates, that of the signer first, are PEM files. --date is now if not given. With --time-request
+key and the certificates, that of the signer first, are PEM files. --look is what the field
+then shows: a picture, or a document of Medu that gets the size of the field and may name
+{{signer}}, {{date}}, {{reason}}, {{location}} and {{contact}}. --date is now if not given. With --time-request
 it also writes a question for a time service (RFC 3161); timestamp puts the answer that
 you fetched from one into the signature. With --password-file or --owner-password-file the
 signed file is encrypted as well, with the password in that file.
@@ -112,6 +114,7 @@ struct Args {
     certificates: Option<String>,
     signing: medu::sign::Signing,
     time_request: Option<String>,
+    look: Option<String>,
     trust: Vec<String>,
     lists: Vec<String>,
     answers: Vec<String>,
@@ -277,6 +280,7 @@ fn parse_args() -> Result<Args, String> {
         certificates: None,
         signing: medu::sign::Signing::default(),
         time_request: None,
+        look: None,
         trust: Vec::new(),
         lists: Vec::new(),
         answers: Vec::new(),
@@ -370,6 +374,7 @@ fn parse_args() -> Result<Args, String> {
                         .ok_or("--version needs the number of a signature")?,
                 );
             }
+            "--look" => out.look = Some(args.next().ok_or("--look needs a file name")?),
             "--answer" => out.answer = Some(args.next().ok_or("--answer needs a file name")?),
             "--password-file" => {
                 out.password = Some(args.next().ok_or("--password-file needs a file name")?);
@@ -1140,8 +1145,44 @@ fn run() -> Result<ExitCode, String> {
                 allow: None,
             };
             let is_locked = setup.password.is_some() || setup.owner_password.is_some();
+            let look = match &args.look {
+                Some(path) => {
+                    keep(&output, "-o", &[(&args.look, "--look")])?;
+                    Some((path, read_input(path)?))
+                }
+                None => None,
+            };
+            let mut files = load_files(&args.files)?;
+            let fonts = load_fonts(&args.fonts)?;
             let signed = medu::sign::Signer::from_pem(&key, &chain)
                 .and_then(|signer| {
+                    if let Some((path, data)) = look {
+                        let json = if data.trim_ascii_start().starts_with(b"{") {
+                            String::from_utf8(data).map_err(|_| format!("{path} is not UTF-8"))?
+                        } else {
+                            if !files.insert("the look", data) {
+                                return Err(format!("{path} is too large"));
+                            }
+                            serde_json::json!({ "medu": 1, "content": [{
+                                "type": "image", "src": "the look", "alt": "",
+                                "width": "100%", "height": "100%", "fit": "contain"
+                            }] })
+                            .to_string()
+                        };
+                        let input = medu::Input {
+                            json: &json,
+                            data: None,
+                            fonts: &fonts,
+                            files: &files,
+                            limits: &medu::Limits::default(),
+                        };
+                        let (look, warnings) =
+                            medu::sign::draw_look(&pdf, &signer, &about, &input)?;
+                        for w in warnings {
+                            eprintln!("warning: {}", shown(&w));
+                        }
+                        about.look = Some(look);
+                    }
                     if is_locked {
                         medu::sign::sign_encrypted(&pdf, &signer, &about, &setup)
                     } else {

@@ -1123,7 +1123,8 @@ impl Exporter {
                         .or_insert(self.fields.len());
                     let node = self.structure.field(place);
                     self.found_fields.push((corners, self.fields.len(), node));
-                    self.fields.push(field.clone());
+                    let turned = field.turned(ts).map(Arc::new);
+                    self.fields.push(turned.unwrap_or_else(|| field.clone()));
                 }
                 Item::Anchor(_) | Item::Note(_) | Item::Line(..) | Item::Words(_) => {}
             }

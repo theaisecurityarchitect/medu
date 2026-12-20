@@ -451,7 +451,9 @@ Times or Courier, whichever is nearest to the font of the field. Pictures of the
 pages show the fields as they are, and so does a PDF with
 `"pdf": { "flat_fields": true }`, which nobody can fill in any more. Forms go
 together with all standards for archives and with `"ua-1"`. A field that is
-turned keeps its place but stands upright. Programs show fields over everything
+turned with what is around it is shown turned. What somebody types into it later
+is turned by quarters only, and some programs, such as Preview on a Mac, set it
+upright all the same. Programs show fields over everything
 else on the page, whatever lies on top in the document. Where a field is cut
 off by a block, it is therefore only drawn, and a warning says so. A signature in a header or footer can be signed on the first
 page it stands on; on the others it is drawn. The value of a `password` cannot be
@@ -1596,9 +1598,26 @@ medu sign contract.pdf -o signed.pdf --key key.pem --certificates chain.pem \
 From Rust it is `medu::sign::sign`. The document only says where there is room
 for it, with a `field` of the kind `signature`; without one the signature is in
 the file, but nowhere on the page. Several people sign one after the other, each
-the file as they got it, and the earlier signatures stay good. Medu draws no
-picture of a signature: what stands in the field is what the document puts there,
-and programs show who signed in a list of their own.
+the file as they got it, and the earlier signatures stay good. Programs show who
+signed in a list of their own.
+
+The field shows what the document puts there, unless you say what it should look
+like once it is signed. `--look` takes a picture, such as a scan of a signature,
+or a document of its own:
+
+```jsonc
+{ "medu": 1, "size": 7, "content": [
+  "Signed by {{signer}}", "{{date}}", "{{reason}}"
+] }
+```
+
+It gets the size of the field as its page, has no margins unless it sets some,
+and has to fit on that one page. The placeholders `signer` (the name in the
+certificate), `date`, `reason`, `location` and `contact` say what the signature
+says. `--file` hands over pictures that it names. The look is put over what the
+document shows in the field, and is covered by the signature. It proves nothing:
+anybody can draw a picture of a signature, so look at it with `medu verify`. In
+Rust it is `medu::sign::draw_look`, whose result goes into `look` of `Signing`.
 
 The key is RSA with at least 2048 bits, or one of the curves P-256 and P-384, as
 PEM without a password. The certificates are PEM too: that of the signer first,

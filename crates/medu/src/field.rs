@@ -363,9 +363,22 @@ pub struct Placed {
     pub ground: Option<crate::geom::Color>,
     /// See there.
     pub border: Option<(crate::geom::Color, f64)>,
+    /// How it is turned on the page: where a step to the right and one down
+    /// lead to. `None` if it stands upright.
+    pub turn: Option<[f64; 4]>,
 }
 
 impl Placed {
+    /// The same field as it stands on a page, if it is turned there.
+    pub fn turned(&self, ts: Transform) -> Option<Self> {
+        let turn = [ts.sx, ts.ky, ts.kx, ts.sy];
+        let is_upright = ts.ky.abs() < 1e-6 && ts.kx.abs() < 1e-6 && ts.sx > 0.0;
+        (!is_upright).then(|| Self {
+            turn: Some(turn),
+            ..self.clone()
+        })
+    }
+
     /// The corners of its place on the page.
     pub fn corners(&self, ts: Transform) -> [Point; 4] {
         let Size { w, h } = self.size;

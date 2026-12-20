@@ -118,6 +118,7 @@ pub fn layout_field(
         align: st.align,
         ground: fill.as_ref().map(Paint::color),
         border: stroke.as_ref().map(|s| (s.paint.color(), s.thickness)),
+        turn: None,
     };
     let mut frame = Frame::new(size);
     frame.push(Point::ZERO, Item::Field(Arc::new(placed)));
