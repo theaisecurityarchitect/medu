@@ -8,6 +8,11 @@
 //! never uses the network: it writes the question for a time service, and puts
 //! the answer that somebody fetched into the signature.
 
+mod verify;
+mod x509;
+
+pub use verify::{Checked, Status, Trust, Verdict, verify};
+
 use std::collections::HashSet;
 
 use p256::ecdsa::signature::hazmat::PrehashSigner;

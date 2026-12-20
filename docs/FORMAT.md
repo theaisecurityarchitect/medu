@@ -1585,7 +1585,7 @@ and programs show who signed in a list of their own.
 The key is RSA with at least 2048 bits, or one of the curves P-256 and P-384, as
 PEM without a password. The certificates are PEM too: that of the signer first,
 then those of the offices that vouch for it. Whether others trust them is for
-their programs to say. The signature follows PAdES (level B-B) and goes together
+them to say; `medu verify`, further below, does it for you. The signature follows PAdES (level B-B) and goes together
 with all standards for archives and with `"ua-1"`. Its time is that of the
 computer, or `--date`. Only files can be signed that are just as Medu wrote them,
 not ones that another program saved anew, and none that are encrypted: Medu has
@@ -1616,6 +1616,43 @@ A file that is to be signed and encrypted gets both in one step:
 `--owner-password-file` one with that of the owner. The document is rendered
 without `encryption` for this. Nobody else can sign such a file afterwards. In
 Rust it is `medu::sign::sign_encrypted`.
+
+#### Looking at signatures
+
+`medu verify` looks at the signatures of a PDF, also of one that another program
+wrote or that is encrypted:
+
+```sh
+medu verify signed.pdf --trust roots.pem --crl office.crl --crl root.crl
+```
+
+For each signature it says whether what it covers is as it was signed, who signed
+it and who gave out the certificate, whether that can be trusted, whether a
+certificate was withdrawn, when it was signed, and whether something was added to
+the file later. `--json` gives the same for programs. The exit status is 0 only if
+all signatures are good and the last one covers the whole file.
+
+Medu trusts nobody by itself and fetches nothing. You say whom to trust with
+`--trust`: the certificates of offices, or of single persons, as PEM or DER.
+`--certificates` hands over more that may be needed on the way to one of them.
+`--crl` takes a list of withdrawn certificates and `--ocsp` the answer of an
+office about one; with any of them, this has to be known for each certificate on
+the way, and without them the signature can be good while it says "not known".
+What counts is the time that a trusted time service proves, or else now, or
+`--date`. The time that only the signer names is shown as such.
+
+If something was added after a signature, look at the file as it was signed:
+`--version 1 -o as-signed.pdf` writes it. Signatures of others that were added
+later are fine, since each of them vouches for all before it. A mark that a time
+service put on the whole file vouches for nothing but the time, so a file with
+additions that only such a mark covers is not good, although some programs add
+certificates to a file in this way.
+
+Read are signatures with SHA-256, SHA-384 and SHA-512 by RSA (also PSS) with 2048
+bits or more, and by the curves P-256 and P-384. Older kinds count as not good,
+and other curves are not read. A rule in a certificate that Medu does not know,
+such as one that limits the names an office may vouch for, is never passed over:
+that certificate does not count. In Rust it is `medu::sign::verify` with a `Trust`.
 
 ### Attachments
 
