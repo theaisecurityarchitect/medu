@@ -1,0 +1,37 @@
+{
+ "medu": 1,
+ "content": [
+  [
+   "Name ",
+   {
+    "type": "field",
+    "name": "name",
+    "description": "Name"
+   }
+  ],
+  [
+   "Country ",
+   {
+    "type": "field",
+    "name": "country",
+    "kind": "choice",
+    "options": [
+     "Germany",
+     "Austria",
+     "Switzerland"
+    ],
+    "value": "Germany",
+    "description": "Country"
+   }
+  ],
+  [
+   {
+    "type": "field",
+    "name": "newsletter",
+    "kind": "checkbox",
+    "description": "Newsletter"
+   },
+   " Newsletter"
+  ]
+ ]
+}

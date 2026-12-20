@@ -1,0 +1,230 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10.5pt",
+  "info": { "title": "{{words.minutes}}: {{meeting.title}}", "author": "{{company.legal}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "x": "2.3cm", "top": "2.8cm", "bottom": "2.5cm" },
+    "header": [
+      {
+        "type": "grid",
+        "columns": ["1fr", "auto"],
+        "size": "8.5pt",
+        "color": "#5b6470",
+        "rows": [["{{words.minutes}}", "{{company.legal}}"]]
+      },
+      { "type": "line", "stroke": "0.5pt + #c8ced6", "above": "4pt" }
+    ],
+    "footer": [
+      {
+        "type": "paragraph",
+        "align": "center",
+        "size": "8.5pt",
+        "color": "#5b6470",
+        "text": ["{{words.page}} ", {"type": "page-number"}, " {{words.of}} ", {"type": "page-count"}]
+      }
+    ]
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" },
+    "heading": { "numbering": "1", "below": "9pt", "size": "12.5pt", "color": "{{company.color}}" }
+  },
+  "data": {
+    "company": {
+      "name": "Nordlicht Software",
+      "legal": "Nordlicht Software GmbH",
+      "tagline": "Software für den Mittelstand",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "Hafenstraße 12",
+      "postcode": "20457",
+      "city": "Hamburg",
+      "country": "DE",
+      "phone": "+49 40 1234567",
+      "email": "post@nordlicht.example",
+      "web": "nordlicht.example",
+      "bank": "Förde Bank",
+      "iban": "DE89 3704 0044 0532 0130 00",
+      "bic": "COBADEFFXXX",
+      "vat_id": "DE123456789",
+      "register": "Amtsgericht Hamburg, HRB 123456",
+      "management": "Jonas Petersen"
+    },
+    "meeting": {
+      "title": "Projekt Kassensystem, zweite Sitzung",
+      "date": "2026-12-17",
+      "time": "10:00–11:30 Uhr",
+      "place": "Besprechungsraum Elbe",
+      "chair": "Jonas Petersen",
+      "keeper": "Aylin Demir",
+      "present": ["Jonas Petersen", "Aylin Demir", "Marlene Überbacher", "Tom Wieland"],
+      "absent": ["Kim Lindner"],
+      "topics": [
+        {
+          "title": "Stand der Umstellung",
+          "notes": [
+            "Die Filiale Nord arbeitet seit dem 1. Dezember mit dem neuen System. Es gab zwei kleinere Störungen, beide sind behoben."
+          ],
+          "decision": "Die Filiale Süd folgt am 16. Januar."
+        },
+        {
+          "title": "Schulung",
+          "notes": [
+            "Zwölf Mitarbeitende haben teilgenommen. Gewünscht wird eine kurze Anleitung zum Aushängen."
+          ],
+          "decision": ""
+        },
+        {
+          "title": "Kosten",
+          "notes": ["Das Budget ist zu 72 % ausgeschöpft und reicht nach jetzigem Stand aus."],
+          "decision": "Ein dritter Drucker wird bestellt."
+        }
+      ],
+      "tasks": [
+        { "what": "Anleitung zum Aushängen schreiben", "who": "Aylin Demir", "until": "2027-01-08" },
+        { "what": "Drucker bestellen", "who": "Tom Wieland", "until": "2026-12-22" },
+        {
+          "what": "Termin für die Filiale Süd bestätigen",
+          "who": "Marlene Überbacher",
+          "until": "2027-01-05"
+        }
+      ],
+      "next": "14. Januar 2027, 10:00 Uhr"
+    },
+    "words": {
+      "page": "Seite",
+      "of": "von",
+      "minutes": "Protokoll",
+      "date": "Datum",
+      "place": "Ort",
+      "chair": "Leitung",
+      "keeper": "Protokoll",
+      "present": "Anwesend",
+      "absent": "Entschuldigt",
+      "decision": "Beschluss",
+      "tasks": "Aufgaben",
+      "what": "Aufgabe",
+      "who": "Wer",
+      "until": "Bis",
+      "next": "Nächste Sitzung"
+    }
+  },
+  "content": [
+    {
+      "type": "title",
+      "text": "{{meeting.title}}",
+      "size": "20pt",
+      "color": "{{company.color}}",
+      "below": "12pt"
+    },
+    {
+      "type": "block",
+      "fill": "#f4f6f8",
+      "inset": "10pt",
+      "radius": "3pt",
+      "below": "16pt",
+      "content": [
+        {
+          "type": "grid",
+          "columns": ["auto", "1fr", "auto", "1fr"],
+          "column-gutter": "12pt",
+          "row-gutter": "7pt",
+          "rows": [
+            [
+              { "type": "paragraph", "style": "label", "text": "{{words.date}}" },
+              "{{meeting.date | date}}, {{meeting.time}}",
+              { "type": "paragraph", "style": "label", "text": "{{words.chair}}" },
+              "{{meeting.chair}}"
+            ],
+            [
+              { "type": "paragraph", "style": "label", "text": "{{words.place}}" },
+              "{{meeting.place}}",
+              { "type": "paragraph", "style": "label", "text": "{{words.keeper}}" },
+              "{{meeting.keeper}}"
+            ],
+            [
+              { "type": "paragraph", "style": "label", "text": "{{words.present}}" },
+              { "type": "cell", "colspan": 3, "content": "{{join(meeting.present, ', ')}}" }
+            ],
+            {
+              "type": "if",
+              "test": "meeting.absent",
+              "content": [
+                [
+                  { "type": "paragraph", "style": "label", "text": "{{words.absent}}" },
+                  { "type": "cell", "colspan": 3, "content": "{{join(meeting.absent, ', ')}}" }
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "each",
+      "in": "meeting.topics",
+      "as": "t",
+      "content": [
+        { "type": "heading", "text": "{{t.title}}" },
+        {
+          "type": "if",
+          "test": "t.notes",
+          "content": [{"type": "each", "in": "t.notes", "as": "n", "content": ["{{n}}"]}]
+        },
+        {
+          "type": "if",
+          "test": "t.decision",
+          "content": [
+            {
+              "type": "block",
+              "inset": { "left": "10pt", "y": "3pt" },
+              "stroke": { "left": "2pt + {{company.color}}" },
+              "breakable": false,
+              "content": [[{"type": "strong", "text": "{{words.decision}}: "}, "{{t.decision}}"]]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "if",
+      "test": "meeting.tasks",
+      "content": [
+        { "type": "heading", "text": "{{words.tasks}}" },
+        {
+          "type": "table",
+          "columns": ["1fr", "auto", "auto"],
+          "stroke": {
+            "top": "none",
+            "rows": "0.5pt + #c8ced6",
+            "header": "0.8pt + {{company.color}}",
+            "bottom": "none"
+          },
+          "header": [["{{words.what}}", "{{words.who}}", "{{words.until}}"]],
+          "rows": [
+            {
+              "type": "each",
+              "in": "meeting.tasks",
+              "as": "t",
+              "content": [["{{t.what}}", "{{t.who}}", "{{t.until | default:'' | date:short}}"]]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "if",
+      "test": "meeting.next",
+      "content": [
+        {
+          "type": "paragraph",
+          "above": "16pt",
+          "text": [{"type": "strong", "text": "{{words.next}}: "}, "{{meeting.next}}"]
+        }
+      ]
+    }
+  ]
+}

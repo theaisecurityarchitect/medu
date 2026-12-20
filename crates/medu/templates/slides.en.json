@@ -1,0 +1,175 @@
+{
+  "medu": 1,
+  "lang": "en-GB",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "20pt",
+  "info": { "title": "{{talk.title}}", "author": "{{talk.speaker}}" },
+  "page": {
+    "width": "33.867cm",
+    "height": "19.05cm",
+    "margin": { "x": "2.2cm", "top": "1.8cm", "bottom": "2cm" },
+    "fill": "{{company.color}}"
+  },
+  "styles": {
+    "heading": { "size": "32pt", "color": "{{company.color}}", "below": "0.9cm" },
+    "quiet": { "size": "16pt", "color": "#5b6470" },
+    "list": { "spacing": "14pt" }
+  },
+  "data": {
+    "company": { "name": "Northlight Software", "color": "#0b4f6c", "logo": "" },
+    "talk": {
+      "title": "Tills that do the thinking",
+      "subtitle": "What changed in two shops",
+      "speaker": "Jonah Peters",
+      "date": "2026-12-18"
+    }
+  },
+  "components": {
+    "opening": {
+      "params": {},
+      "content": [
+        {
+          "type": "pad",
+          "padding": { "right": "4cm" },
+          "content": [
+            {
+              "type": "block",
+              "color": "#ffffff",
+              "content": [
+                { "type": "space", "amount": "3.8cm" },
+                {
+                  "type": "title",
+                  "text": "{{talk.title}}",
+                  "size": "54pt",
+                  "align": "left",
+                  "color": "#ffffff"
+                },
+                { "type": "paragraph", "size": "24pt", "above": "18pt", "text": "{{talk.subtitle}}" },
+                {
+                  "type": "paragraph",
+                  "size": "16pt",
+                  "above": "3.2cm",
+                  "text": "{{talk.speaker}} · {{talk.date | date}}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "slide": {
+      "params": { "title": "", "body": "" },
+      "content": [{"type": "pagebreak", "weak": true}, {"type": "heading", "text": "{{title}}"}, "{{body}}"]
+    },
+    "two": {
+      "params": { "left": "", "right": "" },
+      "content": [
+        {
+          "type": "grid",
+          "columns": ["1fr", "1fr"],
+          "column-gutter": "1.6cm",
+          "rows": [["{{left}}", "{{right}}"]]
+        }
+      ]
+    },
+    "big-number": {
+      "params": { "value": "", "what": "" },
+      "content": [
+        {
+          "type": "paragraph",
+          "size": "72pt",
+          "weight": "bold",
+          "color": "{{company.color}}",
+          "text": "{{value}}"
+        },
+        { "type": "paragraph", "style": "quiet", "above": "20pt", "text": "{{what}}" }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "opening" },
+    {
+      "type": "pagebreak",
+      "number": 2,
+      "page": {
+        "fill": null,
+        "footer": [
+          {
+            "type": "grid",
+            "columns": ["1fr", "auto"],
+            "size": "11pt",
+            "color": "#5b6470",
+            "rows": [["{{talk.title}} · {{talk.speaker}}", [[{"type": "page-number"}]]]]
+          }
+        ]
+      }
+    },
+    {
+      "type": "use",
+      "component": "slide",
+      "with": {
+        "title": "What this is about",
+        "body": [
+          {
+            "type": "list",
+            "items": [
+              "Two shops, twelve people, one weekend",
+              "Orders from the web go straight to the till",
+              "All numbers at a glance in the evening"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "use",
+      "component": "slide",
+      "with": {
+        "title": "The result",
+        "body": [
+          {
+            "type": "use",
+            "component": "two",
+            "with": {
+              "left": [
+                {
+                  "type": "use",
+                  "component": "big-number",
+                  "with": { "value": "−40%", "what": "waiting time at the counter in the first week" }
+                }
+              ],
+              "right": [
+                {
+                  "type": "chart",
+                  "kind": "column",
+                  "height": "10cm",
+                  "labels": ["Before", "After"],
+                  "show-values": true,
+                  "legend": "none",
+                  "series": [
+                    { "name": "Waiting time in minutes", "color": "{{company.color}}", "values": [4.5, 2.7] }
+                  ],
+                  "alt": "The waiting time fell from 4.5 to 2.7 minutes."
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "use",
+      "component": "slide",
+      "with": {
+        "title": "What comes next",
+        "body": [
+          {
+            "type": "enum",
+            "numbering": "1.",
+            "items": ["South shop in January", "Vouchers in February", "Evaluation in March"]
+          }
+        ]
+      }
+    }
+  ]
+}

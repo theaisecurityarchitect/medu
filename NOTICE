@@ -1,0 +1,38 @@
+Medu
+Copyright the Medu authors. Licensed under MIT or Apache-2.0.
+
+Parts of Medu follow the design of Typst (https://github.com/typst/typst),
+Copyright 2019-2025 the Typst authors, licensed under the Apache License,
+Version 2.0. So that both systems set the same text the same way, these parts
+were written after Typst's source and keep its constants and order of steps:
+
+- crates/medu/src/layout/inline.rs: the cost model of line breaking, the
+  justification of lines and the amounts of hanging punctuation, after
+  typst-layout `inline/linebreak.rs` and `inline/line.rs`.
+  The lines along a text and their gaps follow `inline/deco.rs`, and where web
+  addresses break follows `inline/linebreak.rs`.
+- crates/medu/src/layout/cjk.rs: which signs and marks of Chinese and Japanese
+  text count as what, after typst-layout `inline/shaping.rs`.
+- crates/medu/src/layout/flow.rs: how spacing between blocks collapses and
+  how widows and orphans are avoided, after typst-layout `flow/collect.rs`
+  and `flow/distribute.rs`.
+- crates/medu/src/layout/grid.rs: how automatic columns shrink to a fair
+  share, after typst-layout `grid/layouter.rs`.
+- crates/medu/src/layout/math.rs: how formulas are put together from the
+  measures of the font, after typst-layout `math/`.
+- crates/medu/src/words.txt: the words for "Figure", "Contents" and the like in
+  most languages, after typst-library `translations/`.
+- crates/medu/src/numbering.rs: the numbering patterns, after typst-library
+  `model/numbering.rs`.
+
+Where words of Thai, Lao, Khmer and Burmese end is found with the models of
+ICU4X (icu_segmenter, Unicode License v3), in crates/medu/src/layout/words.rs.
+
+Diagrams are drawn by the sister project Iteru, which has a NOTICE of its own.
+
+Pages of PDF files are read with hayro (Apache-2.0 or MIT), which brings along
+fonts from PDFium (Copyright 2014 PDFium Authors and Foxit Software Inc.,
+BSD licence, crates/medu/fonts/LICENSE-FoxitFonts.txt) and tables of letters
+from Adobe (BSD licence, crates/medu/fonts/LICENSE-AdobeCMaps.txt).
+
+The bundled fonts have their own licences; see crates/medu/fonts/README.md.

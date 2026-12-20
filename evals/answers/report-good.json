@@ -1,0 +1,47 @@
+{
+ "medu": 1,
+ "page": {
+  "numbering": "1"
+ },
+ "content": [
+  {
+   "type": "outline",
+   "title": "Contents"
+  },
+  {
+   "type": "heading",
+   "text": "Sales"
+  },
+  {
+   "type": "chart",
+   "kind": "column",
+   "labels": [
+    "Q1",
+    "Q2",
+    "Q3",
+    "Q4"
+   ],
+   "series": [
+    {
+     "name": "Sales",
+     "values": [
+      120,
+      150,
+      90,
+      180
+     ]
+    }
+   ]
+  },
+  {
+   "type": "heading",
+   "text": "Costs"
+  },
+  "They are lower.",
+  {
+   "type": "heading",
+   "text": "Outlook"
+  },
+  "It is good."
+ ]
+}

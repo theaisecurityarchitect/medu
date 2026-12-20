@@ -1,0 +1,268 @@
+{
+  "medu": 1,
+  "lang": "en-GB",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10.5pt",
+  "justify": true,
+  "info": { "title": "{{report.title}}", "author": "{{company.legal}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "x": "2.5cm", "top": "3cm", "bottom": "2.6cm" },
+    "fill": "{{company.color}}"
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" },
+    "heading": { "numbering": "1.1", "color": "{{company.color}}" },
+    "heading1": { "size": "18pt", "below": "12pt" },
+    "heading2": { "size": "12.5pt", "below": "8pt" },
+    "figure": { "justify": false }
+  },
+  "data": {
+    "company": {
+      "name": "Northlight Software",
+      "legal": "Northlight Software Ltd",
+      "tagline": "Software for growing companies",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "12 Harbour Road",
+      "postcode": "BS1 4RN",
+      "city": "Bristol",
+      "country": "GB",
+      "phone": "+44 117 496 0000",
+      "email": "post@northlight.example",
+      "web": "northlight.example",
+      "bank": "Severn Bank",
+      "iban": "GB82 WEST 1234 5698 7654 32",
+      "bic": "WESTGB22XXX",
+      "vat_id": "GB123456789",
+      "register": "Company No. 01234567",
+      "management": "Jonah Peters"
+    },
+    "report": { "title": "Annual Report 2026", "subtitle": "Growth with care", "date": "2027-02-15" },
+    "figures": [
+      { "value": "+18%", "what": "revenue compared with 2025" },
+      { "value": "412", "what": "clients with a maintenance contract" },
+      { "value": "97%", "what": "of enquiries solved on the same day" }
+    ],
+    "quarters": [
+      { "name": "Q1", "before": 410000, "revenue": 468000 },
+      { "name": "Q2", "before": 455000, "revenue": 531000 },
+      { "name": "Q3", "before": 440000, "revenue": 528000 },
+      { "name": "Q4", "before": 495000, "revenue": 597000 }
+    ],
+    "words": { "quarter": "Quarter", "before": "2025", "now": "2026", "sum": "Total" }
+  },
+  "let": { "revenue": "sum(quarters.*.revenue)", "before": "sum(quarters.*.before)" },
+  "components": {
+    "note": {
+      "params": { "title": "", "body": "" },
+      "content": [
+        {
+          "type": "block",
+          "fill": "#f4f6f8",
+          "inset": "10pt",
+          "stroke": { "left": "2pt + {{company.color}}" },
+          "breakable": false,
+          "content": [
+            { "type": "paragraph", "weight": "bold", "color": "{{company.color}}", "text": "{{title}}" },
+            "{{body}}"
+          ]
+        }
+      ]
+    },
+    "cover": {
+      "params": {},
+      "content": [
+        {
+          "type": "block",
+          "color": "#ffffff",
+          "justify": false,
+          "content": [
+            {
+              "type": "if",
+              "test": "company.logo",
+              "content": [
+                { "type": "image", "src": "{{company.logo}}", "height": "1.6cm", "alt": "{{company.name}}" }
+              ],
+              "else": [{"type": "paragraph", "size": "16pt", "weight": "bold", "text": "{{company.name}}"}]
+            },
+            { "type": "space", "amount": "7.5cm" },
+            {
+              "type": "title",
+              "text": "{{report.title}}",
+              "size": "38pt",
+              "align": "left",
+              "color": "#ffffff"
+            },
+            { "type": "line", "length": "3cm", "stroke": "2pt + #ffffff", "above": "14pt", "below": "14pt" },
+            { "type": "paragraph", "size": "16pt", "text": "{{report.subtitle}}" },
+            { "type": "space", "amount": "6.5cm" },
+            { "type": "paragraph", "size": "11pt", "text": "{{company.legal}} · {{report.date | date}}" }
+          ]
+        }
+      ]
+    },
+    "key-figures": {
+      "params": {},
+      "content": [
+        {
+          "type": "grid",
+          "columns": ["1fr", "1fr", "1fr"],
+          "column-gutter": "10pt",
+          "justify": false,
+          "rows": [
+            [
+              {
+                "type": "each",
+                "in": "figures",
+                "as": "f",
+                "content": [
+                  {
+                    "type": "cell",
+                    "inset": "12pt",
+                    "fill": "#f4f6f8",
+                    "content": [
+                      {
+                        "type": "paragraph",
+                        "size": "22pt",
+                        "weight": "bold",
+                        "color": "{{company.color}}",
+                        "text": "{{f.value}}"
+                      },
+                      { "type": "paragraph", "style": "fine", "above": "5pt", "text": "{{f.what}}" }
+                    ]
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "cover" },
+    {
+      "type": "pagebreak",
+      "number": 1,
+      "page": {
+        "fill": null,
+        "numbering": "1",
+        "header": [
+          {
+            "type": "grid",
+            "columns": ["1fr", "auto"],
+            "size": "8.5pt",
+            "color": "#5b6470",
+            "rows": [["{{company.legal}}", "{{report.title}}"]]
+          },
+          { "type": "line", "stroke": "0.5pt + #c8ced6", "above": "4pt" }
+        ]
+      }
+    },
+    { "type": "outline" },
+    { "type": "pagebreak" },
+    { "type": "heading", "text": "Overview" },
+    "2026 was a year of growth for us. Revenue rose in every quarter, and never before have so many businesses trusted us with the care of their systems.",
+    { "type": "use", "component": "key-figures" },
+    {
+      "type": "use",
+      "component": "note",
+      "with": {
+        "title": "Outlook",
+        "body": "For 2027 we expect growth of 10 to 12 per cent, based on the contracts already signed."
+      }
+    },
+    { "type": "heading", "text": "Revenue" },
+    [
+      "Revenue came to {{revenue | currency:GBP:0}} after {{before | currency:GBP:0}} the year before. ",
+      { "type": "ref", "to": "chart" },
+      " shows how it developed, ",
+      { "type": "ref", "to": "table" },
+      " the numbers behind it."
+    ],
+    {
+      "type": "figure",
+      "label": "chart",
+      "caption": "Revenue by quarter",
+      "content": [
+        {
+          "type": "chart",
+          "kind": "column",
+          "height": "4.8cm",
+          "labels": [{"type": "each", "in": "quarters", "as": "q", "content": ["{{q.name}}"]}],
+          "series": [
+            {
+              "name": "{{words.before}}",
+              "color": "#b9c4cf",
+              "values": [{"type": "each", "in": "quarters", "as": "q", "content": ["{{q.before}}"]}]
+            },
+            {
+              "name": "{{words.now}}",
+              "color": "{{company.color}}",
+              "values": [{"type": "each", "in": "quarters", "as": "q", "content": ["{{q.revenue}}"]}]
+            }
+          ],
+          "format": "currency:GBP:0"
+        }
+      ]
+    },
+    {
+      "type": "figure",
+      "label": "table",
+      "caption": "Revenue in figures",
+      "content": [
+        {
+          "type": "table",
+          "columns": ["1fr", "auto", "auto", "auto"],
+          "column-align": ["left", "right"],
+          "stroke": { "rows": "0.5pt + #c8ced6" },
+          "header": [["{{words.quarter}}", "{{words.before}}", "{{words.now}}", "±"]],
+          "rows": [
+            {
+              "type": "each",
+              "in": "quarters",
+              "as": "q",
+              "content": [
+                [
+                  "{{q.name}}",
+                  "{{q.before | currency:GBP:0}}",
+                  "{{q.revenue | currency:GBP:0}}",
+                  [
+                    {
+                      "type": "if",
+                      "test": "q.before",
+                      "content": ["{{q.revenue / q.before - 1 | percent:1}}"],
+                      "else": ["–"]
+                    }
+                  ]
+                ]
+              ]
+            }
+          ],
+          "footer": [
+            [
+              "{{words.sum}}",
+              "{{before | currency:GBP:0}}",
+              "{{revenue | currency:GBP:0}}",
+              [
+                {
+                  "type": "if",
+                  "test": "before",
+                  "content": ["{{revenue / before - 1 | percent:1}}"],
+                  "else": ["–"]
+                }
+              ]
+            ]
+          ]
+        }
+      ]
+    },
+    { "type": "heading", "text": "Clients" },
+    { "type": "heading", "level": 2, "text": "Maintenance" },
+    "Maintenance contracts are the basis of our work. They keep the systems of our clients running and make our income predictable.",
+    { "type": "heading", "level": 2, "text": "New trades" },
+    "Besides bakeries and cafés we are winning more and more workshops and farm shops."
+  ]
+}

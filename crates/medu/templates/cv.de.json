@@ -1,0 +1,330 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{font | default:'Libertinus Serif'}}",
+  "size": "10pt",
+  "info": { "title": "{{words.cv}} {{person.name}}", "author": "{{person.name}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "left": "7.6cm", "right": "1.6cm", "y": "1.6cm" },
+    "background": [
+      {
+        "type": "place",
+        "align": "top left",
+        "content": [
+          { "type": "rect", "width": "6.6cm", "height": "29.7cm", "stroke": "none", "fill": "{{color}}" }
+        ]
+      }
+    ]
+  },
+  "styles": { "fine": {"size": "8.5pt", "color": "#5b6470"} },
+  "data": {
+    "color": "#1f3a5f",
+    "person": {
+      "name": "Mara Beispiel",
+      "role": "Projektleiterin Software",
+      "photo": "",
+      "contact": ["Lindenallee 4", "34117 Kassel", "0561 123456", "mara@beispiel.example"],
+      "about": "Projektleiterin mit neun Jahren Erfahrung in der Einführung von Software bei kleinen und mittleren Unternehmen. Ich bringe Fachabteilungen und Entwicklung an einen Tisch und Projekte pünktlich ans Ziel.",
+      "skills": [
+        "Projektleitung (IPMA Level C)",
+        "Scrum und Kanban",
+        "Anforderungsanalyse",
+        "SQL und Datenmodelle"
+      ],
+      "languages": ["Deutsch (Muttersprache)", "Englisch (C1)", "Spanisch (B1)"],
+      "jobs": [
+        {
+          "when": "seit 2021",
+          "title": "Projektleiterin",
+          "where": "Nordlicht Software GmbH, Hamburg",
+          "points": [
+            "14 Einführungen von Kassen- und Warenwirtschaft, alle im Budget",
+            "Aufbau eines Teams von fünf Personen",
+            "Einarbeitungszeit neuer Kunden von sechs auf drei Wochen gesenkt"
+          ]
+        },
+        {
+          "when": "2017–2021",
+          "title": "Beraterin",
+          "where": "Werrata Beratung, Kassel",
+          "points": [
+            "Analyse und Verbesserung von Abläufen bei 30 Betrieben",
+            "Schulungen für bis zu 40 Teilnehmende"
+          ]
+        }
+      ],
+      "education": [
+        { "when": "2012–2017", "title": "M. Sc. Wirtschaftsinformatik", "where": "Universität Kassel" },
+        { "when": "2012", "title": "Abitur", "where": "Goethe-Gymnasium Kassel" }
+      ]
+    },
+    "words": {
+      "cv": "Lebenslauf",
+      "contact": "Kontakt",
+      "skills": "Kenntnisse",
+      "languages": "Sprachen",
+      "about": "Profil",
+      "jobs": "Berufserfahrung",
+      "education": "Ausbildung"
+    }
+  },
+  "components": {
+    "entry": {
+      "params": { "when": "", "title": "", "where": "", "points": [] },
+      "content": [
+        {
+          "type": "block",
+          "breakable": false,
+          "below": "11pt",
+          "content": [
+            {
+              "type": "grid",
+              "columns": ["1fr", "auto"],
+              "column-gutter": "10pt",
+              "rows": [
+                [
+                  { "type": "paragraph", "weight": "bold", "text": "{{title}}" },
+                  { "type": "paragraph", "style": "fine", "text": "{{when}}" }
+                ]
+              ]
+            },
+            {
+              "type": "if",
+              "test": "where",
+              "content": [{"type": "paragraph", "color": "#5b6470", "above": "5pt", "text": "{{where}}"}]
+            },
+            {
+              "type": "if",
+              "test": "points",
+              "content": [
+                {
+                  "type": "list",
+                  "spacing": "5.5pt",
+                  "above": "7pt",
+                  "items": [{"type": "each", "in": "points", "as": "p", "content": ["{{p}}"]}]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "content": [
+    {
+      "type": "place",
+      "align": "top left",
+      "dx": "-6.6cm",
+      "content": [
+        {
+          "type": "block",
+          "width": "4.6cm",
+          "color": "#ffffff",
+          "content": [
+            {
+              "type": "if",
+              "test": "person.photo",
+              "content": [
+                {
+                  "type": "block",
+                  "clip": true,
+                  "radius": "50%",
+                  "width": "4cm",
+                  "height": "4cm",
+                  "below": "10pt",
+                  "content": [
+                    {
+                      "type": "image",
+                      "src": "{{person.photo}}",
+                      "width": "4cm",
+                      "height": "4cm",
+                      "alt": "{{person.name}}"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "if",
+              "test": "person.contact",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "weight": "bold",
+                  "size": "9pt",
+                  "color": "#ffffff",
+                  "case": "upper",
+                  "tracking": "0.8pt",
+                  "above": "16pt",
+                  "below": "6pt",
+                  "text": "{{words.contact}}"
+                },
+                { "type": "paragraph", "hyphenate": false, "text": "{{join(person.contact, '\n')}}" }
+              ]
+            },
+            {
+              "type": "if",
+              "test": "person.skills",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "weight": "bold",
+                  "size": "9pt",
+                  "color": "#ffffff",
+                  "case": "upper",
+                  "tracking": "0.8pt",
+                  "above": "16pt",
+                  "below": "6pt",
+                  "text": "{{words.skills}}"
+                },
+                {
+                  "type": "each",
+                  "in": "person.skills",
+                  "as": "s",
+                  "content": [{"type": "paragraph", "below": "5pt", "hyphenate": false, "text": "{{s}}"}]
+                }
+              ]
+            },
+            {
+              "type": "if",
+              "test": "person.languages",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "weight": "bold",
+                  "size": "9pt",
+                  "color": "#ffffff",
+                  "case": "upper",
+                  "tracking": "0.8pt",
+                  "above": "16pt",
+                  "below": "6pt",
+                  "text": "{{words.languages}}"
+                },
+                {
+                  "type": "each",
+                  "in": "person.languages",
+                  "as": "s",
+                  "content": [{"type": "paragraph", "below": "5pt", "text": "{{s}}"}]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "title",
+      "text": "{{person.name}}",
+      "size": "26pt",
+      "align": "left",
+      "color": "{{color}}",
+      "below": "11pt"
+    },
+    { "type": "paragraph", "size": "12.5pt", "color": "#5b6470", "text": "{{person.role}}" },
+    {
+      "type": "if",
+      "test": "person.about",
+      "content": [
+        {
+          "type": "block",
+          "sticky": true,
+          "above": "16pt",
+          "below": "8pt",
+          "content": [
+            {
+              "type": "paragraph",
+              "weight": "bold",
+              "size": "12.5pt",
+              "color": "{{color}}",
+              "below": "3pt",
+              "text": "{{words.about}}"
+            },
+            { "type": "line", "stroke": "0.8pt + {{color}}" }
+          ]
+        },
+        "{{person.about}}"
+      ]
+    },
+    {
+      "type": "if",
+      "test": "person.jobs",
+      "content": [
+        {
+          "type": "block",
+          "sticky": true,
+          "above": "16pt",
+          "below": "8pt",
+          "content": [
+            {
+              "type": "paragraph",
+              "weight": "bold",
+              "size": "12.5pt",
+              "color": "{{color}}",
+              "below": "3pt",
+              "text": "{{words.jobs}}"
+            },
+            { "type": "line", "stroke": "0.8pt + {{color}}" }
+          ]
+        },
+        {
+          "type": "each",
+          "in": "person.jobs",
+          "as": "e",
+          "content": [
+            {
+              "type": "use",
+              "component": "entry",
+              "with": {
+                "when": "{{e.when}}",
+                "title": "{{e.title}}",
+                "where": "{{e.where | default:''}}",
+                "points": "{{e.points | default:''}}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "if",
+      "test": "person.education",
+      "content": [
+        {
+          "type": "block",
+          "sticky": true,
+          "above": "16pt",
+          "below": "8pt",
+          "content": [
+            {
+              "type": "paragraph",
+              "weight": "bold",
+              "size": "12.5pt",
+              "color": "{{color}}",
+              "below": "3pt",
+              "text": "{{words.education}}"
+            },
+            { "type": "line", "stroke": "0.8pt + {{color}}" }
+          ]
+        },
+        {
+          "type": "each",
+          "in": "person.education",
+          "as": "e",
+          "content": [
+            {
+              "type": "use",
+              "component": "entry",
+              "with": {
+                "when": "{{e.when}}",
+                "title": "{{e.title}}",
+                "where": "{{e.where | default:''}}",
+                "points": "{{e.points | default:''}}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,320 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "size": "10.5pt",
+ "justify": true,
+ "info": {
+  "title": "Geschäftsbericht 2026",
+  "author": "Nordlicht Software GmbH"
+ },
+ "page": {
+  "paper": "a4",
+  "margin": {
+   "x": "2.5cm",
+   "y": "2.8cm"
+  },
+  "header": {
+   "type": "grid",
+   "columns": [
+    "1fr",
+    "auto"
+   ],
+   "size": "8.5pt",
+   "color": "#666666",
+   "rows": [
+    [
+     "Nordlicht Software GmbH",
+     "Geschäftsbericht 2026"
+    ]
+   ]
+  },
+  "footer": {
+   "type": "paragraph",
+   "align": "center",
+   "size": "8.5pt",
+   "color": "#666666",
+   "text": [
+    "Seite ",
+    {
+     "type": "page_number"
+    },
+    " von ",
+    {
+     "type": "page_count"
+    }
+   ]
+  }
+ },
+ "styles": {
+  "heading": {
+   "numbering": "1.1",
+   "color": "#0b4f6c"
+  }
+ },
+ "content": [
+  {
+   "type": "paragraph",
+   "size": "24pt",
+   "weight": "bold",
+   "color": "#0b4f6c",
+   "justify": false,
+   "text": "Geschäftsbericht 2026"
+  },
+  {
+   "type": "paragraph",
+   "size": "12pt",
+   "color": "#555555",
+   "text": "Nordlicht Software GmbH · Hamburg"
+  },
+  {
+   "type": "space",
+   "amount": "0.6cm"
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Überblick"
+  },
+  "Das Geschäftsjahr 2026 war für die Nordlicht Software GmbH ein Jahr des Wachstums und der Erneuerung. Trotz eines anspruchsvollen gesamtwirtschaftlichen Umfelds konnten wir den Umsatz deutlich steigern, unsere Kundenbasis verbreitern und zugleich die Grundlagen für die kommenden Jahre legen. Die Nachfrage nach verlässlicher, wartungsarmer Software für kleine und mittlere Unternehmen ist ungebrochen hoch.",
+  {
+   "type": "block",
+   "fill": "#eef4f7",
+   "inset": "10pt",
+   "radius": "2pt",
+   "stroke": {
+    "left": "2.5pt + #0b4f6c"
+   },
+   "content": [
+    [
+     {
+      "type": "strong",
+      "text": "Auf einen Blick: "
+     },
+     "Umsatz 6,84 Mio. € (+12,4 %), Ergebnis vor Steuern 0,91 Mio. € (+9,1 %), 51 Mitarbeitende, 1.240 betreute Kunden."
+    ]
+   ]
+  },
+  "Besonders erfreulich entwickelte sich das Geschäft mit wiederkehrenden Erlösen. Wartungs- und Betreuungsverträge tragen inzwischen mehr als die Hälfte zum Gesamtumsatz bei und sorgen für eine hohe Planbarkeit. Gleichzeitig haben wir die Abhängigkeit von einzelnen Großkunden weiter verringert: Kein Kunde steht für mehr als sieben Prozent der Erlöse.",
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Kennzahlen"
+  },
+  [
+   [
+    "Die folgende Übersicht zeigt die wichtigsten Kennzahlen im Vergleich zum Vorjahr. Alle Beträge sind in ",
+    {
+     "type": "strong",
+     "text": "Tausend Euro"
+    },
+    " angegeben, sofern nicht anders vermerkt."
+   ]
+  ],
+  {
+   "type": "table",
+   "columns": [
+    "1fr",
+    "auto",
+    "auto",
+    "auto"
+   ],
+   "column_align": [
+    "left",
+    "right",
+    "right",
+    "right"
+   ],
+   "justify": false,
+   "stroke": {
+    "top": "0.8pt",
+    "header": "0.5pt",
+    "bottom": "0.8pt"
+   },
+   "fill": {
+    "even": "#f2f5f7"
+   },
+   "header": [
+    [
+     "Kennzahl",
+     "2025",
+     "2026",
+     "Veränderung"
+    ]
+   ],
+   "rows": [
+    [
+     "Umsatzerlöse",
+     "6.086",
+     "6.840",
+     "+12,4 %"
+    ],
+    [
+     "davon wiederkehrend",
+     "3.012",
+     "3.621",
+     "+20,2 %"
+    ],
+    [
+     "Materialaufwand",
+     "812",
+     "874",
+     "+7,6 %"
+    ],
+    [
+     "Personalaufwand",
+     "3.455",
+     "3.902",
+     "+12,9 %"
+    ],
+    [
+     "Abschreibungen",
+     "241",
+     "263",
+     "+9,1 %"
+    ],
+    [
+     "Ergebnis vor Steuern",
+     "834",
+     "910",
+     "+9,1 %"
+    ],
+    [
+     "Mitarbeitende (Jahresende)",
+     "42",
+     "51",
+     "+21,4 %"
+    ],
+    [
+     "Betreute Kunden",
+     "1.105",
+     "1.240",
+     "+12,2 %"
+    ]
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Mitarbeitende"
+  },
+  "Die Zahl der Mitarbeitenden stieg im Jahresverlauf von 42 auf 51. Neueinstellungen erfolgten vor allem in der Entwicklung und in der Kundenbetreuung. Die Fluktuation blieb mit unter vier Prozent auf einem sehr niedrigen Niveau, was wir auch auf unsere Weiterbildungsangebote und die flexible Arbeitszeitgestaltung zurückführen.",
+  {
+   "type": "list",
+   "items": [
+    "Neun Neueinstellungen, davon fünf in der Entwicklung",
+    "Durchschnittlich 4,5 Weiterbildungstage je Person",
+    "Einführung eines Mentorenprogramms für neue Kolleginnen und Kollegen, das den Einstieg erleichtert und den Austausch zwischen den Teams fördert"
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Geschäftsverlauf"
+  },
+  "Investitionen flossen überwiegend in die Modernisierung unserer Produktplattform. Die Umstellung auf eine einheitliche technische Basis wurde im dritten Quartal abgeschlossen. Sie verkürzt die Zeit von der Anforderung bis zur Auslieferung spürbar und senkt die laufenden Betriebskosten.",
+  [
+   [
+    "Die Entwicklung verlief in den einzelnen Quartalen unterschiedlich. Nach einem verhaltenen Jahresbeginn zog das Geschäft ab dem zweiten Quartal ",
+    {
+     "type": "emph",
+     "text": "deutlich"
+    },
+    " an. Das vierte Quartal war mit einem Umsatz von knapp zwei Millionen Euro das stärkste der Unternehmensgeschichte."
+   ]
+  ],
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Produkte"
+  },
+  "Erfreulich entwickelte sich das Geschäft mit wiederkehrenden Erlösen. Wartungs- und Betreuungsverträge tragen inzwischen mehr als die Hälfte zum Gesamtumsatz bei und sorgen für eine hohe Planbarkeit. Gleichzeitig haben wir die Abhängigkeit von einzelnen Großkunden weiter verringert: Kein Kunde steht für mehr als sieben Prozent der Erlöse.",
+  "Weitere Mittel flossen überwiegend in die Modernisierung unserer Produktplattform. Die Umstellung auf eine einheitliche technische Basis wurde im dritten Quartal abgeschlossen. Sie verkürzt die Zeit von der Anforderung bis zur Auslieferung spürbar und senkt die laufenden Betriebskosten.",
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Märkte"
+  },
+  "Auch regional betrachtet war das Jahr für die Nordlicht Software GmbH ein Jahr des Wachstums und der Erneuerung. Trotz eines anspruchsvollen gesamtwirtschaftlichen Umfelds konnten wir den Umsatz deutlich steigern, unsere Kundenbasis verbreitern und zugleich die Grundlagen für die kommenden Jahre legen. Die Nachfrage nach verlässlicher, wartungsarmer Software für kleine und mittlere Unternehmen ist ungebrochen hoch.",
+  {
+   "type": "table",
+   "columns": [
+    "1fr",
+    "auto",
+    "auto"
+   ],
+   "column_align": [
+    "left",
+    "right",
+    "right"
+   ],
+   "justify": false,
+   "stroke": {
+    "top": "0.8pt",
+    "header": "0.5pt",
+    "bottom": "0.8pt"
+   },
+   "fill": {
+    "even": "#f2f5f7"
+   },
+   "header": [
+    [
+     "Region",
+     "Umsatz",
+     "Anteil"
+    ]
+   ],
+   "rows": [
+    [
+     "Norddeutschland",
+     "3.210",
+     "46,9 %"
+    ],
+    [
+     "Westdeutschland",
+     "1.544",
+     "22,6 %"
+    ],
+    [
+     "Süddeutschland",
+     "1.102",
+     "16,1 %"
+    ],
+    [
+     "Ostdeutschland",
+     "611",
+     "8,9 %"
+    ],
+    [
+     "Österreich und Schweiz",
+     "373",
+     "5,5 %"
+    ]
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Ausblick"
+  },
+  "Für das Jahr 2027 erwarten wir ein Umsatzwachstum im hohen einstelligen Prozentbereich bei einer stabilen Ergebnismarge. Risiken sehen wir vor allem in der Verfügbarkeit von Fachkräften und in steigenden Kosten für Rechenzentrumsleistungen. Chancen ergeben sich aus der anhaltenden Digitalisierung des Handwerks und des stationären Einzelhandels.",
+  "Auch im kommenden Jahr wollen wir wachsen. Neueinstellungen erfolgten vor allem in der Entwicklung und in der Kundenbetreuung. Die Fluktuation blieb mit unter vier Prozent auf einem sehr niedrigen Niveau, was wir auch auf unsere Weiterbildungsangebote und die flexible Arbeitszeitgestaltung zurückführen.",
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Chancen und Risiken"
+  },
+  "Insgesamt erwarten wir ein Umsatzwachstum im hohen einstelligen Prozentbereich bei einer stabilen Ergebnismarge. Risiken sehen wir vor allem in der Verfügbarkeit von Fachkräften und in steigenden Kosten für Rechenzentrumsleistungen. Chancen ergeben sich aus der anhaltenden Digitalisierung des Handwerks und des stationären Einzelhandels.",
+  {
+   "type": "enum",
+   "numbering": "1.",
+   "items": [
+    "Fachkräftemangel in der Softwareentwicklung",
+    "Steigende Kosten für Rechenzentrumsleistungen und Energie",
+    "Zunehmende regulatorische Anforderungen an Datenschutz und Informationssicherheit, die zusätzliche Prüfungen und Nachweise erforderlich machen"
+   ]
+  },
+  "Wir blicken zuversichtlich auf das neue Geschäftsjahr. Trotz eines anspruchsvollen gesamtwirtschaftlichen Umfelds konnten wir den Umsatz deutlich steigern, unsere Kundenbasis verbreitern und zugleich die Grundlagen für die kommenden Jahre legen. Die Nachfrage nach verlässlicher, wartungsarmer Software für kleine und mittlere Unternehmen ist ungebrochen hoch.",
+  "Hamburg, im Dezember 2026",
+  "Die Geschäftsführung"
+ ]
+}

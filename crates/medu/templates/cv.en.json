@@ -1,0 +1,327 @@
+{
+  "medu": 1,
+  "lang": "en-GB",
+  "font": "{{font | default:'Libertinus Serif'}}",
+  "size": "10pt",
+  "info": { "title": "{{words.cv}} {{person.name}}", "author": "{{person.name}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "left": "7.6cm", "right": "1.6cm", "y": "1.6cm" },
+    "background": [
+      {
+        "type": "place",
+        "align": "top left",
+        "content": [
+          { "type": "rect", "width": "6.6cm", "height": "29.7cm", "stroke": "none", "fill": "{{color}}" }
+        ]
+      }
+    ]
+  },
+  "styles": { "fine": {"size": "8.5pt", "color": "#5b6470"} },
+  "data": {
+    "color": "#1f3a5f",
+    "person": {
+      "name": "Mara Example",
+      "role": "Software Project Manager",
+      "photo": "",
+      "contact": ["4 Linden Avenue", "Leeds LS1 4DY", "0113 496 0000", "mara@example.com"],
+      "about": "Project manager with nine years of experience in bringing software to small and medium-sized companies. I bring departments and developers together and projects to the finish on time.",
+      "skills": [
+        "Project management (IPMA Level C)",
+        "Scrum and Kanban",
+        "Analysis of requirements",
+        "SQL and data models"
+      ],
+      "languages": ["English (native)", "German (C1)", "Spanish (B1)"],
+      "jobs": [
+        {
+          "when": "since 2021",
+          "title": "Project manager",
+          "where": "Northlight Software Ltd, Bristol",
+          "points": [
+            "14 launches of till and stock systems, all within budget",
+            "Built up a team of five",
+            "Cut the time to get a new client started from six weeks to three"
+          ]
+        },
+        {
+          "when": "2017–2021",
+          "title": "Consultant",
+          "where": "Aire Consulting, Leeds",
+          "points": ["Analysed and improved how 30 companies work", "Trained groups of up to 40"]
+        }
+      ],
+      "education": [
+        { "when": "2012–2017", "title": "MSc Business Informatics", "where": "University of Leeds" },
+        { "when": "2012", "title": "A levels", "where": "Roundhay School, Leeds" }
+      ]
+    },
+    "words": {
+      "cv": "CV",
+      "contact": "Contact",
+      "skills": "Skills",
+      "languages": "Languages",
+      "about": "Profile",
+      "jobs": "Experience",
+      "education": "Education"
+    }
+  },
+  "components": {
+    "entry": {
+      "params": { "when": "", "title": "", "where": "", "points": [] },
+      "content": [
+        {
+          "type": "block",
+          "breakable": false,
+          "below": "11pt",
+          "content": [
+            {
+              "type": "grid",
+              "columns": ["1fr", "auto"],
+              "column-gutter": "10pt",
+              "rows": [
+                [
+                  { "type": "paragraph", "weight": "bold", "text": "{{title}}" },
+                  { "type": "paragraph", "style": "fine", "text": "{{when}}" }
+                ]
+              ]
+            },
+            {
+              "type": "if",
+              "test": "where",
+              "content": [{"type": "paragraph", "color": "#5b6470", "above": "5pt", "text": "{{where}}"}]
+            },
+            {
+              "type": "if",
+              "test": "points",
+              "content": [
+                {
+                  "type": "list",
+                  "spacing": "5.5pt",
+                  "above": "7pt",
+                  "items": [{"type": "each", "in": "points", "as": "p", "content": ["{{p}}"]}]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "content": [
+    {
+      "type": "place",
+      "align": "top left",
+      "dx": "-6.6cm",
+      "content": [
+        {
+          "type": "block",
+          "width": "4.6cm",
+          "color": "#ffffff",
+          "content": [
+            {
+              "type": "if",
+              "test": "person.photo",
+              "content": [
+                {
+                  "type": "block",
+                  "clip": true,
+                  "radius": "50%",
+                  "width": "4cm",
+                  "height": "4cm",
+                  "below": "10pt",
+                  "content": [
+                    {
+                      "type": "image",
+                      "src": "{{person.photo}}",
+                      "width": "4cm",
+                      "height": "4cm",
+                      "alt": "{{person.name}}"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "if",
+              "test": "person.contact",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "weight": "bold",
+                  "size": "9pt",
+                  "color": "#ffffff",
+                  "case": "upper",
+                  "tracking": "0.8pt",
+                  "above": "16pt",
+                  "below": "6pt",
+                  "text": "{{words.contact}}"
+                },
+                { "type": "paragraph", "hyphenate": false, "text": "{{join(person.contact, '\n')}}" }
+              ]
+            },
+            {
+              "type": "if",
+              "test": "person.skills",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "weight": "bold",
+                  "size": "9pt",
+                  "color": "#ffffff",
+                  "case": "upper",
+                  "tracking": "0.8pt",
+                  "above": "16pt",
+                  "below": "6pt",
+                  "text": "{{words.skills}}"
+                },
+                {
+                  "type": "each",
+                  "in": "person.skills",
+                  "as": "s",
+                  "content": [{"type": "paragraph", "below": "5pt", "hyphenate": false, "text": "{{s}}"}]
+                }
+              ]
+            },
+            {
+              "type": "if",
+              "test": "person.languages",
+              "content": [
+                {
+                  "type": "paragraph",
+                  "weight": "bold",
+                  "size": "9pt",
+                  "color": "#ffffff",
+                  "case": "upper",
+                  "tracking": "0.8pt",
+                  "above": "16pt",
+                  "below": "6pt",
+                  "text": "{{words.languages}}"
+                },
+                {
+                  "type": "each",
+                  "in": "person.languages",
+                  "as": "s",
+                  "content": [{"type": "paragraph", "below": "5pt", "text": "{{s}}"}]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "title",
+      "text": "{{person.name}}",
+      "size": "26pt",
+      "align": "left",
+      "color": "{{color}}",
+      "below": "11pt"
+    },
+    { "type": "paragraph", "size": "12.5pt", "color": "#5b6470", "text": "{{person.role}}" },
+    {
+      "type": "if",
+      "test": "person.about",
+      "content": [
+        {
+          "type": "block",
+          "sticky": true,
+          "above": "16pt",
+          "below": "8pt",
+          "content": [
+            {
+              "type": "paragraph",
+              "weight": "bold",
+              "size": "12.5pt",
+              "color": "{{color}}",
+              "below": "3pt",
+              "text": "{{words.about}}"
+            },
+            { "type": "line", "stroke": "0.8pt + {{color}}" }
+          ]
+        },
+        "{{person.about}}"
+      ]
+    },
+    {
+      "type": "if",
+      "test": "person.jobs",
+      "content": [
+        {
+          "type": "block",
+          "sticky": true,
+          "above": "16pt",
+          "below": "8pt",
+          "content": [
+            {
+              "type": "paragraph",
+              "weight": "bold",
+              "size": "12.5pt",
+              "color": "{{color}}",
+              "below": "3pt",
+              "text": "{{words.jobs}}"
+            },
+            { "type": "line", "stroke": "0.8pt + {{color}}" }
+          ]
+        },
+        {
+          "type": "each",
+          "in": "person.jobs",
+          "as": "e",
+          "content": [
+            {
+              "type": "use",
+              "component": "entry",
+              "with": {
+                "when": "{{e.when}}",
+                "title": "{{e.title}}",
+                "where": "{{e.where | default:''}}",
+                "points": "{{e.points | default:''}}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "if",
+      "test": "person.education",
+      "content": [
+        {
+          "type": "block",
+          "sticky": true,
+          "above": "16pt",
+          "below": "8pt",
+          "content": [
+            {
+              "type": "paragraph",
+              "weight": "bold",
+              "size": "12.5pt",
+              "color": "{{color}}",
+              "below": "3pt",
+              "text": "{{words.education}}"
+            },
+            { "type": "line", "stroke": "0.8pt + {{color}}" }
+          ]
+        },
+        {
+          "type": "each",
+          "in": "person.education",
+          "as": "e",
+          "content": [
+            {
+              "type": "use",
+              "component": "entry",
+              "with": {
+                "when": "{{e.when}}",
+                "title": "{{e.title}}",
+                "where": "{{e.where | default:''}}",
+                "points": "{{e.points | default:''}}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

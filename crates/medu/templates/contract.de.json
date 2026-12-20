@@ -1,0 +1,232 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10.5pt",
+  "justify": true,
+  "info": { "title": "{{contract.title}}", "author": "{{contract.first.name}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "x": "2.8cm", "top": "3cm", "bottom": "2.8cm" },
+    "header": [
+      {
+        "type": "grid",
+        "columns": ["1fr", "auto"],
+        "size": "8.5pt",
+        "color": "#5b6470",
+        "rows": [["{{contract.title}}", "{{contract.first.name}}"]]
+      },
+      { "type": "line", "stroke": "0.5pt + #c8ced6", "above": "4pt" }
+    ],
+    "footer": [
+      {
+        "type": "paragraph",
+        "align": "center",
+        "size": "8.5pt",
+        "color": "#5b6470",
+        "text": ["{{words.page}} ", {"type": "page-number"}, " {{words.of}} ", {"type": "page-count"}]
+      }
+    ]
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" },
+    "heading": { "numbering": "§ 1", "below": "9pt", "size": "12pt", "color": "{{company.color}}" }
+  },
+  "data": {
+    "company": {
+      "name": "Nordlicht Software",
+      "legal": "Nordlicht Software GmbH",
+      "tagline": "Software für den Mittelstand",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "Hafenstraße 12",
+      "postcode": "20457",
+      "city": "Hamburg",
+      "country": "DE",
+      "phone": "+49 40 1234567",
+      "email": "post@nordlicht.example",
+      "web": "nordlicht.example",
+      "bank": "Förde Bank",
+      "iban": "DE89 3704 0044 0532 0130 00",
+      "bic": "COBADEFFXXX",
+      "vat_id": "DE123456789",
+      "register": "Amtsgericht Hamburg, HRB 123456",
+      "management": "Jonas Petersen"
+    },
+    "contract": {
+      "title": "Dienstleistungsvertrag",
+      "first": {
+        "name": "Nordlicht Software GmbH",
+        "address": "Hafenstraße 12, 20457 Hamburg",
+        "role": "Auftragnehmer"
+      },
+      "second": {
+        "name": "Bäckerei Sonnenschein KG",
+        "address": "Mühlenweg 7, 34117 Kassel",
+        "role": "Auftraggeber"
+      },
+      "sections": [
+        {
+          "title": "Gegenstand",
+          "clauses": [
+            "Der Auftragnehmer übernimmt für den Auftraggeber die Wartung und Betreuung des in Anlage 1 beschriebenen Kassensystems einschließlich der zugehörigen Software.",
+            "Leistungen, die darüber hinausgehen, werden gesondert beauftragt und nach Aufwand vergütet."
+          ]
+        },
+        {
+          "title": "Vergütung",
+          "clauses": [
+            "Der Auftraggeber zahlt eine monatliche Pauschale von 189,00 Euro zuzüglich der gesetzlichen Umsatzsteuer.",
+            "Zusätzliche Leistungen werden mit 96,00 Euro je Stunde berechnet, abgerechnet im Viertelstundentakt.",
+            "Rechnungen sind innerhalb von 21 Tagen nach Zugang ohne Abzug fällig."
+          ]
+        },
+        {
+          "title": "Mitwirkung",
+          "clauses": [
+            "Der Auftraggeber gewährt den Zugang zu den Systemen, benennt einen fachkundigen Ansprechpartner und sorgt für regelmäßige Datensicherungen."
+          ]
+        },
+        {
+          "title": "Haftung",
+          "clauses": [
+            "Die Parteien haften unbeschränkt für Vorsatz und grobe Fahrlässigkeit sowie für Schäden an Leben, Körper und Gesundheit.",
+            "Bei leichter Fahrlässigkeit ist die Haftung auf den vertragstypischen, vorhersehbaren Schaden begrenzt."
+          ]
+        },
+        {
+          "title": "Laufzeit und Kündigung",
+          "clauses": [
+            "Der Vertrag beginnt am 1. Januar 2027 und läuft auf unbestimmte Zeit.",
+            "Er kann von beiden Seiten mit einer Frist von drei Monaten zum Ende eines Quartals in Textform gekündigt werden."
+          ]
+        },
+        {
+          "title": "Schlussbestimmungen",
+          "clauses": [
+            "Änderungen und Ergänzungen dieses Vertrags bedürfen der Textform.",
+            "Sollte eine Bestimmung unwirksam sein, bleibt die Wirksamkeit der übrigen unberührt."
+          ]
+        }
+      ],
+      "signatures": ["Ort, Datum, Auftragnehmer", "Ort, Datum, Auftraggeber"]
+    },
+    "words": { "page": "Seite", "of": "von", "between": "zwischen", "and": "und" }
+  },
+  "components": {
+    "section": {
+      "params": { "s": null },
+      "content": [
+        { "type": "heading", "text": "{{s.title}}" },
+        {
+          "type": "if",
+          "test": "count(s.clauses) > 1",
+          "content": [
+            {
+              "type": "enum",
+              "numbering": "(1)",
+              "spacing": "7pt",
+              "items": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+            }
+          ],
+          "else": [{"type": "each", "in": "s.clauses", "as": "c", "content": ["{{c}}"]}]
+        }
+      ]
+    },
+    "signatures": {
+      "params": { "who": [], "room": "1.5cm" },
+      "content": [
+        { "type": "space", "amount": "{{room}}" },
+        {
+          "type": "grid",
+          "columns": ["1fr", "1fr"],
+          "column-gutter": "1.5cm",
+          "rows": [
+            [
+              {
+                "type": "each",
+                "in": "who",
+                "as": "w",
+                "content": [
+                  [
+                    { "type": "line", "stroke": "0.5pt", "below": "4pt" },
+                    { "type": "paragraph", "style": "label", "text": "{{w}}" }
+                  ]
+                ]
+              }
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "content": [
+    {
+      "type": "title",
+      "text": "{{contract.title}}",
+      "align": "center",
+      "size": "20pt",
+      "color": "{{company.color}}",
+      "below": "16pt"
+    },
+    {
+      "type": "grid",
+      "columns": ["1fr", "auto", "1fr"],
+      "column-gutter": "10pt",
+      "justify": false,
+      "below": "20pt",
+      "rows": [
+        [
+          {
+            "type": "cell",
+            "inset": "10pt",
+            "fill": "#f4f6f8",
+            "content": [
+              { "type": "paragraph", "weight": "bold", "text": "{{contract.first.name}}" },
+              { "type": "paragraph", "above": "5pt", "text": "{{contract.first.address}}" },
+              { "type": "paragraph", "style": "fine", "above": "6pt", "text": "– {{contract.first.role}} –" }
+            ]
+          },
+          { "type": "cell", "align": "center horizon", "content": "{{words.and}}" },
+          {
+            "type": "cell",
+            "inset": "10pt",
+            "fill": "#f4f6f8",
+            "content": [
+              { "type": "paragraph", "weight": "bold", "text": "{{contract.second.name}}" },
+              { "type": "paragraph", "above": "5pt", "text": "{{contract.second.address}}" },
+              { "type": "paragraph", "style": "fine", "above": "6pt", "text": "– {{contract.second.role}} –" }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "type": "each",
+      "in": "contract.sections",
+      "as": "s",
+      "index": "n",
+      "content": [
+        {
+          "type": "if",
+          "test": "n < count(contract.sections)",
+          "content": [{"type": "use", "component": "section", "with": {"s": "{{s}}"}}],
+          "else": [
+            {
+              "type": "block",
+              "above": "18pt",
+              "sticky": true,
+              "content": [{"type": "use", "component": "section", "with": {"s": "{{s}}"}}]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "block",
+      "breakable": false,
+      "content": [{"type": "use", "component": "signatures", "with": {"who": "{{contract.signatures}}"}}]
+    }
+  ]
+}

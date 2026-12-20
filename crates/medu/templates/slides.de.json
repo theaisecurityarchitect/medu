@@ -1,0 +1,175 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "20pt",
+  "info": { "title": "{{talk.title}}", "author": "{{talk.speaker}}" },
+  "page": {
+    "width": "33.867cm",
+    "height": "19.05cm",
+    "margin": { "x": "2.2cm", "top": "1.8cm", "bottom": "2cm" },
+    "fill": "{{company.color}}"
+  },
+  "styles": {
+    "heading": { "size": "32pt", "color": "{{company.color}}", "below": "0.9cm" },
+    "quiet": { "size": "16pt", "color": "#5b6470" },
+    "list": { "spacing": "14pt" }
+  },
+  "data": {
+    "company": { "name": "Nordlicht Software", "color": "#0b4f6c", "logo": "" },
+    "talk": {
+      "title": "Kassen, die mitdenken",
+      "subtitle": "Ergebnisse der Umstellung in zwei Filialen",
+      "speaker": "Jonas Petersen",
+      "date": "2026-12-18"
+    }
+  },
+  "components": {
+    "opening": {
+      "params": {},
+      "content": [
+        {
+          "type": "pad",
+          "padding": { "right": "4cm" },
+          "content": [
+            {
+              "type": "block",
+              "color": "#ffffff",
+              "content": [
+                { "type": "space", "amount": "3.8cm" },
+                {
+                  "type": "title",
+                  "text": "{{talk.title}}",
+                  "size": "54pt",
+                  "align": "left",
+                  "color": "#ffffff"
+                },
+                { "type": "paragraph", "size": "24pt", "above": "18pt", "text": "{{talk.subtitle}}" },
+                {
+                  "type": "paragraph",
+                  "size": "16pt",
+                  "above": "3.2cm",
+                  "text": "{{talk.speaker}} · {{talk.date | date}}"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "slide": {
+      "params": { "title": "", "body": "" },
+      "content": [{"type": "pagebreak", "weak": true}, {"type": "heading", "text": "{{title}}"}, "{{body}}"]
+    },
+    "two": {
+      "params": { "left": "", "right": "" },
+      "content": [
+        {
+          "type": "grid",
+          "columns": ["1fr", "1fr"],
+          "column-gutter": "1.6cm",
+          "rows": [["{{left}}", "{{right}}"]]
+        }
+      ]
+    },
+    "big-number": {
+      "params": { "value": "", "what": "" },
+      "content": [
+        {
+          "type": "paragraph",
+          "size": "72pt",
+          "weight": "bold",
+          "color": "{{company.color}}",
+          "text": "{{value}}"
+        },
+        { "type": "paragraph", "style": "quiet", "above": "20pt", "text": "{{what}}" }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "opening" },
+    {
+      "type": "pagebreak",
+      "number": 2,
+      "page": {
+        "fill": null,
+        "footer": [
+          {
+            "type": "grid",
+            "columns": ["1fr", "auto"],
+            "size": "11pt",
+            "color": "#5b6470",
+            "rows": [["{{talk.title}} · {{talk.speaker}}", [[{"type": "page-number"}]]]]
+          }
+        ]
+      }
+    },
+    {
+      "type": "use",
+      "component": "slide",
+      "with": {
+        "title": "Worum es geht",
+        "body": [
+          {
+            "type": "list",
+            "items": [
+              "Zwei Filialen, zwölf Mitarbeitende, ein Wochenende",
+              "Bestellungen aus dem Netz laufen direkt in die Kasse",
+              "Alle Zahlen am Abend auf einen Blick"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "use",
+      "component": "slide",
+      "with": {
+        "title": "Das Ergebnis",
+        "body": [
+          {
+            "type": "use",
+            "component": "two",
+            "with": {
+              "left": [
+                {
+                  "type": "use",
+                  "component": "big-number",
+                  "with": { "value": "−40 %", "what": "Wartezeit am Tresen in der ersten Woche" }
+                }
+              ],
+              "right": [
+                {
+                  "type": "chart",
+                  "kind": "column",
+                  "height": "10cm",
+                  "labels": ["Vorher", "Nachher"],
+                  "show-values": true,
+                  "legend": "none",
+                  "series": [
+                    { "name": "Wartezeit in Minuten", "color": "{{company.color}}", "values": [4.5, 2.7] }
+                  ],
+                  "alt": "Die Wartezeit sank von 4,5 auf 2,7 Minuten."
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "use",
+      "component": "slide",
+      "with": {
+        "title": "Wie es weitergeht",
+        "body": [
+          {
+            "type": "enum",
+            "numbering": "1.",
+            "items": ["Filiale Süd im Januar", "Gutscheine im Februar", "Auswertung im März"]
+          }
+        ]
+      }
+    }
+  ]
+}

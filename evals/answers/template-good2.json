@@ -1,0 +1,52 @@
+{
+ "medu": 1,
+ "content": [
+  {
+   "type": "heading",
+   "text": "Offer"
+  },
+  [
+   "Hello ",
+   {
+    "type": "strong",
+    "text": "{{ customer }}"
+   },
+   " and thank you for asking."
+  ],
+  {
+   "type": "table",
+   "columns": 4,
+   "header": [
+    [
+     "Article",
+     "Price",
+     "Qty",
+     "Amount"
+    ]
+   ],
+   "rows": [
+    {
+     "type": "each",
+     "in": "items",
+     "as": "one",
+     "content": [
+      [
+       "{{ one.name }}",
+       "{{ one.price }}",
+       "{{ one.quantity }}",
+       "{{ one.price * one.quantity }}"
+      ]
+     ]
+    }
+   ],
+   "footer": [
+    [
+     "Sum",
+     "",
+     "",
+     "{{ sum(items.*.price * items.*.quantity) }}"
+    ]
+   ]
+  }
+ ]
+}

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><defs>
+<filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="4" dy="4" stdDeviation="3" flood-color="#00f" flood-opacity=".7"/></filter>
+<filter id="fig" x="90" y="0" width="100" height="90" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-opacity="0" result="B"/><feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/><feOffset dy="6"/><feGaussianBlur stdDeviation="4"/><feComposite in2="hardAlpha" operator="out"/><feColorMatrix values="0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0.5 0"/><feBlend in2="B" result="e"/><feBlend in="SourceGraphic" in2="e" result="shape"/></filter>
+<filter id="gray"><feColorMatrix type="saturate" values="0"/></filter><filter id="hue"><feColorMatrix type="hueRotate" values="90"/></filter>
+<filter id="ct"><feComponentTransfer><feFuncR type="table" tableValues="1 0"/><feFuncG type="gamma" exponent="2"/><feFuncB type="discrete" tableValues="0 1"/></feComponentTransfer></filter>
+<filter id="mo"><feMorphology operator="dilate" radius="2"/></filter><filter id="me"><feMorphology operator="erode" radius="1 2"/></filter>
+<filter id="mg"><feOffset dx="5" dy="5" result="o"/><feMerge><feMergeNode in="o"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="ar"><feFlood flood-color="red" x="20%" y="20%" width="50%" height="50%" result="f"/><feComposite in="f" in2="SourceGraphic" operator="arithmetic" k2=".5" k3=".5"/></filter>
+</defs>
+<rect x="20" y="20" width="50" height="40" fill="orange" filter="url(#sh)"/><circle cx="140" cy="40" r="25" fill="gold" filter="url(#fig)"/>
+<g transform="rotate(10 250 40)" filter="url(#gray)"><rect x="220" y="20" width="30" height="40" fill="red"/><rect x="250" y="20" width="30" height="40" fill="lime"/></g>
+<g filter="url(#hue)"><rect x="310" y="20" width="30" height="40" fill="red"/><rect x="340" y="20" width="30" height="40" fill="lime"/></g>
+<rect x="20" y="100" width="60" height="40" fill="#8a4" filter="url(#ct)"/>
+<text x="100" y="130" font-family="Libertinus Serif" font-size="30" filter="url(#mo)">Fat</text><text x="160" y="130" font-family="Libertinus Serif" font-size="30" font-weight="bold" filter="url(#me)">Thin</text>
+<circle cx="260" cy="120" r="20" fill="teal" filter="url(#mg)"/><rect x="310" y="100" width="60" height="40" fill="blue" filter="url(#ar)"/>
+<rect x="20" y="180" width="60" height="40" fill="green" style="filter:blur(3px)"/><circle cx="130" cy="200" r="20" fill="green" style="filter:drop-shadow(5px 5px 2px rgba(0, 0, 0, .5))"/>
+</svg>

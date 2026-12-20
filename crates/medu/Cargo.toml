@@ -8,5 +8,59 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["bundled-fonts", "diagrams", "encryption", "pdf-pages", "signatures"]
+# Ship Libertinus Serif, DejaVu Sans Mono and New Computer Modern Math
+# inside the library (about 4.4 MB).
+bundled-fonts = []
+# Diagrams of nodes and connections, drawn by the sister project iteru, with
+# Liberation Sans, the font it measures them with (about 820 KB).
+diagrams = ["dep:iteru"]
+# PDF files with passwords. It needs random bytes from the system, which there
+# are none of in WebAssembly without a browser.
+encryption = ["dep:aes", "dep:getrandom", "dep:sha2"]
+# Digital signatures with RSA and elliptic curves.
+signatures = ["dep:p256", "dep:p384", "dep:rsa", "dep:sha2"]
+# Pages of PDF files as pictures.
+pdf-pages = ["dep:hayro-interpret", "dep:hayro-jbig2", "dep:subsetter"]
+
+[dependencies]
+medu-template = { path = "../medu-template", version = "0.0.1" }
+iteru = { path = "../../../iteru/crates/iteru", version = "0.0.1", default-features = false, optional = true }
+serde_json = "1"
+krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
+harfrust = "0.16.2"
+read-fonts = "0.47"
+# Reads and writes pictures; krilla brings all four along as well.
+png = "0.18.1"
+zune-jpeg = "0.5.5"
+# Unpacks .svgz files.
+flate2 = "1.1.11"
+gif = "0.14.2"
+image-webp = "0.2.1"
+# Reads the colour profiles of pictures. Pure Rust; the reader of PDF pages
+# brings it along as well.
+moxcms = "0.8.2"
+# Encrypt PDF files. Pure Rust; the last one asks the system for random bytes.
+aes = { version = "0.9.4", optional = true, default-features = false }
+sha2 = { version = "0.11.3", optional = true, default-features = false }
+getrandom = { version = "0.4.4", optional = true }
+# Sign PDF files. Pure Rust.
+rsa = { version = "0.10.0", optional = true, default-features = false, features = ["encoding", "pkcs1v15"] }
+p256 = { version = "0.14.0", optional = true, default-features = false, features = ["ecdsa", "pem", "pkcs8"] }
+p384 = { version = "0.14.0", optional = true, default-features = false, features = ["ecdsa", "pem", "pkcs8"] }
+hypher = "0.1.8"
+unicode-linebreak = "0.1.5"
+# Finds the words of Thai, Lao, Khmer and Burmese, which are written without
+# spaces. Pure Rust; its models add about 300 KB.
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data", "lstm"] }
+# Reads what pages of PDF files draw. Pure Rust; its fonts for files that bring
+# none and its tables for Chinese, Japanese and Korean add about 500 KB.
+hayro-interpret = { version = "0.10", optional = true }
+subsetter = { version = "0.2.6", optional = true }
+hayro-jbig2 = { version = "0.5", optional = true, default-features = false }
+roxmltree = { version = "0.21.3", default-features = false, features = ["std"] }
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
+
 [lints]
 workspace = true

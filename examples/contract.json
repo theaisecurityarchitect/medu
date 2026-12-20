@@ -1,0 +1,212 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "size": "11pt",
+ "justify": true,
+ "info": {
+  "title": "Dienstleistungsvertrag"
+ },
+ "page": {
+  "paper": "a4",
+  "margin": {
+   "x": "3cm",
+   "y": "2.7cm"
+  },
+  "numbering": "1 / 1"
+ },
+ "styles": {
+  "heading": {
+   "numbering": "§ 1",
+   "size": "12pt"
+  }
+ },
+ "content": [
+  {
+   "type": "paragraph",
+   "align": "center",
+   "size": "18pt",
+   "weight": "bold",
+   "text": "Dienstleistungsvertrag"
+  },
+  {
+   "type": "paragraph",
+   "align": "center",
+   "text": "zwischen"
+  },
+  {
+   "type": "paragraph",
+   "align": "center",
+   "text": [
+    {
+     "type": "strong",
+     "text": "Nordlicht Software GmbH"
+    },
+    "\nHafenstraße 12, 20457 Hamburg\n– nachfolgend „Auftragnehmer“ –"
+   ]
+  },
+  {
+   "type": "paragraph",
+   "align": "center",
+   "text": "und"
+  },
+  {
+   "type": "paragraph",
+   "align": "center",
+   "text": [
+    {
+     "type": "strong",
+     "text": "Bäckerei Sonnenschein KG"
+    },
+    "\nMühlenweg 7, 34117 Kassel\n– nachfolgend „Auftraggeber“ –"
+   ]
+  },
+  {
+   "type": "space",
+   "amount": "0.4cm"
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Vertragsgegenstand"
+  },
+  {
+   "type": "enum",
+   "numbering": "(1)",
+   "items": [
+    "Der Auftragnehmer übernimmt für den Auftraggeber die Wartung und Betreuung des in Anlage 1 beschriebenen Kassensystems einschließlich der zugehörigen Software.",
+    "Zu den Leistungen gehören insbesondere die Beseitigung von Störungen, die Bereitstellung von Aktualisierungen sowie die telefonische Unterstützung der Mitarbeitenden des Auftraggebers während der üblichen Geschäftszeiten.",
+    "Leistungen, die über den in Anlage 1 beschriebenen Umfang hinausgehen, werden gesondert beauftragt und nach Aufwand vergütet."
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Vergütung"
+  },
+  {
+   "type": "enum",
+   "numbering": "(1)",
+   "items": [
+    "Der Auftraggeber zahlt für die vereinbarten Leistungen eine monatliche Pauschale von 189,00 Euro zuzüglich der gesetzlichen Umsatzsteuer.",
+    "Zusätzliche Leistungen werden mit einem Stundensatz von 96,00 Euro zuzüglich Umsatzsteuer berechnet. Angefangene Stunden werden im Viertelstundentakt abgerechnet.",
+    "Rechnungen sind innerhalb von 21 Tagen nach Zugang ohne Abzug zur Zahlung fällig."
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Pflichten des Auftraggebers"
+  },
+  "Der Auftraggeber unterstützt den Auftragnehmer bei der Erbringung der Leistungen in angemessenem Umfang. Er stellt insbesondere sicher, dass",
+  {
+   "type": "enum",
+   "numbering": "a)",
+   "items": [
+    "dem Auftragnehmer der erforderliche Zugang zu den Systemen gewährt wird,",
+    "ein fachkundiger Ansprechpartner benannt ist und",
+    "regelmäßige Datensicherungen nach dem Stand der Technik durchgeführt werden."
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Haftung"
+  },
+  {
+   "type": "enum",
+   "numbering": "(1)",
+   "items": [
+    "Der Auftragnehmer haftet unbeschränkt für Vorsatz und grobe Fahrlässigkeit sowie für Schäden aus der Verletzung des Lebens, des Körpers oder der Gesundheit.",
+    "Bei leichter Fahrlässigkeit haftet der Auftragnehmer nur bei Verletzung einer wesentlichen Vertragspflicht und der Höhe nach begrenzt auf den vertragstypischen, vorhersehbaren Schaden.",
+    "Die Haftung für Datenverlust ist auf den typischen Wiederherstellungsaufwand beschränkt, der bei regelmäßiger und gefahrentsprechender Anfertigung von Sicherungskopien eingetreten wäre."
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Laufzeit und Kündigung"
+  },
+  {
+   "type": "enum",
+   "numbering": "(1)",
+   "items": [
+    "Der Vertrag beginnt am 1. Januar 2027 und wird auf unbestimmte Zeit geschlossen.",
+    "Er kann von beiden Parteien mit einer Frist von drei Monaten zum Ende eines Kalenderquartals gekündigt werden. Das Recht zur außerordentlichen Kündigung aus wichtigem Grund bleibt unberührt.",
+    "Kündigungen bedürfen der Textform."
+   ]
+  },
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Vertraulichkeit und Datenschutz"
+  },
+  "Die Parteien verpflichten sich, alle im Rahmen der Zusammenarbeit erlangten vertraulichen Informationen der jeweils anderen Partei zeitlich unbegrenzt vertraulich zu behandeln und nur für die Zwecke dieses Vertrages zu verwenden. Soweit der Auftragnehmer personenbezogene Daten im Auftrag verarbeitet, schließen die Parteien eine gesonderte Vereinbarung zur Auftragsverarbeitung.",
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Schlussbestimmungen"
+  },
+  {
+   "type": "enum",
+   "numbering": "(1)",
+   "items": [
+    "Änderungen und Ergänzungen dieses Vertrages bedürfen der Textform. Dies gilt auch für die Aufhebung dieses Formerfordernisses.",
+    "Sollte eine Bestimmung dieses Vertrages unwirksam sein oder werden, bleibt die Wirksamkeit der übrigen Bestimmungen unberührt.",
+    "Es gilt das Recht der Bundesrepublik Deutschland. Gerichtsstand ist, soweit gesetzlich zulässig, Hamburg."
+   ]
+  },
+  {
+   "type": "space",
+   "amount": "1.4cm"
+  },
+  {
+   "type": "grid",
+   "columns": [
+    "1fr",
+    "1fr"
+   ],
+   "column_gutter": "1.5cm",
+   "justify": false,
+   "rows": [
+    [
+     "Hamburg, den ____________",
+     "Kassel, den ____________"
+    ],
+    [
+     [
+      {
+       "type": "space",
+       "amount": "1.3cm"
+      },
+      {
+       "type": "line",
+       "stroke": "0.5pt",
+       "below": "4pt"
+      },
+      {
+       "type": "paragraph",
+       "size": "9pt",
+       "text": "Nordlicht Software GmbH\nJonas Petersen, Geschäftsführer"
+      }
+     ],
+     [
+      {
+       "type": "space",
+       "amount": "1.3cm"
+      },
+      {
+       "type": "line",
+       "stroke": "0.5pt",
+       "below": "4pt"
+      },
+      {
+       "type": "paragraph",
+       "size": "9pt",
+       "text": "Bäckerei Sonnenschein KG\nMarlene Überbacher, Komplementärin"
+      }
+     ]
+    ]
+   ]
+  }
+ ]
+}

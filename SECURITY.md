@@ -10,4 +10,7 @@ an AI agent that has been taken over.
   limited. Reaching a limit is an error, not a crash.
 - No `unsafe` code in Medu's own crates.
 
+What can go wrong, what is done against it, how it is tested and what is
+still open is listed in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
+
 Report vulnerabilities privately to the maintainer, not in public issues.

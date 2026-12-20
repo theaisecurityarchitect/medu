@@ -1,0 +1,54 @@
+{
+ "medu": 1,
+ "content": [
+  {
+   "type": "grid",
+   "columns": [
+    "auto",
+    "1fr"
+   ],
+   "rows": [
+    [
+     "Your name",
+     {
+      "type": "field",
+      "name": "name",
+      "kind": "text",
+      "required": true
+     }
+    ],
+    [
+     "Where you live",
+     {
+      "type": "field",
+      "name": "country",
+      "kind": "choice",
+      "options": [
+       {
+        "value": "at",
+        "text": "Austria"
+       },
+       {
+        "value": "de",
+        "text": "Germany"
+       },
+       {
+        "value": "ch",
+        "text": "Switzerland"
+       }
+      ],
+      "value": "de"
+     }
+    ]
+   ]
+  },
+  [
+   "Newsletter: ",
+   {
+    "type": "field",
+    "name": "newsletter",
+    "kind": "checkbox"
+   }
+  ]
+ ]
+}

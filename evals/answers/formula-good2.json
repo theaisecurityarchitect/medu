@@ -1,0 +1,32 @@
+{
+ "medu": 1,
+ "styles": {
+  "equation": {
+   "numbering": "(1)"
+  }
+ },
+ "content": [
+  {
+   "type": "title",
+   "text": "A page on triangles"
+  },
+  {
+   "type": "heading",
+   "text": "The Theorem of Pythagoras"
+  },
+  "In a right triangle this holds:",
+  {
+   "type": "equation",
+   "tex": "a^{2}+b^{2}=c^{2}",
+   "label": "p"
+  },
+  [
+   "With ",
+   {
+    "type": "ref",
+    "to": "p"
+   },
+   ", c is the longest side."
+  ]
+ ]
+}

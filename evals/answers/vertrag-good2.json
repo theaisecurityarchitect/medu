@@ -1,0 +1,38 @@
+{
+ "medu": 1,
+ "lang": "de",
+ "page": {
+  "numbering": "1 / 1"
+ },
+ "content": [
+  {
+   "type": "title",
+   "text": "Dienstvertrag"
+  },
+  "zwischen A und B",
+  {
+   "type": "heading",
+   "numbering": "§ 1",
+   "text": "Gegenstand"
+  },
+  "B berät A in Fragen der Technik.",
+  {
+   "type": "heading",
+   "numbering": "§ 1",
+   "text": "Vergütung"
+  },
+  "A zahlt 80 Euro je Stunde.",
+  {
+   "type": "heading",
+   "numbering": "§ 1",
+   "text": "Laufzeit"
+  },
+  "Der Vertrag läuft ein Jahr.",
+  {
+   "type": "heading",
+   "numbering": "§ 1",
+   "text": "Schlussbestimmungen"
+  },
+  "Änderungen brauchen die Schriftform."
+ ]
+}

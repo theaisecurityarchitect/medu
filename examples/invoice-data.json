@@ -1,0 +1,60 @@
+{
+  "company": {
+    "name": "Nordlicht Software",
+    "legal": "Nordlicht Software GmbH",
+    "tagline": "Software für den Mittelstand",
+    "street": "Hafenstraße 12",
+    "city": "20457 Hamburg",
+    "phone": "040 1234567",
+    "email": "rechnung@nordlicht.example",
+    "iban": "DE12 2005 0550 1234 5678 90",
+    "bic": "HASPDEHHXXX",
+    "vat_id": "DE123456789",
+    "signer": "Jonas Petersen"
+  },
+  "customer": {
+    "name": "Bäckerei Sonnenschein KG",
+    "contact": "Frau Marlene Überbacher",
+    "salutation": "Sehr geehrte Frau Überbacher,",
+    "street": "Mühlenweg 7",
+    "city": "34117 Kassel"
+  },
+  "invoice": {
+    "number": "2026-0417",
+    "date": "2026-12-18",
+    "period": "November 2026",
+    "due": "2027-01-08",
+    "tax_rate": 0.19
+  },
+  "items": [
+    {
+      "text": "Wartungsvertrag Kassensystem",
+      "note": "Monatspauschale laut Vertrag vom 1. März 2025",
+      "qty": 1,
+      "price": 189
+    },
+    {
+      "text": "Einrichtung Online-Bestellformular",
+      "qty": 6.5,
+      "unit": "Std.",
+      "price": 96
+    },
+    {
+      "text": "Schulung der Mitarbeitenden vor Ort",
+      "qty": 3,
+      "unit": "Std.",
+      "price": 96
+    },
+    {
+      "text": "Anfahrt Hamburg–Kassel und zurück",
+      "qty": 620,
+      "unit": "km",
+      "price": 0.42
+    },
+    {
+      "text": "Bondrucker Epson TM-T88VII",
+      "qty": 2,
+      "price": 329
+    }
+  ]
+}

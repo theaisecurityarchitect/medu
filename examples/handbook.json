@@ -1,0 +1,78 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "info": { "title": "Handbuch Rechnungsstellung", "author": "Nordlicht Software GmbH", "date": "2026-12-18" },
+  "pdf": { "standard": "a-2b" },
+  "page": {
+    "paper": "a5",
+    "numbering": "1",
+    "header": [[{ "type": "running-heading" }, { "type": "space", "amount": "1fr" }, "Handbuch"]]
+  },
+  "styles": { "heading": { "numbering": "1.1" } },
+  "justify": true,
+  "content": [
+    { "type": "outline" },
+    { "type": "outline", "target": "figure", "title": "Abbildungen" },
+    { "type": "outline", "target": "table", "title": "Tabellen" },
+    { "type": "pagebreak" },
+    { "type": "heading", "text": "Überblick", "label": "ueberblick" },
+    [
+      "Dieses Handbuch beschreibt, wie Rechnungen entstehen",
+      { "type": "footnote", "content": "Gemeint sind Ausgangsrechnungen an Geschäftskunden." },
+      ", wer sie freigibt und wie lange sie aufbewahrt werden. Den Ablauf zeigt ",
+      { "type": "ref", "to": "abb:ablauf" },
+      "; die Fristen stehen in ",
+      { "type": "ref", "to": "tab:fristen" },
+      " auf ",
+      { "type": "ref", "to": "tab:fristen", "form": "page" },
+      "."
+    ],
+    {
+      "type": "figure",
+      "label": "abb:ablauf",
+      "caption": "Der Weg einer Rechnung in drei Schritten.",
+      "content": [
+        {
+          "type": "stack",
+          "dir": "ltr",
+          "spacing": "6mm",
+          "items": [
+            { "type": "rect", "width": "28mm", "height": "12mm", "fill": "#dbe7f3", "radius": "2pt", "content": [{ "type": "paragraph", "text": "Erstellen", "align": "center" }] },
+            { "type": "rect", "width": "28mm", "height": "12mm", "fill": "#dbe7f3", "radius": "2pt", "content": [{ "type": "paragraph", "text": "Freigeben", "align": "center" }] },
+            { "type": "rect", "width": "28mm", "height": "12mm", "fill": "#dbe7f3", "radius": "2pt", "content": [{ "type": "paragraph", "text": "Archivieren", "align": "center" }] }
+          ]
+        }
+      ]
+    },
+    { "type": "heading", "level": 2, "text": "Grundsatz" },
+    {
+      "type": "quote",
+      "block": true,
+      "attribution": "Leitlinie Finanzen, Abschnitt 2",
+      "content": "Keine Rechnung verlässt das Haus ohne zweite Unterschrift."
+    },
+    [
+      "Die Regel gilt ohne Ausnahme",
+      { "type": "footnote", "content": "Auch für Gutschriften und Korrekturen." },
+      ". Wer sie bricht, sagt die Leitlinie, handle ",
+      { "type": "quote", "content": "auf eigene Gefahr" },
+      "."
+    ],
+    { "type": "pagebreak" },
+    { "type": "heading", "text": "Fristen", "label": "fristen" },
+    ["Wie in ", { "type": "ref", "to": "ueberblick" }, " angekündigt, folgen die Fristen."],
+    {
+      "type": "figure",
+      "label": "tab:fristen",
+      "caption": "Aufbewahrung nach Art des Belegs.",
+      "content": [
+        {
+          "type": "table",
+          "columns": ["auto", "auto"],
+          "header": [["Beleg", "Frist"]],
+          "rows": [["Rechnung", "10 Jahre"], ["Angebot", "6 Jahre"], ["Lieferschein", "6 Jahre"]]
+        }
+      ]
+    }
+  ]
+}

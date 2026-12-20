@@ -1,0 +1,68 @@
+{
+ "medu": 1,
+ "info": {
+  "title": "Invoice 2027-0001",
+  "date": "2027-01-15"
+ },
+ "pdf": {
+  "e_invoice": {
+   "number": "2027-0001",
+   "seller": {
+    "name": "Example Ltd",
+    "vat_id": "DE123456789",
+    "street": "Hafenstrasse 12",
+    "postcode": "20457",
+    "city": "Hamburg",
+    "country": "DE"
+   },
+   "buyer": {
+    "name": "Bakery Sunshine",
+    "postcode": "34117",
+    "city": "Kassel",
+    "country": "DE"
+   },
+   "items": [
+    {
+     "name": "Consulting",
+     "quantity": 10,
+     "unit": "hour",
+     "price": 100,
+     "tax_rate": 0.19
+    }
+   ],
+   "payment": {
+    "iban": "DE89 3704 0044 0532 0130 00",
+    "due": "2027-01-29"
+   },
+   "total": 1190
+  }
+ },
+ "content": [
+  "Example Ltd, Hafenstrasse 12, 20457 Hamburg, VAT number DE123456789",
+  "To Bakery Sunshine, 34117 Kassel",
+  "Invoice 2027-0001 of 2027-01-15",
+  {
+   "type": "table",
+   "columns": 4,
+   "header": [
+    [
+     "What",
+     "Hours",
+     "Price",
+     "Amount"
+    ]
+   ],
+   "rows": [
+    [
+     "Consulting",
+     "10",
+     "100.00 €",
+     "1,000.00 €"
+    ]
+   ]
+  },
+  "Net 1,000.00 €",
+  "Tax 19 % 190.00 €",
+  "Total 1,190.00 €, due on 2027-01-29 to DE89 3704 0044 0532 0130 00"
+ ]
+}

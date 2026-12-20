@@ -1,0 +1,273 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "font": "{{company.font | default:'Libertinus Serif'}}",
+  "size": "10.5pt",
+  "info": { "title": "{{letter.subject}}", "author": "{{company.legal}}" },
+  "page": {
+    "paper": "a4",
+    "margin": { "left": "2.5cm", "right": "2cm", "top": "1.6cm", "bottom": "3.5cm" },
+    "footer": [
+      { "type": "line", "stroke": "0.5pt + #c8ced6", "below": "6pt" },
+      {
+        "type": "grid",
+        "columns": ["1fr", "1fr", "1fr", "auto"],
+        "column-gutter": "12pt",
+        "size": "7.5pt",
+        "color": "#5b6470",
+        "rows": [
+          [
+            [
+              [
+                "{{company.legal}}\n{{company.street}}\n{{company.postcode}} {{company.city}}",
+                { "type": "if", "test": "company.register", "content": ["\n{{company.register}}"] },
+                {
+                  "type": "if",
+                  "test": "company.management",
+                  "content": ["\n{{words.management}}: {{company.management}}"]
+                }
+              ]
+            ],
+            [
+              [
+                { "type": "if", "test": "company.phone", "content": ["{{company.phone}}\n"] },
+                { "type": "if", "test": "company.email", "content": ["{{company.email}}\n"] },
+                { "type": "if", "test": "company.web", "content": ["{{company.web}}"] }
+              ]
+            ],
+            [
+              [
+                { "type": "if", "test": "company.bank", "content": ["{{company.bank}}\n"] },
+                { "type": "if", "test": "company.iban", "content": ["IBAN {{company.iban}}\n"] },
+                { "type": "if", "test": "company.bic", "content": ["BIC {{company.bic}}"] }
+              ]
+            ],
+            {
+              "type": "cell",
+              "align": "right",
+              "content": [
+                ["{{words.page}} ", {"type": "page-number"}, " {{words.of}} ", {"type": "page-count"}]
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  },
+  "styles": {
+    "label": { "size": "8pt", "color": "#5b6470" },
+    "heading": { "color": "{{company.color}}" },
+    "fine": { "size": "8.5pt", "color": "#5b6470" }
+  },
+  "data": {
+    "company": {
+      "name": "Nordlicht Software",
+      "legal": "Nordlicht Software GmbH",
+      "tagline": "Software für den Mittelstand",
+      "logo": "",
+      "color": "#0b4f6c",
+      "street": "Hafenstraße 12",
+      "postcode": "20457",
+      "city": "Hamburg",
+      "country": "DE",
+      "phone": "+49 40 1234567",
+      "email": "post@nordlicht.example",
+      "web": "nordlicht.example",
+      "bank": "Förde Bank",
+      "iban": "DE89 3704 0044 0532 0130 00",
+      "bic": "COBADEFFXXX",
+      "vat_id": "DE123456789",
+      "register": "Amtsgericht Hamburg, HRB 123456",
+      "management": "Jonas Petersen"
+    },
+    "customer": {
+      "name": "Bäckerei Sonnenschein KG",
+      "contact": "Frau Marlene Überbacher",
+      "street": "Mühlenweg 7",
+      "postcode": "34117",
+      "city": "Kassel",
+      "country": "DE",
+      "email": "buero@sonnenschein.example"
+    },
+    "letter": {
+      "date": "2026-12-18",
+      "reference": "JP/2026-118",
+      "subject": "Ihre Anfrage zur Umstellung des Kassensystems",
+      "salutation": "Sehr geehrte Frau Überbacher,",
+      "text": [
+        "vielen Dank für das freundliche Gespräch in der vergangenen Woche. Gern fassen wir zusammen, was wir gemeinsam besprochen haben und wie es nun weitergehen kann.",
+        "Die Umstellung Ihrer beiden Filialen lässt sich an einem Wochenende erledigen. Ihre Mitarbeitenden werden vorab geschult, und am ersten Tag nach der Umstellung ist einer unserer Techniker bei Ihnen vor Ort.",
+        "Ein ausführliches Angebot liegt diesem Brief bei. Für Fragen sind wir jederzeit für Sie da."
+      ],
+      "closing": "Mit freundlichen Grüßen",
+      "signer": "Jonas Petersen",
+      "role": "Geschäftsführer",
+      "enclosures": ["Angebot A-2026-031"]
+    },
+    "words": {
+      "page": "Seite",
+      "management": "Geschäftsführung",
+      "of": "von",
+      "date": "Datum",
+      "reference": "Unser Zeichen",
+      "phone": "Telefon",
+      "email": "E-Mail",
+      "enclosures": "Anlagen"
+    }
+  },
+  "components": {
+    "head": {
+      "params": {},
+      "content": [
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "8.9cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "place",
+          "align": "top left",
+          "dx": "-2cm",
+          "dy": "19.4cm",
+          "content": [{"type": "line", "length": "4mm", "stroke": "0.5pt + #c8ced6"}]
+        },
+        {
+          "type": "block",
+          "height": "2.9cm",
+          "below": "0pt",
+          "content": [
+            {
+              "type": "if",
+              "test": "company.logo",
+              "content": [
+                { "type": "image", "src": "{{company.logo}}", "height": "1.5cm", "alt": "{{company.name}}" }
+              ],
+              "else": [
+                {
+                  "type": "paragraph",
+                  "size": "20pt",
+                  "weight": "bold",
+                  "color": "{{company.color}}",
+                  "text": "{{company.name}}"
+                },
+                {
+                  "type": "if",
+                  "test": "company.tagline",
+                  "content": [
+                    { "type": "paragraph", "style": "label", "above": "7pt", "text": "{{company.tagline}}" }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "columns": ["8.5cm", "1fr"],
+          "column-gutter": "1cm",
+          "rows": [
+            [
+              {
+                "type": "block",
+                "height": "4.5cm",
+                "content": [
+                  {
+                    "type": "paragraph",
+                    "style": "label",
+                    "size": "7pt",
+                    "below": "8pt",
+                    "text": "{{company.legal}} · {{company.street}} · {{company.postcode}} {{company.city}}"
+                  },
+                  {
+                    "type": "paragraph",
+                    "text": [
+                      "{{customer.name}}",
+                      { "type": "if", "test": "customer.contact", "content": ["\n{{customer.contact}}"] },
+                      "\n{{customer.street}}\n{{customer.postcode}} {{customer.city}}",
+                      {
+                        "type": "if",
+                        "test": "customer.country_name",
+                        "content": ["\n{{customer.country_name | upper}}"]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "grid",
+                "columns": ["auto", "1fr"],
+                "column-gutter": "10pt",
+                "row-gutter": "5pt",
+                "size": "9.5pt",
+                "rows": [
+                  [
+                    { "type": "paragraph", "style": "label", "text": "{{words.date}}" },
+                    "{{letter.date | date}}"
+                  ],
+                  {
+                    "type": "if",
+                    "test": "letter.reference",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.reference}}"}, "{{letter.reference}}"]]
+                  },
+                  {
+                    "type": "if",
+                    "test": "company.phone",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.phone}}"}, "{{company.phone}}"]]
+                  },
+                  {
+                    "type": "if",
+                    "test": "company.email",
+                    "content": [[{"type": "paragraph", "style": "label", "text": "{{words.email}}"}, "{{company.email}}"]]
+                  }
+                ]
+              }
+            ]
+          ]
+        },
+        { "type": "space", "amount": "0.6cm" }
+      ]
+    }
+  },
+  "content": [
+    { "type": "use", "component": "head" },
+    {
+      "type": "paragraph",
+      "weight": "bold",
+      "size": "12pt",
+      "color": "{{company.color}}",
+      "below": "14pt",
+      "text": "{{letter.subject}}"
+    },
+    "{{letter.salutation}}",
+    { "type": "each", "in": "letter.text", "as": "t", "content": ["{{t}}"] },
+    {
+      "type": "block",
+      "breakable": false,
+      "content": [
+        "{{letter.closing}}",
+        { "type": "space", "amount": "1.3cm" },
+        {
+          "type": "paragraph",
+          "text": [
+            "{{letter.signer}}",
+            { "type": "if", "test": "letter.role", "content": ["\n{{letter.role}}"] }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "if",
+      "test": "letter.enclosures",
+      "content": [
+        {
+          "type": "paragraph",
+          "style": "fine",
+          "above": "18pt",
+          "text": "{{words.enclosures}}: {{join(letter.enclosures, ', ')}}"
+        }
+      ]
+    }
+  ]
+}

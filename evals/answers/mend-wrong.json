@@ -1,0 +1,33 @@
+{
+ "medu": 1,
+ "content": [
+  {
+   "type": "heading",
+   "text": "Stock",
+   "color": "navy"
+  },
+  {
+   "type": "grid",
+   "columns": [
+    "1fr",
+    "auto"
+   ],
+   "header": [
+    [
+     "Item",
+     "Number"
+    ]
+   ],
+   "rows": [
+    [
+     "Desk",
+     "12"
+    ],
+    [
+     "Lamp",
+     "30"
+    ]
+   ]
+  }
+ ]
+}

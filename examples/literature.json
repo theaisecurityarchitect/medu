@@ -1,0 +1,150 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "region": "DE",
+  "info": {
+    "title": "Vom Satz zum Programm"
+  },
+  "page": {
+    "paper": "a4",
+    "margin": "2.5cm"
+  },
+  "justify": true,
+  "content": [
+    {
+      "type": "par",
+      "text": "Vom Satz zum Programm",
+      "size": 20,
+      "weight": "bold"
+    },
+    [
+      "Der Satz von Büchern mit dem Rechner beginnt mit ",
+      {
+        "type": "cite",
+        "to": "texbook",
+        "show": "prose"
+      },
+      ". Sein Verfahren, einen Absatz als Ganzes zu umbrechen, ist bis heute Maßstab ",
+      {
+        "type": "cite",
+        "to": "texbook",
+        "locator": "94-98",
+        "prefix": "vgl."
+      },
+      ". Die Programme dazu sind vollständig veröffentlicht ",
+      {
+        "type": "cite",
+        "to": [
+          "texbook",
+          "typesetting"
+        ]
+      },
+      ", und auch die Schreibweise der Formeln wurde dabei neu bedacht ",
+      {
+        "type": "cite",
+        "to": [
+          "notation",
+          "numbers"
+        ]
+      },
+      "."
+    ],
+    {
+      "type": "heading",
+      "text": "Quellen aus der Datei"
+    },
+    [
+      "Ältere Arbeiten werden genauso angeführt wie neue: eine Dissertation ",
+      {
+        "type": "cite",
+        "to": "genetics"
+      },
+      ", ein Beitrag aus einem Tagungsband ",
+      {
+        "type": "cite",
+        "to": "attention"
+      },
+      ", eine Seite im Netz ",
+      {
+        "type": "cite",
+        "to": "rust"
+      },
+      ". Mehrere Stellen fasst der Stil zusammen ",
+      {
+        "type": "cite",
+        "to": [
+          "texbook",
+          "typesetting",
+          "notation",
+          "numbers"
+        ]
+      },
+      "."
+    ],
+    {
+      "type": "heading",
+      "text": "Quellen aus dem Dokument"
+    },
+    [
+      "Ein Werk kann auch im Dokument selbst beschrieben sein ",
+      {
+        "type": "cite",
+        "to": "grotesk"
+      },
+      ". Schon ",
+      {
+        "type": "cite",
+        "to": "numbers",
+        "show": "author"
+      },
+      " schrieb ",
+      {
+        "type": "cite",
+        "to": "numbers",
+        "show": "year"
+      },
+      " über Maschinen, die Zeichen setzen ",
+      {
+        "type": "cite",
+        "to": "numbers",
+        "locator": "3",
+        "locator_kind": "chapter"
+      },
+      "."
+    ],
+    {
+      "type": "bibliography",
+      "citation_style": "numeric",
+      "sources": [
+        "literature.bib",
+        {
+          "key": "grotesk",
+          "type": "chapter",
+          "title": "Zur Geschichte der Grotesk",
+          "author": [
+            {
+              "family": "Müller",
+              "given": "Jörg"
+            },
+            {
+              "family": "von der Heide",
+              "given": "Anna"
+            }
+          ],
+          "editor": [
+            {
+              "family": "Schmidt",
+              "given": "Petra"
+            }
+          ],
+          "container-title": "Handbuch der Gestaltung",
+          "edition": 2,
+          "publisher": "Beispielverlag",
+          "publisher-place": "München",
+          "issued": "2011",
+          "page": "12-47"
+        }
+      ]
+    }
+  ]
+}

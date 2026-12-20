@@ -1,0 +1,37 @@
+{
+ "medu": 1,
+ "content": [
+  {
+   "type": "heading",
+   "text": "Stock",
+   "color": "#000080"
+  },
+  {
+   "type": "table",
+   "columns": [
+    "1fr",
+    "auto"
+   ],
+   "rows": [
+    [
+     {
+      "type": "strong",
+      "text": "Item"
+     },
+     {
+      "type": "strong",
+      "text": "Number"
+     }
+    ],
+    [
+     "Desk",
+     12
+    ],
+    [
+     "Lamp",
+     30
+    ]
+   ]
+  }
+ ]
+}

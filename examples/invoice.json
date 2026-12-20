@@ -1,0 +1,68 @@
+{
+  "medu": 1,
+  "lang": "de",
+  "size": "10pt",
+  "info": {"title": "Rechnung 2026-0417", "author": "Nordlicht Software GmbH"},
+  "page": {
+    "paper": "a4",
+    "margin": {"x": "2.2cm", "top": "2.2cm", "bottom": "2.8cm"},
+    "footer": [
+      {"type": "line", "stroke": "0.4pt + #999999", "below": "6pt"},
+      {"type": "grid", "columns": ["1fr", "1fr", "auto"], "size": "8pt", "color": "#555555",
+       "rows": [[
+         "Nordlicht Software GmbH\nHafenstraße 12 · 20457 Hamburg",
+         "IBAN DE12 2005 0550 1234 5678 90\nBIC HASPDEHHXXX · USt-IdNr. DE123456789",
+         {"type": "cell", "align": "right", "content": [["Seite ", {"type": "page_number"}, " von ", {"type": "page_count"}]]}
+       ]]}
+    ]
+  },
+  "styles": {
+    "label": {"size": "8pt", "color": "#666666"},
+    "total": {"weight": "bold"}
+  },
+  "content": [
+    {"type": "grid", "columns": ["1fr", "auto"],
+     "rows": [[
+       [{"type": "paragraph", "size": "20pt", "weight": "bold", "color": "#0b4f6c", "text": "Nordlicht Software"},
+        {"type": "paragraph", "style": "label", "text": "Software für den Mittelstand"}],
+       {"type": "cell", "align": "right", "size": "9pt", "content": "Hafenstraße 12\n20457 Hamburg\nTelefon 040 1234567\nrechnung@nordlicht.example"}
+     ]]},
+    {"type": "space", "amount": "1.6cm"},
+    {"type": "paragraph", "style": "label", "text": "Nordlicht Software GmbH · Hafenstraße 12 · 20457 Hamburg"},
+    "Bäckerei Sonnenschein KG\nFrau Marlene Überbacher\nMühlenweg 7\n34117 Kassel",
+    {"type": "space", "amount": "1.2cm"},
+    {"type": "grid", "columns": ["1fr", "auto", "auto"], "column_gutter": "14pt", "row_gutter": "4pt",
+     "rows": [
+       [{"type": "cell", "rowspan": 3, "align": "bottom", "content": {"type": "heading", "text": "Rechnung"}},
+        {"type": "paragraph", "style": "label", "text": "Rechnungsnummer"}, "2026-0417"],
+       [{"type": "paragraph", "style": "label", "text": "Rechnungsdatum"}, "18. Dezember 2026"],
+       [{"type": "paragraph", "style": "label", "text": "Leistungszeitraum"}, "November 2026"]
+     ]},
+    "Sehr geehrte Frau Überbacher,",
+    "für die im November erbrachten Leistungen erlauben wir uns, Ihnen folgende Positionen in Rechnung zu stellen:",
+    {"type": "table", "columns": ["auto", "1fr", "auto", "auto", "auto"],
+     "column_align": ["left", "left", "right", "right", "right"],
+     "inset": {"x": "6pt", "y": "5pt"},
+     "stroke": {"top": "0.8pt", "header": "0.5pt", "rows": "0.3pt + #cccccc", "footer": "0.5pt", "bottom": "0.8pt"},
+     "fill": {"header": "#eef4f7"},
+     "header": [["Pos.", "Beschreibung", "Menge", "Einzelpreis", "Betrag"]],
+     "rows": [
+       ["1", [["Wartungsvertrag Kassensystem"], {"type": "paragraph", "style": "label", "text": "Monatspauschale laut Vertrag vom 1. März 2025"}], "1", "189,00 €", "189,00 €"],
+       ["2", "Einrichtung Online-Bestellformular", "6,5 Std.", "96,00 €", "624,00 €"],
+       ["3", "Schulung der Mitarbeitenden vor Ort", "3 Std.", "96,00 €", "288,00 €"],
+       ["4", "Anfahrt Hamburg–Kassel und zurück", "620 km", "0,42 €", "260,40 €"],
+       ["5", "Bondrucker Epson TM-T88VII", "2", "329,00 €", "658,00 €"]
+     ],
+     "footer": [
+       [{"type": "cell", "colspan": 4, "align": "right", "content": "Zwischensumme"}, "2.019,40 €"],
+       [{"type": "cell", "colspan": 4, "align": "right", "stroke": {"top": null}, "content": "Umsatzsteuer 19 %"}, {"type": "cell", "stroke": {"top": null}, "content": "383,69 €"}],
+       [{"type": "cell", "colspan": 4, "align": "right", "style": "total", "content": "Rechnungsbetrag"}, {"type": "cell", "style": "total", "content": "2.403,09 €"}]
+     ]},
+    {"type": "block", "fill": "#f6f6f6", "inset": "10pt", "radius": "3pt", "stroke": {"left": "2pt + #0b4f6c"},
+     "content": [["Bitte überweisen Sie den Betrag von ", {"type": "strong", "text": "2.403,09 €"}, " bis zum ", {"type": "strong", "text": "8. Januar 2027"}, " unter Angabe der Rechnungsnummer auf das unten genannte Konto."]]},
+    "Vielen Dank für Ihr Vertrauen und die gute Zusammenarbeit.",
+    "Mit freundlichen Grüßen",
+    {"type": "space", "amount": "0.8cm"},
+    "Jonas Petersen\nNordlicht Software GmbH"
+  ]
+}

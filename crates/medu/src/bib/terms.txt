@@ -1,0 +1,278 @@
+# The words of citations by language: en | de | fr | es | it | nl | pt | pl | sv | da
+# A slash divides singular and plural. An empty field takes the long form.
+and | and | und | et | y | e | en | e | i | och | og
+et-al | et al. | u. a. | et al. | et al. | et al. | et al. | et al. | i in. | m.fl. | m.fl.
+and others | and others | und andere | et autres | y otros | e altri | en anderen | e outros | i inni | och andra | og andre
+in | in | in | dans | en | in | in | em | w | i | i
+ibid | ibid. | ebd. | ibid. | ibid. | ibid. | ibid. | ibid. | ibid. | ibid. | ibid.
+accessed | accessed | zugegriffen | consulté le | accedido | consultato | geraadpleegd | acesso em | dostęp | åtkomstdatum | set
+retrieved | retrieved | abgerufen | consulté le | recuperado | recuperato | geraadpleegd | recuperado | pobrano | hämtad | hentet
+from | from | von | à l’adresse | de | da | van | de | z | från | fra
+at | at | auf | à | en | a | op | em | na | på | på
+by | by | von | par | de | di | door | por | przez | av | af
+on | on | am | sur | en | su | op | em | na | på | på
+to | to | an | à | a | a | aan | para | do | till | til
+presented at | presented at | vorgestellt auf | présenté à | presentado en | presentato al | gepresenteerd bij | apresentado em | zaprezentowano na | presenterad vid | præsenteret ved
+available at | available at | verfügbar unter | disponible sur | disponible en | disponibile su | beschikbaar op | disponível em | dostępne na | tillgänglig på | tilgængelig på
+online | online | online | en ligne | en línea | online | online | online | online | online | online
+video | video | Video | vidéo | vídeo | video | video | vídeo | wideo | video | video
+internet | internet | Internet | Internet | internet | internet | internet | internet | internet | internet | internet
+cited | cited | zitiert | cité | citado | citato | geciteerd | citado | cytowane | citerad | citeret
+no date | no date | ohne Datum | sans date | sin fecha | senza data | zonder datum | sem data | brak daty | utan datum | uden dato
+no date.short | n.d. | o. J. | s. d. | s. f. | s.d. | z.d. | s.d. | b.d. | u.å. | u.å.
+no-place | no place | ohne Ort | sans lieu | sin lugar | senza luogo | zonder plaats | sem local | brak miejsca | utan ort | uden sted
+no-place.short | n.p. | o. O. | s. l. | s. l. | s.l. | z.p. | s.l. | b.m. | u.o. | u.s.
+no-publisher | no publisher | ohne Verlag | sans éditeur | sin editorial | senza editore | zonder uitgever | sem editora | brak wydawcy | utan förlag | uden forlag
+no-publisher.short | n.p. | o. V. | s. n. | s. n. | s.n. | z.u. | s.n. | b.w. | u.f. | u.f.
+anonymous | anonymous | ohne Autor | anonyme | anónimo | anonimo | anoniem | anônimo | anonim | anonym | anonym
+anonymous.short | anon. | o. A. | anon. | anón. | anon. | anon. | anôn. | anon. | anon. | anon.
+forthcoming | forthcoming | im Erscheinen | à paraître | en preparación | in corso di stampa | in voorbereiding | no prelo | w przygotowaniu | kommande | under udgivelse
+in press | in press | im Druck | sous presse | en prensa | in stampa | in druk | no prelo | w druku | i tryck | i trykken
+circa | circa | circa | vers | circa | circa | circa | circa | około | cirka | cirka
+circa.short | c. | ca. | v. | c. | c. | ca. | c. | ok. | ca | ca.
+letter | letter | Brief | lettre | carta | lettera | brief | carta | list | brev | brev
+interview | interview | Interview | entretien | entrevista | intervista | interview | entrevista | wywiad | intervju | interview
+reference | reference/references | Referenz/Referenzen | référence/références | referencia/referencias | riferimento/riferimenti | referentie/referenties | referência/referências | odniesienie/odniesienia | referens/referenser | reference/referencer
+scale | scale | Maßstab | échelle | escala | scala | schaal | escala | skala | skala | skala
+version | version | Version | version | versión | versione | versie | versão | wersja | version | version
+original-work-published | original work published | Originalwerk veröffentlicht | œuvre originale publiée en | obra original publicada en | opera originale pubblicata nel | origineel werk gepubliceerd | trabalho original publicado em | oryginał wydano | originalarbete publicerat | originalværk udgivet
+review-of | review of | Rezension von | compte rendu de | reseña de | recensione di | recensie van | resenha de | recenzja | recension av | anmeldelse af
+ad | AD | n. Chr. | apr. J.-C. | d. C. | d.C. | n.Chr. | d.C. | n.e. | e.Kr. | e.Kr.
+bc | BC | v. Chr. | av. J.-C. | a. C. | a.C. | v.Chr. | a.C. | p.n.e. | f.Kr. | f.Kr.
+page-range-delimiter | – | – | – | – | – | – | – | – | – | –
+# Parts of works
+book | book/books | Buch/Bücher | livre/livres | libro/libros | libro/libri | boek/boeken | livro/livros | księga/księgi | bok/böcker | bog/bøger
+book.short | bk./bks. | B./B. | liv. | lib. | lib. | bk. | liv. | ks. | bok | bog
+chapter | chapter/chapters | Kapitel/Kapitel | chapitre/chapitres | capítulo/capítulos | capitolo/capitoli | hoofdstuk/hoofdstukken | capítulo/capítulos | rozdział/rozdziały | kapitel/kapitel | kapitel/kapitler
+chapter.short | chap./chaps. | Kap./Kap. | chap. | cap./caps. | cap./capp. | hfdst. | cap./caps. | rozdz. | kap. | kap.
+chapter-number | chapter/chapters | Kapitel/Kapitel | chapitre/chapitres | capítulo/capítulos | capitolo/capitoli | hoofdstuk/hoofdstukken | capítulo/capítulos | rozdział/rozdziały | kapitel/kapitel | kapitel/kapitler
+chapter-number.short | chap./chaps. | Kap./Kap. | chap. | cap./caps. | cap./capp. | hfdst. | cap./caps. | rozdz. | kap. | kap.
+column | column/columns | Spalte/Spalten | colonne/colonnes | columna/columnas | colonna/colonne | kolom/kolommen | coluna/colunas | kolumna/kolumny | kolumn/kolumner | kolonne/kolonner
+column.short | col./cols. | Sp./Sp. | col. | col./cols. | col./coll. | kol. | col./cols. | kol. | kol. | kol.
+figure | figure/figures | Abbildung/Abbildungen | figure/figures | figura/figuras | figura/figure | figuur/figuren | figura/figuras | rycina/ryciny | figur/figurer | figur/figurer
+figure.short | fig./figs. | Abb./Abb. | fig. | fig./figs. | fig./figg. | fig. | fig./figs. | ryc. | fig. | fig.
+folio | folio/folios | Blatt/Blätter | folio/folios | folio/folios | foglio/fogli | folio/folio’s | fólio/fólios | folio/folia | folio/folior | folio/folier
+folio.short | fol./fols. | Bl./Bl. | fᵒ/fᵒˢ | f./ff. | fol./foll. | f. | f./ff. | fol. | fol. | fol.
+issue | number/numbers | Nummer/Nummern | numéro/numéros | número/números | numero/numeri | nummer/nummers | número/números | numer/numery | nummer/nummer | nummer/numre
+issue.short | no./nos. | Nr./Nr. | nᵒ/nᵒˢ | n.º/n.ᵒˢ | n./nn. | nr./nrs. | n./n. | nr/nry | nr/nr | nr./nr.
+number | number/numbers | Nummer/Nummern | numéro/numéros | número/números | numero/numeri | nummer/nummers | número/números | numer/numery | nummer/nummer | nummer/numre
+number.short | no./nos. | Nr./Nr. | nᵒ/nᵒˢ | n.º/n.ᵒˢ | n./nn. | nr./nrs. | n./n. | nr/nry | nr/nr | nr./nr.
+collection-number | number/numbers | Nummer/Nummern | numéro/numéros | número/números | numero/numeri | nummer/nummers | número/números | numer/numery | nummer/nummer | nummer/numre
+collection-number.short | no./nos. | Nr./Nr. | nᵒ/nᵒˢ | n.º/n.ᵒˢ | n./nn. | nr./nrs. | n./n. | nr/nry | nr/nr | nr./nr.
+line | line/lines | Zeile/Zeilen | ligne/lignes | línea/líneas | riga/righe | regel/regels | linha/linhas | wers/wersy | rad/rader | linje/linjer
+line.short | l./ll. | Z./Z. | l. | l./ls. | r./rr. | r. | l. | w. | r. | l.
+note | note/notes | Note/Noten | note/notes | nota/notas | nota/note | noot/noten | nota/notas | przypis/przypisy | not/noter | note/noter
+note.short | n./nn. | Anm./Anm. | n. | n./nn. | n./nn. | n. | n. | przyp. | n. | n.
+opus | opus/opera | Opus/Opera | opus/opera | opus/opera | opera/opere | opus/opera | opus/opera | opus/opera | opus/opera | opus/opera
+opus.short | op./opp. | op./opp. | op./opp. | op./opp. | op./opp. | op./opp. | op./opp. | op./opp. | op./opp. | op./opp.
+page | page/pages | Seite/Seiten | page/pages | página/páginas | pagina/pagine | pagina/pagina’s | página/páginas | strona/strony | sida/sidor | side/sider
+page.short | p./pp. | S./S. | p./p. | p./pp. | p./pp. | p./pp. | p./p. | s./s. | s./s. | s./s.
+page-first | page/pages | Seite/Seiten | page/pages | página/páginas | pagina/pagine | pagina/pagina’s | página/páginas | strona/strony | sida/sidor | side/sider
+page-first.short | p./pp. | S./S. | p./p. | p./pp. | p./pp. | p./pp. | p./p. | s./s. | s./s. | s./s.
+number-of-pages | page/pages | Seite/Seiten | page/pages | página/páginas | pagina/pagine | pagina/pagina’s | página/páginas | strona/strony | sida/sidor | side/sider
+number-of-pages.short | p./pp. | S./S. | p./p. | p./pp. | p./pp. | p./pp. | p./p. | s./s. | s./s. | s./s.
+paragraph | paragraph/paragraphs | Absatz/Absätze | paragraphe/paragraphes | párrafo/párrafos | paragrafo/paragrafi | alinea/alinea’s | parágrafo/parágrafos | akapit/akapity | stycke/stycken | afsnit/afsnit
+paragraph.short | para./paras. | Abs./Abs. | paragr. | párr./párrs. | par./parr. | al. | par./pars. | akap. | st. | afs.
+paragraph.symbol | ¶/¶¶ | ¶/¶¶ | ¶/¶¶ | ¶/¶¶ | ¶/¶¶ | ¶/¶¶ | ¶/¶¶ | ¶/¶¶ | ¶/¶¶ | ¶/¶¶
+part | part/parts | Teil/Teile | partie/parties | parte/partes | parte/parti | deel/delen | parte/partes | część/części | del/delar | del/dele
+part.short | pt./pts. | Teil/Teile | part. | pt./pts. | pt./pt. | dl. | pt./pts. | cz. | del | del
+section | section/sections | Abschnitt/Abschnitte | section/sections | sección/secciones | sezione/sezioni | paragraaf/paragrafen | seção/seções | sekcja/sekcje | avsnitt/avsnitt | afsnit/afsnit
+section.short | sec./secs. | Abschn./Abschn. | sect. | sec./secs. | sez./sezz. | par. | sec./secs. | sekc. | avs. | afs.
+section.symbol | §/§§ | §/§§ | §/§§ | §/§§ | §/§§ | §/§§ | §/§§ | §/§§ | §/§§ | §/§§
+sub-verbo | sub verbo/sub verbis | sub verbo/sub verbis | sub verbo/sub verbis | sub voce/sub vocibus | sub voce/sub vocibus | sub verbo/sub verbis | sub verbo/sub verbis | sub verbo/sub verbis | sub verbo/sub verbis | sub verbo/sub verbis
+sub-verbo.short | s.v./s.vv. | s. v./s. vv. | s. v./s. vv. | s. v./s. vv. | s.v./s.vv. | s.v./s.vv. | s.v./s.vv. | s.v./s.vv. | s.v./s.vv. | s.v./s.vv.
+supplement | supplement/supplements | Beilage/Beilagen | supplément/suppléments | suplemento/suplementos | supplemento/supplementi | supplement/supplementen | suplemento/suplementos | suplement/suplementy | supplement/supplement | supplement/supplementer
+supplement.short | supp./supps. | Beil./Beil. | suppl. | supl. | suppl. | suppl. | supl. | supl. | suppl. | suppl.
+table | table/tables | Tabelle/Tabellen | tableau/tableaux | tabla/tablas | tabella/tabelle | tabel/tabellen | tabela/tabelas | tabela/tabele | tabell/tabeller | tabel/tabeller
+table.short | tbl./tbls. | Tab./Tab. | tab. | tab. | tab. | tab. | tab. | tab. | tab. | tab.
+verse | verse/verses | Vers/Verse | vers/vers | verso/versos | verso/versi | vers/verzen | verso/versos | wers/wersy | vers/verser | vers/vers
+verse.short | v./vv. | V./V. | v. | v./vv. | v./vv. | v. | v./vv. | w. | v. | v.
+volume | volume/volumes | Band/Bände | volume/volumes | volumen/volúmenes | volume/volumi | volume/volumes | volume/volumes | tom/tomy | volym/volymer | bind/bind
+volume.short | vol./vols. | Bd./Bde. | vol. | vol./vols. | vol./voll. | vol. | vol./vols. | t. | vol. | bd.
+number-of-volumes | volume/volumes | Band/Bände | volume/volumes | volumen/volúmenes | volume/volumi | volume/volumes | volume/volumes | tom/tomy | volym/volymer | bind/bind
+number-of-volumes.short | vol./vols. | Bd./Bde. | vol. | vol./vols. | vol./voll. | vol. | vol./vols. | t. | vol. | bd.
+edition | edition/editions | Auflage/Auflagen | édition/éditions | edición/ediciones | edizione/edizioni | editie/edities | edição/edições | wydanie/wydania | upplaga/upplagor | udgave/udgaver
+edition.short | ed./eds. | Aufl./Aufl. | éd. | ed. | ed. | ed. | ed. | wyd. | uppl. | udg.
+appendix | appendix/appendices | Anhang/Anhänge | annexe/annexes | apéndice/apéndices | appendice/appendici | bijlage/bijlagen | apêndice/apêndices | dodatek/dodatki | bilaga/bilagor | bilag/bilag
+appendix.short | app./apps. | Anh./Anh. | app. | apénd. | app. | bijl. | ap. | dod. | bil. | bil.
+article-locator | article/articles | Artikel/Artikel | article/articles | artículo/artículos | articolo/articoli | artikel/artikelen | artigo/artigos | artykuł/artykuły | artikel/artiklar | artikel/artikler
+article-locator.short | art./arts. | Art./Art. | art. | art./arts. | art./artt. | art. | art./arts. | art. | art. | art.
+timestamp | timestamp/timestamps | Zeitmarke/Zeitmarken | horodatage/horodatages | marca de tiempo/marcas de tiempo | marca temporale/marche temporali | tijdstempel/tijdstempels | marca de tempo/marcas de tempo | znacznik czasu/znaczniki czasu | tidsstämpel/tidsstämplar | tidsstempel/tidsstempler
+# What people did
+author | | | | | | | | | |
+editor | editor/editors | Herausgeber/Herausgeber | éditeur/éditeurs | editor/editores | curatore/curatori | redacteur/redacteuren | organizador/organizadores | redaktor/redaktorzy | redaktör/redaktörer | redaktør/redaktører
+editor.short | ed./eds. | Hrsg./Hrsg. | éd./éd. | ed./eds. | a c. di/a c. di | red./red. | org./orgs. | red./red. | red./red. | red./red.
+editor.verb | edited by | herausgegeben von | édité par | editado por | a cura di | onder redactie van | organizado por | zredagowane przez | redigerad av | redigeret af
+editor.verb-short | ed. by | hg. von | éd. par | ed. por | a c. di | onder red. van | org. por | red. | red. av | red. af
+collection-editor | editor/editors | Herausgeber/Herausgeber | éditeur/éditeurs | editor/editores | curatore/curatori | redacteur/redacteuren | organizador/organizadores | redaktor/redaktorzy | redaktör/redaktörer | redaktør/redaktører
+collection-editor.short | ed./eds. | Hrsg./Hrsg. | éd./éd. | ed./eds. | a c. di/a c. di | red./red. | org./orgs. | red./red. | red./red. | red./red.
+collection-editor.verb | edited by | herausgegeben von | édité par | editado por | a cura di | onder redactie van | organizado por | zredagowane przez | redigerad av | redigeret af
+editorial-director | editor/editors | Herausgeber/Herausgeber | directeur/directeurs | director/directores | direttore editoriale/direttori editoriali | hoofdredacteur/hoofdredacteuren | editor/editores | redaktor naczelny/redaktorzy naczelni | chefredaktör/chefredaktörer | chefredaktør/chefredaktører
+editorial-director.short | ed./eds. | Hrsg./Hrsg. | dir./dir. | dir./dirs. | dir./dirr. | hoofdred./hoofdred. | ed./eds. | red. nacz./red. nacz. | chefred./chefred. | chefred./chefred.
+translator | translator/translators | Übersetzer/Übersetzer | traducteur/traducteurs | traductor/traductores | traduttore/traduttori | vertaler/vertalers | tradutor/tradutores | tłumacz/tłumacze | översättare/översättare | oversætter/oversættere
+translator.short | tran./trans. | Übers./Übers. | trad./trad. | trad./trads. | trad./tradd. | vert./vert. | trad./trads. | tłum./tłum. | övers./övers. | overs./overs.
+translator.verb | translated by | übersetzt von | traduit par | traducido por | tradotto da | vertaald door | traduzido por | przetłumaczone przez | översatt av | oversat af
+translator.verb-short | trans. by | übers. von | trad. par | trad. por | trad. da | vert. door | trad. por | tłum. | övers. av | overs. af
+editortranslator | editor & translator/editors & translators | Herausgeber & Übersetzer/Herausgeber & Übersetzer | éditeur et traducteur/éditeurs et traducteurs | editor y traductor/editores y traductores | curatore e traduttore/curatori e traduttori | redacteur en vertaler/redacteuren en vertalers | organizador e tradutor/organizadores e tradutores | redaktor i tłumacz/redaktorzy i tłumacze | redaktör och översättare/redaktörer och översättare | redaktør og oversætter/redaktører og oversættere
+editortranslator.short | ed. & tran./eds. & trans. | Hrsg. & Übers./Hrsg. & Übers. | éd. et trad./éd. et trad. | ed. y trad./eds. y trads. | a c. di e trad. da/a c. di e trad. da | red. en vert./red. en vert. | org. e trad./orgs. e trads. | red. i tłum./red. i tłum. | red. och övers./red. och övers. | red. og overs./red. og overs.
+editortranslator.verb | edited & translated by | herausgegeben und übersetzt von | édité et traduit par | editado y traducido por | a cura di e tradotto da | bewerkt en vertaald door | organizado e traduzido por | zredagowane i przetłumaczone przez | redigerad och översatt av | redigeret og oversat af
+editortranslator.verb-short | ed. & trans. by | hg. und übers. von | éd. et trad. par | ed. y trad. por | a c. di e trad. da | bew. en vert. door | org. e trad. por | red. i tłum. | red. och övers. av | red. og overs. af
+director | director/directors | Regisseur/Regisseure | réalisateur/réalisateurs | director/directores | regista/registi | regisseur/regisseurs | diretor/diretores | reżyser/reżyserzy | regissör/regissörer | instruktør/instruktører
+director.short | dir./dirs. | Reg./Reg. | réal./réal. | dir./dirs. | reg./regg. | reg./reg. | dir./dirs. | reż./reż. | reg./reg. | instr./instr.
+director.verb | directed by | unter der Regie von | réalisé par | dirigido por | diretto da | geregisseerd door | dirigido por | w reżyserii | regisserad av | instrueret af
+illustrator | illustrator/illustrators | Illustrator/Illustratoren | illustrateur/illustrateurs | ilustrador/ilustradores | illustratore/illustratori | illustrator/illustratoren | ilustrador/ilustradores | ilustrator/ilustratorzy | illustratör/illustratörer | illustrator/illustratorer
+illustrator.short | ill./ills. | Ill./Ill. | ill./ill. | ilust./ilusts. | ill./ill. | ill./ill. | il./ils. | il./il. | ill./ill. | ill./ill.
+illustrator.verb | illustrated by | illustriert von | illustré par | ilustrado por | illustrato da | geïllustreerd door | ilustrado por | zilustrowane przez | illustrerad av | illustreret af
+interviewer | interviewer/interviewers | Interviewer/Interviewer | intervieweur/intervieweurs | entrevistador/entrevistadores | intervistatore/intervistatori | interviewer/interviewers | entrevistador/entrevistadores | prowadzący wywiad/prowadzący wywiad | intervjuare/intervjuare | interviewer/interviewere
+interviewer.verb | interview by | interviewt von | entretien réalisé par | entrevistado por | intervista di | interview door | entrevista de | wywiad przeprowadzony przez | intervju av | interview af
+recipient.verb | to | an | à | a | a | aan | para | do | till | til
+container-author.verb | by | von | par | de | di | door | por | przez | av | af
+reviewed-author.verb | by | von | par | de | di | door | por | przez | av | af
+composer | composer/composers | Komponist/Komponisten | compositeur/compositeurs | compositor/compositores | compositore/compositori | componist/componisten | compositor/compositores | kompozytor/kompozytorzy | kompositör/kompositörer | komponist/komponister
+producer | producer/producers | Produzent/Produzenten | producteur/producteurs | productor/productores | produttore/produttori | producent/producenten | produtor/produtores | producent/producenci | producent/producenter | producent/producenter
+# More words around works
+op-cit | op. cit. | a. a. O. | op. cit. | op. cit. | op. cit. | op. cit. | op. cit. | op. cit. | a.a. | op.cit.
+loc-cit | loc. cit. | a. a. O. | loc. cit. | loc. cit. | loc. cit. | loc. cit. | loc. cit. | loc. cit. | a.st. | loc.cit.
+henceforth | henceforth | im Folgenden | ci-après | en adelante | d’ora in poi | hierna | doravante | dalej | hädanefter | herefter
+advance-online-publication | advance online publication | Vorab-Onlinepublikation | publication en ligne anticipée | publicación anticipada en línea | pubblicazione online anticipata | voorpublicatie online | publicação antecipada online | publikacja online przed drukiem | förhandspublicering online | forhåndspublicering online
+preprint | preprint/preprints | Preprint/Preprints | prépublication/prépublications | prepublicación/prepublicaciones | preprint/preprint | preprint/preprints | pré-publicação/pré-publicações | preprint/preprinty | preprint/preprints | preprint/preprints
+working-paper | working paper/working papers | Arbeitspapier/Arbeitspapiere | document de travail/documents de travail | documento de trabajo/documentos de trabajo | documento di lavoro/documenti di lavoro | werkdocument/werkdocumenten | documento de trabalho/documentos de trabalho | dokument roboczy/dokumenty robocze | arbetsdokument/arbetsdokument | arbejdspapir/arbejdspapirer
+album | album | Album | album | álbum | album | album | álbum | album | album | album
+audio-recording | audio recording | Audioaufnahme | enregistrement audio | grabación de audio | registrazione audio | geluidsopname | gravação de áudio | nagranie dźwiękowe | ljudinspelning | lydoptagelse
+film | film | Film | film | película | film | film | filme | film | film | film
+on-television | on television | im Fernsehen | à la télévision | en televisión | in televisione | op televisie | na televisão | w telewizji | på tv | på tv
+podcast | podcast | Podcast | podcast | pódcast | podcast | podcast | podcast | podcast | podcast | podcast
+podcast-episode | podcast episode | Podcast-Folge | épisode de podcast | episodio de pódcast | episodio di podcast | podcastaflevering | episódio de podcast | odcinek podcastu | podcastavsnitt | podcastafsnit
+radio-broadcast | radio broadcast | Radiosendung | émission de radio | emisión de radio | trasmissione radiofonica | radio-uitzending | transmissão de rádio | audycja radiowa | radiosändning | radioudsendelse
+radio-series | radio series | Radioserie | série radiophonique | serie de radio | serie radiofonica | radioserie | série de rádio | serial radiowy | radioserie | radioserie
+radio-series-episode | radio series episode | Folge einer Radioserie | épisode de série radiophonique | episodio de serie de radio | episodio di serie radiofonica | aflevering van een radioserie | episódio de série de rádio | odcinek serialu radiowego | avsnitt av radioserie | afsnit af radioserie
+special-issue | special issue | Sonderheft | numéro spécial | número especial | numero speciale | themanummer | número especial | numer specjalny | specialnummer | særnummer
+special-section | special section | Sonderteil | section spéciale | sección especial | sezione speciale | themagedeelte | seção especial | sekcja specjalna | specialavsnitt | særafsnit
+television-broadcast | television broadcast | Fernsehsendung | émission de télévision | emisión de televisión | trasmissione televisiva | televisie-uitzending | transmissão de televisão | program telewizyjny | tv-sändning | tv-udsendelse
+television-series | television series | Fernsehserie | série télévisée | serie de televisión | serie televisiva | televisieserie | série de televisão | serial telewizyjny | tv-serie | tv-serie
+television-series-episode | television series episode | Folge einer Fernsehserie | épisode de série télévisée | episodio de serie de televisión | episodio di serie televisiva | aflevering van een televisieserie | episódio de série de televisão | odcinek serialu telewizyjnego | avsnitt av tv-serie | afsnit af tv-serie
+# What kinds of works are called
+article | article | Artikel | article | artículo | articolo | artikel | artigo | artykuł | artikel | artikel
+article-journal | journal article | Zeitschriftenartikel | article de revue | artículo de revista | articolo di rivista | tijdschriftartikel | artigo de revista | artykuł z czasopisma | tidskriftsartikel | tidsskriftsartikel
+article-magazine | magazine article | Magazinartikel | article de magazine | artículo de revista | articolo di rivista | tijdschriftartikel | artigo de revista | artykuł z magazynu | magasinsartikel | magasinartikel
+article-newspaper | newspaper article | Zeitungsartikel | article de journal | artículo de periódico | articolo di giornale | krantenartikel | artigo de jornal | artykuł z gazety | tidningsartikel | avisartikel
+bill | bill | Gesetzentwurf | projet de loi | proyecto de ley | disegno di legge | wetsvoorstel | projeto de lei | projekt ustawy | lagförslag | lovforslag
+broadcast | broadcast | Sendung | émission | emisión | trasmissione | uitzending | transmissão | audycja | sändning | udsendelse
+classic | classic | Klassiker | classique | clásico | classico | klassieker | clássico | dzieło klasyczne | klassiker | klassiker
+collection | collection | Sammlung | collection | colección | collezione | collectie | coleção | zbiór | samling | samling
+dataset | dataset | Datensatz | jeu de données | conjunto de datos | set di dati | dataset | conjunto de dados | zbiór danych | dataset | datasæt
+document | document | Dokument | document | documento | documento | document | documento | dokument | dokument | dokument
+entry | entry | Eintrag | entrée | entrada | voce | lemma | verbete | hasło | uppslag | opslag
+entry-dictionary | dictionary entry | Wörterbucheintrag | entrée de dictionnaire | entrada de diccionario | voce di dizionario | woordenboeklemma | verbete de dicionário | hasło słownikowe | ordboksuppslag | ordbogsopslag
+entry-encyclopedia | encyclopedia entry | Enzyklopädieeintrag | entrée d’encyclopédie | entrada de enciclopedia | voce di enciclopedia | encyclopedielemma | verbete de enciclopédia | hasło encyklopedyczne | uppslag i uppslagsverk | leksikonopslag
+event | event | Veranstaltung | événement | evento | evento | evenement | evento | wydarzenie | evenemang | begivenhed
+graphic | graphic | Grafik | graphique | gráfico | grafica | afbeelding | gráfico | grafika | grafik | grafik
+hearing | hearing | Anhörung | audition | audiencia | audizione | hoorzitting | audiência | przesłuchanie | utfrågning | høring
+legal_case | legal case | Rechtssache | affaire | caso legal | caso giudiziario | rechtszaak | processo judicial | sprawa sądowa | rättsfall | retssag
+legislation | legislation | Gesetz | législation | legislación | legislazione | wetgeving | legislação | ustawa | lagstiftning | lovgivning
+manuscript | manuscript | Manuskript | manuscrit | manuscrito | manoscritto | manuscript | manuscrito | rękopis | manuskript | manuskript
+map | map | Karte | carte | mapa | mappa | kaart | mapa | mapa | karta | kort
+motion_picture | film | Film | film | película | film | film | filme | film | film | film
+musical_score | musical score | Partitur | partition | partitura | partitura | partituur | partitura | partytura | partitur | partitur
+pamphlet | pamphlet | Broschüre | brochure | folleto | opuscolo | brochure | panfleto | broszura | broschyr | pjece
+paper-conference | conference paper | Konferenzbeitrag | article de colloque | ponencia | intervento a convegno | conferentiebijdrage | artigo de conferência | referat konferencyjny | konferensbidrag | konferencebidrag
+patent | patent | Patent | brevet | patente | brevetto | octrooi | patente | patent | patent | patent
+performance | performance | Aufführung | représentation | representación | rappresentazione | voorstelling | apresentação | przedstawienie | föreställning | forestilling
+periodical | periodical | Zeitschrift | périodique | publicación periódica | periodico | tijdschrift | periódico | czasopismo | tidskrift | tidsskrift
+personal_communication | personal communication | persönliche Mitteilung | communication personnelle | comunicación personal | comunicazione personale | persoonlijke mededeling | comunicação pessoal | informacja osobista | personlig kommunikation | personlig meddelelse
+post | post | Beitrag | message | publicación | post | bericht | publicação | post | inlägg | opslag
+post-weblog | blog post | Blogbeitrag | billet de blog | entrada de blog | post di blog | blogbericht | publicação de blog | wpis na blogu | blogginlägg | blogindlæg
+regulation | regulation | Verordnung | règlement | reglamento | regolamento | verordening | regulamento | rozporządzenie | förordning | forordning
+report | report | Bericht | rapport | informe | rapporto | rapport | relatório | raport | rapport | rapport
+review | review | Rezension | compte rendu | reseña | recensione | recensie | resenha | recenzja | recension | anmeldelse
+review-book | book review | Buchrezension | compte rendu de livre | reseña de libro | recensione di libro | boekrecensie | resenha de livro | recenzja książki | bokrecension | boganmeldelse
+software | software | Software | logiciel | software | software | software | software | oprogramowanie | programvara | software
+song | audio recording | Audioaufnahme | enregistrement audio | grabación de audio | registrazione audio | geluidsopname | gravação de áudio | nagranie dźwiękowe | ljudinspelning | lydoptagelse
+speech | presentation | Vortrag | présentation | presentación | presentazione | presentatie | apresentação | prezentacja | presentation | præsentation
+standard | standard | Norm | norme | norma | norma | norm | norma | norma | standard | standard
+thesis | thesis | Hochschulschrift | thèse | tesis | tesi | scriptie | tese | praca dyplomowa | avhandling | afhandling
+treaty | treaty | Vertrag | traité | tratado | trattato | verdrag | tratado | traktat | fördrag | traktat
+webpage | web page | Webseite | page web | página web | pagina web | webpagina | página web | strona internetowa | webbsida | webside
+# More parts of works
+equation | equation/equations | Gleichung/Gleichungen | équation/équations | ecuación/ecuaciones | equazione/equazioni | vergelijking/vergelijkingen | equação/equações | równanie/równania | ekvation/ekvationer | ligning/ligninger
+equation.short | eq./eqs. | Gl./Gln. | éq. | ec./ecs. | eq./eqq. | vgl. | eq./eqs. | równ. | ekv. | lign.
+canon | canon/canons | Kanon/Kanones | canon/canons | canon/cánones | canone/canoni | canon/canons | cânone/cânones | kanon/kanony | kanon/kanon | kanon/kanoner
+elocation | location/locations | Artikelnummer/Artikelnummern | emplacement/emplacements | localización/localizaciones | posizione/posizioni | locatie/locaties | localização/localizações | lokalizacja/lokalizacje | plats/platser | placering/placeringer
+elocation.short | loc./locs. | Art.-Nr./Art.-Nr. | empl. | loc. | pos. | loc. | loc. | lok. | pl. | plac.
+rule | rule/rules | Regel/Regeln | règle/règles | regla/reglas | regola/regole | regel/regels | regra/regras | reguła/reguły | regel/regler | regel/regler
+rule.short | r./rr. | Reg./Reg. | r./r. | r./rr. | r./rr. | r./rr. | r./rr. | reg. | r. | r.
+title-locator | title/titles | Titel/Titel | titre/titres | título/títulos | titolo/titoli | titel/titels | título/títulos | tytuł/tytuły | titel/titlar | titel/titler
+title-locator.short | tit./tits. | Tit./Tit. | tit. | tít. | tit. | tit. | tít. | tyt. | tit. | tit.
+scene | scene/scenes | Szene/Szenen | scène/scènes | escena/escenas | scena/scene | scène/scènes | cena/cenas | scena/sceny | scen/scener | scene/scener
+scene.short | sc./scs. | Sz./Sz. | sc. | esc. | sc. | sc. | c. | sc. | sc. | sc.
+act | act/acts | Akt/Akte | acte/actes | acto/actos | atto/atti | bedrijf/bedrijven | ato/atos | akt/akty | akt/akter | akt/akter
+part-number | part/parts | Teil/Teile | partie/parties | parte/partes | parte/parti | deel/delen | parte/partes | część/części | del/delar | del/dele
+part-number.short | pt./pts. | Teil/Teile | part. | pt./pts. | pt./pt. | dl. | pt./pts. | cz. | del | del
+printing-number | printing/printings | Druck/Drucke | impression/impressions | impresión/impresiones | ristampa/ristampe | druk/drukken | impressão/impressões | druk/druki | tryckning/tryckningar | oplag/oplag
+printing-number.short | print./prints. | Dr./Dr. | impr. | impr. | rist. | dr. | impr. | dr. | tryckn. | opl.
+supplement-number | supplement/supplements | Beilage/Beilagen | supplément/suppléments | suplemento/suplementos | supplemento/supplementi | supplement/supplementen | suplemento/suplementos | suplement/suplementy | supplement/supplement | supplement/supplementer
+supplement-number.short | supp./supps. | Beil./Beil. | suppl. | supl. | suppl. | suppl. | supl. | supl. | suppl. | suppl.
+version.short | v. | V. | v. | v. | v. | v. | v. | w. | v. | v.
+# What more people did
+chair | chair/chairs | Vorsitz/Vorsitz | président/présidents | presidente/presidentes | presidente/presidenti | voorzitter/voorzitters | presidente/presidentes | przewodniczący/przewodniczący | ordförande/ordförande | ordstyrer/ordstyrere
+chair.verb | chaired by | unter Vorsitz von | présidé par | presidido por | presieduto da | voorgezeten door | presidido por | pod przewodnictwem | ledd av | ledet af
+compiler | compiler/compilers | Zusammensteller/Zusammensteller | compilateur/compilateurs | compilador/compiladores | compilatore/compilatori | samensteller/samenstellers | compilador/compiladores | kompilator/kompilatorzy | sammanställare/sammanställare | kompilator/kompilatorer
+compiler.short | comp./comps. | Zsst./Zsst. | comp./comp. | comp./comps. | comp./compp. | samenst./samenst. | comp./comps. | komp./komp. | samst./samst. | komp./komp.
+compiler.verb | compiled by | zusammengestellt von | compilé par | compilado por | compilato da | samengesteld door | compilado por | zebrane przez | sammanställd av | samlet af
+compiler.verb-short | comp. by | zsgst. von | comp. par | comp. por | comp. da | samengest. door | comp. por | zebr. | samst. av | saml. af
+composer.verb | composed by | komponiert von | composé par | compuesto por | composto da | gecomponeerd door | composto por | skomponowane przez | komponerad av | komponeret af
+contributor | contributor/contributors | Mitwirkender/Mitwirkende | contributeur/contributeurs | colaborador/colaboradores | collaboratore/collaboratori | medewerker/medewerkers | colaborador/colaboradores | współpracownik/współpracownicy | medverkande/medverkande | bidragyder/bidragydere
+contributor.short | contrib./contribs. | Mitw./Mitw. | contrib./contrib. | colab./colabs. | collab./collab. | medew./medew. | colab./colabs. | współpr./współpr. | medv./medv. | bidr./bidr.
+contributor.verb | with | unter Mitwirkung von | avec | con | con | met medewerking van | com | przy współpracy | med | med
+curator | curator/curators | Kurator/Kuratoren | commissaire/commissaires | comisario/comisarios | curatore/curatori | curator/curatoren | curador/curadores | kurator/kuratorzy | curator/curatorer | kurator/kuratorer
+curator.short | cur./curs. | Kur./Kur. | comm./comm. | com./coms. | cur./curr. | cur./cur. | cur./curs. | kur./kur. | cur./cur. | kur./kur.
+curator.verb | curated by | kuratiert von | organisé par | comisariado por | a cura di | samengesteld door | com curadoria de | kuratorowane przez | curerad av | kurateret af
+executive-producer | executive producer/executive producers | ausführender Produzent/ausführende Produzenten | producteur délégué/producteurs délégués | productor ejecutivo/productores ejecutivos | produttore esecutivo/produttori esecutivi | uitvoerend producent/uitvoerend producenten | produtor executivo/produtores executivos | producent wykonawczy/producenci wykonawczy | exekutiv producent/exekutiva producenter | executive producer/executive producers
+executive-producer.verb | executive produced by | ausführend produziert von | production déléguée par | producción ejecutiva de | produzione esecutiva di | uitvoerend geproduceerd door | produção executiva de | producent wykonawczy | exekutivt producerad av | executive produceret af
+guest | guest/guests | Gast/Gäste | invité/invités | invitado/invitados | ospite/ospiti | gast/gasten | convidado/convidados | gość/goście | gäst/gäster | gæst/gæster
+guest.verb | with guest | zu Gast | avec comme invité | con el invitado | con ospite | met als gast | com o convidado | gość | med gäst | med gæst
+host | host/hosts | Moderation/Moderation | présentateur/présentateurs | presentador/presentadores | conduttore/conduttori | presentator/presentatoren | apresentador/apresentadores | prowadzący/prowadzący | programledare/programledare | vært/værter
+host.verb | hosted by | moderiert von | présenté par | presentado por | condotto da | gepresenteerd door | apresentado por | prowadzone przez | ledd av | med vært
+narrator | narrator/narrators | Sprecher/Sprecher | narrateur/narrateurs | narrador/narradores | narratore/narratori | verteller/vertellers | narrador/narradores | narrator/narratorzy | berättare/berättare | oplæser/oplæsere
+narrator.short | narr./narrs. | Spr./Spr. | narr./narr. | narr./narrs. | narr./narr. | vert./vert. | narr./narrs. | narr./narr. | berätt./berätt. | opl./opl.
+narrator.verb | narrated by | gelesen von | lu par | narrado por | narrato da | verteld door | narrado por | czyta | uppläst av | indlæst af
+organizer | organizer/organizers | Organisator/Organisatoren | organisateur/organisateurs | organizador/organizadores | organizzatore/organizzatori | organisator/organisatoren | organizador/organizadores | organizator/organizatorzy | arrangör/arrangörer | arrangør/arrangører
+organizer.short | org./orgs. | Org./Org. | org./org. | org./orgs. | org./orgg. | org./org. | org./orgs. | org./org. | arr./arr. | arr./arr.
+organizer.verb | organized by | organisiert von | organisé par | organizado por | organizzato da | georganiseerd door | organizado por | zorganizowane przez | arrangerad av | arrangeret af
+performer | performer/performers | Interpret/Interpreten | interprète/interprètes | intérprete/intérpretes | interprete/interpreti | uitvoerder/uitvoerders | intérprete/intérpretes | wykonawca/wykonawcy | artist/artister | kunstner/kunstnere
+performer.short | perf./perfs. | Interpr./Interpr. | interpr./interpr. | intérp./intérps. | interpr./interpr. | uitv./uitv. | intérp./intérps. | wyk./wyk. | art./art. | kunst./kunst.
+performer.verb | performed by | aufgeführt von | interprété par | interpretado por | eseguito da | uitgevoerd door | interpretado por | w wykonaniu | framförd av | fremført af
+producer.verb | produced by | produziert von | produit par | producido por | prodotto da | geproduceerd door | produzido por | wyprodukowane przez | producerad av | produceret af
+script-writer | writer/writers | Drehbuchautor/Drehbuchautoren | scénariste/scénaristes | guionista/guionistas | sceneggiatore/sceneggiatori | scenarist/scenaristen | roteirista/roteiristas | scenarzysta/scenarzyści | manusförfattare/manusförfattare | manuskriptforfatter/manuskriptforfattere
+script-writer.verb | written by | Drehbuch von | écrit par | escrito por | scritto da | geschreven door | escrito por | scenariusz | skriven av | skrevet af
+series-creator | series creator/series creators | Serienschöpfer/Serienschöpfer | créateur de la série/créateurs de la série | creador de la serie/creadores de la serie | ideatore della serie/ideatori della serie | bedenker van de serie/bedenkers van de serie | criador da série/criadores da série | twórca serialu/twórcy serialu | seriens skapare/seriens skapare | seriens skaber/seriens skabere
+series-creator.verb | created by | entwickelt von | créé par | creado por | creato da | bedacht door | criado por | stworzone przez | skapad av | skabt af
+# Numbers in words
+long-ordinal-01 | first | erste | première | primera | prima | eerste | primeira | pierwsze | första | første
+long-ordinal-02 | second | zweite | deuxième | segunda | seconda | tweede | segunda | drugie | andra | anden
+long-ordinal-03 | third | dritte | troisième | tercera | terza | derde | terceira | trzecie | tredje | tredje
+long-ordinal-04 | fourth | vierte | quatrième | cuarta | quarta | vierde | quarta | czwarte | fjärde | fjerde
+long-ordinal-05 | fifth | fünfte | cinquième | quinta | quinta | vijfde | quinta | piąte | femte | femte
+long-ordinal-06 | sixth | sechste | sixième | sexta | sesta | zesde | sexta | szóste | sjätte | sjette
+long-ordinal-07 | seventh | siebte | septième | séptima | settima | zevende | sétima | siódme | sjunde | syvende
+long-ordinal-08 | eighth | achte | huitième | octava | ottava | achtste | oitava | ósme | åttonde | ottende
+long-ordinal-09 | ninth | neunte | neuvième | novena | nona | negende | nona | dziewiąte | nionde | niende
+long-ordinal-10 | tenth | zehnte | dixième | décima | decima | tiende | décima | dziesiąte | tionde | tiende
+# Seasons
+season-01 | Spring | Frühjahr | printemps | primavera | primavera | lente | primavera | wiosna | vår | forår
+season-02 | Summer | Sommer | été | verano | estate | zomer | verão | lato | sommar | sommer
+season-03 | Autumn | Herbst | automne | otoño | autunno | herfst | outono | jesień | höst | efterår
+season-04 | Winter | Winter | hiver | invierno | inverno | winter | inverno | zima | vinter | vinter
+# Short months; the long ones are those of dates anywhere in a document
+month-01.short | Jan. | Jan. | janv. | ene. | gen. | jan. | jan. | sty. | jan. | jan.
+month-02.short | Feb. | Feb. | févr. | feb. | feb. | feb. | fev. | lut. | feb. | feb.
+month-03.short | Mar. | März | mars | mar. | mar. | mrt. | mar. | mar. | mars | mar.
+month-04.short | Apr. | Apr. | avr. | abr. | apr. | apr. | abr. | kwi. | apr. | apr.
+month-05.short | May | Mai | mai | may. | mag. | mei | maio | maj | maj | maj
+month-06.short | June | Juni | juin | jun. | giu. | jun. | jun. | cze. | juni | juni
+month-07.short | July | Juli | juill. | jul. | lug. | jul. | jul. | lip. | juli | juli
+month-08.short | Aug. | Aug. | août | ago. | ago. | aug. | ago. | sie. | aug. | aug.
+month-09.short | Sep. | Sep. | sept. | sep. | set. | sep. | set. | wrz. | sep. | sep.
+month-10.short | Oct. | Okt. | oct. | oct. | ott. | okt. | out. | paź. | okt. | okt.
+month-11.short | Nov. | Nov. | nov. | nov. | nov. | nov. | nov. | lis. | nov. | nov.
+month-12.short | Dec. | Dez. | déc. | dic. | dic. | dec. | dez. | gru. | dec. | dec.
