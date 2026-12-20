@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Limits;
-use crate::font::{Font, FontBook};
+use crate::font::{Font, FontBook, Glyphs};
 use crate::frame::{Destination, Frame};
 use crate::geom::Abs;
 use crate::model::{Node, RunningPick};
@@ -341,6 +341,8 @@ pub struct Engine<'a> {
     glyphs: std::collections::HashSet<(usize, u16)>,
     /// How much time is left for that.
     glyph_time: std::time::Duration,
+    /// How many lines and curves the letters may still have.
+    glyph_strokes: usize,
     /// How deep block layout is nested right now.
     pub depth: usize,
     /// The lists of font families that were checked already, by their place.
@@ -425,6 +427,7 @@ impl<'a> Engine<'a> {
             missing: BTreeSet::new(),
             glyphs: std::collections::HashSet::new(),
             glyph_time: std::time::Duration::from_secs(1),
+            glyph_strokes: 20_000_000,
             depth: 0,
             balancing: false,
             caption: None,
@@ -930,26 +933,36 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Notes that a font has a damaged glyph for something that is written.
-    pub fn look_at_glyph(&mut self, font: &Font, id: u16) {
-        if self.glyph_time.is_zero() || !self.glyphs.insert((font.base(), id)) {
-            return;
+    /// Looks once at each glyph that is written, and at the one that stands for
+    /// those that are missing, which is always in the file.
+    pub fn look_at_glyph(&mut self, font: &Font, id: u16) -> Result<()> {
+        if !self.glyphs.insert((font.base(), id)) {
+            return Ok(());
         }
+        self.look_at_glyph(font, 0)?;
         let begun = Instant::now();
-        let is_whole = font.has_whole_glyph(id);
+        let found = font.look_at(id);
         self.glyph_time = self.glyph_time.saturating_sub(begun.elapsed());
-        if self.glyph_time.is_zero() {
-            self.warn(format!(
-                "the letters of the font \"{}\" take so long to draw that not all were looked at; the PDF may be one that cannot be signed",
-                font.info().family
-            ));
+        let name = &font.info().family;
+        match found {
+            Glyphs::Broken => {
+                return Err(Error::Font(format!(
+                    "the font \"{name}\" is damaged: its glyph {id} cannot be drawn"
+                )));
+            }
+            Glyphs::Odd => self.warn(format!(
+                "the font \"{name}\" is damaged: programs show one of its letters in different ways, and the PDF cannot be signed"
+            )),
+            Glyphs::Fine(strokes) => {
+                self.glyph_strokes = self.glyph_strokes.saturating_sub(strokes);
+            }
         }
-        if !is_whole {
-            self.warn(format!(
-                "the font \"{}\" is damaged: programs show one of its letters in different ways, and the PDF cannot be signed",
-                font.info().family
-            ));
+        if self.glyph_strokes == 0 || self.glyph_time.is_zero() {
+            return Err(Error::Limit(format!(
+                "the letters of the font \"{name}\" have too many lines and curves"
+            )));
         }
+        Ok(())
     }
 
     /// Where a link target leads: a label of the document or a web address.

@@ -1016,9 +1016,6 @@ fn shape_with(
             }
         }
         let id = u16::try_from(info.glyph_id).unwrap_or(0);
-        if !hidden {
-            engine.look_at_glyph(font, id);
-        }
         out.push(SGlyph {
             font: font.clone(),
             id,
@@ -1051,6 +1048,9 @@ fn shape(
     let mut out = Vec::with_capacity(range.len());
     let mut tried = Vec::new();
     shape_with(engine, text, range, style, rtl, &font, &mut tried, &mut out);
+    for glyph in out.iter().filter(|g| !g.hidden) {
+        engine.look_at_glyph(&glyph.font, glyph.id)?;
+    }
     // It is the space between letters: after the last one there is none.
     let tracking = style.abs(style.tracking);
     if let Some(last) = out.last_mut()

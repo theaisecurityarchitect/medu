@@ -134,3 +134,17 @@ fn a_font_with_a_zero_in_its_name_is_not_taken() {
     broken[at + 1] = 0;
     assert_eq!(medu::FontBook::empty().add(broken), 0);
 }
+
+/// Each letter of this font calls parts that call others, thousands of times.
+/// A PDF would hold all of that written out. The font was made for this test.
+#[test]
+fn a_small_font_with_endless_letters_is_refused() {
+    let mut fonts = medu::FontBook::new();
+    assert_eq!(fonts.add(include_bytes!("data/calls.otf").to_vec()), 1);
+    let text: String = ('\u{4e00}'..='\u{4f20}').collect();
+    let doc = serde_json::json!({ "medu": 1, "content": [
+        { "type": "paragraph", "font": "Zz Slow", "text": text }] });
+    let made = medu::render_pdf(&doc.to_string(), &fonts, &medu::Limits::default());
+    let error = made.unwrap_err().to_string();
+    assert!(error.contains("too many lines"), "{error}");
+}

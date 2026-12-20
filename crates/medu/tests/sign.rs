@@ -782,10 +782,26 @@ fn values_that_make_no_sense_are_not_signed() {
         sign("/s sh", gradient, &[function])
     };
     let range = "0 1 0 1 0 1";
-    assert!(program("{pop 2 div dup dup}", range));
-    assert!(!program("{pop 2 div dup dup}", "0 1"));
-    assert!(!program("{pop 0 div dup dup}", range));
-    assert!(!program("{pop pop pop 1 1 1}", range));
+    let line = "{ pop dup 9.0 le { 0.0 sub 9.0 0.0 sub div 0 index 1.0 exch 0.0 1.0 sub mul add \
+                1 index 0.0 exch 0.0 0.0 sub mul add 2 index 0.0 exch 1.0 0.0 sub mul add \
+                4 -1 roll pop } { 0.0 0.0 1.0 } ifelse }";
+    assert!(program(line, range));
+    assert!(!program(line, "0 1"));
+    assert!(!program(
+        &line.replace("9.0 0.0 sub div", "0.0 0.0 sub div"),
+        range
+    ));
+    for other in [
+        "{pop 2 div dup dup}",
+        "{pop pop pop 1 1 1}",
+        "{pop pop 5 0.5 mod 0 0}",
+        "{pop 1 add 7 mod 0 0}",
+        "{0 mul exch 0 mul atan 360 div 0 0}",
+        "{pop 0 le {5 1}{6 2} ifelse exch dup 3 le {pop pop 1 0 0}\
+         {pop dup 3 le {3 3 sub div 0 0}{pop 1 0 0} ifelse} ifelse}",
+    ] {
+        assert!(!program(other, range), "{other}");
+    }
     // Tiles, and a mask that is a picture.
     let tiles = |about: &str| {
         let tile = stream(
@@ -823,6 +839,8 @@ fn unusual_looks_can_be_signed() {
     for last in ["90%", "99.99999%", "100%"] {
         for (a, b) in [
             ("red", "blue"),
+            ("#ff000080", "blue"),
+            ("red", "#0000ff10"),
             ("cmyk(100%, 0%, 0%, 0%)", "cmyk(0%, 100%, 0%, 0%)"),
         ] {
             let stops = json!([a, { "color": b, "at": last }]);

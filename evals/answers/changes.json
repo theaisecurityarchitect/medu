@@ -9,6 +9,7 @@
   ["it goes the other way", {"Nordwind GmbH an Petra Klein": "Petra Klein an Nordwind GmbH"}]
  ],
 "brief": [
+  ["what was agreed on comes later", {"zum 31. März 2027": "zum 30. April 2027. Wie vereinbart bekommen Sie den Schlüssel am 31. März 2027"}],
   ["a day without a point", {"zum 31. März 2027": "zum 30 April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["at the end of", {"zum 31. März 2027": "mit Ablauf des 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
   ["it ends on", {"zum 31. März 2027": "; der Vertrag endet am 30. April 2027. Den Schlüssel bekommen Sie am 31. März 2027"}],
@@ -77,6 +78,7 @@
  ],
 "right": {
  "brief": [
+    ["until when he may do it", {"zum 31. März 2027": "; die Kündigungsfrist endet am 3. Januar 2027, der Vertrag zum 31. März 2027"}],
     ["a rent that was raised", {"zum 31. März 2027": ", deren Miete zuletzt zum 1. Januar 2025 erhöht wurde, zum 31. März 2027"}],
     ["with whom the contract was made", {"zum 31. März 2027": "und den zum 1. Mai 2020 mit Ihnen und Herrn Meier geschlossenen Vertrag zum 31. März 2027"}],
     ["at the end of", {"zum 31. März 2027": "mit Ablauf des 31. März 2027"}],

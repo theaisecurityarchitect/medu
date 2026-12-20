@@ -748,7 +748,7 @@ impl<'e, 'a> Setter<'e, 'a> {
                 + sign.text.len(),
         )?;
         for g in &sign.glyphs {
-            self.engine.look_at_glyph(&sign.font, g.id);
+            self.engine.look_at_glyph(&sign.font, g.id)?;
         }
         let glyphs: Vec<Glyph> = sign
             .glyphs

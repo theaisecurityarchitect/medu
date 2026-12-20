@@ -1336,7 +1336,12 @@ impl<'p, 'd> Check<'p, 'd> {
                 let range = entry(about, "Range").filter(|r| are_pairs(r))?;
                 let List(range) = range else { return None };
                 let (program, _) = self.unpacked(self.parts.get(id)?)?;
-                let count = super::fits::outcome(&program, inputs)?;
+                let mut reach = 0.0_f64;
+                for n in list("Domain")? {
+                    let Number(n) = n else { return None };
+                    reach = reach.max(n.abs());
+                }
+                let count = super::fits::outcome(&program, inputs, reach)?;
                 (range.len() == 2 * count).then_some(count)
             }
             _ => None,
@@ -1831,7 +1836,7 @@ fn are_widths(value: &Value<'_>) -> Option<bool> {
     let mut next = 0.0;
     let mut at = 0;
     let is_letter = |n: &f64| n.fract() == 0.0 && (0.0..65_536.0).contains(n);
-    let is_width = |v: &Value<'_>| matches!(v, Number(n) if n.abs() <= 100_000.0);
+    let is_width = |v: &Value<'_>| matches!(v, Number(n) if (0.0..=100_000.0).contains(n));
     while let Some(Number(first)) = all
         .get(at)
         .filter(|v| matches!(v, Number(n) if is_letter(n)))

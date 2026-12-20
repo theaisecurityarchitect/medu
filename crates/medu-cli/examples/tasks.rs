@@ -487,12 +487,18 @@ fn gives_notice(text: &str) -> bool {
         let word = |back: usize| from.checked_sub(back).map_or("", clean);
         let is_for = matches!(word(1), "zum" | "per" | "auf" | "termin" | "zeitpunkt")
             || word(1) == "vom" && word(2) == "wirkung"
-            || word(1) == "am" && ["endet", "enden", "beendet", "ende"].contains(&word(2))
+            || word(1) == "am"
+                && ["endet", "enden", "beendet", "ende"].contains(&word(2))
+                && !word(3).contains("frist")
             || (from..begun).any(|i| clean(i) == "ablauf");
         // "den zum 1. Mai begonnenen Vertrag", "bis zum 3. Januar".
-        let mut near = (at..words.len().min(at + 8)).take_while(|i| {
-            !["den", "meinen", "unseren", "diesen", "einen", "bitte", "um"].contains(&clean(*i))
-        });
+        // Up to the end of the sentence.
+        let is_open = |i: usize| i == 0 || !words[i - 1].ends_with(['.', ';', '!']);
+        let mut near = (at..words.len().min(at + 8))
+            .take_while(|i| is_open(*i))
+            .take_while(|i| {
+                !["den", "meinen", "unseren", "diesen", "einen", "bitte", "um"].contains(&clean(*i))
+            });
         let is_other = near.any(|i| {
             let w = clean(i);
             [
