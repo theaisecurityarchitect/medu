@@ -1050,7 +1050,8 @@ impl<'a, 'g> Layouter<'a, 'g> {
                     round,
                     Sides::splat(0.0),
                     (None, None),
-                );
+                )
+                .map(std::sync::Arc::new);
                 let grid = Area::Grid {
                     tracks: g.cols.clone(),
                     gaps: (g.col_gutter, g.row_gutter),

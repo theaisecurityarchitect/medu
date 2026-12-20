@@ -581,7 +581,7 @@ pub enum Area {
         /// The space within it.
         inset: Sides<Abs>,
         /// What is behind and around it.
-        panel: Option<Panel>,
+        panel: Option<Arc<Panel>>,
     },
 }
 
