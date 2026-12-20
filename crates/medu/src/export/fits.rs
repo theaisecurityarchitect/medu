@@ -141,12 +141,17 @@ fn sum(data: &[u8]) -> u32 {
     })
 }
 
+/// How far a gradient around a point may reach. Numbers with few digits would
+/// show places that are much farther away, and then enlarged, in their own
+/// ways. The largest pages reach a third as far.
+const MAX_REACH: f64 = 5e4;
+
 /// Goes through a program for the colours of a gradient around a point, which
 /// has to be written just as the library that makes PDF files writes it: first
 /// the angle, then the colours, one `if` within the other. Gives how many
 /// numbers a colour has. `reach` is the largest number that goes in.
 pub fn outcome(program: &[u8], inputs: usize, reach: f64) -> Option<usize> {
-    if program.len() > 1_000_000 || inputs != 2 || reach > 1e6 {
+    if program.len() > 1_000_000 || inputs != 2 || reach > MAX_REACH {
         return None;
     }
     let text = std::str::from_utf8(program).ok()?;
@@ -305,7 +310,7 @@ mod tests {
             1 index 0.0 exch 0.5 0.0 sub mul add 3 -1 roll pop } \
             { 0.5 0.5 } ifelse } ifelse }";
         assert_eq!(is(turn), Some(2));
-        assert_eq!(outcome(turn.as_bytes(), 2, 1e7), None);
+        assert_eq!(outcome(turn.as_bytes(), 2, 1e5), None);
         let hard = turn.replacen(
             "{ 0.5 0.5 }",
             "{ dup 360.0 le { pop 1.0 1.0 } { 0.5 0.5 } ifelse }",
