@@ -782,13 +782,15 @@ fn values_that_make_no_sense_are_not_signed() {
         sign("/s sh", gradient, &[function])
     };
     let range = "0 1 0 1 0 1";
-    let line = "{ pop dup 0.0 le { pop 1.0 0.0 0.0 } { dup 9.0 le { 0.0 sub 9.0 0.0 sub div 0 index 1.0 exch 0.0 1.0 sub mul add \
+    let line = "{ 0.0 sub exch 0.0 sub dup dup 0.0001 lt exch -0.0001 gt and \
+                { pop 0.0001 } if atan dup 0.0 le { pop 1.0 0.0 0.0 } { dup 360.0 le \
+                { 0.0 sub 360.0 0.0 sub div 0 index 1.0 exch 0.0 1.0 sub mul add \
                 1 index 0.0 exch 0.0 0.0 sub mul add 2 index 0.0 exch 1.0 0.0 sub mul add \
                 4 -1 roll pop } { 0.0 0.0 1.0 } ifelse } ifelse }";
     assert!(program(line, range));
     assert!(!program(line, "0 1"));
     assert!(!program(
-        &line.replace("9.0 0.0 sub div", "0.0 0.0 sub div"),
+        &line.replace("360.0 0.0 sub div", "0.0 0.0 sub div"),
         range
     ));
     for other in [

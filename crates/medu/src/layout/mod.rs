@@ -425,7 +425,7 @@ impl<'a> Engine<'a> {
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
             glyphs: std::collections::HashSet::new(),
-            glyph_weight: 64 * 1024 * 1024,
+            glyph_weight: 128 * 1024 * 1024,
             depth: 0,
             balancing: false,
             caption: None,

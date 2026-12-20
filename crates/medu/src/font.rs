@@ -479,13 +479,24 @@ fn has_sound_name(data: &[u8], index: u32) -> bool {
         .all(|name| name.chars().all(|c| c != '\0'))
 }
 
+/// Whether the table with the names of the glyphs is long enough. The library
+/// that writes PDF files stops the program if it is not.
+fn has_sound_post(data: &[u8], index: u32) -> bool {
+    use read_fonts::{FontRef, types::Tag};
+    let Ok(font) = FontRef::from_index(data, index) else {
+        return false;
+    };
+    let table = font.table_data(Tag::new(b"post"));
+    table.is_none_or(|t| !t.as_bytes().starts_with(&[0, 2, 0, 0]) || t.len() >= 34)
+}
+
 fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
     let face = harfrust::Font::new(data.clone(), index)?;
     // Only TrueType and OpenType files can be embedded.
     if !matches!(face.kind(), Kind::Sfnt(..)) {
         return None;
     }
-    if !has_sound_name((**data).as_ref(), index) {
+    if !has_sound_name((**data).as_ref(), index) || !has_sound_post((**data).as_ref(), index) {
         return None;
     }
     let metrics = measure(&face)?;

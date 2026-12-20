@@ -141,13 +141,12 @@ fn sum(data: &[u8]) -> u32 {
     })
 }
 
-/// Goes through a program for the colours of a gradient, which has to be
-/// written just as the library that makes PDF files writes it: first the place
-/// in the gradient, then, for one that repeats itself, the same place in its
-/// first turn, then the colours, one `if` within the other. Gives how many
+/// Goes through a program for the colours of a gradient around a point, which
+/// has to be written just as the library that makes PDF files writes it: first
+/// the angle, then the colours, one `if` within the other. Gives how many
 /// numbers a colour has. `reach` is the largest number that goes in.
 pub fn outcome(program: &[u8], inputs: usize, reach: f64) -> Option<usize> {
-    if program.len() > 1_000_000 || inputs != 2 {
+    if program.len() > 1_000_000 || inputs != 2 || reach > 1e6 {
         return None;
     }
     let text = std::str::from_utf8(program).ok()?;
@@ -162,39 +161,9 @@ pub fn outcome(program: &[u8], inputs: usize, reach: f64) -> Option<usize> {
     }
     let mut words = Words(all.iter().copied());
     words.are("{")?;
-    // The angle around a point, or the way along a line.
-    let (first, is_turn) = match words.0.clone().next()? {
-        "pop" => {
-            words.are("pop")?;
-            (words.0.clone(), false)
-        }
-        _ => {
-            // The point lies where the coordinates begin.
-            (words.number()? == 0.0).then_some(())?;
-            words.are("sub exch")?;
-            (words.number()? == 0.0).then_some(())?;
-            words.are("sub dup dup 0.0001 lt exch -0.0001 gt and { pop 0.0001 } if atan")?;
-            (words.0.clone(), true)
-        }
-    };
-    if words.0.next()? == "dup" {
-        words.0 = first;
-    } else {
-        words.0 = first;
-        let (length, from) = (words.number()?, words.number()?);
-        // The number of the turn has to be one that programs can count to.
-        let reach = if is_turn { 360.0 } else { reach };
-        let turns = (reach + from.abs()) / length;
-        (length > 0.0 && turns < 1e9).then_some(())?;
-        words.are("2 index 1 index sub dup 3 index div floor exch 1 index 4 index mul sub")?;
-        words.are("exch cvi abs 2 mod 0 gt")?;
-        match words.0.next()? {
-            "pop" => {}
-            "{" => words.are("2 index exch sub } if")?,
-            _ => return None,
-        }
-        words.are("add 3 1 roll pop pop")?;
-    }
+    // The point lies where the coordinates begin.
+    words.are("0.0 sub exch 0.0 sub dup dup 0.0001 lt exch -0.0001 gt and")?;
+    words.are("{ pop 0.0001 } if atan")?;
     let (mut depth, mut count) = (0, None);
     // Where the parts end: each one begins where the last one ended, so that
     // there is a colour for every place.
@@ -229,17 +198,11 @@ pub fn outcome(program: &[u8], inputs: usize, reach: f64) -> Option<usize> {
     for _ in 0..depth {
         words.are("ifelse }")?;
     }
-    let (first, last) = (*ends.first()?, *ends.last()?);
-    if is_turn {
-        (first >= 0.0 && last <= 360.0).then_some(())?;
-    }
-    // Shorter parts could vanish in numbers with few digits.
-    let whole = last - first;
-    (whole == 0.0 || whole > 1e-6).then_some(())?;
-    let least = whole * 1e-6;
+    // It goes once around. Thinner parts could be shown in different ways.
+    (*ends.first()? == 0.0 && *ends.last()? == 360.0).then_some(())?;
     let is_long = ends
         .windows(2)
-        .all(|two| two[1] == two[0] || two[1] - two[0] >= least);
+        .all(|two| two[1] == two[0] || two[1] - two[0] >= 0.036);
     (words.0.next().is_none() && is_long).then_some(count?)
 }
 
@@ -336,79 +299,63 @@ mod tests {
     #[test]
     fn programs_that_can_fail_are_found() {
         let is = |program: &str| outcome(program.as_bytes(), 2, 1000.0);
-        let line = "{ pop dup 0.0 le { pop 1.0 0.0 } { dup 5.0 le \
-            { 0.0 sub 5.0 0.0 sub div 0 index 1.0 exch 0.5 1.0 sub mul add \
+        let turn = "{ 0.0 sub exch 0.0 sub dup dup 0.0001 lt exch -0.0001 gt and \
+            { pop 0.0001 } if atan dup 0.0 le { pop 1.0 0.0 } { dup 360.0 le \
+            { 0.0 sub 360.0 0.0 sub div 0 index 1.0 exch 0.5 1.0 sub mul add \
             1 index 0.0 exch 0.5 0.0 sub mul add 3 -1 roll pop } \
             { 0.5 0.5 } ifelse } ifelse }";
-        assert_eq!(is(line), Some(2));
-        let again = "pop 5.0 0.0 2 index 1 index sub dup 3 index div floor exch \
-            1 index 4 index mul sub exch cvi abs 2 mod 0 gt { 2 index exch sub } if \
-            add 3 1 roll pop pop dup";
-        let again = line.replacen("pop dup", again, 1);
-        assert_eq!(is(&again), Some(2));
-        let short = "{ pop dup 1.0 le { pop 0.5 } {0.5} ifelse }";
-        assert_eq!(is(short), Some(1));
-        let turn = line.replacen(
-            "pop dup",
-            "0.0 sub exch 0.0 sub dup dup 0.0001 lt exch -0.0001 gt and \
-             { pop 0.0001 } if atan dup",
-            1,
-        );
-        assert_eq!(is(&turn), Some(2));
-        let hard = line.replacen(
+        assert_eq!(is(turn), Some(2));
+        assert_eq!(outcome(turn.as_bytes(), 2, 1e7), None);
+        let hard = turn.replacen(
             "{ 0.5 0.5 }",
-            "{ dup 5.0 le { pop 1.0 1.0 } { 0.5 0.5 } ifelse }",
+            "{ dup 360.0 le { pop 1.0 1.0 } { 0.5 0.5 } ifelse }",
             1,
         );
         assert_eq!(is(&hard), Some(2));
-        let even = "{ pop dup 5.0 le { 1.0 sub 5.0 1.0 sub div 0 index 0.5 exch 0.5 0.5 sub \
-            mul add 2 -1 roll pop } { 0.5 } ifelse }";
-        assert_eq!(is(even), Some(1));
+        let even = turn
+            .replacen("dup 0.0 le { pop 1.0 0.0 } {", "", 1)
+            .replacen("ifelse } ifelse }", "ifelse }", 1);
+        assert_eq!(is(&even), None);
+        let even = even.replace("1.0 exch 0.5 1.0", "0.5 exch 0.5 0.5");
+        let even = even.replace("0.0 exch 0.5 0.0", "0.5 exch 0.5 0.5");
+        assert_eq!(is(&even), Some(2));
         for (good, from, to) in [
-            (even, "0.5 exch 0.5 0.5 sub", "0.5 exch 0.6 0.5 sub"),
-            (even, "1.0 sub 5.0 1.0 sub", "0.0 sub 5.0 1.0 sub"),
-            (&hard, "dup 5.0 le { pop", "dup 6.0 le { pop"),
-            (&hard, "dup 5.0 le { pop", "dup 4.0 le { pop"),
-            (line, "0.0 le", "-1.0 le"),
-            (line, "0.0 le", "1.0 le"),
-            (&turn, "exch 0.0 sub", "exch 3.0 sub"),
-            (&turn, "dup 0.0 le", "dup -1.0 le"),
-            (line, "5.0 0.0 sub div", "5.0 5.0 sub div"),
-            (line, "0.0 sub 5.0 0.0 sub", "5.0 sub 5.0 5.0 sub"),
-            (line, "0.5 0.5 }", "0.5 }"),
-            (line, "0.5 0.5 }", "0.5 0.5 pop }"),
-            (line, "0.5 0.5 }", "0.5 1.5 }"),
-            (line, "3 -1 roll", "2 -1 roll"),
-            (line, "1 index", "2 index"),
-            (line, "pop dup", "dup"),
-            (line, "ifelse }", "ifelse pop }"),
-            (line, "} ifelse }", "} ifelse } 1"),
-            (&again, "pop 5.0", "pop 0.0"),
-            (&again, "pop 5.0", "pop 0.0000001"),
-            (&again, "cvi abs", "abs"),
-            (&again, "2 mod", "0 mod"),
-            (&turn, "{ pop 0.0001 }", "{ pop 0.0 }"),
-            (&turn, "-0.0001 gt and", "-0.0001 lt and"),
+            (turn, "{ 0.0 sub 360.0 0.0", "{ 1.0 sub 360.0 1.0"),
+            (&hard, "dup 360.0 le { pop", "dup 400.0 le { pop"),
+            (&hard, "dup 360.0 le { pop", "dup 40.0 le { pop"),
+            (turn, "dup 0.0 le", "dup -1.0 le"),
+            (turn, "dup 0.0 le", "dup 1.0 le"),
+            (turn, "exch 0.0 sub", "exch 3.0 sub"),
+            (turn, "360.0 0.0 sub div", "360.0 360.0 sub div"),
+            (turn, "0.5 0.5 }", "0.5 }"),
+            (turn, "0.5 0.5 }", "0.5 0.5 pop }"),
+            (turn, "0.5 0.5 }", "0.5 1.5 }"),
+            (turn, "3 -1 roll", "2 -1 roll"),
+            (turn, "1 index", "2 index"),
+            (turn, "atan dup", "atan"),
+            (turn, "ifelse }", "ifelse pop }"),
+            (turn, "} ifelse }", "} ifelse } 1"),
+            (turn, "{ pop 0.0001 }", "{ pop 0.0 }"),
+            (turn, "-0.0001 gt and", "-0.0001 lt and"),
         ] {
             let program = good.replacen(from, to, 1);
             assert_ne!(program, good);
             assert_eq!(is(&program), None, "{program}");
         }
-        // A part that is too short for numbers with few digits.
-        let tiny = "0.00000000000000000000000000000000000001";
-        let program = hard
-            .replacen("0.0 le", "-5.0 le", 1)
-            .replace("0.0 sub", "-5.0 sub");
-        assert_eq!(is(&program), None);
-        let thin = line.replacen("5.0 le", &format!("{tiny} le"), 1);
-        let thin = thin.replacen("5.0 0.0 sub", &format!("{tiny} 0.0 sub"), 1);
-        assert_eq!(is(&thin), None);
-        let after = format!(
-            "{{ dup 5.0 le {{ {tiny} sub 5.0 {tiny} sub div 0 index 0.5 exch \
-            0.5 0.5 sub mul add 1 index 0.5 exch 0.5 0.5 sub mul add 3 -1 roll pop }} \
-            {{ 0.5 0.5 }} ifelse }}"
-        );
-        assert_eq!(is(&thin.replacen("{ 0.5 0.5 }", &after, 1)), None);
+        // A thin part between two others.
+        let parted = |at: &str| {
+            let first = turn.replacen("dup 360.0 le", &format!("dup {at} le"), 1);
+            let first = first.replacen("360.0 0.0 sub", &format!("{at} 0.0 sub"), 1);
+            let rest = format!(
+                "{{ dup 360.0 le {{ {at} sub 360.0 {at} sub div 0 index 0.5 exch \
+                0.5 0.5 sub mul add 1 index 0.5 exch 0.5 0.5 sub mul add 3 -1 roll pop }} \
+                {{ 0.5 0.5 }} ifelse }}"
+            );
+            is(&first.replacen("{ 0.5 0.5 }", &rest, 1))
+        };
+        assert_eq!(parted("5.0"), Some(2));
+        assert_eq!(parted("0.001"), None);
+        assert_eq!(parted("359.99"), None);
         for program in [
             "",
             "{ }",
@@ -418,7 +365,8 @@ mod tests {
         ] {
             assert_eq!(is(program), None, "{program}");
         }
-        let deep = "{ pop ".to_owned() + &"dup 1.0 le { pop 1.0 } { ".repeat(200);
+        let start = turn.split(" dup 0.0 le").next().unwrap_or_default();
+        let deep = start.to_owned() + &" dup 0.0 le { pop 1.0 } { ".repeat(200);
         assert_eq!(is(&deep), None);
     }
 }

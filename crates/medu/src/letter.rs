@@ -1,7 +1,6 @@
 //! What a glyph weighs: how much is written into a PDF for it. A few bytes of
 //! a font can become many there, because all that a glyph calls is written out.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 
 use harfrust::font::glyph::bitmap::{BitmapGlyph, Pixels};
@@ -9,9 +8,9 @@ use harfrust::font::glyph::color::{Brush, CompositeMode, PaintSink};
 use read_fonts::model::Error as ReadError;
 use read_fonts::ps::cff::blend::BlendState;
 use read_fonts::ps::cff::{CffFontRef, index::Index};
-use read_fonts::ps::charstring::{self, CharstringContext, CharstringKind, CommandSink};
+use read_fonts::ps::charstring::NullSink;
 use read_fonts::tables::glyf::Glyph;
-use read_fonts::types::{BoundingBox, Fixed, GlyphId, Matrix, Tag};
+use read_fonts::types::{BoundingBox, GlyphId, Matrix, Tag};
 use read_fonts::{FontRef, TableProvider};
 
 use crate::font::Font;
@@ -26,6 +25,11 @@ const MAX_DEPTH: usize = 30;
 /// The most pixels of a glyph that is a picture. Others have some ten
 /// thousand.
 const MAX_PIXELS: u64 = 4_000_000;
+/// The most sizes that a font has its pictures in.
+const MAX_STRIKES: u32 = 256;
+/// How deep outlines may cut off each other in a coloured glyph. The library
+/// that writes the PDF goes through each of them twice as often as the last.
+const MAX_CUTS: usize = 6;
 /// The most bytes of a colour profile in such a picture.
 const MAX_PROFILE: u64 = 4 * 1024 * 1024;
 /// What is written for a fill, a stop of a gradient and a layer.
@@ -43,6 +47,8 @@ pub(crate) struct Letter {
     /// Whether it has colours or is a picture, so that it is written once more
     /// for each colour of a text.
     pub is_colored: bool,
+    /// Whether it looks the same in each of these colours.
+    pub has_own_colors: bool,
     /// Whether programs show it in their own ways.
     pub is_odd: bool,
 }
@@ -82,6 +88,7 @@ pub(crate) fn look_at(font: &Font, id: u16) -> Result<Letter, Fault> {
         let mut weigher = Weigher {
             scale,
             colors: colors.unwrap_or(0),
+            follows_text: false,
             clips: Vec::new(),
             spent: 0,
             fault: None,
@@ -93,12 +100,27 @@ pub(crate) fn look_at(font: &Font, id: u16) -> Result<Letter, Fault> {
         painted.map_err(|_| Fault::Broken)?;
         found.weight += weigher.spent;
         found.is_colored = true;
+        found.has_own_colors = !weigher.follows_text;
     }
-    for strike in font.parsed().bitmap_strikes().iter().take(256) {
+    let strikes = font.parsed().bitmap_strikes();
+    if strikes.len() > MAX_STRIKES {
+        return Err(Fault::Heavy);
+    }
+    let is_drawn = found.is_colored;
+    for strike in strikes.iter() {
         if let Some(picture) = strike.get(id) {
             found.pixels += pixels(&picture)?;
             found.is_colored = true;
+            found.has_own_colors |= !is_drawn;
+            if found.pixels > 4 * MAX_PIXELS {
+                return Err(Fault::Heavy);
+            }
         }
+    }
+    // With drawings in a font all letters are written as if they had colours.
+    if file.table_data(Tag::new(b"SVG ")).is_some() {
+        found.is_colored = true;
+        found.has_own_colors = false;
     }
     if found.weight > MAX_WEIGHT {
         return Err(Fault::Heavy);
@@ -125,9 +147,12 @@ fn pixels(picture: &BitmapGlyph) -> Result<u64, Fault> {
     }
     work += data.len() as u64;
     let mut at = 8;
+    let mut is_first = true;
     while let (Some(length), Some(name)) = (number(at), data.get(at + 4..at + 8)) {
         let end = (at + 8).saturating_add(length as usize);
+        // Further ones are not read.
         if name == b"iCCP"
+            && std::mem::take(&mut is_first)
             && let Some(body) = data.get(at + 8..end)
             && let Some(name) = body.iter().position(|b| *b == 0)
             && let Some(packed) = body.get(name + 2..)
@@ -181,13 +206,13 @@ impl Scale<'_> {
                 continue;
             };
             let data = data.as_bytes();
-            let spent = Cell::new(0);
-            let drawn = run(data, name == b"CFF2", id, &spent);
-            if spent.get() > MAX_WEIGHT {
+            let mut spent = 0;
+            let drawn = run(data, name == b"CFF2", id, &mut spent);
+            if spent > MAX_WEIGHT {
                 return Err(Fault::Heavy);
             }
             drawn.map_err(|_| Fault::Broken)?;
-            weight += spent.get();
+            weight += spent;
         }
         Ok(weight)
     }
@@ -234,8 +259,8 @@ impl Scale<'_> {
     }
 }
 
-/// Goes through a glyph that is a program and counts the bytes of it.
-fn run(data: &[u8], is_second: bool, id: GlyphId, spent: &Cell<usize>) -> Result<(), ReadError> {
+/// Goes through a glyph that is a program and weighs it.
+fn run(data: &[u8], is_second: bool, id: GlyphId, spent: &mut usize) -> Result<(), ReadError> {
     let font = if is_second {
         CffFontRef::new_cff2(data, None)?
     } else {
@@ -246,93 +271,140 @@ fn run(data: &[u8], is_second: bool, id: GlyphId, spent: &Cell<usize>) -> Result
         0 => Index::Empty,
         at => Index::new(data.get(at..).ok_or(ReadError::Malformed)?, is_second)?,
     };
-    let all = font.charstrings();
-    let program = all.get(id.to_u32() as usize);
+    let program = font.charstrings().get(id.to_u32() as usize);
     let program = program.ok_or(ReadError::Malformed)?;
     let blend = font
         .var_store()
         .and_then(|store| BlendState::new(store.clone(), &[], part.vs_index()).ok());
-    let counter = Counter {
-        inner: (data, all, font.global_subrs(), &own),
+    let mut reader = Program {
+        shared: font.global_subrs(),
+        own: &own,
+        is_second,
+        blend,
+        stack: Vec::new(),
+        stems: 0,
+        mask: None,
         spent,
     };
-    counter.count(program)?;
-    charstring::evaluate(&counter, blend, program, &mut Strokes(spent))?;
+    reader.read(program, 0).ok_or(ReadError::Malformed)?;
+    font.evaluate_charstring(&part, id, &[], &mut NullSink)?;
     Ok(())
 }
 
-/// Counts the bytes of the programs that a glyph calls.
-struct Counter<'a> {
-    inner: (&'a [u8], &'a Index<'a>, &'a Index<'a>, &'a Index<'a>),
-    spent: &'a Cell<usize>,
+/// Reads the program of a glyph just as strictly as it was meant: programs go
+/// on in their own ways after a mistake, so that one of them could find calls
+/// where another one sees nothing.
+struct Program<'a> {
+    shared: &'a Index<'a>,
+    own: &'a Index<'a>,
+    /// Whether it is one of the second version, which has no end.
+    is_second: bool,
+    blend: Option<BlendState<'a>>,
+    /// The numbers that wait for a command; `None` for those that are no
+    /// whole ones or were reckoned.
+    stack: Vec<Option<i32>>,
+    stems: usize,
+    /// How long a mask is, as soon as there was one.
+    mask: Option<usize>,
+    spent: &'a mut usize,
 }
 
-impl Counter<'_> {
-    fn count(&self, program: &[u8]) -> Result<(), ReadError> {
-        let spent = self.spent.get().saturating_add(program.len() + 4);
-        self.spent.set(spent);
-        if spent > MAX_WEIGHT {
-            return Err(ReadError::LimitExceeded);
+impl Program<'_> {
+    fn spend(&mut self, weight: usize) -> Option<()> {
+        *self.spent = self.spent.saturating_add(weight);
+        (*self.spent <= MAX_WEIGHT).then_some(())
+    }
+
+    /// Goes through a program or one that it calls. Says whether the glyph is
+    /// done.
+    fn read(&mut self, program: &[u8], depth: usize) -> Option<bool> {
+        (depth <= 10).then_some(())?;
+        let most = if self.is_second { 513 } else { 48 };
+        let mut left = program.iter().copied();
+        while let Some(b) = left.next() {
+            let byte = i32::from(b);
+            let mut next = || left.next().map(i32::from);
+            let number = match byte {
+                28 => Some((next()? << 8 | next()?) as i16 as i32),
+                32..=246 => Some(byte - 139),
+                247..=250 => Some((byte - 247) * 256 + next()? + 108),
+                251..=254 => Some(-(byte - 251) * 256 - next()? - 108),
+                255 => {
+                    for _ in 0..4 {
+                        next()?;
+                    }
+                    None
+                }
+                _ => {
+                    self.spend(8)?;
+                    match byte {
+                        // Stems.
+                        1 | 3 | 18 | 23 => {
+                            self.mask.is_none().then_some(())?;
+                            self.stems += self.stack.len() / 2;
+                            self.stack.clear();
+                        }
+                        // Masks, before the first of which there may be stems.
+                        19 | 20 => {
+                            if self.mask.is_none() {
+                                self.stems += self.stack.len() / 2;
+                                self.mask = Some(self.stems.div_ceil(8));
+                                self.stack.clear();
+                            }
+                            self.stack.is_empty().then_some(())?;
+                            let length = self.mask?;
+                            for _ in 0..length {
+                                left.next()?;
+                            }
+                            self.spend(length)?;
+                        }
+                        // Lines and curves.
+                        4..=8 | 21 | 22 | 24..=27 | 30 | 31 => self.stack.clear(),
+                        12 => {
+                            matches!(next()?, 34..=37).then_some(())?;
+                            self.stack.clear();
+                        }
+                        10 | 29 => {
+                            let index = self.stack.pop()??;
+                            let all = if byte == 10 { self.own } else { self.shared };
+                            let at = usize::try_from(index + all.subr_bias()).ok()?;
+                            let called = all.get(at)?;
+                            if self.read(called, depth + 1)? {
+                                return Some(true);
+                            }
+                        }
+                        11 => {
+                            (!self.is_second && depth > 0).then_some(())?;
+                            return Some(false);
+                        }
+                        // Letters made of two others are not written.
+                        14 => {
+                            (!self.is_second && self.stack.len() < 4).then_some(())?;
+                            return Some(true);
+                        }
+                        15 if self.is_second => {
+                            let index = u16::try_from(self.stack.pop()??).ok()?;
+                            self.stack.is_empty().then_some(())?;
+                            self.blend.as_mut()?.set_store_index(index).ok()?;
+                        }
+                        16 if self.is_second => {
+                            let count = usize::try_from(self.stack.pop()??).ok()?;
+                            let regions = self.blend.as_ref()?.region_count().ok()?;
+                            let all = count.checked_mul(regions + 1)?;
+                            let rest = self.stack.len().checked_sub(all)?;
+                            self.stack.truncate(rest);
+                            self.stack.resize(rest + count, None);
+                        }
+                        _ => return None,
+                    }
+                    continue;
+                }
+            };
+            self.spend(4)?;
+            self.stack.push(number);
+            (self.stack.len() <= most).then_some(())?;
         }
-        Ok(())
-    }
-}
-
-impl CharstringContext for Counter<'_> {
-    fn kind(&self) -> CharstringKind {
-        self.inner.kind()
-    }
-
-    fn seac_components(&self, base: i32, accent: i32) -> Result<[&[u8]; 2], ReadError> {
-        let both = self.inner.seac_components(base, accent)?;
-        both.iter().try_for_each(|one| self.count(one))?;
-        Ok(both)
-    }
-
-    fn global_subr(&self, index: i32) -> Result<&[u8], ReadError> {
-        let found = self.inner.global_subr(index)?;
-        self.count(found)?;
-        Ok(found)
-    }
-
-    fn subr(&self, index: i32) -> Result<&[u8], ReadError> {
-        let found = self.inner.subr(index)?;
-        self.count(found)?;
-        Ok(found)
-    }
-}
-
-/// Counts what is drawn.
-struct Strokes<'a>(&'a Cell<usize>);
-
-impl Strokes<'_> {
-    fn one(&self) {
-        self.0.set(self.0.get().saturating_add(8));
-    }
-}
-
-impl CommandSink for Strokes<'_> {
-    fn move_to(&mut self, _: Fixed, _: Fixed) {
-        self.one();
-    }
-    fn line_to(&mut self, _: Fixed, _: Fixed) {
-        self.one();
-    }
-    fn curve_to(&mut self, _: Fixed, _: Fixed, _: Fixed, _: Fixed, _: Fixed, _: Fixed) {
-        self.one();
-    }
-    fn close(&mut self) {}
-    fn hstem(&mut self, _: Fixed, _: Fixed) {
-        self.one();
-    }
-    fn vstem(&mut self, _: Fixed, _: Fixed) {
-        self.one();
-    }
-    fn hint_mask(&mut self, _: &[u8]) {
-        self.one();
-    }
-    fn counter_mask(&mut self, _: &[u8]) {
-        self.one();
+        Some(false)
     }
 }
 
@@ -342,6 +414,8 @@ struct Weigher<'a> {
     scale: Scale<'a>,
     /// How many colours the font has.
     colors: usize,
+    /// Whether it uses the colour of the text.
+    follows_text: bool,
     /// What the outlines weigh that cut off what follows, all together.
     clips: Vec<usize>,
     spent: usize,
@@ -374,6 +448,9 @@ impl PaintSink for Weigher<'_> {
         let all = self.clips.last().unwrap_or(&0).saturating_add(own);
         self.clips.push(all);
         self.spend(all);
+        if self.clips.len() > MAX_CUTS {
+            self.fault.get_or_insert(Fault::Heavy);
+        }
     }
 
     fn push_clip_box(&mut self, _: BoundingBox<f32>) {
@@ -389,7 +466,11 @@ impl PaintSink for Weigher<'_> {
     fn fill(&mut self, brush: Brush<'_>) {
         // The library that writes the PDF fails without an outline, and for a
         // colour that there is none of.
-        let is_there = |index: u16| index == u16::MAX || usize::from(index) < self.colors;
+        let (colors, mut follows_text) = (self.colors, false);
+        let mut is_there = |index: u16| {
+            follows_text |= index == u16::MAX;
+            index == u16::MAX || usize::from(index) < colors
+        };
         let (stops, is_fine) = match brush {
             Brush::Solid { palette_index, .. } => (0, is_there(palette_index)),
             Brush::LinearGradient { color_stops, .. }
@@ -399,6 +480,7 @@ impl PaintSink for Weigher<'_> {
                 color_stops.iter().all(|s| is_there(s.palette_index)),
             ),
         };
+        self.follows_text |= follows_text;
         let Some(outlines) = self.clips.last().copied().filter(|_| is_fine) else {
             self.fault.get_or_insert(Fault::Broken);
             return;

@@ -165,15 +165,34 @@ fn a_small_font_with_endless_letters_is_refused() {
 /// their files, or their colour profiles.
 #[test]
 fn small_fonts_that_become_large_are_refused() {
-    let fonts: [&[u8]; 3] = [
+    let fonts: [&[u8]; 4] = [
         include_bytes!("data/parts.ttf"),
         include_bytes!("data/layers.ttf"),
+        include_bytes!("data/cuts.ttf"),
         include_bytes!("data/picture.ttf"),
     ];
     for font in fonts {
         let error = with_font(font, serde_json::json!({})).unwrap_err();
         assert!(error.contains("too many lines"), "{error}");
     }
+}
+
+/// Letters whose programs some readers understand in another way: with a stem
+/// after a mask, which makes later masks longer, and with a command that not
+/// all of them know. Calls could hide there.
+#[test]
+fn letters_that_can_be_read_in_two_ways_are_refused() {
+    let fonts: [&[u8]; 2] = [
+        include_bytes!("data/mask.otf"),
+        include_bytes!("data/drop.otf"),
+    ];
+    for font in fonts {
+        let error = with_font(font, serde_json::json!({})).unwrap_err();
+        assert!(error.contains("cannot be drawn"), "{error}");
+    }
+    // The table with the names of the letters is cut off.
+    let font = include_bytes!("data/names.ttf").to_vec();
+    assert_eq!(medu::FontBook::empty().add(font), 0);
 }
 
 /// A coloured letter without an outline, and one with a colour that the font

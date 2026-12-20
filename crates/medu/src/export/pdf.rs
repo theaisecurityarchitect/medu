@@ -68,14 +68,19 @@ fn color_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
 }
 
 fn stops_of(stops: &[(f64, Color)]) -> Vec<Stop> {
+    stops_apart(stops, 2e-6)
+}
+
+/// Stops that are at one place or at least so far apart.
+fn stops_apart(stops: &[(f64, Color)], least: f64) -> Vec<Stop> {
     let mut last = 0.0;
     stops
         .iter()
         .map(|(at, color)| {
             let (color, opacity) = solid_of(*color);
             // Programs could not tell places so close to each other apart.
-            if !(0.0..2e-6).contains(&(*at - last)) {
-                last = if (1.0 - *at).abs() < 2e-6 { 1.0 } else { *at };
+            if !(0.0..least).contains(&(*at - last)) {
+                last = if (1.0 - *at).abs() < least { 1.0 } else { *at };
             }
             let at = last;
             Stop {
@@ -118,9 +123,9 @@ fn most(v: &[f64]) -> f64 {
 
 /// A gradient that repeats, written out as one from `from` to `to` or a
 /// little beyond: where it begins and ends and its colours. A PDF could only
-/// repeat it with a program, which archives do not allow. `None` if it does
-/// not repeat or would become too long. `exact` says that it must not begin
-/// before `from`.
+/// repeat it with a program, which archives do not allow. `exact` says that it
+/// must not begin before `from`. So many turns that the eye cannot tell them
+/// apart become one colour.
 fn repeated(
     stops: &[(f64, Color)],
     spread: Spread,
@@ -129,15 +134,40 @@ fn repeated(
     exact: bool,
 ) -> Option<(f64, f64, Vec<Stop>)> {
     const MOST: f64 = 4000.0;
+    const TURNS: f64 = 1000.0;
+    if spread == Spread::Pad {
+        return None;
+    }
     let (start, end) = (stops.first()?.0, stops.last()?.0);
     let len = end - start;
     let (first, last) = (((from - start) / len).floor(), ((to - start) / len).ceil());
     let last = last.max(first + 1.0);
     let turns = last - first;
-    let fits = (1.0..=MOST).contains(&(turns * stops.len() as f64));
-    if spread == Spread::Pad || len < 1.0e-6 || !fits {
-        return None;
+    if len < 1.0e-6 || !(1.0..=TURNS).contains(&turns) || first.abs() > 1e9 {
+        let one = average(stops);
+        return Some((0.0, 1.0, stops_of(&[(0.0, one), (1.0, one)])));
     }
+    // With many turns a few of the colours are enough.
+    let most = (MOST / turns) as usize;
+    let few: Vec<(f64, Color)>;
+    let stops = if stops.len() <= most {
+        stops
+    } else {
+        // Each stands for the colours around it.
+        let step = len / (most - 1) as f64;
+        few = (0..most)
+            .map(|i| start + step * i as f64)
+            .map(|at| {
+                let around: Vec<_> = (0..=16)
+                    .map(|i| at + step * (f64::from(i) / 16.0 - 0.5))
+                    .filter(|at| (start..=end).contains(at))
+                    .map(|at| (at, color_at(stops, at)))
+                    .collect();
+                (at, average(&around))
+            })
+            .collect();
+        &few
+    };
     let mut out = Vec::new();
     for turn in 0..turns as i64 {
         let back = spread == Spread::Reflect && (first as i64 + turn).rem_euclid(2) == 1;
@@ -160,17 +190,26 @@ fn repeated(
     }
     // The first turn begins at a colour in between.
     let next = out.iter().position(|s| s.0 > cut)?;
-    let (b, a) = (out[next], out[next.saturating_sub(1)]);
-    let share = ((cut - a.0) / (b.0 - a.0).max(1.0e-12)).clamp(0.0, 1.0) as f32;
-    let (low, high) = (a.1.to_rgba(), b.1.to_rgba());
-    let [r, g, b, a] = std::array::from_fn(|i| low[i] + (high[i] - low[i]) * share);
-    let mut rest = vec![(0.0, Color::Rgb(r, g, b, a))];
+    let mut rest = vec![(0.0, color_at(&out, cut))];
     rest.extend(
         out[next..]
             .iter()
             .map(|(at, c)| ((at - cut) / (1.0 - cut), *c)),
     );
     Some((from, end, stops_of(&rest)))
+}
+
+/// The colour of a gradient at a place.
+fn color_at(stops: &[(f64, Color)], at: f64) -> Color {
+    let next = stops.partition_point(|s| s.0 <= at);
+    let Some(b) = stops.get(next).or(stops.last()) else {
+        return Color::BLACK;
+    };
+    let a = stops.get(next.saturating_sub(1)).unwrap_or(b);
+    let share = ((at - a.0) / (b.0 - a.0).max(1.0e-12)).clamp(0.0, 1.0) as f32;
+    let (low, high) = (a.1.to_rgba(), b.1.to_rgba());
+    let [r, g, b, a] = std::array::from_fn(|i| low[i] + (high[i] - low[i]) * share);
+    Color::Rgb(r, g, b, a)
 }
 
 fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint {
@@ -213,6 +252,8 @@ fn gradient_of(g: &Gradient, ts: Transform, size: Size) -> krilla::paint::Paint 
         .into(),
         GradientShape::Conic { center, angle } => {
             let (cx, cy) = (center.0 * w, center.1 * h);
+            // Programs show thinner parts in their own ways.
+            let stops = stops_apart(&g.stops, 1.1e-4);
             let turn = ts
                 .pre_concat(Transform::translate(cx, cy))
                 .pre_concat(Transform::rotate(*angle));
@@ -428,11 +469,6 @@ impl Exporter {
             [(0.0, 0.0), (size.w, 0.0), (0.0, size.h), (size.w, size.h)]
                 .map(|(x, y)| back.apply(at + Point::new(x, y)))
         });
-        let spread = |s: &Spread| match s {
-            Spread::Pad => SpreadMethod::Pad,
-            Spread::Repeat => SpreadMethod::Repeat,
-            Spread::Reflect => SpreadMethod::Reflect,
-        };
         Ok(match &p.kind {
             PlacedKind::Linear {
                 from,
@@ -445,18 +481,7 @@ impl Exporter {
                     c.map(|p| ((p - *from).x * d.x + (p - *from).y * d.y) / (d.x * d.x + d.y * d.y))
                 });
                 let written = places.and_then(|t| repeated(stops, *s, least(&t), most(&t), false));
-                // So many turns are one colour to the eye, and more than
-                // programs can count.
-                let is_fine = |t: [f64; 4]| t.iter().any(|t| t.is_nan() || t.abs() > 1e6);
-                let (first, last, stops, method) = match written {
-                    Some((first, last, stops)) => (first, last, stops, SpreadMethod::Pad),
-                    None if *s != Spread::Pad && places.is_some_and(is_fine) => {
-                        let one = average(stops);
-                        let both = stops_of(&[(0.0, one), (1.0, one)]);
-                        (0.0, 1.0, both, SpreadMethod::Pad)
-                    }
-                    None => (0.0, 1.0, stops_of(stops), spread(s)),
-                };
+                let (first, last, stops) = written.unwrap_or_else(|| (0.0, 1.0, stops_of(stops)));
                 let at = |t: f64| *from + Point::new(d.x * t, d.y * t);
                 let (from, to) = (at(first), at(last));
                 Some(
@@ -466,7 +491,7 @@ impl Exporter {
                         x2: to.x as f32,
                         y2: to.y as f32,
                         transform,
-                        spread_method: method,
+                        spread_method: SpreadMethod::Pad,
                         stops,
                         anti_alias: true,
                     }
@@ -487,10 +512,7 @@ impl Exporter {
                     .filter(|_| grows > 0.0)
                     // Inwards the circles end at a point.
                     .and_then(|t| repeated(stops, *s, -from.1 / dr, most(&t), true));
-                let (first, last, stops, method) = match written {
-                    Some((first, last, stops)) => (first, last, stops, SpreadMethod::Pad),
-                    None => (0.0, 1.0, stops_of(stops), spread(s)),
-                };
+                let (first, last, stops) = written.unwrap_or_else(|| (0.0, 1.0, stops_of(stops)));
                 let at = |t: f64| from.0 + Point::new(d.x * t, d.y * t);
                 let (focus, center) = (at(first), at(last));
                 Some(
@@ -502,7 +524,7 @@ impl Exporter {
                         cy: center.y as f32,
                         cr: (from.1 + last * dr) as f32,
                         transform,
-                        spread_method: method,
+                        spread_method: SpreadMethod::Pad,
                         stops,
                         anti_alias: true,
                     }
@@ -739,12 +761,14 @@ impl Exporter {
 
     /// Counts the glyphs that are written more than once: as outlines for a
     /// line around them that is see-through or a pattern, and coloured ones for each
-    /// colour of a text.
-    fn weigh(&mut self, run: &TextRun) -> Result<(), PdfError> {
+    /// colour of a text. Says whether the colour of the text makes no
+    /// difference.
+    fn weigh(&mut self, run: &TextRun) -> Result<bool, PdfError> {
         let is_plain =
             |p: &Paint| !p.is_see_through() && !matches!(p, Paint::Pattern(..) | Paint::Tile(..));
         let line = run.stroke.as_ref().filter(|s| s.thickness > 0.0);
         let is_outline = line.is_some_and(|s| !is_plain(&s.paint) || !is_plain(&run.fill));
+        let mut has_own_colors = true;
         for glyph in &run.glyphs {
             let key = (run.font.id(), glyph.id);
             let found = *self.letters.entry(key).or_insert_with(|| {
@@ -753,24 +777,28 @@ impl Exporter {
                     ..Letter::default()
                 })
             });
+            has_own_colors &= found.has_own_colors;
             let is_new = found.is_colored && {
                 let color = match &run.fill {
-                    Paint::Solid(c) => c.to_rgba().map(f32::to_bits),
+                    Paint::Solid(c) if !found.has_own_colors => c.to_rgba().map(f32::to_bits),
                     _ => [0; 4],
                 };
                 self.colored.insert((key.0, key.1, color))
             };
             if is_new || is_outline {
-                let left = self.letter_weight.checked_sub(found.weight);
+                // Each of them is a small page of its own.
+                let pictures = (found.pixels / 4) as usize;
+                let weight = found.weight + pictures + if is_new { 4096 } else { 64 };
+                let left = self.letter_weight.checked_sub(weight);
                 self.letter_weight = left.ok_or_else(|| {
                     PdfError(format!(
-                        "the letters of the font \"{}\" are drawn too often as outlines",
+                        "the letters of the font \"{}\" are drawn too often in different colours or as outlines",
                         run.font.info().family
                     ))
                 })?;
             }
         }
-        Ok(())
+        Ok(has_own_colors && !run.glyphs.is_empty())
     }
 
     fn text(
@@ -784,7 +812,7 @@ impl Exporter {
         self.structure
             .text(surface, place, run.link, &run.lang, &run.text);
         let font = self.font(&run.font)?;
-        self.weigh(run)?;
+        let has_own_colors = self.weigh(run)?;
         let size = run.size;
         let glyphs: Vec<KrillaGlyph> = run
             .glyphs
@@ -807,7 +835,12 @@ impl Exporter {
             origin: pos,
             own: (Point::new(0.0, -size), Size::new(run.width(), size)),
         };
-        let fill = self.fill_of(surface, &run.fill, false, &canvas)?;
+        let mut fill = self.fill_of(surface, &run.fill, false, &canvas)?;
+        // Coloured letters are written once for each colour of a text, also if
+        // it is not seen.
+        if has_own_colors && matches!(run.fill, Paint::Solid(Color::Rgb(..))) {
+            fill.paint = krilla::color::rgb::Color::black().into();
+        }
         let stroke = run
             .stroke
             .as_ref()
@@ -1548,6 +1581,23 @@ pub fn export_pdf(
     files: &crate::image::Files,
     max_time: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, PdfError> {
+    // A mistake within the library must not take the program with it.
+    let work = || write(layout, info, lang, setup, files, max_time);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        Err(PdfError(
+            "the library that writes it stopped, perhaps at a damaged font".into(),
+        ))
+    })
+}
+
+fn write(
+    layout: &Layout,
+    info: &Info,
+    lang: &str,
+    setup: &crate::model::PdfSetup,
+    files: &crate::image::Files,
+    max_time: Option<std::time::Duration>,
+) -> Result<Vec<u8>, PdfError> {
     use crate::model::PdfStandard;
     let configuration = configuration(setup)?;
     let mut document = krilla::Document::new_with(krilla::SerializeSettings {
@@ -1804,7 +1854,7 @@ pub fn export_pdf(
                         "a text or list in it is longer than the standard allows"
                     }
                     E::ContainsPostScript(_) => {
-                        "it has a conic gradient, or one that repeats very often, which the standard does not allow"
+                        "it has a conic gradient, which the standard does not allow"
                     }
                     E::MissingAltText(_) => {
                         "a picture has no description; set alt, or alt \"\" if it is decoration"
