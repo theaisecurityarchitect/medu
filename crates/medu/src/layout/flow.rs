@@ -2672,8 +2672,8 @@ fn layout_barcode(
     // Sizes usual for reading from close by: 0.42 mm for the squares of a QR
     // code, 0.33 mm for the thinnest bar.
     // ITF-14 stands on cartons and is larger by the rules of GS1.
-    let square = symbol.height == Some(symbol.width);
-    let natural = if square {
+    let squares = symbol.height == Some(symbol.width) || b.shape == model::BarcodeShape::Rectangle;
+    let natural = if squares {
         1.2
     } else if symbol.bearers {
         0.495 * PT_PER_MM

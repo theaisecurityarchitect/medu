@@ -97,3 +97,16 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Encryption with passwords and permissions (AES with keys of 256 bits)
 - [x] Watermarks
 - [x] Redaction before output: what is blacked out never reaches the file
+
+## 10. What the first nine left open
+- [x] Data Matrix as a rectangle, in the six sizes of ISO/IEC 16022
+- [ ] HTML: columns and grids for layout keep their form where the screen is wide enough; shapes without text; a group of radio buttons with equal values
+- [ ] CMYK colours in PNG and SVG as a printing profile shows them, also one handed over
+- [ ] Signatures: whether a certificate is trusted or was revoked, with anchors, lists and answers handed over by the caller; a check of signed files
+- [ ] Form fields of a foreign PDF whose look differs from their value are found and reported
+- [ ] CSL: styles that refer to another one, gender of ordinals, `line-spacing` and `entry-spacing`, `second-field-align` in the margin
+- [ ] Large and deeply nested documents: less time and less memory
+- [ ] Form fields that stand turned; a picture in a signature
+- [ ] All pages of a PDF shown one after the other
+- [ ] Charts: histogram and box plot
+- [ ] `medu check` gives the warnings of the layout too

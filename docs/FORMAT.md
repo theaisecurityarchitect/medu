@@ -558,7 +558,9 @@ most 48 characters. `width` counts with the free space around that scanners
 need; `"quiet": false` leaves that space to you, except for digits that stand
 beside the bars. `level` says how
 much of a `"qr"`, `"aztec"` or `"pdf417"` code may be covered (`"low"`,
-`"medium"`, `"quartile"`, `"high"`). `show_value` writes below the bars what
+`"medium"`, `"quartile"`, `"high"`). With `"shape": "rectangle"` a
+`"datamatrix"` or `"gs1-datamatrix"` is two to four times as wide as high, for
+narrow places; it holds at most 98 digits or 47 bytes. `show_value` writes below the bars what
 they say; `"ean13"`, `"ean8"`, `"upca"` and `"itf14"` do it anyway, unless it is
 `false`. An `"itf14"` is as large as it has to be on a box, with a bar above
 and below.
@@ -569,7 +571,8 @@ and below.
   "content": [
     { "type": "barcode", "value": "https://example.org/invoice/2026-0001", "width": "3cm" },
     { "type": "barcode", "kind": "ean13", "value": "4006381333931", "height": "1.5cm" },
-    { "type": "barcode", "kind": "code128", "value": "PARCEL-0042", "align": "center", "show_value": true }
+    { "type": "barcode", "kind": "code128", "value": "PARCEL-0042", "align": "center", "show_value": true },
+    { "type": "barcode", "kind": "datamatrix", "shape": "rectangle", "value": "SN 2026-0417" }
   ]
 }
 ```

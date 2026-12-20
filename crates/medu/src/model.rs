@@ -1922,6 +1922,11 @@ keyword! {
 }
 
 keyword! {
+    /// The form of a Data Matrix code.
+    pub enum BarcodeShape { Square = "square", Rectangle = "rectangle" }
+}
+
+keyword! {
     /// How much of a QR code may be damaged: about 7, 15, 25 or 30 percent.
     pub enum BarcodeLevel { Medium = "medium", Low = "low", Quartile = "quartile", High = "high" }
 }
@@ -2323,9 +2328,11 @@ object! {
         pub kind: BarcodeKind,
         /// How much of a code may be damaged or covered: "low", "medium", "quartile" or "high". Only for "qr", "aztec" and "pdf417"; others have it fixed.
         pub level: BarcodeLevel,
+        /// The form of "datamatrix" and "gs1-datamatrix". A "rectangle" is for narrow places and holds less: 98 digits or 47 bytes.
+        pub shape: BarcodeShape,
         /// The width, with the free space around. By default large enough to be scanned from close by.
         pub width: Option<Rel>,
-        /// The length of the bars, 2 cm by default and 32 mm for "itf14". A square code is as high as it is wide.
+        /// The length of the bars, 2 cm by default and 32 mm for "itf14". For a code of squares, how high it is with its free space, if there is no `width`.
         pub height: Option<Rel>,
         /// Whether what it says stands below the bars for people to read. By default only for "ean13", "ean8", "upca" and "itf14".
         pub show_value: Option<bool>,
@@ -2350,7 +2357,10 @@ object! {
 impl Barcode {
     fn symbol(&self) -> Result<crate::barcode::Symbol, String> {
         use crate::barcode::{Kind, Level};
+        let wide = self.shape == BarcodeShape::Rectangle;
         let kind = match self.kind {
+            BarcodeKind::Gs1DataMatrix if wide => Kind::WideGs1DataMatrix,
+            BarcodeKind::DataMatrix if wide => Kind::WideDataMatrix,
             BarcodeKind::Qr => Kind::Qr,
             BarcodeKind::Code128 => Kind::Code128,
             BarcodeKind::Ean13 => Kind::Ean13,
@@ -3845,6 +3855,13 @@ impl Node {
                 let b: Barcode = decode_map(m, cx);
                 // A value that is missing or no text was reported already.
                 if !m.get("value").is_some_and(Value::is_string) {
+                    return None;
+                }
+                if b.shape == BarcodeShape::Rectangle
+                    && !matches!(b.kind, BarcodeKind::DataMatrix | BarcodeKind::Gs1DataMatrix)
+                {
+                    let text = "only \"datamatrix\" and \"gs1-datamatrix\" can be a rectangle";
+                    cx.key("shape", |cx| cx.error(text, None));
                     return None;
                 }
                 // That there are too many was said already.

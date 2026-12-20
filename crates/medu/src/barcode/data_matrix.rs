@@ -1,11 +1,13 @@
-//! Data Matrix with ECC 200 (ISO/IEC 16022), as a square.
+//! Data Matrix with ECC 200 (ISO/IEC 16022), as a square or a rectangle.
 
 use super::Matrix;
 use super::field::Field;
 
-/// The side, the data words, the check words of a block, the blocks, and the
+/// The height, the data words, the check words of a block, the blocks, and the
 /// regions in a row.
-const SIZES: [(usize, usize, usize, usize, usize); 24] = [
+type Size = (usize, usize, usize, usize, usize);
+
+const SQUARES: [Size; 24] = [
     (10, 3, 5, 1, 1),
     (12, 5, 7, 1, 1),
     (14, 8, 10, 1, 1),
@@ -31,6 +33,16 @@ const SIZES: [(usize, usize, usize, usize, usize); 24] = [
     (132, 1304, 62, 8, 6),
     (144, 1558, 62, 10, 6),
 ];
+/// The same for rectangles, which have one region from top to bottom, and the
+/// width of each.
+const RECTANGLES: [(usize, Size); 6] = [
+    (18, (8, 5, 7, 1, 1)),
+    (32, (8, 10, 11, 1, 2)),
+    (26, (12, 16, 14, 1, 1)),
+    (36, (12, 22, 18, 1, 2)),
+    (36, (16, 32, 24, 1, 2)),
+    (48, (16, 49, 28, 1, 2)),
+];
 const PAD: u8 = 129;
 const TO_C40: u8 = 230;
 const TO_BYTES: u8 = 231;
@@ -39,6 +51,13 @@ const UPPER: u8 = 235;
 const TO_TEXT: u8 = 239;
 const ECI: u8 = 241;
 const BACK: u8 = 254;
+
+/// The widths and sizes there are.
+fn sizes(wide: bool) -> impl Iterator<Item = (usize, Size)> {
+    let squares = SQUARES.into_iter().map(|s| (s.0, s));
+    let squares = squares.filter(move |_| !wide);
+    squares.chain(RECTANGLES.into_iter().filter(move |_| wide))
+}
 
 /// Digits in pairs, other characters one by one.
 fn ascii(bytes: &[u8], gs1: bool, out: &mut Vec<u8>) {
@@ -96,10 +115,11 @@ fn three_in_two(bytes: &[u8], small: bool, gs1: bool, out: &mut Vec<u8>) -> bool
     true
 }
 
-fn bytes(bytes: &[u8], out: &mut Vec<u8>) {
+fn bytes(bytes: &[u8], wide: bool, out: &mut Vec<u8>) {
     out.push(TO_BYTES);
     let mut run = Vec::with_capacity(bytes.len() + 2);
-    if SIZES.iter().any(|s| s.1 == out.len() + 1 + bytes.len()) {
+    let full = out.len() + 1 + bytes.len();
+    if sizes(wide).any(|(_, s)| s.1 == full) {
         // They fill the code up to its end.
         run.push(0);
     } else if bytes.len() >= 250 {
@@ -117,7 +137,7 @@ fn bytes(bytes: &[u8], out: &mut Vec<u8>) {
 }
 
 /// The words for a text. `gs1` says that it holds marked parts of GS1.
-fn words(value: &str, gs1: bool) -> Vec<u8> {
+fn words(value: &str, gs1: bool, wide: bool) -> Vec<u8> {
     let mut start = Vec::new();
     if gs1 {
         start.push(FNC1);
@@ -140,7 +160,7 @@ fn words(value: &str, gs1: bool) -> Vec<u8> {
             _ if gs1 => continue,
             1 | 2 if !three_in_two(&data, way == 2, gs1, &mut out) => continue,
             1 | 2 => {}
-            _ => bytes(&data, &mut out),
+            _ => bytes(&data, wide, &mut out),
         }
         if best.as_ref().is_none_or(|b| out.len() < b.len()) {
             best = Some(out);
@@ -149,7 +169,8 @@ fn words(value: &str, gs1: bool) -> Vec<u8> {
     best.unwrap_or_default()
 }
 
-pub fn data_matrix(value: &str, gs1: bool) -> Result<Matrix, String> {
+/// Makes the code. `wide` asks for a rectangle.
+pub fn data_matrix(value: &str, gs1: bool, wide: bool) -> Result<Matrix, String> {
     if value.is_empty() {
         return Err("a Data Matrix code needs a text".into());
     }
@@ -158,10 +179,16 @@ pub fn data_matrix(value: &str, gs1: bool) -> Result<Matrix, String> {
             "the text is too long for a Data Matrix code, which holds at most 1556 bytes".into(),
         );
     }
-    let mut words = words(value, gs1);
-    let Some((side, data, checks, blocks, regions)) =
-        SIZES.into_iter().find(|s| s.1 >= words.len())
+    let mut words = words(value, gs1, wide);
+    let Some((width, (height, data, checks, blocks, regions))) =
+        sizes(wide).find(|(_, s)| s.1 >= words.len())
     else {
+        if wide {
+            return Err(format!(
+                "the text is too long for a rectangular Data Matrix code: it needs {} words of at most 49; a square one holds more",
+                words.len()
+            ));
+        }
         return Err(format!(
             "the text is too long for a Data Matrix code: it needs {} words of at most 1558",
             words.len()
@@ -181,27 +208,29 @@ pub fn data_matrix(value: &str, gs1: bool) -> Result<Matrix, String> {
     for b in 0..blocks {
         let own = words.iter().skip(b).step_by(blocks).map(|w| u16::from(*w));
         // In the largest size the checks begin with the ninth block.
-        let to = if side == 144 { (b + 2) % 10 } else { b };
+        let to = if height == 144 { (b + 2) % 10 } else { b };
         for (i, c) in field.checks(own, checks).into_iter().enumerate() {
             all[data + i * blocks + to] = c as u8;
         }
     }
-    let inner = side / regions - 2;
-    let places = places(inner * regions);
-    let mut m = Matrix::new(side, side);
-    for y in 0..side {
-        for x in 0..side {
-            let (rx, ry) = (x % (inner + 2), y % (inner + 2));
-            m.dark[y * side + x] = if rx == 0 || ry == inner + 1 {
+    let down = if wide { 1 } else { regions };
+    // A region without its edges.
+    let (w, h) = (width / regions - 2, height / down - 2);
+    let places = places(w * regions, h * down);
+    let mut m = Matrix::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let (rx, ry) = (x % (w + 2), y % (h + 2));
+            m.dark[y * width + x] = if rx == 0 || ry == h + 1 {
                 // The solid edges left and below.
                 true
             } else if ry == 0 {
                 rx % 2 == 0
-            } else if rx == inner + 1 {
+            } else if rx == w + 1 {
                 ry % 2 == 1
             } else {
-                let at = |v: usize| v / (inner + 2) * inner + v % (inner + 2) - 1;
-                match places[at(y) * inner * regions + at(x)] {
+                let (px, py) = (x / (w + 2) * w + rx - 1, y / (h + 2) * h + ry - 1);
+                match places[py * w * regions + px] {
                     Place::Bit(word, bit) => all.get(word).is_some_and(|w| w >> (7 - bit) & 1 == 1),
                     Place::Dark => true,
                     Place::Free => false,
@@ -220,20 +249,20 @@ enum Place {
     Bit(usize, usize),
 }
 
-/// Which bit stands where, in a square without the edges of the regions.
-fn places(n: usize) -> Vec<Place> {
-    let size = n as isize;
-    let mut out = vec![Place::Free; n * n];
+/// Which bit stands where, without the edges of the regions.
+fn places(width: usize, height: usize) -> Vec<Place> {
+    let (wide, high) = (width as isize, height as isize);
+    let mut out = vec![Place::Free; width * height];
     let set = |out: &mut Vec<Place>, mut y: isize, mut x: isize, word: usize, bit: usize| {
         if y < 0 {
-            y += size;
-            x += 4 - (size + 4) % 8;
+            y += high;
+            x += 4 - (high + 4) % 8;
         }
         if x < 0 {
-            x += size;
-            y += 4 - (size + 4) % 8;
+            x += wide;
+            y += 4 - (wide + 4) % 8;
         }
-        out[(y * size + x) as usize] = Place::Bit(word, bit);
+        out[(y * wide + x) as usize] = Place::Bit(word, bit);
     };
     // The usual shape of a word, by its lower right corner.
     let usual = [
@@ -250,7 +279,7 @@ fn places(n: usize) -> Vec<Place> {
     let (mut y, mut x) = (4, 0);
     loop {
         // Four shapes for the corners; a negative place counts from the end.
-        let corner: Option<[(isize, isize); 8]> = if y == size && x == 0 {
+        let corner: Option<[(isize, isize); 8]> = if y == high && x == 0 {
             Some([
                 (-1, 0),
                 (-1, 1),
@@ -261,7 +290,7 @@ fn places(n: usize) -> Vec<Place> {
                 (2, -1),
                 (3, -1),
             ])
-        } else if y == size - 2 && x == 0 && size % 4 != 0 {
+        } else if y == high - 2 && x == 0 && wide % 4 != 0 {
             Some([
                 (-3, 0),
                 (-2, 0),
@@ -272,7 +301,7 @@ fn places(n: usize) -> Vec<Place> {
                 (0, -1),
                 (1, -1),
             ])
-        } else if y == size - 2 && x == 0 && size % 8 == 4 {
+        } else if y == high - 2 && x == 0 && wide % 8 == 4 {
             Some([
                 (-3, 0),
                 (-2, 0),
@@ -283,7 +312,7 @@ fn places(n: usize) -> Vec<Place> {
                 (2, -1),
                 (3, -1),
             ])
-        } else if y == size + 4 && x == 2 && size % 8 == 0 {
+        } else if y == high + 4 && x == 2 && wide % 8 == 0 {
             Some([
                 (-1, 0),
                 (-1, -1),
@@ -299,12 +328,12 @@ fn places(n: usize) -> Vec<Place> {
         };
         if let Some(corner) = corner {
             for (bit, (cy, cx)) in corner.into_iter().enumerate() {
-                let end = |v: isize| if v < 0 { size + v } else { v };
-                set(&mut out, end(cy), end(cx), word, bit);
+                let end = |v: isize, size: isize| if v < 0 { size + v } else { v };
+                set(&mut out, end(cy, high), end(cx, wide), word, bit);
             }
             word += 1;
         }
-        let free = |out: &[Place], y: isize, x: isize| out[(y * size + x) as usize] == Place::Free;
+        let free = |out: &[Place], y: isize, x: isize| out[(y * wide + x) as usize] == Place::Free;
         let put = |out: &mut Vec<Place>, word: &mut usize, y: isize, x: isize| {
             for (bit, (dy, dx)) in usual.into_iter().enumerate() {
                 set(out, y + dy, x + dx, *word, bit);
@@ -313,33 +342,34 @@ fn places(n: usize) -> Vec<Place> {
         };
         // Up to the right, then down to the left.
         loop {
-            if y < size && x >= 0 && free(&out, y, x) {
+            if y < high && x >= 0 && free(&out, y, x) {
                 put(&mut out, &mut word, y, x);
             }
             (y, x) = (y - 2, x + 2);
-            if y < 0 || x >= size {
+            if y < 0 || x >= wide {
                 break;
             }
         }
         (y, x) = (y + 1, x + 3);
         loop {
-            if y >= 0 && x < size && free(&out, y, x) {
+            if y >= 0 && x < wide && free(&out, y, x) {
                 put(&mut out, &mut word, y, x);
             }
             (y, x) = (y + 2, x - 2);
-            if y >= size || x < 0 {
+            if y >= high || x < 0 {
                 break;
             }
         }
         (y, x) = (y + 3, x + 1);
-        if y >= size && x >= size {
+        if y >= high && x >= wide {
             break;
         }
     }
     // Some sizes leave a corner over.
-    if out[n * n - 1] == Place::Free {
-        out[n * n - 1] = Place::Dark;
-        out[n * n - n - 2] = Place::Dark;
+    let last = width * height - 1;
+    if out[last] == Place::Free {
+        out[last] = Place::Dark;
+        out[last - width - 1] = Place::Dark;
     }
     out
 }
