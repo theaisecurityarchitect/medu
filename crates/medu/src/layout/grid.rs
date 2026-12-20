@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use super::flow::{layout_flow, layout_inline_block};
 use super::{Engine, Error, Regions, Result};
+use crate::decode::{Blank, Lean};
 use crate::frame::{Area, ArtifactKind, Frame, Item, Role, Shape, Tag};
 use crate::geom::{Abs, Point, Sides, Size, Sizing, Stroke};
 use crate::model::{Heads, Node};
@@ -27,6 +28,17 @@ pub enum Body<'a> {
     Empty,
 }
 
+/// The lines a cell has of its own: nothing if it says nothing, and within
+/// that `None` if there is to be none.
+pub type OwnLines = Sides<Option<Option<Stroke>>>;
+
+impl Blank for OwnLines {
+    fn blank() -> &'static Self {
+        static NOTHING: std::sync::OnceLock<OwnLines> = std::sync::OnceLock::new();
+        NOTHING.get_or_init(Self::default)
+    }
+}
+
 /// A cell with its place in the grid.
 pub struct GCell<'a> {
     /// Column of the left edge.
@@ -46,7 +58,7 @@ pub struct GCell<'a> {
     /// Background.
     pub fill: Option<Paint>,
     /// Lines the cell sets itself; `None` leaves the grid's line.
-    pub stroke: Sides<Option<Option<Stroke>>>,
+    pub stroke: Lean<OwnLines>,
     /// Whether the content may continue in the next region.
     pub breakable: bool,
     /// What the cell is a heading of, in a table.
@@ -921,7 +933,17 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 }
                 let inset = cell.inset;
                 let valign = cell.style.valign.factor();
-                let f = self.cell_frame(engine, ci)?.clone();
+                self.cell_frame(engine, ci)?;
+                // What cannot be repeated on another page is not kept.
+                let repeats = p.row < g.header_rows
+                    || p.row >= g.rows - g.footer_rows.min(g.rows)
+                    || g.headers.iter().any(|h| (h.start..h.end).contains(&p.row));
+                let f = if repeats {
+                    self.frames[ci].clone()
+                } else {
+                    self.frames[ci].take()
+                };
+                let f = f.unwrap_or_default();
                 let free = (h - inset.vertical() - f.size.h).max(0.0);
                 content.push((
                     Point::new(pos.x + inset.left, pos.y + inset.top + free * valign),

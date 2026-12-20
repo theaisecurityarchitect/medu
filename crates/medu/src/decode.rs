@@ -280,6 +280,78 @@ pub trait Object: Default {
     }
 }
 
+/// A value that says nothing until something in it is set.
+pub trait Blank: Default + PartialEq + 'static {
+    /// The value that says nothing.
+    fn blank() -> &'static Self;
+}
+
+/// Something large that mostly says nothing, as the style of most elements
+/// does, and takes hardly any room then.
+#[derive(Debug, Clone)]
+pub struct Lean<T>(Option<Box<T>>);
+
+impl<T> Default for Lean<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Blank> From<T> for Lean<T> {
+    fn from(value: T) -> Self {
+        Self((value != *T::blank()).then(|| Box::new(value)))
+    }
+}
+
+impl<T: Blank> std::ops::Deref for Lean<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0.as_deref().unwrap_or_else(|| T::blank())
+    }
+}
+
+impl<T: Blank> std::ops::DerefMut for Lean<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.get_or_insert_default()
+    }
+}
+
+impl<T: Blank> PartialEq for Lean<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Blank + Object> Object for Lean<T> {
+    const NAME: &'static str = T::NAME;
+    fn field_names(out: &mut Vec<&'static str>) {
+        T::field_names(out);
+    }
+    fn set_field(&mut self, key: &str, v: &Value, cx: &mut Cx) -> bool {
+        let was_blank = self.0.is_none();
+        let known = self.0.get_or_insert_default().set_field(key, v, cx);
+        if was_blank && !known {
+            self.0 = None;
+        }
+        known
+    }
+    fn field_schemas(defs: &mut Defs, props: &mut Map<String, Value>) {
+        T::field_schemas(defs, props);
+    }
+    fn required() -> &'static [&'static str] {
+        T::required()
+    }
+}
+
+impl<T: Blank + Decode> Decode for Lean<T> {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        T::decode(v, cx).map(Self::from)
+    }
+    fn schema(defs: &mut Defs) -> Value {
+        T::schema(defs)
+    }
+}
+
 /// Decodes an [`Object`] from a JSON object, reporting unknown and missing
 /// keys. The key `type` is the tag of the element and always allowed.
 pub fn decode_object<T: Object>(v: &Value, cx: &mut Cx) -> Option<T> {

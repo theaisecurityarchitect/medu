@@ -1905,7 +1905,7 @@ impl<'a> Painter<'_, '_, '_> {
                     path: items,
                     fill: ready.filter(|_| fill.is_some()),
                     even_odd,
-                    stroke: Some(stroke),
+                    stroke: Some(Box::new(stroke)),
                 }),
             );
             return;
@@ -1927,12 +1927,12 @@ impl<'a> Painter<'_, '_, '_> {
                 path: outline(path, Affine::IDENTITY),
                 fill: ready.clone().filter(|_| fill.is_some()),
                 even_odd,
-                stroke: Some(stroke(
+                stroke: Some(Box::new(stroke(
                     line,
                     1.0,
                     most_scale(by),
                     ready.unwrap_or_else(middle),
-                )),
+                ))),
             }),
         );
         put(self.top(), inner, transform(by), None, None);

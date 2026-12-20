@@ -566,7 +566,8 @@ pub fn plain_text_with(
             return;
         }
         match n {
-            Node::Text(s) | Node::Code(crate::model::Code { text: s, .. }) => out.push_str(s),
+            Node::Text(s) => out.push_str(s),
+            Node::Code(c) => out.push_str(&c.text),
             Node::Math(m, f) => out.push_str(m.alt.as_deref().unwrap_or(&f.words)),
             Node::Cited(runs, _) => runs.iter().for_each(|r| out.push_str(&r.text)),
             Node::Counter(c) if !c.hidden => {
@@ -2093,10 +2094,10 @@ fn watermark(
         }
     });
     style = style.apply(&mark.style);
-    let nodes = [Node::Par(model::Par {
+    let nodes = [Node::Par(Box::new(model::Par {
         text: mark.text.clone(),
         ..model::Par::default()
-    })];
+    }))];
     let inner = engine
         .nested(|e| layout_flow(e, &nodes, &style, Regions::unbounded(f64::INFINITY)))?
         .into_iter()

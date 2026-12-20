@@ -672,9 +672,11 @@ fn repaint(
         match item {
             Item::Text(run) => {
                 run.fill = fill.map_or_else(|| clear.clone(), |p| moved(p, by));
-                run.stroke = stroke.map(|s| crate::geom::Stroke {
-                    paint: moved(&s.paint, by),
-                    ..s.clone()
+                run.stroke = stroke.map(|s| {
+                    Box::new(crate::geom::Stroke {
+                        paint: moved(&s.paint, by),
+                        ..s.clone()
+                    })
                 });
             }
             Item::Shape(shape) => {

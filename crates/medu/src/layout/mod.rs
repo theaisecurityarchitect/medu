@@ -360,6 +360,11 @@ pub struct Engine<'a> {
     outlines: HashMap<(usize, u16), Arc<[crate::frame::PathItem]>>,
     /// Variable fonts at the places that were asked for.
     instances: HashMap<Vec<u64>, Font>,
+    /// How text is shaped with a font in a script, language and direction. The
+    /// plans used last come first.
+    plans: Vec<(Font, Arc<harfrust::ShapePlan>)>,
+    /// Room for shaping, which is used again and again.
+    pub shaping: Option<harfrust::Buffer>,
     /// How many more bytes may be spent on outlines and repeated content.
     drawing_room: usize,
     /// Whether hidden content is being laid out.
@@ -448,10 +453,40 @@ impl<'a> Engine<'a> {
             trying: false,
             words: HashMap::new(),
             instances: HashMap::new(),
+            plans: Vec::new(),
+            shaping: None,
             outlines: HashMap::new(),
             drawing_room: DRAWING_ROOM,
             hidden: false,
         }
+    }
+
+    /// How to shape what is in a buffer. Finding this out takes longer than
+    /// shaping a word, so it is remembered.
+    pub fn plan(
+        &mut self,
+        font: &Font,
+        buffer: &harfrust::Buffer,
+        features: &[harfrust::Feature],
+    ) -> Arc<harfrust::ShapePlan> {
+        const MOST: usize = 32;
+        let (way, script) = (buffer.direction(), buffer.script());
+        let key = harfrust::ShapePlanKey::new(font.parsed(), script, way)
+            .language(buffer.language())
+            .features(features);
+        let known = self
+            .plans
+            .iter()
+            .position(|(f, plan)| f == font && key.matches(plan));
+        if let Some(at) = known {
+            self.plans[..=at].rotate_right(1);
+        } else {
+            let language = buffer.language();
+            let plan = harfrust::ShapePlan::new(font.parsed(), way, script, language, features);
+            self.plans.truncate(MOST - 1);
+            self.plans.insert(0, (font.clone(), Arc::new(plan)));
+        }
+        self.plans[0].1.clone()
     }
 
     /// The key under which the natural width of content is remembered.

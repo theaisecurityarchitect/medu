@@ -881,7 +881,8 @@ fn shape_with(
     out: &mut Vec<SGlyph>,
 ) {
     let face = harfrust::ShaperFont::new(font.parsed());
-    let mut shaped = harfrust::Buffer::new();
+    let mut shaped = engine.shaping.take().unwrap_or_default();
+    shaped.clear();
     shaped.push_str(&text[range.clone()]);
     shaped.guess_segment_properties();
     shaped.set_direction(if rtl {
@@ -893,7 +894,9 @@ fn shape_with(
         shaped.set_language(Some(lang));
     }
     let feats = features(style);
+    let plan = engine.plan(font, &shaped, &feats);
     let options = harfrust::ShapeOptions::new()
+        .plan(Some(&plan))
         .features(&feats)
         .point_size(Some(style.size as f32));
     if harfrust::shape(&face, &mut shaped, options).is_err() {
@@ -1035,6 +1038,7 @@ fn shape_with(
         });
         i += 1;
     }
+    engine.shaping = Some(shaped);
 }
 
 fn shape(
@@ -1157,7 +1161,7 @@ pub fn text_runs(engine: &mut Engine, text: &str, style: &Rc<Style>) -> Result<(
                 font: g.font.clone(),
                 size: style.size,
                 fill: style.color.clone(),
-                stroke: style.text_stroke.clone(),
+                stroke: style.text_stroke.clone().map(Box::new),
                 lang: style.lang.clone(),
                 text: text.to_owned(),
                 glyphs: Vec::new(),
@@ -2616,7 +2620,7 @@ impl Prepared {
                                     font: font.clone(),
                                     size: style.size,
                                     fill: style.color.clone(),
-                                    stroke: style.text_stroke.clone(),
+                                    stroke: style.text_stroke.clone().map(Box::new),
                                     lang: style.lang.clone(),
                                     text,
                                     glyphs,
@@ -2742,7 +2746,7 @@ impl Prepared {
                             .fill
                             .resolve(Some(Color::Rgb(1.0, 0.992, 0.067, 0.63).into())),
                         even_odd: false,
-                        stroke: h.stroke.resolve(em, None),
+                        stroke: h.stroke.resolve(em, None).map(Box::new),
                     };
                     frame.push(
                         Point::new(align_offset + d.x - extent, top - t),

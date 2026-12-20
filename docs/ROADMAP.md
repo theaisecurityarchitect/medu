@@ -105,7 +105,7 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] Signatures: whether a certificate is trusted or was revoked, with anchors, lists and answers handed over by the caller; a check of signed files
 - [x] Form fields of a foreign PDF are shown on request; those whose look differs from their value are found and reported
 - [x] CSL: styles that refer to another one, gender of ordinals, `line-spacing` and `entry-spacing`, `second-field-align` in the margin
-- [ ] Large and deeply nested documents: less time and less memory
+- [x] Large and deeply nested documents: less time and less memory (a table of 40000 rows on 1026 pages: 1.4 s and 0.7 GB, before 2.2 s and 3.1 GB)
 - [x] Form fields that stand turned; a picture in a signature
 - [x] All pages of a PDF, or some of them, shown one after the other
 - [x] Charts: histogram and box plot

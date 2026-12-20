@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::decode::{Cx, Decode, Defs, suggest};
+use crate::decode::{Cx, Decode, Defs, Lean, suggest};
 use crate::frame::Frame;
 use crate::geom::{HAlign, Length, Point, Rel, Size, Sizing, Transform};
 use crate::model::{Document, Fill, Node, PageSetup, StrokeSpec, StyleProps};
@@ -113,7 +113,7 @@ object! {
         /// The line around it.
         pub stroke: StrokeSpec,
     }
-    flatten(style: StyleProps)
+    flatten(style: Lean<StyleProps>)
     required(name)
 }
 

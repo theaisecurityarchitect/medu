@@ -1139,12 +1139,12 @@ fn boxes(p: &mut Painter, chart: &Chart, plot: Area, scale: &Scale) -> Result<()
                     path: rect_path(Size::new(thick, high)),
                     fill,
                     even_odd: false,
-                    stroke: Some(Stroke {
+                    stroke: Some(Box::new(Stroke {
                         paint: paint.clone(),
                         thickness: 1.0,
                         join: LineJoin::Round,
                         ..Stroke::default()
-                    }),
+                    })),
                 },
             )?;
             line(p, (left, median), (left + thick, median), 2.2)?;
@@ -1347,13 +1347,13 @@ fn lines(p: &mut Painter, chart: &Chart, plot: Area, scale: &Scale) -> Result<()
                     path: path.clone(),
                     fill: None,
                     even_odd: false,
-                    stroke: Some(Stroke {
+                    stroke: Some(Box::new(Stroke {
                         paint: paint.clone(),
                         thickness: 1.6,
                         cap: LineCap::Round,
                         join: LineJoin::Round,
                         ..Stroke::default()
-                    }),
+                    })),
                 },
             )?;
         }
@@ -1483,12 +1483,14 @@ fn slices(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
                 path,
                 fill: Some(colour(chart, i)),
                 even_odd: false,
-                stroke: (!alone).then(|| Stroke {
-                    paint: Color::WHITE.into(),
-                    thickness: 1.0,
-                    join: LineJoin::Round,
-                    ..Stroke::default()
-                }),
+                stroke: (!alone)
+                    .then(|| Stroke {
+                        paint: Color::WHITE.into(),
+                        thickness: 1.0,
+                        join: LineJoin::Round,
+                        ..Stroke::default()
+                    })
+                    .map(Box::new),
             },
         )?;
     }

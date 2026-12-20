@@ -931,7 +931,7 @@ impl Walker<'_> {
         let goes = curve::bounds(&shape.path).is_some_and(|(a, b)| a != b);
         let stroke = shape
             .stroke
-            .as_ref()
+            .as_deref()
             .filter(|s| goes && s.thickness > 0.0)
             .map(|s| (s, brush_of(&s.paint, &canvas(s.thickness / 2.0))));
         self.surface.path(
@@ -956,7 +956,7 @@ impl Walker<'_> {
         let fill = brush_of(&run.fill, &canvas);
         let stroke = run
             .stroke
-            .as_ref()
+            .as_deref()
             .map(|s| (s, brush_of(&s.paint, &canvas)));
         self.surface.text(pos, run, &fill, stroke.as_ref())
     }

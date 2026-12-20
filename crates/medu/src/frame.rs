@@ -32,7 +32,7 @@ pub struct TextRun {
     /// The fill.
     pub fill: Paint,
     /// An outline around the glyphs.
-    pub stroke: Option<Stroke>,
+    pub stroke: Option<Box<Stroke>>,
     /// The language, for tagged output.
     pub lang: Arc<str>,
     /// The text the glyphs stand for.
@@ -121,7 +121,7 @@ pub struct Shape {
     /// Whether the fill follows the even-odd rule.
     pub even_odd: bool,
     /// The stroke.
-    pub stroke: Option<Stroke>,
+    pub stroke: Option<Box<Stroke>>,
 }
 
 impl Shape {
@@ -141,7 +141,7 @@ impl Shape {
             path: vec![PathItem::Move(Point::ZERO), PathItem::Line(to)],
             fill: None,
             even_odd: false,
-            stroke: Some(stroke),
+            stroke: Some(Box::new(stroke)),
         }
     }
 }
@@ -732,7 +732,15 @@ impl Frame {
     }
 
     /// Adds an item on top.
-    pub fn push(&mut self, pos: Point, item: Item) {
+    pub fn push(&mut self, pos: Point, mut item: Item) {
+        if let Item::Text(run) = &mut item {
+            run.glyphs.shrink_to_fit();
+            run.text.shrink_to_fit();
+        }
+        if self.items.is_empty() {
+            // Most frames hold a single item and are kept for long.
+            self.items.reserve_exact(1);
+        }
         self.items.push((pos, item));
     }
 
@@ -746,8 +754,7 @@ impl Frame {
         if frame.items.is_empty() {
             return;
         }
-        // A frame with a single plain item is inlined to keep trees shallow.
-        self.items.push((
+        self.push(
             pos,
             Item::Group(Group {
                 frame,
@@ -756,7 +763,7 @@ impl Frame {
                 tags: Vec::new(),
                 effect: None,
             }),
-        ));
+        );
     }
 
     /// Takes out everything that is drawn, and the calls of footnotes. Places
@@ -826,7 +833,7 @@ impl Frame {
         }
         let mut inner = Frame::new(self.size);
         inner.items = std::mem::take(&mut self.items);
-        self.items.push((
+        self.push(
             Point::ZERO,
             Item::Group(Group {
                 frame: inner,
@@ -835,7 +842,7 @@ impl Frame {
                 tags,
                 effect: None,
             }),
-        ));
+        );
     }
 
     /// Puts all items into a group with this transformation.
@@ -843,7 +850,7 @@ impl Frame {
         let mut inner = Frame::new(self.size);
         inner.items = std::mem::take(&mut self.items);
         if !inner.items.is_empty() {
-            self.items.push((
+            self.push(
                 Point::ZERO,
                 Item::Group(Group {
                     frame: inner,
@@ -852,7 +859,7 @@ impl Frame {
                     tags: Vec::new(),
                     effect: None,
                 }),
-            ));
+            );
         }
     }
 
@@ -914,7 +921,7 @@ impl Frame {
         self.baseline = inner.baseline.take();
         inner.translate(at);
         inner.size = size;
-        self.items.push((
+        self.push(
             Point::new(-at.x, -at.y),
             Item::Group(Group {
                 frame: inner,
@@ -923,7 +930,7 @@ impl Frame {
                 tags: Vec::new(),
                 effect: None,
             }),
-        ));
+        );
     }
 }
 
@@ -941,4 +948,19 @@ pub struct Page {
     pub numbering: Option<String>,
     /// The page number as shown, for page labels.
     pub label: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A large document holds hundreds of thousands of these.
+    #[test]
+    fn what_there_is_much_of_is_small() {
+        use std::mem::size_of;
+        assert!(size_of::<crate::model::Node>() <= 40);
+        assert!(size_of::<crate::model::Cell>() <= 240);
+        assert!(size_of::<Item>() <= 168);
+        assert!(size_of::<Glyph>() <= 40);
+    }
 }

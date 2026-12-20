@@ -1159,7 +1159,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                 path,
                 fill,
                 even_odd: look.even_odd,
-                stroke,
+                stroke: stroke.map(Box::new),
             })
         };
         match (fill, stroke) {
@@ -1245,7 +1245,7 @@ impl<'a, 'i> Reader<'a, 'i, '_, '_> {
                     path: rest,
                     fill: None,
                     even_odd: false,
-                    stroke: Some(stroke),
+                    stroke: Some(Box::new(stroke)),
                 }),
             );
         }

@@ -349,19 +349,19 @@ impl Flow<'_, '_, '_> {
             return Ok(Rc::default());
         };
         let mut nodes = vec![
-            Node::Space(model::Space {
+            Node::Space(Box::new(model::Space {
                 amount: Spacing::Rel(crate::geom::Rel::em(1.0)),
                 weak: false,
-            }),
-            Node::Span(model::Span {
+            })),
+            Node::Span(Box::new(model::Span {
                 text: model::Inline(vec![Node::Text(note.number.clone())]),
                 kind: "super".into(),
-                style: model::StyleProps::default(),
-            }),
-            Node::Space(model::Space {
+                style: model::StyleProps::default().into(),
+            })),
+            Node::Space(Box::new(model::Space {
                 amount: Spacing::Rel(crate::geom::Rel::em(0.05)),
                 weak: true,
-            }),
+            })),
         ];
         nodes.extend(note.body.iter().cloned());
         let width = self.regions.width;
@@ -1641,10 +1641,10 @@ impl Flow<'_, '_, '_> {
                 let mut nodes: Vec<Node> = Vec::new();
                 if let Some(number) = self.engine.heading_number(h) {
                     nodes.push(Node::Text(number));
-                    nodes.push(Node::Space(model::Space {
+                    nodes.push(Node::Space(Box::new(model::Space {
                         amount: Spacing::Rel(crate::geom::Rel::em(0.3)),
                         weak: true,
-                    }));
+                    })));
                 }
                 nodes.extend(h.text.0.iter().cloned());
                 // Lines after the first begin where the title begins.
@@ -1929,9 +1929,9 @@ impl Flow<'_, '_, '_> {
                     let one = model::Image {
                         page: Some(page),
                         pages: None,
-                        ..img.clone()
+                        ..(**img).clone()
                     };
-                    self.node(&Node::Image(one), style, idx)?;
+                    self.node(&Node::Image(Box::new(one)), style, idx)?;
                 }
             }
             Node::Image(img) => {
@@ -1991,7 +1991,7 @@ impl Flow<'_, '_, '_> {
                     below: d.below,
                     ..Default::default()
                 };
-                self.node(&Node::Image(img), style, idx)?;
+                self.node(&Node::Image(Box::new(img)), style, idx)?;
             }
             Node::Chart(chart) => {
                 let width = self.child_regions().width;
@@ -2068,26 +2068,27 @@ impl Flow<'_, '_, '_> {
                 }
                 let mut tail: Vec<Node> = Vec::new();
                 if let Some(attribution) = &q.attribution {
-                    tail.push(Node::Space(model::Space {
+                    tail.push(Node::Space(Box::new(model::Space {
                         amount: Spacing::Rel(crate::geom::Rel::em(0.9)),
                         weak: true,
-                    }));
+                    })));
                     let mut text = vec![Node::Text("\u{2014} ".into())];
                     text.extend(attribution.0.iter().cloned());
-                    tail.push(Node::Block(model::Block {
-                        content: model::Content(vec![Node::Par(model::Par {
+                    tail.push(Node::Block(Box::new(model::Block {
+                        content: model::Content(vec![Node::Par(Box::new(model::Par {
                             text: model::Inline(text),
                             ..Default::default()
-                        })]),
+                        }))]),
                         style: model::StyleProps {
                             align: Some(crate::geom::Align {
                                 h: Some(crate::geom::HAlign::End),
                                 v: None,
                             }),
                             ..Default::default()
-                        },
+                        }
+                        .into(),
                         ..Default::default()
-                    }));
+                    })));
                 }
                 let mut nodes: Vec<&Node> = q.content.0.iter().collect();
                 if let Some(first) = &first {
@@ -2230,17 +2231,17 @@ impl Flow<'_, '_, '_> {
                 text.push(Node::Text(format!("{prefix}{separator}")));
             }
             text.extend(caption.0.iter().cloned());
-            let par = Node::Par(model::Par {
+            let par = Node::Par(Box::new(model::Par {
                 text: model::Inline(text),
                 ..Default::default()
-            });
-            let gap = Node::Space(model::Space {
+            }));
+            let gap = Node::Space(Box::new(model::Space {
                 amount: Spacing::Rel(crate::geom::Rel {
                     ratio: 0.0,
                     length: fig.gap.unwrap_or(Length::em(0.65)),
                 }),
                 weak: true,
-            });
+            }));
             if fig.caption_position == Some(model::CaptionPosition::Top) {
                 caption_nodes = vec![par, gap];
                 nodes.splice(0..0, caption_nodes.iter());
@@ -2312,12 +2313,12 @@ impl Flow<'_, '_, '_> {
             .iter()
             .any(|n| !matches!(n, Node::Text(t) if t.is_empty()));
         if has_title {
-            let heading = Node::Heading(model::Heading {
+            let heading = Node::Heading(Box::new(model::Heading {
                 text: model::Inline(title),
                 outlined: false,
                 numbering: None,
                 ..o.heading.0.as_deref().cloned().unwrap_or_default()
-            });
+            }));
             self.node(&heading, style, idx)?;
         }
         let target = o.target.as_deref().unwrap_or("heading");
@@ -2377,10 +2378,10 @@ impl Flow<'_, '_, '_> {
                     .iter()
                     .all(|n| matches!(n, Node::Text(t) if t.is_empty())) =>
             {
-                vec![Node::Space(model::Space {
+                vec![Node::Space(Box::new(model::Space {
                     amount: Spacing::Fr(1.0),
                     weak: false,
-                })]
+                }))]
             }
             fill => {
                 let content = match fill {
@@ -2389,11 +2390,11 @@ impl Flow<'_, '_, '_> {
                 };
                 vec![
                     Node::Text(" ".into()),
-                    Node::Repeat(model::Repeat {
+                    Node::Repeat(Box::new(model::Repeat {
                         content,
                         gap: Length::em(0.15),
                         ..Default::default()
-                    }),
+                    })),
                     Node::Text(" ".into()),
                 ]
             }
@@ -2490,7 +2491,7 @@ impl Flow<'_, '_, '_> {
         };
         let st = style.apply(&b.style);
         if let Some(heading) = super::pages::heading_of_sources(b, &info.lang) {
-            self.node(&Node::Heading(heading), style, idx)?;
+            self.node(&Node::Heading(Box::new(heading)), style, idx)?;
         }
         if literature.entries.is_empty() {
             self.engine.warn(
@@ -2520,10 +2521,10 @@ impl Flow<'_, '_, '_> {
                 entry.runs.as_slice().into(),
                 Some(super::cites::anchor(entry.work)),
             );
-            texts.push([Node::Par(model::Par {
+            texts.push([Node::Par(Box::new(model::Par {
                 text: model::Inline(vec![text]),
                 ..Default::default()
-            })]);
+            }))]);
         }
         let spacing = match b.spacing {
             Some(s) => st.abs(s),
@@ -4053,6 +4054,7 @@ pub fn layout_table(
     let mut headings = headers.iter().peekable();
     // The stripes count the rows between the headings.
     let mut body_row = 0usize;
+    let looks = std::cell::RefCell::new(std::collections::HashMap::new());
     for (y, (section, row)) in rows().enumerate() {
         engine.tick()?;
         while headings.next_if(|h| h.end <= y).is_some() {}
@@ -4082,21 +4084,28 @@ pub fn layout_table(
         fill = row.fill.resolve(fill);
         let heads_column = section == 0 || heading.is_some();
         let make = constrain(|cell: &model::Cell, x: usize| -> GCell {
-            let mut st = style.clone();
-            if let Some(a) = t.column_align.get(x).or(t.column_align.last()) {
-                st = st.with(|s| {
-                    if let Some(h) = a.h {
+            let heads_row = section == 1 && x < t.header_columns;
+            let is_bold = (heads_column || heads_row) && !t.grid;
+            let align = t.column_align.get(x).or(t.column_align.last());
+            // The cells of a column share what they look like.
+            let usual = || {
+                if align.is_none() && !is_bold {
+                    return style.clone();
+                }
+                style.with(|s| {
+                    if let Some(h) = align.and_then(|a| a.h) {
                         s.align = h;
                     }
-                    if let Some(v) = a.v {
+                    if let Some(v) = align.and_then(|a| a.v) {
                         s.valign = v;
                     }
-                });
-            }
-            let heads_row = section == 1 && x < t.header_columns;
-            if (heads_column || heads_row) && !t.grid {
-                st = st.with(|s| s.weight = s.weight.max(700));
-            }
+                    if is_bold {
+                        s.weight = s.weight.max(700);
+                    }
+                })
+            };
+            let mut looks = looks.borrow_mut();
+            let st = looks.entry((x, is_bold)).or_insert_with(usual);
             let st = st.apply(&row.style).apply(&cell.style);
             let stroke = Sides {
                 left: cell_stroke(&cell.stroke.left, st.size),
@@ -4112,7 +4121,7 @@ pub fn layout_table(
                 body: Body::Flow(&cell.content.0),
                 inset: cell.inset.map_or(table_inset, |i| i.resolve(st.size, base)),
                 fill: cell.fill.resolve(fill.clone()),
-                stroke,
+                stroke: stroke.into(),
                 breakable: cell.breakable.unwrap_or(true),
                 heads: cell.heads.unwrap_or(if heads_column {
                     model::Heads::Column
@@ -4180,7 +4189,7 @@ fn list_cell<'a>(x: usize, y: usize, body: Body<'a>, st: &Rc<Style>) -> GCell<'a
         style: st.clone(),
         inset: Sides::splat(0.0),
         fill: None,
-        stroke: Sides::splat(None),
+        stroke: crate::decode::Lean::default(),
         breakable: true,
         heads: model::Heads::None,
     }
@@ -4354,24 +4363,24 @@ fn layout_list_inner(
             // begins as much further left.
             let hang = style.abs(l.hanging_indent);
             let space = |amount: Length| {
-                Node::Space(model::Space {
+                Node::Space(Box::new(model::Space {
                     amount: crate::geom::Spacing::Rel(crate::geom::Rel {
                         ratio: 0.0,
                         length: amount,
                     }),
                     ..Default::default()
-                })
+                }))
             };
             let mut leads: Vec<Node> = Vec::with_capacity(l.items.len());
             let mut rests: Vec<&[Node]> = Vec::with_capacity(l.items.len());
             for item in &l.items {
                 let mut inline = vec![
                     space(Length::pt(-hang)),
-                    Node::Span(model::Span {
+                    Node::Span(Box::new(model::Span {
                         text: item.term.clone(),
                         kind: "strong".into(),
-                        style: model::StyleProps::default(),
-                    }),
+                        style: model::StyleProps::default().into(),
+                    })),
                     match &l.separator {
                         Some(text) => Node::Text(text.clone()),
                         None => space(Length::em(0.6)),
@@ -4386,10 +4395,10 @@ fn layout_list_inner(
                     }
                     _ => &item.description.0,
                 };
-                leads.push(Node::Par(model::Par {
+                leads.push(Node::Par(Box::new(model::Par {
                     text: model::Inline(inline),
                     ..Default::default()
-                }));
+                })));
                 rests.push(rest);
             }
             let mut cells = Vec::with_capacity(leads.len());
@@ -4758,7 +4767,7 @@ fn layout_outline(
                 path,
                 fill,
                 even_odd: rule == model::FillRule::EvenOdd,
-                stroke,
+                stroke: stroke.map(Box::new),
             }),
         );
     }
@@ -4907,7 +4916,7 @@ fn layout_shape(
                     path,
                     fill: fill_paint,
                     even_odd: false,
-                    stroke,
+                    stroke: stroke.map(Box::new),
                 }),
             );
             if !has_content {

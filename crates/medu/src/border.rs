@@ -163,7 +163,11 @@ impl Border {
             if fill.is_none() && top.is_none() {
                 return Vec::new();
             }
-            return vec![shape(self.outline(Edge::Middle), fill, top.clone())];
+            return vec![shape(
+                self.outline(Edge::Middle),
+                fill,
+                top.clone().map(Box::new),
+            )];
         }
         let mut out = Vec::new();
         if fill.is_some() {
@@ -203,7 +207,7 @@ impl Border {
                 let mut path = Vec::new();
                 if line || stroke.dash.is_some() {
                     self.run(&mut path, start, end, Edge::Middle);
-                    out.push(shape(path, None, Some(stroke.clone())));
+                    out.push(shape(path, None, Some(Box::new(stroke.clone()))));
                 } else {
                     self.run(&mut path, start, end, Edge::Outer);
                     self.around(&mut path, end, Edge::Inner, HALF, START);

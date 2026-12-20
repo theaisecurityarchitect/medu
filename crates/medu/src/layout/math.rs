@@ -765,7 +765,7 @@ impl<'e, 'a> Setter<'e, 'a> {
             font: sign.font.clone(),
             size: em,
             fill: self.fill.clone(),
-            stroke: self.style.text_stroke.clone(),
+            stroke: self.style.text_stroke.clone().map(Box::new),
             lang: self.style.lang.clone(),
             text: sign.text.clone(),
             glyphs,
@@ -971,7 +971,10 @@ impl<'e, 'a> Setter<'e, 'a> {
                         path: rect_path(size),
                         fill: None,
                         even_odd: false,
-                        stroke: Some(Stroke::new(self.fill.clone(), self.line_width(place))),
+                        stroke: Some(Box::new(Stroke::new(
+                            self.fill.clone(),
+                            self.line_width(place),
+                        ))),
                     }),
                 ));
                 piece.take(inner.items, Point::new(pad, 0.0));
@@ -1050,7 +1053,7 @@ impl<'e, 'a> Setter<'e, 'a> {
             if let Item::Text(run) = item
                 && run.stroke.is_none()
             {
-                run.stroke = Some(Stroke::new(run.fill.clone(), 0.03 * em));
+                run.stroke = Some(Box::new(Stroke::new(run.fill.clone(), 0.03 * em)));
             }
         }
     }
