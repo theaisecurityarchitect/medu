@@ -1562,6 +1562,11 @@ impl Geometry {
         let body_w = rp.size.w - rp.margin.horizontal();
         let gutter = setup.column_gutter.resolve(base.size, body_w).max(0.0);
         let col_w = ((body_w - gutter * (columns - 1) as f64) / columns as f64).max(1.0);
+        engine.beside = match columns {
+            // Inside and outside may swap.
+            1 => rp.margin.left.min(rp.margin.right),
+            _ => 0.0,
+        };
         let body_h = if rp.auto_height {
             f64::INFINITY
         } else {

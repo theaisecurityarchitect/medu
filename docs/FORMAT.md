@@ -1101,15 +1101,21 @@ language.
 `"alphanumeric"`, `"notes"` (citations become footnotes, numbered together with
 the others), or the name of a file in CSL, the Citation Style Language, handed
 over like a picture. The thousands of public CSL styles have their own licence
-(CC BY-SA) and do not come with Medu. Of CSL 1.0.2 these parts are missing:
+(CC BY-SA) and do not come with Medu. All of CSL 1.0.2 is read; these things
+are good to know:
 
-- A style that only refers to another one is refused; hand over the one it
-  refers to.
-- `line-spacing` and `entry-spacing` are not used; `spacing` is. With
-  `second-field-align` the numbers always stand in a column of their own inside
-  the text area.
-- Ordinal endings and words do not follow the gender of what they count.
-- An attribute or term longer than 4096 bytes is refused.
+- Many files only refer to another style. Hand over that one too, under its own
+  name, such as `nature.csl`; Medu says which one it is and fetches nothing.
+- `entry-spacing` and `line-spacing` count in lines of the text. `spacing` in the
+  document wins over the first. A style that says nothing gets the space between
+  paragraphs.
+- With `second-field-align="margin"` the numbers stand beside the text. If there
+  is no room, as with a narrow margin, in columns or within a box, they stand in
+  a column of their own inside the text area.
+- Ordinal numbers follow the gender of what they count: "1ʳᵉ édition", "1ᵉʳ
+  volume". The genders of words are built in, and a style may say others.
+- An attribute or term longer than 4096 bytes is refused, as a limit against
+  hostile files.
 
 Words are built in for English, German, French, Spanish, Italian, Dutch,
 Portuguese, Polish, Swedish and Danish; for other languages the style must

@@ -2499,14 +2499,18 @@ impl Flow<'_, '_, '_> {
             return Ok(());
         }
         let numbered = literature.entries.iter().any(|e| !e.first.is_empty());
-        let inner = if literature.hanging && !numbered {
-            st.with(|s| {
-                s.first_line_indent = Length::ZERO;
+        // A style counts in lines; one is as far from the next as this.
+        let line = st.abs(st.leading) + 0.66 * st.size;
+        let pitch = line * literature.line_spacing.unwrap_or(1.0);
+        let inner = st.with(|s| {
+            s.first_line_indent = Length::ZERO;
+            if literature.hanging && !numbered {
                 s.hanging_indent = Length::em(1.5);
-            })
-        } else {
-            st.with(|s| s.first_line_indent = Length::ZERO)
-        };
+            }
+            if literature.line_spacing.is_some() {
+                s.leading = Length::pt((pitch - 0.66 * s.size).max(0.0));
+            }
+        });
         let mut firsts: Vec<[Node; 1]> = Vec::with_capacity(literature.entries.len());
         let mut texts: Vec<[Node; 1]> = Vec::with_capacity(literature.entries.len());
         for entry in &literature.entries {
@@ -2523,10 +2527,26 @@ impl Flow<'_, '_, '_> {
         }
         let spacing = match b.spacing {
             Some(s) => st.abs(s),
-            None => st.abs(st.par_spacing),
+            None => match literature.entry_spacing {
+                Some(lines) => inner.abs(inner.leading) + lines * pitch,
+                None => st.abs(st.par_spacing),
+            },
         };
         let gap = if numbered { 0.65 * st.size } else { 0.0 };
+        // Numbers beside the text need room there, which only the page has.
+        let mut out = 0.0_f64;
+        if numbered && literature.in_margin && self.engine.depth == 0 {
+            for first in &firsts {
+                let wide = layout_par(self.engine, first, &inner, f64::INFINITY, false, false)?;
+                out = wide.iter().fold(out, |o, f| o.max(f.size.w));
+            }
+            out += gap;
+            if out + 12.0 > self.engine.beside {
+                out = 0.0;
+            }
+        }
         self.space(st.abs(Length::em(1.2)), PAR);
+        let rtl = st.rtl();
         let mut frames = self.broken(&|e, regions| {
             let mut cells = Vec::with_capacity(texts.len() * 2);
             for (y, (first, text)) in firsts.iter().zip(&texts).enumerate() {
@@ -2560,7 +2580,22 @@ impl Flow<'_, '_, '_> {
                 role: super::grid::GridRole::List,
                 rtl: st.rtl(),
             };
-            layout_grid(e, &input, regions)
+            let width = regions.width;
+            let wider = Regions {
+                width: width + out,
+                ..regions
+            };
+            let frames = layout_grid(e, &input, wider)?;
+            if out <= 0.0 {
+                return Ok(frames);
+            }
+            let moved = frames.into_iter().map(|f| {
+                let mut frame = Frame::new(Size::new(width, f.size.h));
+                frame.baseline = f.baseline;
+                frame.push_frame(Point::new(if rtl { 0.0 } else { -out }, 0.0), f);
+                frame
+            });
+            Ok(moved.collect())
         })?;
         if let (Some(label), Some(first)) = (&b.label, frames.first_mut())
             && super::pages::heading_of_sources(b, &info.lang).is_none()

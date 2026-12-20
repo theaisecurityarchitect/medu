@@ -321,6 +321,8 @@ pub struct Engine<'a> {
     pub page: PageCx,
     /// Facts gathered from the document before layout.
     pub info: &'a pages::DocInfo,
+    /// The room beside the text, at its start, if it stands in one column.
+    pub beside: Abs,
     /// How deep lists are nested right now.
     pub list_depth: usize,
     /// The numbers of the enclosing numbered lists.
@@ -416,6 +418,7 @@ impl<'a> Engine<'a> {
             warnings: Vec::new(),
             page: PageCx::default(),
             info,
+            beside: 0.0,
             list_depth: 0,
             enum_parents: Vec::new(),
             used_total: false,

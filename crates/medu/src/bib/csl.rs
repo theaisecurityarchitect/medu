@@ -296,6 +296,33 @@ pub enum Pages {
 /// A term: its singular and plural.
 pub type Term = (String, String);
 
+/// The gender of a word, which numbers that count follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum Gender {
+    Masculine,
+    Feminine,
+}
+
+impl Gender {
+    fn read(text: Option<&str>) -> Option<Self> {
+        match text? {
+            "masculine" => Some(Self::Masculine),
+            "feminine" => Some(Self::Feminine),
+            _ => None,
+        }
+    }
+}
+
+/// Which digits of a number have to be those that an ending is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum Digits {
+    Last,
+    LastTwo,
+    All,
+}
+
 /// What a style says about a language.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[allow(missing_docs)]
@@ -303,6 +330,12 @@ pub struct Own {
     /// The language it is about, or nothing for all.
     pub lang: String,
     pub terms: HashMap<(String, Form), Term>,
+    /// The genders of words.
+    pub genders: HashMap<String, Gender>,
+    /// Terms that go with words of one gender.
+    pub gendered: HashMap<(String, Gender), String>,
+    /// Which digits an ending is for, if the style says so.
+    pub digits: HashMap<String, Digits>,
     /// Dates by "text" or "numeric".
     pub dates: HashMap<String, (Vec<DatePart>, String)>,
     pub punctuation_in_quote: Option<bool>,
@@ -341,7 +374,11 @@ pub struct Style {
     pub list: Option<Part>,
     pub hanging: bool,
     pub second_field: bool,
-    pub entry_spacing: f64,
+    /// Whether the first field stands beside the text area.
+    pub in_margin: bool,
+    /// How far entries and lines stand apart, in lines, if the style says so.
+    pub entry_spacing: Option<f64>,
+    pub line_spacing: Option<f64>,
     pub same_author: Option<String>,
     pub same_rule: SameRule,
 }
@@ -825,10 +862,24 @@ fn own(x: Xml) -> Own {
                             (text.clone(), text)
                         }
                     };
-                    // A term for one gender stands for all only if alone.
+                    if let Some(gender) = Gender::read(t.attribute("gender")) {
+                        out.genders.insert(name.to_owned(), gender);
+                    }
+                    let digits = match t.attribute("match") {
+                        Some("last-digit") => Some(Digits::Last),
+                        Some("last-two-digits") => Some(Digits::LastTwo),
+                        Some("whole-number") => Some(Digits::All),
+                        _ => None,
+                    };
+                    if let Some(digits) = digits {
+                        out.digits.insert(name.to_owned(), digits);
+                    }
                     let key = (name.to_owned(), form(t, "form").unwrap_or_default());
                     if t.has_attribute("gender-form") {
-                        out.terms.entry(key).or_insert(term);
+                        if let Some(gender) = Gender::read(t.attribute("gender-form")) {
+                            out.gendered
+                                .insert((name.to_owned(), gender), term.0.clone());
+                        }
                     } else {
                         out.terms.insert(key, term);
                     }
@@ -864,8 +915,7 @@ fn uses_suffix(nodes: &[Node]) -> bool {
     })
 }
 
-/// Reads a style.
-pub fn parse(source: &str) -> Result<Style, String> {
+fn opened(source: &str) -> Result<Document<'_>, String> {
     if source.len() > MAX_BYTES {
         return Err(format!("the style is larger than {MAX_BYTES} bytes"));
     }
@@ -873,7 +923,32 @@ pub fn parse(source: &str) -> Result<Style, String> {
         nodes_limit: MAX_NODES,
         ..ParsingOptions::default()
     };
-    let doc = Document::parse_with_options(source, options).map_err(|e| e.to_string())?;
+    Document::parse_with_options(source, options).map_err(|e| e.to_string())
+}
+
+/// The name of the style that another one refers to, if it says nothing by
+/// itself, and the language it wants.
+pub fn refers_to(source: &str) -> Option<(String, Option<String>)> {
+    let doc = opened(source).ok()?;
+    let root = doc.root_element();
+    if children(root).any(|c| c.has_tag_name_local("citation")) {
+        return None;
+    }
+    let info = children(root).find(|c| c.has_tag_name_local("info"))?;
+    let link = children(info).find(|c| c.attribute("rel") == Some("independent-parent"))?;
+    let name = link
+        .attribute("href")?
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()?;
+    let name = name.strip_suffix(".csl").unwrap_or(name);
+    let lang = root.attribute("default-locale").map(str::to_owned);
+    Some((name.chars().take(80).collect(), lang))
+}
+
+/// Reads a style.
+pub fn parse(source: &str) -> Result<Style, String> {
+    let doc = opened(source)?;
     let root = doc.root_element();
     if !root.has_tag_name_local("style") {
         return Err("this is not a style in the Citation Style Language".into());
@@ -902,24 +977,10 @@ pub fn parse(source: &str) -> Result<Style, String> {
         .map(clean)
         .unwrap_or_default();
     let Some(citation) = find("citation") else {
-        let parent = info.and_then(|i| {
-            children(i)
-                .find(|c| c.attribute("rel") == Some("independent-parent"))
-                .and_then(|c| c.attribute("href"))
-        });
-        return Err(match parent {
-            Some(href) => {
-                let name: String = href
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(href)
-                    .chars()
-                    .take(80)
-                    .collect();
-                format!(
-                    "this style only says that it is the same as \"{name}\"; hand over the file of that one"
-                )
-            }
+        return Err(match refers_to(source) {
+            Some((name, _)) => format!(
+                "this style only says that it is the same as \"{name}\"; hand over \"{name}.csl\" too"
+            ),
             None => "the style does not say how works are cited".into(),
         });
     };
@@ -1008,11 +1069,13 @@ pub fn parse(source: &str) -> Result<Style, String> {
         out.list = Some(part);
         out.hanging = flag(list, "hanging-indent");
         out.second_field = list.has_attribute("second-field-align");
-        out.entry_spacing = list
-            .attribute("entry-spacing")
-            .and_then(|v| v.parse().ok())
-            .filter(|v: &f64| (0.0..=10.0).contains(v))
-            .unwrap_or(1.0);
+        out.in_margin = list.attribute("second-field-align") == Some("margin");
+        let spacing = |name: &str| {
+            let given = list.attribute(name).and_then(|v| v.trim().parse().ok());
+            given.filter(|v: &f64| (0.0..=10.0).contains(v))
+        };
+        out.entry_spacing = spacing("entry-spacing");
+        out.line_spacing = spacing("line-spacing");
         out.same_author = list
             .attribute("subsequent-author-substitute")
             .map(str::to_owned);

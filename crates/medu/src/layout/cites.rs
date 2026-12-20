@@ -45,6 +45,12 @@ pub struct Literature {
     pub entries: Vec<Entry>,
     /// Whether lines after the first are indented.
     pub hanging: bool,
+    /// Whether the numbers stand beside the text area.
+    pub in_margin: bool,
+    /// How far entries stand apart, in lines, if the style says so.
+    pub entry_spacing: Option<f64>,
+    /// The same for the lines of an entry.
+    pub line_spacing: Option<f64>,
 }
 
 /// The anchor at the entry of a work.
@@ -122,7 +128,7 @@ impl Library {
                 }
                 let data = files.resolve(name).map_err(Error::Source)?;
                 match std::str::from_utf8(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data)) {
-                    Ok(text) => csl::parse(text),
+                    Ok(text) => referred(text, files),
                     Err(_) => Err("the file is not UTF-8 text".into()),
                 }
             }
@@ -302,6 +308,9 @@ impl Library {
         let mut out = Literature {
             entries: written.entries,
             hanging: self.style.hanging,
+            in_margin: self.style.in_margin,
+            entry_spacing: self.style.entry_spacing,
+            line_spacing: self.style.line_spacing,
             ..Literature::default()
         };
         for (i, (mut runs, (serial, names))) in
@@ -325,6 +334,28 @@ impl Library {
         }
         Ok(out)
     }
+}
+
+/// Reads a style, or the one it refers to if that was handed over too. Medu
+/// fetches nothing by itself.
+fn referred(text: &str, files: &Files) -> std::result::Result<csl::Style, String> {
+    let Some((name, lang)) = csl::refers_to(text) else {
+        return csl::parse(text);
+    };
+    let file = files
+        .get(&format!("{name}.csl"))
+        .or_else(|| files.get(&name));
+    let Some(file) = file else {
+        return csl::parse(text);
+    };
+    let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
+    let text = std::str::from_utf8(file)
+        .map_err(|_| format!("the file of \"{name}\", which it refers to, is not UTF-8 text"))?;
+    let mut style = csl::parse(text).map_err(|e| format!("\"{name}\", which it refers to: {e}"))?;
+    if lang.is_some() {
+        style.default_lang = lang;
+    }
+    Ok(style)
 }
 
 /// Adds what was written to a line of text.
