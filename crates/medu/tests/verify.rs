@@ -142,6 +142,10 @@ impl Person {
             .iter()
             .map(|(n, t)| der(0x30, &[&[2, 1, *n], &time(t)]))
             .collect();
+        self.lists(dates, &entries, extensions)
+    }
+
+    fn lists(&self, dates: (&str, &str), entries: &[Vec<u8>], extensions: &[Vec<u8>]) -> Vec<u8> {
         let entries = der(0x30, &[&entries.concat()]);
         let more = der(0xa0, &[&der(0x30, &[&extensions.concat()])]);
         let inner = der(
@@ -549,6 +553,187 @@ fn withdrawn_certificates_are_found() {
     assert!(with(&[&above], &[&not_named.answers(&office, 3, None)]).starts_with("unknown"));
     assert!(with(&[&above], &[&named.answers(&office, 4, None)]).starts_with("unknown"));
     assert!(with(&[&above], &[&named.answers(&root, 3, None)]).starts_with("unknown"));
+}
+
+/// An entry of a list with the reason, since when the key was not safe, and
+/// something nobody knows.
+fn entry(serial: u8, at: &str, more: &[Vec<u8>]) -> Vec<u8> {
+    der(
+        0x30,
+        &[&[2, 1, serial], &time(at), &der(0x30, &[&more.concat()])],
+    )
+}
+
+fn reason(number: u8) -> Vec<u8> {
+    extension(21, false, &[0x0a, 1, number])
+}
+
+/// That somebody is trusted does not hide that the certificate was withdrawn.
+#[test]
+fn those_who_are_trusted_can_be_withdrawn() {
+    let (root, office, person) = all();
+    let signed = person.signs(&pdf(), &[&office], false);
+    let dates = ("2026053000", "2026070100");
+    let status = |anchor: &Person, others: &[&Person], lists: &[Vec<u8>]| {
+        let mut trust = trust(&[anchor]);
+        for other in others {
+            trust.add_certificates(&other.cert).unwrap();
+        }
+        lists.iter().for_each(|l| trust.add_list(l).unwrap());
+        let verdict = look(&signed, &trust);
+        let status = verdict.signatures[0].status.clone();
+        assert_eq!(verdict.is_good, status == Status::Good);
+        format!("{status:?}")
+    };
+    let clean = office.list(dates, &[], &[]);
+    let gone = office.list(dates, &[(3, "2026020100")], &[]);
+    assert_eq!(status(&person, &[], std::slice::from_ref(&clean)), "Good");
+    assert!(status(&person, &[], &[gone]).contains("Erika was withdrawn"));
+    let above = root.list(dates, &[(2, "2026020100")], &[]);
+    let lists = [clean.clone(), above];
+    assert!(status(&office, &[&root], &lists).contains("Office was withdrawn"));
+    assert!(status(&office, &[], &lists).contains("certificate of Root is missing"));
+    let lists = [clean, root.list(dates, &[(1, "2026020100")], &[])];
+    assert!(status(&office, &[&root], &lists).contains("Good"));
+    assert!(status(&root, &[], &lists).contains("Root was withdrawn"));
+}
+
+#[test]
+fn what_lists_say_of_an_entry_counts() {
+    let (root, office, person) = all();
+    let service = office.gives("Clock", 50, LONG, &[purpose(8)]);
+    let signed = person.signs(&pdf(), &[&office], true);
+    let question = time_request(&signed).unwrap();
+    let sum = &question[question.len() - 35..question.len() - 3];
+    let signed = add_time(&signed, &service.marks(&office, sum, "2026013112").0)
+        .unwrap()
+        .0;
+    let dates = ("2026053000", "2026070100");
+    let with = |entries: &[Vec<u8>], extensions: &[Vec<u8>]| {
+        let mut trust = trust(&[&root]);
+        trust.add_list(&root.list(dates, &[], &[])).unwrap();
+        trust.add_list(&office.list(dates, &[], &[])).unwrap();
+        let more = office.lists(dates, entries, extensions);
+        trust.add_list(&more).unwrap();
+        let verdict = look(&signed, &trust);
+        let one = &verdict.signatures[0];
+        (
+            one.proven_time.is_some(),
+            format!("{:?} {:?}", one.status, one.notes),
+        )
+    };
+    // The certificates ended after the time of the mark.
+    let (proven, text) = with(&[entry(3, "2026030100", &[reason(1)])], &[]);
+    assert!(proven && text.starts_with("Good"), "{text}");
+    // But the key was already lost before.
+    let before = extension(24, false, &time("2026010100"));
+    let (_, text) = with(&[entry(3, "2026030100", &[reason(1), before])], &[]);
+    assert!(text.contains("Erika was withdrawn at 2026-01-01"), "{text}");
+    // Whoever has the key of a service writes any time with it.
+    for n in [0, 3, 4, 5] {
+        assert!(with(&[entry(50, "2026030100", &[reason(n)])], &[]).0);
+    }
+    for more in [vec![reason(1)], vec![reason(2)], vec![]] {
+        let (proven, text) = with(&[entry(50, "2026030100", &more)], &[]);
+        assert!(!proven && text.contains("its key was safe"), "{text}");
+    }
+    // Entries of other offices, and others with rules that are not known.
+    let odd = extension(29, true, &[0x30, 0]);
+    let (_, text) = with(&[entry(99, "2026030100", &[odd])], &[]);
+    assert!(text.starts_with("Unknown") && text.contains("does not know"));
+    // A list of changes, whether it says so strictly or not.
+    for must in [true, false] {
+        let changes = [extension(27, must, b"\x02\x01\x01")];
+        let (_, text) = with(&[entry(3, "2026010100", &[])], &changes);
+        assert!(text.contains("Erika was withdrawn"), "{text}");
+        let (_, text) = with(&[entry(3, "2026010100", &[reason(8)])], &changes);
+        assert!(text.starts_with("Good"), "{text}");
+        let mut only = trust(&[&root]);
+        only.add_list(&root.list(dates, &[], &[])).unwrap();
+        only.add_list(&office.list(dates, &[], &changes)).unwrap();
+        assert!(why(&look(&signed, &only)).contains("is not about"));
+    }
+    // Somebody who answers for the office, and was withdrawn.
+    let named = office.gives("Answers", 40, LONG, &[purpose(9)]);
+    let mut given = trust(&[&root]);
+    given.add_list(&root.list(dates, &[], &[])).unwrap();
+    for serial in [3, 50] {
+        given
+            .add_answer(&named.answers(&office, serial, None))
+            .unwrap();
+    }
+    assert!(look(&signed, &given).is_good);
+    let changes = [extension(27, true, b"\x02\x01\x01")];
+    let gone = office.list(dates, &[(40, "2026020100")], &changes);
+    given.add_list(&gone).unwrap();
+    assert!(!look(&signed, &given).is_good);
+}
+
+/// What an office is for, and for which names, counts for those below it.
+#[test]
+fn the_limits_of_offices_are_kept() {
+    let (root, _, _) = all();
+    let pdf = pdf();
+    let below = |extensions: &[Vec<u8>]| {
+        let all = [&[extension(19, true, OFFICE)], extensions].concat();
+        let office = root.gives("Web", 60, LONG, &all);
+        let signer = office.gives("Boss", 61, LONG, &[]);
+        look(&signer.signs(&pdf, &[&office], false), &trust(&[&root]))
+    };
+    assert!(below(&[]).is_good && below(&[purpose(4)]).is_good);
+    assert!(why(&below(&[purpose(1)])).contains("signatures of this kind"));
+    for must in [true, false] {
+        let names = extension(30, must, b"\x30\x00");
+        assert!(why(&below(&[names])).contains("does not know"));
+    }
+    // A key for the web alone signs no documents.
+    let web = root.gives("Boss", 62, LONG, &[purpose(2)]);
+    let verdict = look(&web.signs(&pdf, &[], false), &trust(&[&root]));
+    assert!(why(&verdict).contains("something else"));
+}
+
+#[test]
+fn signatures_that_are_written_oddly_are_told() {
+    let (root, office, person) = all();
+    let trust = trust(&[&root]);
+    let signed = person.signs(&pdf(), &[&office], false);
+    // Somebody adds one, and then Otto signs all of it.
+    for odd in [
+        "/Byte#52ange [0 1 2 3]",
+        "/ByteRange 12 0 R",
+        "/ByteRange [0 12 0 R 3 4]",
+        "/ByteRange %\n[0 1 2 3]",
+        "/#42yteRange[0 /*** /*** /***]",
+    ] {
+        let file = [&signed[..], odd.as_bytes()].concat();
+        let verdict = look(&file, &trust);
+        assert_eq!(verdict.signatures.len(), 2, "{odd}");
+        assert!(why(&verdict).contains("does not say properly"), "{odd}");
+    }
+    for words in ["/ByteRange) Tj", "/ByteRanges [0 1 2 3]", "/ByteRang#"] {
+        let file = [&signed[..], words.as_bytes()].concat();
+        assert_eq!(look(&file, &trust).signatures.len(), 1, "{words}");
+    }
+    // What came later is told at each of them.
+    let other = office.gives("Otto", 9, LONG, &[]);
+    let both = other.signs(&signed, &[&office], false);
+    let more = both.len() - signed.len();
+    assert_eq!(
+        look(&both, &trust).signatures[0].notes,
+        [format!(
+            "{more} bytes were added after it, for which only Otto can vouch"
+        )]
+    );
+    // Blanks in front of many of them do not take long.
+    let blanks = " ".repeat(300_000);
+    let mut file = format!("%PDF-1.7\n{blanks}<30>").into_bytes();
+    let at = file.len() - 4;
+    for i in 0..20_000 {
+        file.extend(format!("/ByteRange[0 {at} {} {i}]", at + 4).bytes());
+    }
+    let start = std::time::Instant::now();
+    assert!(verify(&file, &trust, NOW).is_err());
+    assert!(start.elapsed().as_secs() < 5);
 }
 
 #[test]

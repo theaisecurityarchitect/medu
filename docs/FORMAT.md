@@ -979,7 +979,13 @@ the fields of a form are drawn as they are filled in; otherwise a warning says
 that filled ones are missing. A file says twice what is in a field, as a value
 for programs and as a look for people, and the two can differ, by mistake or on
 purpose. Medu draws the look and warns of every field whose look is not its
-value: another text, a missing look, a tick that is not there.
+value: another text, text that is covered, cut off or beside the field, lines or
+pictures instead of letters, a missing look, a tick that is not there or that
+looks like none, another entry marked in a list, a password that can be read. It
+also says how many filled fields the file hides. Some things it cannot find: a
+font whose letters look other than the file says, a drawing that passes as the
+frame of a field, and what buttons and the looks of signatures say, for which
+there is no value. If it matters, look at the page.
 
 ```jsonc
 { "type": "image", "src": "application.pdf", "pages": "all", "fields": true,
@@ -1655,7 +1661,8 @@ or a document of its own:
 It gets the size of the field as its page, has no margins unless it sets some,
 and has to fit on that one page. The placeholders `signer` (the name in the
 certificate), `date`, `reason`, `location` and `contact` say what the signature
-says. `--file` hands over pictures that it names. The look is put over what the
+says. `--file` hands over pictures that it names. Fields in it are drawn as they
+are, and links lead nowhere, which a warning says. The look is put over what the
 document shows in the field, and is covered by the signature. It proves nothing:
 anybody can draw a picture of a signature, so look at it with `medu verify`. In
 Rust it is `medu::sign::draw_look`, whose result goes into `look` of `Signing`.
@@ -1715,13 +1722,19 @@ Medu trusts nobody by itself and fetches nothing. You say whom to trust with
 `--certificates` hands over more that may be needed on the way to one of them.
 `--crl` takes a list of withdrawn certificates and `--ocsp` the answer of an
 office about one; with any of them, this has to be known for each certificate on
-the way, and without them the signature can be good while it says "not known".
+the way, and without them the signature can be good while it says "not known". That
+includes the one you trust, unless it is an office that gave out its own
+certificate: trust a person's certificate, and hand over the list of the office
+that gave it out with the certificate of that office. The reasons in a list count:
+if the key of a time service may have been stolen, its marks prove nothing, also
+older ones. Times are compared to the minute.
 What counts is the time that a trusted time service proves, or else now, or
 `--date`. The time that only the signer names is shown as such.
 
 If something was added after a signature, look at the file as it was signed:
 `--version 1 -o as-signed.pdf` writes it. Signatures of others that were added
-later are fine, since each of them vouches for all before it. A mark that a time
+later are fine, since each of them vouches for all before it; a note says how many
+bytes were added and who can vouch for them. A mark that a time
 service put on the whole file vouches for nothing but the time, so a file with
 additions that only such a mark covers is not good, although some programs add
 certificates to a file in this way.
@@ -1730,7 +1743,9 @@ Read are signatures with SHA-256, SHA-384 and SHA-512 by RSA (also PSS) with 204
 bits or more, and by the curves P-256 and P-384. Older kinds count as not good,
 and other curves are not read. A rule in a certificate that Medu does not know,
 such as one that limits the names an office may vouch for, is never passed over:
-that certificate does not count. In Rust it is `medu::sign::verify` with a `Trust`.
+that certificate does not count. Certificates that name their purposes have to name
+documents or mail, and so have the offices above them; those for web servers do not
+count. In Rust it is `medu::sign::verify` with a `Trust`.
 
 ### Attachments
 

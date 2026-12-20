@@ -990,6 +990,14 @@ fn looks_that_cannot_be_are_refused() {
     );
     let missing = look(&pdf, &about(Some("nobody")), &simple);
     assert!(missing.unwrap_err().contains("field"));
+    // Fields are drawn as they are, and links are told to be gone.
+    let filled = json!({ "medu": 1, "size": 5, "content": [
+        { "type": "field", "name": "a", "value": "X" },
+        { "type": "link", "to": "https://example.org", "text": "y" }] });
+    let (filled, warnings) = look(&pdf, &about(None), &filled).unwrap();
+    assert!(find(&filled, b"/Widget").is_none());
+    assert!(warnings.iter().any(|w| w.contains("links")), "{warnings:?}");
+    sign(&pdf, signer, &with(&filled)).unwrap();
     // More than fits.
     let long = json!({ "medu": 1, "content": ["a", { "type": "pagebreak" }, "b"] });
     let long = look(&pdf, &about(None), &long).unwrap().0;

@@ -982,11 +982,14 @@ fn draw(
     if !(size.w >= 1.0 && size.h >= 1.0 && size.w <= 100_000.0 && size.h <= 100_000.0) {
         return Err(bad("its page has no usable size".into()));
     }
+    engine.ticks(64)?;
     // A mistake within the reader must not take the program with it.
     let found = catch_unwind(AssertUnwindSafe(|| {
         fields::of(page, &Layers::of(page.xref()))
     }));
     let found = found.map_err(|_| bad("it is damaged".into()))?;
+    let (has_more, hidden) = (found.has_more, found.hidden);
+    let found = found.seen;
     let (cuts, shades) = if let Some(weighed) = known.weighed {
         weighed
     } else {
@@ -1049,13 +1052,20 @@ fn draw(
         shaded: HashMap::new(),
         gradients: HashMap::new(),
         profiles: std::mem::take(&mut known.profiles),
-        words: None,
+        watches: Vec::new(),
+        is_watching: false,
     };
     let mut said = Vec::new();
     let done = catch_unwind(AssertUnwindSafe(|| {
         interpret_page(page, &mut context, &mut painter);
+        if has_more {
+            said.push(format!(
+                "has more fields of forms than are looked at, which are {} at most",
+                fields::MAX_FIELDS
+            ));
+        }
         if !known.fields {
-            let filled = found.iter().filter(|f| f.is_filled()).count();
+            let filled = hidden + found.iter().filter(|f| f.is_filled()).count();
             if filled > 0 {
                 said.push(format!(
                     "has {filled} fields of a form that are filled in and left out; `\"fields\": true` shows them"
@@ -1068,14 +1078,24 @@ fn draw(
         }
         painter.hidden.clear();
         for field in &found {
-            painter.words = Some((String::new(), true));
-            if let Some((look, place)) = &field.look {
-                let context =
-                    Context::new(to_page * *place, all, &cache, page.xref(), settings.clone());
-                painter.field(look, page.resources(), to_page * *place, context);
+            let place = field.look.as_ref().map(|l| to_page * l.1);
+            let stream = field.look.as_ref().map(|l| &l.0);
+            let watch = fields::Watch::new(stream, place.unwrap_or_default());
+            painter.watches.push(watch);
+            if let (Some(look), Some(place)) = (stream, place) {
+                let context = Context::new(place, all, &cache, page.xref(), settings.clone());
+                painter.is_watching = true;
+                painter.field(look, page.resources(), place, context);
+                painter.is_watching = false;
             }
-            let (words, is_known) = painter.words.take().unwrap_or_default();
-            said.extend(field.differs(is_known.then_some(&words)));
+        }
+        // One field can lie over another, so that it takes all to tell.
+        let all = found.iter().zip(&painter.watches);
+        said.extend(all.filter_map(|(field, watch)| field.differs(watch)));
+        if hidden > 0 {
+            said.push(format!(
+                "has {hidden} fields of a form that are filled in and that the file hides"
+            ));
         }
     }));
     if let Some(e) = painter.error.take() {
@@ -1227,6 +1247,8 @@ struct Layer {
     frame: Frame,
     clip: Option<Vec<PathItem>>,
     effect: Option<Effect>,
+    /// Around what can be seen of the page in it.
+    seen: Rect,
 }
 
 impl Layer {
@@ -1235,6 +1257,7 @@ impl Layer {
             frame: Frame::new(size),
             clip: None,
             effect: None,
+            seen: Rect::new(0.0, 0.0, size.w, size.h),
         }
     }
 }
@@ -1339,9 +1362,10 @@ struct Painter<'e, 'f, 'p> {
     /// The others. `None` for those that have to be drawn as pictures.
     gradients: HashMap<u128, Option<Paint>>,
     profiles: Profiles,
-    /// What is written in the field that is being drawn, and whether all of
-    /// its letters have a meaning.
-    words: Option<(String, bool)>,
+    /// What the fields show that were drawn so far, and whether the last of
+    /// them is being drawn.
+    watches: Vec<fields::Watch>,
+    is_watching: bool,
 }
 
 /// A gradient that was drawn as a picture, and its size on the page.
@@ -1503,8 +1527,17 @@ impl<'a> Painter<'_, '_, '_> {
         &mut self.layers[last].frame
     }
 
-    fn open(&mut self, layer: Layer) {
+    fn open(&mut self, mut layer: Layer) {
         self.count(0);
+        if self.is_watching {
+            if let Some(clip) = &layer.clip {
+                let around = crate::curve::bounds(clip).unwrap_or_default();
+                layer.seen = layer
+                    .seen
+                    .intersect(Rect::new(around.0.x, around.0.y, around.1.x, around.1.y));
+            }
+            layer.seen = layer.seen.intersect(self.seen());
+        }
         if self.layers.len() >= MAX_DEPTH {
             self.stop(Error::Limit(format!(
                 "a page of a PDF has more than {MAX_DEPTH} parts in each other"
@@ -1527,6 +1560,44 @@ impl<'a> Painter<'_, '_, '_> {
         }
     }
 
+    fn seen(&self) -> Rect {
+        let all = || Rect::new(0.0, 0.0, self.size.w, self.size.h);
+        self.layers.last().map_or_else(all, |l| l.seen)
+    }
+
+    /// Tells the fields that were drawn what is drawn now in the last one.
+    fn watch(&mut self, path: &BezPath, by: Affine, paint: &PdfPaint<'a>, mode: &DrawMode) {
+        let color = match paint {
+            PdfPaint::Color(c) => c.to_rgba().components(),
+            PdfPaint::Pattern(_) => [0.0, 0.0, 0.0, 1.0],
+        };
+        if !self.is_watching || color[3] < 0.05 || matches!(mode, DrawMode::Invisible) {
+            return;
+        }
+        let path = by * path.clone();
+        let is_filled = !matches!(mode, DrawMode::Stroke(_));
+        let is_dark = color[0] * 0.3 + color[1] * 0.59 + color[2] * 0.11 < 0.5;
+        let seen = self.seen();
+        if let Some(last) = self.watches.last_mut() {
+            last.path(&path, seen, is_filled, is_dark);
+        }
+        if is_filled && color[3] > 0.5 {
+            self.cover(&path, seen);
+        }
+    }
+
+    /// What lies below an area is no longer seen.
+    fn cover(&mut self, path: &BezPath, seen: Rect) {
+        let around = path.bounding_box().intersect(seen);
+        let mut work = 0;
+        for one in &mut self.watches {
+            work += one.cover(path, around);
+        }
+        if let Err(e) = self.engine.ticks(1 + work / 256) {
+            self.stop(e);
+        }
+    }
+
     /// Lets something be drawn on its own.
     fn apart(&mut self, size: Size, f: impl FnOnce(&mut Self)) -> Frame {
         if self.engine.drawings >= MAX_DEPTH {
@@ -1534,7 +1605,9 @@ impl<'a> Painter<'_, '_, '_> {
         }
         self.engine.drawings += 1;
         let before = std::mem::replace(&mut self.layers, vec![Layer::new(size)]);
+        let is_watching = std::mem::take(&mut self.is_watching);
         f(self);
+        self.is_watching = is_watching;
         while self.layers.len() > 1 {
             self.close();
         }
@@ -2685,6 +2758,7 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
         if self.is_hidden() {
             return;
         }
+        self.watch(path, props.transform, &props.paint, mode);
         self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
             this.shape(path, props.transform, &props.paint, mode);
         });
@@ -2745,13 +2819,31 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
         if self.is_hidden() {
             return;
         }
-        if let Some((words, is_known)) = &mut self.words {
-            for glyph in run.glyphs() {
-                match glyph.as_unicode() {
-                    _ if words.len() > 1 << 20 => *is_known = false,
-                    Some(BfString::Char(c)) => words.push(c),
-                    Some(BfString::String(s)) => words.push_str(&s),
-                    None => *is_known = false,
+        let is_watching = std::mem::take(&mut self.is_watching);
+        if is_watching {
+            let seen = self.seen();
+            for positioned in run.glyphs() {
+                let text = match positioned.as_unicode() {
+                    Some(BfString::Char(c)) => Some(c.to_string()),
+                    Some(BfString::String(s)) => Some(s),
+                    None => None,
+                };
+                let at = props.transform * positioned.transform();
+                let around = match &**positioned {
+                    PdfGlyph::Outline(glyph) => {
+                        let path = glyph.outline();
+                        // Without an outline there is nothing to see.
+                        (!path.elements().is_empty())
+                            .then(|| at.transform_rect_bbox(path.bounding_box()))
+                    }
+                    PdfGlyph::Type3(_) => {
+                        let at = at * kurbo::Point::ZERO;
+                        Some(Rect::from_points(at, at))
+                    }
+                };
+                let around = around.unwrap_or(Rect::new(-1e9, -1e9, -1e9, -1e9));
+                if let Some(watch) = self.watches.last_mut() {
+                    watch.letter(text, around, seen);
                 }
             }
         }
@@ -2786,6 +2878,7 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
                 }
             }
         });
+        self.is_watching = is_watching;
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
@@ -2832,6 +2925,16 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
             return;
         }
         let size = picture.natural();
+        if self.is_watching {
+            let path = Rect::new(0.0, 0.0, size.w, size.h).to_path(0.1);
+            let scale = Affine::scale_non_uniform(scale.0, scale.1);
+            let path = props.transform * scale * path;
+            let seen = self.seen();
+            if let Some(last) = self.watches.last_mut() {
+                last.picture(path.bounding_box(), seen);
+            }
+            self.cover(&path, seen);
+        }
         self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
             let mut inner = Frame::new(size);
             inner.push(

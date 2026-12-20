@@ -76,6 +76,8 @@ pub fn draw_look(
     // It has to fit the standard of the file it goes into.
     let mut setup = part(map, "pdf");
     setup.insert("tagged".into(), json!(false));
+    // A drawing has no fields to fill in.
+    setup.insert("flat_fields".into(), json!(true));
     setup.remove("encryption");
     let about_file = file
         .leads_to(root, "Metadata")
@@ -129,7 +131,24 @@ pub fn draw_look(
         ..*input
     })
     .map_err(|e| format!("the look of the signature: {e}"))?;
-    Ok((done.pdf, done.warnings))
+    let mut warnings = done.warnings;
+    let link = b"/Subtype/Link";
+    if done.pdf.windows(link.len()).any(|w| w == link) {
+        warnings.push("the links in the look of the signature lead nowhere".into());
+    }
+    Ok((done.pdf, warnings))
+}
+
+/// How many times a part is named by others.
+fn uses(file: &Revision<'_>, wanted: u32) -> usize {
+    let mut count = 0;
+    for part in file.ids().filter_map(|id| file.part(id)) {
+        let _ = renamed(part, &mut |id| {
+            count += usize::from(id == wanted);
+            Some(id)
+        });
+    }
+    count
 }
 
 /// The dictionary or list of a part with the names of other parts changed.
@@ -276,7 +295,66 @@ pub(super) fn put(file: &mut Revision<'_>, field: u32, look: &[u8]) -> Result<()
     if let Some(turn) = turn {
         whole = set(&whole, "Matrix", Some(&turn));
     }
-    // The field goes on naming the same part, so that none is left over.
-    file.replace(old, whole);
+    if uses(file, old) == 1 {
+        // The field goes on naming the same part, so that none is left over.
+        file.replace(old, whole);
+        return Ok(());
+    }
+    // Others look the same and have to stay as they are.
+    let own = file.add(whole);
+    let about = file.part(field).ok_or_else(failed)?;
+    let looks = get(about, "AP").ok_or_else(failed)?;
+    let looks = set(looks, "N", Some(format!("{own} 0 R").as_bytes()));
+    let about = set(about, "AP", Some(&looks));
+    file.replace(field, about);
     Ok(())
+}
+
+#[cfg(all(test, feature = "bundled-fonts"))]
+mod tests {
+    use super::*;
+    use crate::{FontBook, Limits};
+
+    fn render(content: Value) -> Vec<u8> {
+        let doc = json!({ "medu": 1, "size": 5, "info": { "date": "2026-01-31" },
+            "page": { "width": 200, "height": 200, "margin": 0 }, "content": content });
+        crate::render_pdf(&doc.to_string(), &FontBook::new(), &Limits::default())
+            .unwrap()
+            .pdf
+    }
+
+    /// Other files let several fields show the same part. Only the one that is
+    /// signed may change.
+    #[test]
+    fn others_with_the_same_look_stay_as_they_are() {
+        let field = |name: &str| json!({ "type": "field", "name": name, "kind": "signature" });
+        let pdf = render(json!([field("buyer"), field("seller")]));
+        let look = render(json!(["x"]));
+        for shared in [true, false] {
+            let mut file = Revision::read(&pdf).unwrap();
+            let form = file
+                .leads_to(file.catalog().unwrap(), "AcroForm")
+                .and_then(|f| file.part(f))
+                .unwrap();
+            let ids: Vec<u32> = fields(&file, form).unwrap().iter().map(|f| f.0).collect();
+            let [one, two] = ids[..] else {
+                panic!("{ids:?}")
+            };
+            let of = |file: &Revision<'_>, id| look_of(file, id).unwrap().0;
+            let other = of(&file, two);
+            let names = format!("<</N {other} 0 R>>");
+            if shared {
+                file.set(one, "AP", &names).unwrap();
+            }
+            let before = file.part(other).unwrap().to_vec();
+            let own = of(&file, one);
+            put(&mut file, one, &look).unwrap();
+            assert_eq!(file.part(other).unwrap(), before);
+            assert_eq!(of(&file, two), other);
+            assert_eq!(of(&file, one) == own, !shared);
+            let new = file.part(of(&file, one)).unwrap();
+            assert!(new.windows(3).any(|w| w == b"/x1"));
+            assert_eq!(uses(&file, of(&file, one)), 1);
+        }
+    }
 }

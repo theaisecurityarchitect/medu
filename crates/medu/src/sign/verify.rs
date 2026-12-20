@@ -5,9 +5,12 @@
 //! withdrawn, is said by the caller with files. What is not known is said to
 //! be not known, and does not count as good.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
-use super::x509::{Cert, Der, FOR_STATUS, FOR_TIME, Paths, Sealed, Sum, extensions, is_signed};
+use super::x509::{
+    Cert, Der, FOR_STATUS, FOR_TIME, Paths, Sealed, Sum, Use, extensions, is_signed,
+};
 use super::{
     CONTENT_TYPE, DATA, MAX_CERTIFICATE, MESSAGE_DIGEST, OCTETS, SEQUENCE, SET, SIGNED_DATA,
     SIGNING_CERTIFICATE, TIME_INFO, TIME_TOKEN, certificate_time, date, pem, value,
@@ -22,8 +25,12 @@ const MAX_MESSAGE: usize = 8 << 20;
 /// The most certificates that one may hand over, and that one signature has.
 const MAX_GIVEN: usize = 2000;
 const MAX_WITHIN: usize = 100;
-/// How many signatures of certificates are looked at for one signature.
+/// How many signatures of certificates are looked at for one signature, and for
+/// all of a file.
 const MAX_CHECKS: usize = 200;
+const MAX_ALL_CHECKS: usize = 3000;
+/// The most blanks between the name of a value and the value.
+const MAX_BLANKS: usize = 200;
 /// The largest list of withdrawn certificates.
 const MAX_LIST: usize = 256 << 20;
 
@@ -175,37 +182,68 @@ struct Found {
     end: usize,
 }
 
+/// The name that begins here, as it is meant: `#42` stands for `B`. Gives back
+/// the bytes behind it too. `None` if it is another one than `wanted`.
+fn after_name<'p>(pdf: &'p [u8], wanted: &[u8]) -> Option<&'p [u8]> {
+    let mut rest = pdf.strip_prefix(b"/")?;
+    for letter in wanted {
+        let (is, len) = match rest {
+            [b'#', a, b, ..] => {
+                let digit = |d: &u8| char::from(*d).to_digit(16);
+                (digit(a)? * 16 + digit(b)?, 3)
+            }
+            [b, ..] => (u32::from(*b), 1),
+            [] => return None,
+        };
+        if is != u32::from(*letter) {
+            return None;
+        }
+        rest = &rest[len..];
+    }
+    let ends = |b: &u8| b.is_ascii_whitespace() || b"\0()<>[]{}/%".contains(b);
+    rest.first().is_none_or(ends).then_some(rest)
+}
+
 /// Looks for all that says which bytes it covers. This reads no PDF: whatever
 /// is in the file, a signature counts for the bytes it names and no others.
 fn find(pdf: &[u8]) -> Vec<Result<Found, usize>> {
-    const KEY: &[u8] = b"/ByteRange";
     let mut out: Vec<Result<Found, usize>> = Vec::new();
     let mut from = 0;
     while let Some(at) = pdf[from..].iter().position(|b| *b == b'/') {
         let at = from + at;
         from = at + 1;
-        let Some(rest) = pdf[at..].strip_prefix(KEY) else {
+        let Some(rest) = after_name(&pdf[at..], b"ByteRange") else {
             continue;
         };
         let text = &rest[..rest.len().min(120)];
         let Some(inner) = text.trim_ascii_start().strip_prefix(b"[") else {
+            // The numbers may stand elsewhere, which no signer does. Other
+            // than that, these are only words.
+            let next = rest.iter().find(|b| !b.is_ascii_whitespace());
+            if next.is_some_and(|b| b.is_ascii_digit() || *b == b'%') {
+                out.push(Err(at));
+            }
+            if out.len() > MAX_SIGNATURES {
+                break;
+            }
             continue;
         };
-        let Some(end) = inner.iter().position(|b| *b == b']') else {
-            continue;
-        };
-        let numbers: Option<Vec<usize>> = std::str::from_utf8(&inner[..end]).ok().and_then(|t| {
-            let all = t.split_ascii_whitespace();
-            all.map(|n| n.parse().ok()).collect()
-        });
-        // A file that is not signed yet may have words there.
-        let Some(numbers) = numbers else { continue };
+        let numbers: Option<Vec<usize>> = inner
+            .iter()
+            .position(|b| *b == b']')
+            .and_then(|end| std::str::from_utf8(&inner[..end]).ok())
+            .and_then(|t| t.split_ascii_whitespace().map(|n| n.parse().ok()).collect());
+        // What cannot be read, such as the stars in a file that is prepared to
+        // be signed, may be read by others, and is told.
+        let numbers = numbers.unwrap_or_default();
         let found = match numbers[..] {
             [0, before, after, rest]
                 if before < after
                     && pdf.get(before) == Some(&b'<')
                     && pdf.get(after - 1) == Some(&b'>')
-                    && pdf[..before].trim_ascii_end().ends_with(b"/Contents") =>
+                    && pdf[before.saturating_sub(MAX_BLANKS)..before]
+                        .trim_ascii_end()
+                        .ends_with(b"/Contents") =>
             {
                 let end = after.checked_add(rest).filter(|e| *e <= pdf.len());
                 end.map(|end| Found {
@@ -322,6 +360,9 @@ impl<'m> Message<'m> {
             while !list.0.is_empty() {
                 // Other forms of certificates have kinds of their own.
                 let one = list.skip()?;
+                if one.len() > MAX_CERTIFICATE {
+                    return Some(Err("it has a certificate that is too large".into()));
+                }
                 certificates.extend(Cert::read(one));
                 if certificates.len() > MAX_WITHIN {
                     return Some(Err("it has too many certificates".into()));
@@ -554,7 +595,10 @@ impl<'d> List<'d> {
         let mut part = Part::All;
         if let Some(more) = inner.maybe(0xa0) {
             for (name, must, data) in extensions(Der(more).take(SEQUENCE)?)? {
-                if name == [0x55, 0x1d, 28] && part == Part::All {
+                if name == [0x55, 0x1d, 27] {
+                    // It has only the changes since another list.
+                    part = Part::Unknown;
+                } else if name == [0x55, 0x1d, 28] && part == Part::All {
                     part = Part::read(data).unwrap_or(Part::Unknown);
                 } else if must {
                     part = Part::Unknown;
@@ -571,17 +615,74 @@ impl<'d> List<'d> {
         })
     }
 
-    /// When a certificate was withdrawn.
-    fn withdrawn(&self, serial: &[u8]) -> Result<Option<i64>, String> {
+    /// Whether and when a certificate was withdrawn.
+    fn withdrawn(&self, serial: &[u8]) -> ListSays {
         let odd = || "a list of withdrawn certificates is damaged".to_owned();
         let mut rest = Der(self.entries);
+        let mut found = None;
         while !rest.0.is_empty() {
             let mut one = Der(rest.take(SEQUENCE).ok_or_else(odd)?);
-            if one.take(0x02).ok_or_else(odd)? == serial {
-                return one.time().map(Some).ok_or_else(odd);
+            let is_this = one.take(0x02).ok_or_else(odd)? == serial;
+            let mut end = End {
+                time: one.time().ok_or_else(odd)?,
+                is_harmless: false,
+                is_back: false,
+            };
+            if one.0.is_empty() {
+                if is_this {
+                    found.get_or_insert(end);
+                }
+                continue;
+            }
+            let more = one.take(SEQUENCE).and_then(extensions).ok_or_else(odd)?;
+            for (name, must, data) in more {
+                match name {
+                    [0x55, 0x1d, 21] => {
+                        let [reason] = Der(data).take(0x0a).ok_or_else(odd)? else {
+                            return Err(odd());
+                        };
+                        end.because(*reason);
+                    }
+                    // Since when it can no longer be relied on.
+                    [0x55, 0x1d, 24] => {
+                        end.time = end.time.min(Der(data).time().ok_or_else(odd)?);
+                    }
+                    // Such as the entries of another office.
+                    _ if must => {
+                        return Err(
+                            "a list has an entry with a rule that Medu does not know".into()
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if is_this {
+                found.get_or_insert(end);
             }
         }
-        Ok(None)
+        Ok(found)
+    }
+}
+
+/// Whether a list names a certificate, or why that cannot be said.
+type ListSays = Result<Option<End>, String>;
+
+/// The end of a certificate before its time.
+#[derive(Debug, Clone, Copy)]
+struct End {
+    /// Since when it does not count, in minutes.
+    time: i64,
+    /// Whether the key surely stayed with its owner (RFC 3161, 4).
+    is_harmless: bool,
+    /// Whether it was taken off the list again.
+    is_back: bool,
+}
+
+impl End {
+    fn because(&mut self, reason: u8) {
+        // Not said more closely, another company, replaced, no longer used.
+        self.is_harmless = matches!(reason, 0 | 3 | 4 | 5);
+        self.is_back = reason == 8;
     }
 }
 
@@ -633,7 +734,7 @@ impl<'d> Answer<'d> {
 
     /// Whether it comes from the office that gave out a certificate, or from
     /// somebody that office named for this.
-    fn is_by(&self, office: &Cert<'_>) -> bool {
+    fn is_by(&self, office: &Cert<'_>, is_withdrawn: impl Fn(&Cert<'_>) -> bool) -> bool {
         self.sealed.is_by(office.key).is_ok()
             || self.certificates.iter().take(5).any(|c| {
                 c.is_for(FOR_STATUS)
@@ -641,51 +742,115 @@ impl<'d> Answer<'d> {
                     && self.time <= c.good.1
                     && c.is_from(office)
                     && self.sealed.is_by(c.key).is_ok()
+                    && !is_withdrawn(c)
             })
     }
 
-    /// What it says about a certificate: until when it holds, and when the
-    /// certificate was withdrawn. The outer `None` if it says nothing.
-    fn about(&self, cert: &Cert<'_>, office: &Cert<'_>) -> Option<(i64, Option<i64>, Option<i64>)> {
+    /// All it says about a certificate: from when and until when that holds,
+    /// and whether the certificate was withdrawn.
+    fn about(&self, cert: &Cert<'_>, office: &Cert<'_>) -> Vec<Said> {
         use sha1::{Digest, Sha1};
-        let mut rest = Der(self.entries);
-        while !rest.0.is_empty() {
-            let mut one = Der(rest.take(SEQUENCE)?);
-            let mut which = Der(one.take(SEQUENCE)?);
-            let kind = which.take(SEQUENCE)?;
-            let (name, key) = (which.take(OCTETS)?, which.take(OCTETS)?);
-            let serial = which.take(0x02)?;
+        // Sums only to find the right one; it is the signature that counts.
+        let bits = || {
             let mut inner = Der(Der(office.key).take(SEQUENCE)?);
             inner.skip()?;
-            let bits = inner.take(0x03)?.get(1..)?;
-            // Sums only to find the right one; it is the signature that counts.
-            let is_this = serial == cert.serial
-                && if kind.starts_with(SHA_1) {
-                    Sha1::digest(office.subject).as_slice() == name
-                        && Sha1::digest(bits).as_slice() == key
-                } else {
-                    let sum = Sum::read(kind).ok()?;
-                    sum.of(&[office.subject]) == name && sum.of(&[bits]) == key
-                };
-            if !is_this {
-                continue;
+            inner.take(0x03)?.get(1..)
+        };
+        let Some(bits) = bits() else {
+            return Vec::new();
+        };
+        let mut sums: Vec<(Option<Sum>, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut is_this = |which: &[u8]| -> Option<bool> {
+            let mut which = Der(which);
+            let kind = which.take(SEQUENCE)?;
+            let (name, key) = (which.take(OCTETS)?, which.take(OCTETS)?);
+            if which.take(0x02)? != cert.serial {
+                return Some(false);
             }
-            let withdrawn = match one.kind()? {
-                0x80 => {
-                    one.skip()?;
-                    None
-                }
-                0xa1 => Some(Der(one.take(0xa1)?).time()?),
-                _ => return None,
+            let kind = match kind.starts_with(SHA_1) {
+                true => None,
+                false => Some(Sum::read(kind).ok()?),
             };
-            let from = one.time()?;
-            let until = match one.maybe(0xa0) {
-                Some(until) => Some(Der(until).time()?),
-                None => None,
+            if !sums.iter().any(|s| s.0 == kind) {
+                let of = |data: &[u8]| match kind {
+                    Some(kind) => kind.of(&[data]),
+                    None => Sha1::digest(data).to_vec(),
+                };
+                sums.push((kind, of(office.subject), of(bits)));
+            }
+            Some(
+                sums.iter()
+                    .any(|s| s.0 == kind && s.1 == name && s.2 == key),
+            )
+        };
+        let mut out = Vec::new();
+        let mut rest = Der(self.entries);
+        while let Some(one) = rest.take(SEQUENCE) {
+            let mut one = Der(one);
+            let Some(which) = one.take(SEQUENCE) else {
+                break;
             };
-            return Some((from, until, withdrawn));
+            if is_this(which) == Some(true)
+                && let Some(said) = Said::read(one)
+            {
+                out.push(said);
+            }
         }
-        None
+        out
+    }
+}
+
+/// What an answer says about one certificate.
+struct Said {
+    from: i64,
+    until: Option<i64>,
+    end: Option<End>,
+}
+
+impl Said {
+    /// `None` if it says that nothing is known.
+    fn read(mut one: Der<'_>) -> Option<Self> {
+        let end = match one.kind()? {
+            0x80 => {
+                one.skip()?;
+                None
+            }
+            0xa1 => {
+                let mut inner = Der(one.take(0xa1)?);
+                let mut end = End {
+                    time: inner.time()?,
+                    is_harmless: false,
+                    is_back: false,
+                };
+                if let Some(reason) = inner.maybe(0xa0) {
+                    let [reason] = Der(reason).take(0x0a)? else {
+                        return None;
+                    };
+                    end.because(*reason);
+                    end.is_back = false;
+                }
+                Some(end)
+            }
+            _ => return None,
+        };
+        let from = one.time()?;
+        let until = match one.maybe(0xa0) {
+            Some(until) => Some(Der(until).time()?),
+            None => None,
+        };
+        let mut end = end;
+        if let Some(more) = one.maybe(0xa1) {
+            for (name, must, data) in extensions(Der(more).take(SEQUENCE)?)? {
+                match (name, &mut end) {
+                    ([0x55, 0x1d, 24], Some(end)) => {
+                        end.time = end.time.min(Der(data).time()?);
+                    }
+                    _ if must => return None,
+                    _ => {}
+                }
+            }
+        }
+        Some(Self { from, until, end })
     }
 }
 
@@ -718,6 +883,10 @@ struct Judge<'t> {
     /// Which lists were found to come from which key. Lists can be large, and
     /// a file can have many signatures.
     known: RefCell<Vec<(usize, Vec<u8>, bool)>>,
+    /// What lists say about which serial number.
+    looked: RefCell<HashMap<(usize, Vec<u8>), ListSays>>,
+    /// How many signatures of certificates may still be looked at.
+    left: Cell<usize>,
 }
 
 impl<'t> Judge<'t> {
@@ -731,50 +900,110 @@ impl<'t> Judge<'t> {
         is_so
     }
 
+    /// What a list says about a serial number.
+    fn withdrawn(&self, number: usize, list: &List<'_>, serial: &[u8]) -> ListSays {
+        let mut looked = self.looked.borrow_mut();
+        let found = looked.entry((number, serial.to_vec()));
+        found.or_insert_with(|| list.withdrawn(serial)).clone()
+    }
+
     /// Whether somebody who is trusted vouches for a certificate, and whether
     /// one on the way was withdrawn.
-    fn way(&self, message: &Message<'t>, time: i64) -> Result<Status, String> {
+    fn way(&self, message: &Message<'t>, time: i64, wanted: Use) -> Result<Status, String> {
         if self.anchors.is_empty() {
             return Err("nobody was named whom to trust".into());
         }
         let mut others = message.certificates.clone();
         others.extend(self.others.iter().cloned());
+        let before = MAX_CHECKS.min(self.left.get());
         let mut paths = Paths {
             anchors: &self.anchors,
             others: &others,
             time,
-            left: MAX_CHECKS,
+            wanted,
+            left: before,
         };
-        let way = paths.find(message.own())?;
+        let way = paths.find(message.own());
+        let above = way.as_ref().ok().and_then(|way| paths.above(way.last()?));
+        self.left
+            .set(self.left.get().saturating_sub(before - paths.left));
+        let way = way?;
         let mut unknown = None;
+        let mut note = |status: Status| match status {
+            Status::Good => None,
+            Status::Unknown(why) => {
+                unknown.get_or_insert(why);
+                None
+            }
+            withdrawn => Some(withdrawn),
+        };
         for two in way.windows(2) {
-            match self.status(&two[0], &two[1], time) {
-                Status::Good => {}
-                Status::Withdrawn(why) => return Ok(Status::Withdrawn(why)),
-                Status::Unknown(why) => {
-                    unknown.get_or_insert(why);
+            if let Some(withdrawn) = note(self.status(&two[0], &two[1], time, wanted)) {
+                return Ok(withdrawn);
+            }
+        }
+        // The one that is trusted can have been withdrawn too. An office at the
+        // very top can only say so itself, and need not.
+        if let Some(last) = way.last() {
+            let status = if last.subject == last.issuer {
+                match self.status(last, last, time, wanted) {
+                    Status::Unknown(_) => Status::Good,
+                    known => known,
                 }
+            } else if let Some(above) = above {
+                self.status(last, &above, time, wanted)
+            } else {
+                Status::Unknown(format!(
+                    "the certificate of {} is missing, without which nobody can tell whether that of {} was withdrawn",
+                    super::x509::shown(last.issuer),
+                    last.name()
+                ))
+            };
+            if let Some(withdrawn) = note(status) {
+                return Ok(withdrawn);
             }
         }
         Ok(unknown.map_or(Status::Good, Status::Unknown))
     }
 
+    /// Whether a list of this office says that a certificate, which answers for
+    /// it, was withdrawn at some time.
+    fn is_listed(&self, cert: &Cert<'_>, office: &Cert<'_>) -> bool {
+        self.lists.iter().enumerate().any(|(i, list)| {
+            list.issuer == cert.issuer
+                && office.may(6)
+                && self.is_by(i, list, office)
+                && !matches!(self.withdrawn(i, list, cert.serial), Ok(None))
+        })
+    }
+
     /// Whether a certificate was withdrawn at a time.
-    fn status(&self, cert: &Cert<'_>, office: &Cert<'_>, time: i64) -> Status {
+    fn status(&self, cert: &Cert<'_>, office: &Cert<'_>, time: i64, wanted: Use) -> Status {
         let name = cert.name();
         let why = RefCell::new(format!(
             "nothing was handed over that says whether the certificate of {name} was withdrawn"
         ));
         let mut is_good = false;
-        let mut weigh = |from: i64, until: Option<i64>, withdrawn: Option<i64>| {
-            if let Some(at) = withdrawn
-                && at <= time
-            {
+        // What is listed in a way that cannot be read is not good, whatever
+        // else is said.
+        let mut is_odd = false;
+        let ended = |end: Option<End>| {
+            let end = end.filter(|e| !e.is_back)?;
+            if end.time <= time {
                 return Some(Status::Withdrawn(format!(
                     "the certificate of {name} was withdrawn at {}",
-                    written(at)
+                    written(end.time)
                 )));
             }
+            // Whoever has the key of a time service can write any time.
+            (wanted == Use::Time && !end.is_harmless).then(|| {
+                Status::Withdrawn(format!(
+                    "the certificate of {name} was withdrawn at {}, and nothing says that its key was safe before",
+                    written(end.time)
+                ))
+            })
+        };
+        let mut weigh = |from: i64, until: Option<i64>| {
             if from > self.now + 5 {
                 why.replace("a list or an answer is from the future".into());
             } else if until.unwrap_or(from + 1440) < time {
@@ -790,40 +1019,48 @@ impl<'t> Judge<'t> {
             } else {
                 is_good = true;
             }
-            None
         };
         for (i, list) in self.lists.iter().enumerate() {
             if list.issuer != cert.issuer {
-                continue;
-            }
-            if !list.part.has(cert) {
-                why.replace(format!(
-                    "the list that was handed over is not about the certificate of {name}"
-                ));
                 continue;
             }
             if !office.may(6) || !self.is_by(i, list, office) {
                 why.replace("a list does not come from the office it names".into());
                 continue;
             }
-            match list.withdrawn(cert.serial) {
-                Ok(at) => {
-                    if let Some(bad) = weigh(list.from, list.until, at) {
-                        return bad;
-                    }
+            let end = match self.withdrawn(i, list, cert.serial) {
+                Ok(end) => end,
+                Err(e) => {
+                    is_odd = true;
+                    why.replace(e);
+                    continue;
                 }
-                Err(e) => return Status::Unknown(e),
+            };
+            // Also a list of changes can tell that it was withdrawn.
+            if let Some(bad) = ended(end) {
+                return bad;
+            }
+            if list.part.has(cert) {
+                weigh(list.from, list.until);
+            } else if !is_odd {
+                why.replace(format!(
+                    "the list that was handed over is not about the certificate of {name}"
+                ));
             }
         }
         for answer in &self.answers {
-            if let Some((from, until, at)) = answer.about(cert, office)
-                && answer.is_by(office)
-                && let Some(bad) = weigh(from, until, at)
-            {
-                return bad;
+            let said = answer.about(cert, office);
+            if said.is_empty() || !answer.is_by(office, |c| self.is_listed(c, office)) {
+                continue;
+            }
+            for said in said {
+                if let Some(bad) = ended(said.end) {
+                    return bad;
+                }
+                weigh(said.from, said.until);
             }
         }
-        if is_good {
+        if is_good && !is_odd {
             Status::Good
         } else {
             Status::Unknown(why.into_inner())
@@ -834,7 +1071,7 @@ impl<'t> Judge<'t> {
     fn time(&self, message: &Message<'t>, token: &'t [u8]) -> Result<(i64, Status), String> {
         let mark = Message::read(token)?;
         let time = self.mark(&mark, |m| m.kind.of(&[message.signature]) == m.sum)?;
-        match self.way(&mark, time)? {
+        match self.way(&mark, time, Use::Time)? {
             Status::Withdrawn(why) => Err(why),
             status => Ok((time, status)),
         }
@@ -894,12 +1131,16 @@ impl<'t> Judge<'t> {
         }
         // Without a proof of the time, only what holds now counts.
         let time = proven.unwrap_or(self.now);
-        let (trusted, status) = match self.way(&message, time) {
+        let wanted = if is_time_mark {
+            Use::Time
+        } else {
+            Use::Documents
+        };
+        let (trusted, status) = match self.way(&message, time, wanted) {
             Ok(status) => (
-                if is_time_mark {
-                    Ok(())
-                } else {
-                    own.is_for_documents()
+                match wanted {
+                    Use::Time => Ok(()),
+                    Use::Documents => own.is_for_documents(),
                 },
                 status,
             ),
@@ -929,6 +1170,32 @@ impl<'t> Judge<'t> {
     }
 }
 
+/// Notes at each signature how much was added after it, and who signed that.
+fn tell_what_was_added(all: &mut [Checked], len: usize) {
+    for i in 0..all.len() {
+        let one = &all[i];
+        if one.is_last || one.covers == 0 {
+            continue;
+        }
+        let mut by: Vec<&str> = Vec::new();
+        for later in &all[i + 1..] {
+            let counts = !later.is_time_mark && later.intact.is_ok() && later.covers > one.covers;
+            if counts && !by.contains(&&*later.signer) {
+                by.push(&later.signer);
+            }
+        }
+        let more = len - one.covers;
+        let note = match by[..] {
+            [] => format!("{more} bytes were added after it, which nobody signed"),
+            _ => format!(
+                "{more} bytes were added after it, for which only {} can vouch",
+                by.join(" and ")
+            ),
+        };
+        all[i].notes.push(note);
+    }
+}
+
 /// Their form was looked at when they were handed over.
 fn certs(all: &[Vec<u8>]) -> Vec<Cert<'_>> {
     all.iter().filter_map(|d| Cert::read(d)).collect()
@@ -949,14 +1216,12 @@ pub fn verify(pdf: &[u8], trust: &Trust, now: &str) -> Result<Verdict, String> {
             "the file has more than {MAX_SIGNATURES} signatures"
         ));
     }
-    let messages: Vec<Option<Vec<u8>>> = found
-        .iter()
-        .map(|f| {
-            f.as_ref()
-                .ok()
-                .and_then(|f| message(&pdf[f.place.0..f.place.1]))
-        })
-        .collect();
+    // Several may name the same digits.
+    let mut messages: HashMap<(usize, usize), Option<Vec<u8>>> = HashMap::new();
+    for f in found.iter().flatten() {
+        let read = || message(&pdf[f.place.0..f.place.1]);
+        messages.entry(f.place).or_insert_with(read);
+    }
     let judge = Judge {
         anchors: certs(&trust.anchors),
         others: certs(&trust.others),
@@ -968,10 +1233,12 @@ pub fn verify(pdf: &[u8], trust: &Trust, now: &str) -> Result<Verdict, String> {
             .collect(),
         now,
         known: RefCell::default(),
+        looked: RefCell::default(),
+        left: Cell::new(MAX_ALL_CHECKS),
     };
     let mut left = MAX_WORK;
     let mut signatures = Vec::new();
-    for (found, data) in found.iter().zip(&messages) {
+    for found in &found {
         let unread = |covers: usize, why: &str| Checked {
             is_time_mark: false,
             signer: "(not known)".into(),
@@ -985,10 +1252,13 @@ pub fn verify(pdf: &[u8], trust: &Trust, now: &str) -> Result<Verdict, String> {
             claimed_time: None,
             notes: Vec::new(),
         };
+        let data = found.as_ref().ok().and_then(|f| messages.get(&f.place));
+        let data = data.and_then(Option::as_ref);
         let mut one = match (found, data) {
             (Ok(f), Some(data)) => {
+                // The message itself is summed up for several reasons.
                 left = left
-                    .checked_sub(f.end)
+                    .checked_sub(f.end + 5 * data.len())
                     .ok_or("the file has too many large signatures")?;
                 let covered = [&pdf[..f.place.0 - 1], &pdf[f.place.1 + 1..f.end]];
                 let mut one = judge
@@ -1008,7 +1278,11 @@ pub fn verify(pdf: &[u8], trust: &Trust, now: &str) -> Result<Verdict, String> {
             && pdf[one.covers..].iter().all(|b| matches!(b, b'\r' | b'\n'))
             && pdf.len() - one.covers <= 2;
         signatures.push(one);
+        if judge.left.get() == 0 {
+            return Err("the file has too many certificates".into());
+        }
     }
+    tell_what_was_added(&mut signatures, pdf.len());
     let mut why = Vec::new();
     if signatures.is_empty() {
         why.push("the file has no signature".to_owned());

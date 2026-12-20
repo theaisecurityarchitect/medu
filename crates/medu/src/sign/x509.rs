@@ -22,6 +22,15 @@ const P384: &[u8] = b"\x06\x05\x2b\x81\x04\x00\x22";
 /// The purposes a certificate may be limited to, behind `2b 06 01 05 05 07 03`.
 pub const FOR_TIME: u8 = 8;
 pub const FOR_STATUS: u8 = 9;
+/// The name for all purposes.
+const ANY: &[u8] = &[0x55, 0x1d, 37, 0];
+
+/// What a signature is for, which all on the way to it have to be meant for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Documents,
+    Time,
+}
 
 /// Reads values one after the other.
 pub struct Der<'d>(pub &'d [u8]);
@@ -366,6 +375,9 @@ impl<'d> Cert<'d> {
             [0x55, 0x1d, 31] => self.lists = data,
             // Other names, and under which rules it was given out.
             [0x55, 0x1d, 17 | 32] => {}
+            // For which names an office may vouch. It is not looked at, so it
+            // is told, also if the certificate leaves that open.
+            [0x55, 0x1d, 30] => self.is_odd = true,
             _ => self.is_odd |= must,
         }
         Some(())
@@ -402,17 +414,29 @@ impl<'d> Cert<'d> {
         let Some(purposes) = &self.purposes else {
             return Ok(());
         };
-        // Any, documents after Adobe and Microsoft.
-        const MORE: [&[u8]; 3] = [
-            &[0x55, 0x1d, 37, 0],
+        self.mean_documents(purposes)
+            .then_some(())
+            .ok_or_else(|| "it is meant for something else than documents".into())
+    }
+
+    /// Whether one of the purposes is for documents.
+    fn mean_documents(&self, purposes: &[&[u8]]) -> bool {
+        // Documents after Adobe and Microsoft.
+        const MORE: [&[u8]; 2] = [
             &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x2f, 1, 1, 5],
             &[0x2b, 6, 1, 4, 1, 0x82, 0x37, 10, 3, 12],
         ];
-        // For people, for mail and for documents.
-        let fits = [2, 4, 36].into_iter().any(|p| self.is_for(p))
-            || purposes.iter().any(|p| MORE.contains(p));
-        fits.then_some(())
-            .ok_or_else(|| "it is meant for something else than documents".into())
+        // For mail and for documents. Those for the web name neither.
+        self.is_for(4) || self.is_for(36) || purposes.iter().any(|p| *p == ANY || MORE.contains(p))
+    }
+
+    /// Whether an office may vouch for those that do this. Most offices do not
+    /// say for what they are.
+    fn may_vouch_for(&self, wanted: Use) -> bool {
+        self.purposes.as_ref().is_none_or(|all| match wanted {
+            Use::Documents => self.mean_documents(all),
+            Use::Time => self.is_for(FOR_TIME) || all.contains(&ANY),
+        })
     }
 
     fn is_good_at(&self, time: i64) -> Result<(), String> {
@@ -484,6 +508,8 @@ pub struct Paths<'a, 'd> {
     pub others: &'a [Cert<'d>],
     /// When the certificates have to be valid, in minutes.
     pub time: i64,
+    /// What the first one is used for.
+    pub wanted: Use,
     /// How many signatures may still be looked at.
     pub left: usize,
 }
@@ -497,6 +523,20 @@ impl<'d> Paths<'_, 'd> {
         let mut way = vec![cert.clone()];
         self.step(&mut way)?;
         Ok(way)
+    }
+
+    /// The office that gave out this certificate, whether it is trusted or not.
+    pub fn above(&mut self, cert: &Cert<'d>) -> Option<Cert<'d>> {
+        let (anchors, others) = (self.anchors, self.others);
+        let mut all = anchors.iter().chain(others);
+        let found = all.find(|o| {
+            let may = o.subject == cert.issuer && o.is_office() && self.left > 0;
+            may && {
+                self.left -= 1;
+                cert.is_from(o)
+            }
+        });
+        found.cloned()
     }
 
     fn step(&mut self, way: &mut Vec<Cert<'d>>) -> Result<(), String> {
@@ -531,6 +571,10 @@ impl<'d> Paths<'_, 'd> {
             }
             if !next.may(5) {
                 why = format!("{} may not vouch for others", next.name());
+                continue;
+            }
+            if !next.may_vouch_for(self.wanted) {
+                why = format!("{} may not vouch for signatures of this kind", next.name());
                 continue;
             }
             self.left = self

@@ -1643,8 +1643,109 @@ fn fields_that_look_other_than_they_are_worth_are_reported() {
     assert!(says(&format!("{two}/V[(de)]"), &text("France")).contains("does not show \"Germany\""));
     // Letters nobody sees do not count, and what hides is not shown.
     let unseen = "BT /F 8 Tf 3 Tr (100) Tj ET";
-    assert!(says("/FT/Tx/T(a)/V(100)", unseen).contains("shows \"\""));
-    assert_eq!(says("/FT/Tx/T(a)/F 2/V(100)", &text("900")), "");
+    assert!(says("/FT/Tx/T(a)/V(100)", unseen).contains("shows no letters"));
+    // What the file hides is told at the end.
+    assert!(says("/FT/Tx/T(a)/F 2/V(100)", &text("900")).contains("that the file hides"));
+    assert_eq!(says("/FT/Tx/T(a)/F 2", &text("900")), "");
+}
+
+/// Each way to show something else than the value that can be found.
+#[test]
+fn looks_that_hide_the_value_are_reported() {
+    let says = |fields: &[(&str, &str)]| with_fields(form(fields)).1.join("; ");
+    let text = |t: &str| format!("0 g BT /F 8 Tf 2 2 Td ({t}) Tj ET");
+    let sum = "/FT/Tx/T(sum)/V(100)";
+    let one = |look: String| says(&[(sum, &look)]);
+    let hundred = text("100");
+    // Beside the field, behind something, and cut off.
+    assert!(one(hundred.replace("2 2 Td", "2 50 Td")).contains("no letters"));
+    assert!(one(format!("{hundred} 1 g 0 0 50 10 re f")).contains("no letters"));
+    assert!(one(format!("q 40 0 5 5 re W n {hundred} Q")).contains("no letters"));
+    // Part of it.
+    let end = format!("{} 1 g 15.2 0 30 10 re f", text("1000"));
+    assert_eq!(one(end), "");
+    // Another number drawn with lines, over nothing or beside the letters.
+    let lines = "0 G 20 2 m 20 8 l 25 8 l 25 5 l 20 5 l S";
+    assert!(one(format!("{hundred} {lines}")).contains("something else than letters"));
+    assert!(says(&[("/FT/Tx/T(sum)", lines)]).contains("something else than letters"));
+    // Frames, grounds and the lines between the places of letters are usual.
+    for usual in [
+        "0.9 g 0 0 50 10 re f 0 G 0.5 0.5 49 9 re S",
+        "0 G 10 0 m 10 10 l 20 0 m 20 10 l S",
+        "0.5 g 1 1 m 1 9 l 49 9 l 48 8 l 2 8 l 2 2 l f",
+        "0 G 1 0.5 m 49 0.5 l S",
+        "1 g 1 1 48 8 re f",
+    ] {
+        assert_eq!(one(format!("{usual} {hundred}")), "", "{usual}");
+        assert_eq!(says(&[("/FT/Tx/T(sum)", usual)]), "", "{usual}");
+    }
+    // A field that comes later lies over it.
+    let over = form(&[(sum, &hundred), ("/FT/Sig/T(s)", "1 g 0 0 50 10 re f")]);
+    let over = String::from_utf8_lossy(&over).replace("[10 40 110 60]", "[10 10 110 30]");
+    let found = with_fields(over.into_bytes()).1.join("; ");
+    assert!(found.contains("no letters in the field \"sum\""), "{found}");
+    // Which entry of a list is marked.
+    let list = |value: &str| {
+        let about = format!("/FT/Ch/T(l)/Opt[(A)(B)]{value}");
+        let look = format!(
+            "0.6 0.7 1 rg 25 0 20 10 re f {} BT /F 8 Tf 30 2 Td (B) Tj ET",
+            text("A")
+        );
+        says(&[(&about, &look)])
+    };
+    assert_eq!(list("/V(B)"), "");
+    assert!(list("/V(A)").contains("marks \"B\" in the list \"l\", while its value is \"A\""));
+    assert!(list("").contains("marks \"B\""));
+    // A password that can be read.
+    let secret = "/FT/Tx/Ff 8192/T(a)/V(x)";
+    assert!(says(&[(secret, &text("PAID"))]).contains("for a password"));
+    // A value that is too long to compare, and one that many fields name.
+    let long = format!("/FT/Tx/T(a)/V({})", "a".repeat(100_001));
+    assert!(says(&[(&long, &text("a"))]).contains("not compared"));
+}
+
+#[test]
+fn what_fields_hold_is_read_with_limits() {
+    let mut doc = doc(1);
+    let start = std::time::Instant::now();
+    let options: String = (0..10_000).map(|i| format!("[(k{i})(v)]")).collect();
+    let values = "(zz)".repeat(1000);
+    for (about, part_) in [
+        (
+            "/FT/Tx/T 5 0 R/V 5 0 R",
+            part("/Filter/FlateDecode", &packed(&vec![b' '; 30 << 20])),
+        ),
+        (
+            "/FT/Ch/T(a)/Opt 5 0 R/V 6 0 R",
+            format!("[{options}]").into_bytes(),
+        ),
+        (
+            "/FT/Tx/T(a)/V 5 0 R",
+            format!("({})", "a".repeat(3 << 20)).into_bytes(),
+        ),
+    ] {
+        let widget = format!("<</Subtype/Widget/Rect[0 0 9 9]{about}>>");
+        let data = page_with(
+            b"",
+            "",
+            &format!("/Annots[{}]", "7 0 R ".repeat(3000)),
+            &[
+                part_,
+                format!("[{values}]").into_bytes(),
+                widget.into_bytes(),
+            ],
+        );
+        for fields in [false, true] {
+            doc["content"][0]["fields"] = json!(fields);
+            assert!(
+                !draw(&doc, data.clone(), PageFormat::Svg)
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+        }
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 #[test]
@@ -1672,6 +1773,42 @@ fn boxes_that_look_other_than_they_are_worth_are_reported() {
     assert!(boxed("/V/Off", "/AS/Yes").contains("\"agree\" with a tick"));
     // Buttons that do something have no value.
     assert_eq!(boxed("/Ff 65536", "/AS/Yes"), "");
+}
+
+/// The value and the name of the look agree, but not what it draws.
+#[test]
+fn boxes_whose_looks_are_wrong_are_reported() {
+    let boxed = |state: &str, on: &str, off: &str| {
+        let widget = format!(
+            "<</Type/Annot/Subtype/Widget/Rect[10 10 30 30]/FT/Btn/T(agree)/V/{state}/AS/{state}\
+             /AP<</N<</Yes 6 0 R/Off 7 0 R>>>>>>"
+        );
+        let about = format!("/Subtype/Form/BBox[0 0 10 10]/Resources<<{HELVETICA}>>");
+        let looks = [on, off].map(|l| part(&about, l.as_bytes()));
+        let [on, off] = looks;
+        let objects = [widget.into_bytes(), on, off];
+        with_fields(page_with(b"", "", "/Annots[5 0 R]", &objects))
+            .1
+            .join("; ")
+    };
+    let frame = "0.5 0.5 9 9 re S";
+    let circle = "9 5 m 9 7.2 7.2 9 5 9 c 2.8 9 1 7.2 1 5 c 1 2.8 2.8 1 5 1 c 7.2 1 9 2.8 9 5 c s";
+    let dot = "3 3 4 4 re f";
+    let tick = "2 5 m 4 3 l 8 8 l S";
+    let cross = "0 0 m 10 10 l 0 10 m 10 0 l S";
+    let letter = "0 g BT /F 8 Tf 2 2 Td (4) Tj ET";
+    for plain in [frame, circle, "", "1 g 0 0 10 10 re f 0 G 0 0 10 10 re S"] {
+        for mark in [dot, tick, cross, letter] {
+            let on = format!("{plain} {mark}");
+            assert_eq!(boxed("Yes", &on, plain), "", "{on}");
+            assert_eq!(boxed("Off", &on, plain), "", "{on}");
+            assert!(boxed("Off", plain, &on).contains("may be a tick"), "{on}");
+        }
+        if !plain.is_empty() {
+            assert!(boxed("Yes", plain, plain).contains("looks the same"));
+        }
+    }
+    assert!(boxed("Yes", "", tick).contains("shows nothing in the box"));
 }
 
 #[test]
