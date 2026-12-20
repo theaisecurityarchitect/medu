@@ -4618,6 +4618,8 @@ object! {
         pub flat_fields: bool,
         /// Encrypts the file, so that it opens only with a password or allows only some uses. Not for archives.
         pub encryption: Option<Encryption>,
+        /// A colour profile for CMYK colours, as an ICC file handed over or a data: address: what they look like on the press the document is for. It goes into the PDF, also as one for archives, and pages as pictures and web pages show the colours by it. Without one, those show them as on common coated paper, and a PDF leaves it to the program that shows it.
+        pub cmyk_profile: Option<String>,
         /// Files that travel inside the PDF. For archives only "a-3b", "a-3u", "a-3a", "a-4f" and "a-4e" allow them.
         pub attachments: OneOrMany<Attachment>,
         /// Makes the PDF an electronic invoice (ZUGFeRD, Factur-X): the name of a file handed over, or a data: address, with the invoice as UN/CEFACT XML; or the invoice as an object, which Medu calculates, checks and writes as XML. The file becomes PDF/A-3 ("a-3b" unless standard asks for another level), so it needs a date in info. The data have to say the same as the pages; give total to have at least the sum compared.

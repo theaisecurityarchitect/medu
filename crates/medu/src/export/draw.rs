@@ -244,7 +244,8 @@ fn placed_brush(p: &Placed, origin: Point) -> Brush {
 }
 
 fn gradient_brush(g: &Gradient, ts: Transform, size: Size) -> Brush {
-    let stops = g.stops.iter().map(|(at, c)| (*at, rgba(*c))).collect();
+    let stops = g.on_screen().into_iter();
+    let stops = stops.map(|(at, c)| (at, rgba(c))).collect();
     let spread = Spread::Pad;
     match &g.shape {
         GradientShape::Linear(angle) => {

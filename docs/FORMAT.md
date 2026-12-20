@@ -1508,6 +1508,27 @@ if it is decoration. A figure drawn with shapes is described by its caption.
 }
 ```
 
+### Colours for print
+
+What a colour in CMYK looks like depends on the press and its paper. A colour
+profile says so. `cmyk_profile` names one that was handed over, as you get it
+from the printer:
+
+```jsonc
+{
+  "medu": 1,
+  "info": { "title": "Flyer", "date": "2026-01-31" },
+  "pdf": { "standard": "a-2b", "cmyk_profile": "coated.icc" },
+  "content": [{ "type": "rect", "width": "4cm", "height": "2cm", "fill": "cmyk(100%, 60%, 0%, 10%)" }]
+}
+```
+
+The profile goes into the PDF, so that the colours look the same everywhere, and
+it is what PDF/A needs to hold such colours. Pages as PNG and SVG and
+web pages show them by the same profile. Without one, these show them as on
+common coated paper (SWOP), and in a PDF each program decides. A picture keeps the
+profile it brings. Gradients between such colours are mixed as amounts of ink.
+
 ### Passwords
 
 With `encryption` a file opens only with a `password`, or allows only some uses.
@@ -1698,9 +1719,8 @@ goes: `{p}` is the number of the page, `{0p}` the same with zeros in front and
 In an SVG, letters are outlines: it looks the same everywhere and needs no
 font, but its text cannot be selected. Links work in it, those inside the
 document only within the page. Attachments, bookmarks and the structure for
-reading aloud exist only in the PDF. Colours for print (`cmyk`) are turned into
-screen colours by a simple rule and look brighter than in a PDF viewer, except
-in a picture that brings a profile. Lines thinner than half a pixel are
+reading aloud exist only in the PDF. Colours for print (`cmyk`) look as the profile of the
+document says, or as on common coated paper ([Colours for print](#colours-for-print)). Lines thinner than half a pixel are
 drawn half a pixel wide in a PNG.
 
 ## As a web page

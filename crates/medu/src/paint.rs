@@ -559,6 +559,29 @@ impl GradientSpec {
 }
 
 impl Gradient {
+    /// The stops in RGB. Between colours for print there are more of them,
+    /// as what inks look like does not change evenly with their amounts.
+    pub fn on_screen(&self) -> Vec<(f64, Color)> {
+        const PARTS: usize = 16;
+        let mut out = Vec::with_capacity(self.stops.len());
+        let mut last: Option<(f64, Color)> = None;
+        for &(at, color) in &self.stops {
+            if let Some((a, before @ Color::Cmyk(..))) = last
+                && matches!(color, Color::Cmyk(..))
+                && at > a
+                && before != color
+            {
+                out.extend((1..PARTS).map(|i| {
+                    let t = i as f64 / PARTS as f64;
+                    (a + (at - a) * t, mix(before, color, t, MixSpace::Cmyk))
+                }));
+            }
+            out.push((at, color));
+            last = Some((at, color));
+        }
+        out
+    }
+
     /// The colour at a place from 0 to 1.
     pub fn at(&self, t: f64) -> Color {
         let cmyk = matches!(self.stops.first(), Some((_, Color::Cmyk(..))));

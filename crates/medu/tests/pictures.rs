@@ -1095,3 +1095,82 @@ fn damaged_profiles_never_crash() {
         as_pdf(&file, &json!({ "standard": "a-2b" }));
     }
 }
+
+/// The profile that Medu brings along, as if it were one of the document.
+fn press() -> Vec<u8> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/profiles/CGATS001Compat-v2-micro.icc"
+    );
+    std::fs::read(path).unwrap()
+}
+
+fn printed(profile: Option<&[u8]>, pdf: &Value) -> Value {
+    let mut pdf = pdf.clone();
+    if let Some(profile) = profile {
+        let text = base64(profile);
+        pdf["cmyk_profile"] = format!("data:application/octet-stream;base64,{text}").into();
+    }
+    json!({ "medu": 1, "info": { "date": "2026-01-31" }, "pdf": pdf,
+        "page": { "width": 100, "height": 100, "margin": 0 },
+        "content": [
+            { "type": "rect", "width": 100, "height": 50, "above": 0, "below": 0, "fill": "cmyk(100%, 0%, 0%, 0%)" },
+            { "type": "rect", "width": 100, "height": 50, "above": 0, "below": 0, "fill":
+                { "gradient": "linear", "stops": ["cmyk(100%, 0%, 0%, 0%)", "cmyk(0%, 0%, 100%, 0%)"] } }
+        ] })
+}
+
+#[test]
+fn colours_for_print_look_like_print() {
+    let options = PageOptions {
+        format: PageFormat::Png { ppi: 72.0 },
+        ..PageOptions::default()
+    };
+    let limits = Limits::default();
+    let fonts = FontBook::new();
+    let own = press();
+    for profile in [None, Some(&own[..])] {
+        let files = pages(&printed(profile, &json!({})), &options, &fonts, &limits).unwrap();
+        let shot = shot(&files[0]);
+        shot.near(50, 25, [0, 174, 239, 255]);
+        // Half of both inks is not the mean of the two colours.
+        shot.near(50, 75, [130, 203, 156, 255]);
+    }
+}
+
+#[test]
+fn archives_hold_colours_for_print_with_a_profile() {
+    let set =
+        |doc: &Value| medu::render_pdf(&doc.to_string(), &FontBook::new(), &Limits::default());
+    let archive = json!({ "standard": "a-2b" });
+    let why = set(&printed(None, &archive)).unwrap_err().to_string();
+    assert!(why.contains("cmyk_profile"), "{why}");
+    assert!(set(&printed(Some(&press()), &archive)).is_ok());
+    assert!(set(&printed(Some(b"no profile"), &archive)).is_err());
+    let rgb = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    assert!(set(&printed(Some(&rgb), &archive)).is_err());
+}
+
+#[test]
+fn damaged_press_profiles_never_crash() {
+    let mut seed = 11_u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % n
+    };
+    let whole = press();
+    let options = PageOptions {
+        format: PageFormat::Png { ppi: 10.0 },
+        ..PageOptions::default()
+    };
+    for i in 0..300 {
+        let mut profile = whole.clone();
+        for _ in 0..4 {
+            // Most of it are numbers; what is in front says how to read them.
+            let at = next(if i % 2 == 0 { 700 } else { profile.len() });
+            profile[at] = next(256) as u8;
+        }
+        let doc = printed(Some(&profile), &json!({}));
+        let _ = pages(&doc, &options, &FontBook::new(), &Limits::default());
+    }
+}

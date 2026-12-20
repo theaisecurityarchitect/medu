@@ -612,17 +612,16 @@ impl Color {
         )
     }
 
-    /// The colour as sRGB with alpha.
+    /// The colour as sRGB with alpha. One for print looks as the profile of
+    /// the document says.
     pub fn to_rgba(self) -> [f32; 4] {
         match self {
             Self::Rgb(r, g, b, a) => [r, g, b, a],
             Self::Luma(l, a) => [l, l, l, a],
-            Self::Cmyk(c, m, y, k) => [
-                (1.0 - c) * (1.0 - k),
-                (1.0 - m) * (1.0 - k),
-                (1.0 - y) * (1.0 - k),
-                1.0,
-            ],
+            Self::Cmyk(c, m, y, k) => {
+                let [r, g, b] = crate::press::to_rgb([c, m, y, k]);
+                [r, g, b, 1.0]
+            }
         }
     }
 
