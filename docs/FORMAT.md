@@ -922,14 +922,26 @@ caller handed over:
 It stays a drawing, sharp at every size, and its letters stay text that can be
 searched and copied, as far as the file says which letters they are. Nothing
 is copied from the file as it is; what the page shows is drawn anew. So links,
-the fields of forms, notes, scripts, hidden layers and words that cannot be seen
-(such as those a scanner puts under its picture) are left behind; the last with
-a warning. Words in patterns, and signs without a meaning of their own, become
+notes, scripts, hidden layers and words that cannot be seen (such as those a
+scanner puts under its picture) are left behind; the last with a warning. Words in patterns, and signs without a meaning of their own, become
 outlines. Their description for people who cannot see it is gone as well:
 `alt` has to say what matters. Shown is the part of the page a reader shows,
 turned as it turns it. Fonts that the file does not bring along are replaced
 by similar ones. Encrypted files are refused, even those that open without a
 password.
+
+`pages` takes several pages instead, which follow each other as pictures of their
+own: `"all"`, or numbers and ranges such as `"1, 3-5, 8-"`. With `"fields": true`
+the fields of a form are drawn as they are filled in; otherwise a warning says
+that filled ones are missing. A file says twice what is in a field, as a value
+for programs and as a look for people, and the two can differ, by mistake or on
+purpose. Medu draws the look and warns of every field whose look is not its
+value: another text, a missing look, a tick that is not there.
+
+```jsonc
+{ "type": "image", "src": "application.pdf", "pages": "all", "fields": true,
+  "width": "100%", "alt": "The application as it was sent" }
+```
 
 Without a size a picture has its own, by the resolution the file states (72
 dpi if it states none), and is made smaller if it does not fit. With `width`

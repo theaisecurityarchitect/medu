@@ -103,10 +103,10 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [x] HTML: columns and grids for layout keep their form where the screen is wide enough; shapes without text; radio buttons with equal values
 - [x] CMYK colours in PNG, SVG and HTML as a printing profile shows them, also one handed over, which goes into the PDF and allows them in PDF/A
 - [x] Signatures: whether a certificate is trusted or was revoked, with anchors, lists and answers handed over by the caller; a check of signed files
-- [ ] Form fields of a foreign PDF whose look differs from their value are found and reported
+- [x] Form fields of a foreign PDF are shown on request; those whose look differs from their value are found and reported
 - [ ] CSL: styles that refer to another one, gender of ordinals, `line-spacing` and `entry-spacing`, `second-field-align` in the margin
 - [ ] Large and deeply nested documents: less time and less memory
 - [ ] Form fields that stand turned; a picture in a signature
-- [ ] All pages of a PDF shown one after the other
+- [x] All pages of a PDF, or some of them, shown one after the other
 - [ ] Charts: histogram and box plot
 - [ ] `medu check` gives the warnings of the layout too

@@ -745,19 +745,10 @@ impl<'a> Engine<'a> {
         shown: String,
         data: crate::image::FileBytes,
         page: u32,
+        fields: bool,
     ) -> Result<crate::image::Picture> {
-        let source = match self.pdfs.get(src) {
-            Some(source) => source.clone(),
-            None => {
-                let source = crate::drawing::pdf::open(&data).map_err(|e| {
-                    Error::Image(format!("the PDF \"{shown}\" cannot be read: {e}"))
-                })?;
-                let source = std::rc::Rc::new(source);
-                self.pdfs.insert(src.to_owned(), source.clone());
-                source
-            }
-        };
-        let drawing = crate::drawing::pdf::read(self, &source, page, &shown)?;
+        let source = self.pdf_source(src, &shown, &data)?;
+        let drawing = crate::drawing::pdf::read(self, &source, page, fields, &shown)?;
         let size = drawing.frame.size;
         Ok(crate::image::Picture {
             name: shown,
@@ -772,6 +763,65 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// The numbers of the pages that ranges name in a PDF file.
+    #[cfg(feature = "pdf-pages")]
+    pub fn pdf_numbers(&mut self, src: &str, ranges: &[(u32, u32)]) -> Result<Vec<u32>> {
+        let shown: String = src.chars().take(60).collect();
+        let data = self.files.resolve(src).map_err(Error::Image)?;
+        if !crate::image::is_pdf(&data) {
+            return Err(Error::Image(format!(
+                "\"{shown}\" has no pages; `pages` is for PDF files"
+            )));
+        }
+        let source = self.pdf_source(src, &shown, &data)?;
+        let count = u32::try_from(crate::drawing::pdf::pages(&source)).unwrap_or(u32::MAX);
+        let mut all = Vec::new();
+        for (from, to) in ranges {
+            if *from > count || (*to > count && *to != u32::MAX) {
+                let wrong = if *from > count { from } else { to };
+                return Err(Error::Image(format!(
+                    "the PDF \"{shown}\" has no page {wrong}, only {count}"
+                )));
+            }
+            all.extend(*from..=(*to).min(count));
+            if all.len() > self.limits.max_pages {
+                return Err(Error::Limit(format!(
+                    "more than {} pages of the PDF \"{shown}\" are asked for",
+                    self.limits.max_pages
+                )));
+            }
+        }
+        Ok(all)
+    }
+
+    /// Gives the error that says what is missing.
+    #[cfg(not(feature = "pdf-pages"))]
+    pub fn pdf_numbers(&mut self, src: &str, _: &[(u32, u32)]) -> Result<Vec<u32>> {
+        self.picture_page(src, Some(1), false)?;
+        Ok(vec![1])
+    }
+
+    /// Opens a PDF file, or gives it back if it is open.
+    #[cfg(feature = "pdf-pages")]
+    fn pdf_source(
+        &mut self,
+        src: &str,
+        shown: &str,
+        data: &crate::image::FileBytes,
+    ) -> Result<std::rc::Rc<crate::drawing::pdf::Source>> {
+        Ok(match self.pdfs.get(src) {
+            Some(source) => source.clone(),
+            None => {
+                let source = crate::drawing::pdf::open(data).map_err(|e| {
+                    Error::Image(format!("the PDF \"{shown}\" cannot be read: {e}"))
+                })?;
+                let source = std::rc::Rc::new(source);
+                self.pdfs.insert(src.to_owned(), source.clone());
+                source
+            }
+        })
+    }
+
     #[cfg(not(feature = "pdf-pages"))]
     fn pdf_page(
         &mut self,
@@ -779,6 +829,7 @@ impl<'a> Engine<'a> {
         shown: String,
         _: crate::image::FileBytes,
         _: u32,
+        _: bool,
     ) -> Result<crate::image::Picture> {
         Err(Error::Image(format!(
             "\"{shown}\" is a PDF; this build of Medu needs the feature \"pdf-pages\" for it"
@@ -812,7 +863,7 @@ impl<'a> Engine<'a> {
     /// The picture a source names: a file handed over, or a `data:`
     /// address.
     pub fn picture(&mut self, src: &str) -> Result<std::sync::Arc<crate::image::Picture>> {
-        self.picture_page(src, None)
+        self.picture_page(src, None, false)
     }
 
     /// The same, or a page of a PDF file, counted from 1.
@@ -820,10 +871,11 @@ impl<'a> Engine<'a> {
         &mut self,
         src: &str,
         page: Option<u32>,
+        fields: bool,
     ) -> Result<std::sync::Arc<crate::image::Picture>> {
         let key = match page {
-            Some(n) => format!("\u{1}page {n} {src}"),
-            None => src.to_owned(),
+            None if !fields => src.to_owned(),
+            n => format!("\u{1}page {} {fields} {src}", n.unwrap_or(1)),
         };
         if let Some(p) = self.pictures.get(&key) {
             return Ok(p.clone());
@@ -831,14 +883,15 @@ impl<'a> Engine<'a> {
         let shown: String = src.chars().take(60).collect();
         let data = self.files.resolve(src).map_err(Error::Image)?;
         if crate::image::is_pdf(&data) {
-            let picture = self.pdf_page(src, shown, data, page.unwrap_or(1))?;
+            let picture = self.pdf_page(src, shown, data, page.unwrap_or(1), fields)?;
             let picture = std::sync::Arc::new(picture);
             self.pictures.insert(key, picture.clone());
             return Ok(picture);
         }
-        if page.is_some() {
+        if page.is_some() || fields {
+            let word = if fields { "fields" } else { "page" };
             return Err(Error::Image(format!(
-                "\"{shown}\" has no pages; `page` is for PDF files"
+                "\"{shown}\" has no pages; `{word}` is for PDF files"
             )));
         }
         if crate::drawing::is_svg(&data) {

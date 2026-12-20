@@ -6,6 +6,8 @@
 //! handed over to Medu by name. Scripts and animations are ignored.
 
 mod css;
+#[cfg(feature = "pdf-pages")]
+mod fields;
 mod filter;
 mod paint;
 #[cfg(feature = "pdf-pages")]

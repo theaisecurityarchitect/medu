@@ -95,6 +95,12 @@ impl<'a> Layers<'a> {
         hidden(properties) || properties.get::<Dict<'_>>("OC").is_some_and(|d| hidden(&d))
     }
 
+    /// Whether something belongs to a layer that is not shown.
+    pub fn is_off(&self, dict: &Dict<'_>) -> bool {
+        dict.get_ref("OC")
+            .is_some_and(|r| self.off.contains(&ObjectIdentifier::from(r)))
+    }
+
     /// Whether an expression is true. `None` if it cannot be read.
     fn holds(&self, e: &Array<'_>, left: &mut usize) -> Option<bool> {
         let mut items = e.raw_iter();
@@ -220,8 +226,9 @@ pub struct Weigher<'a, 'l> {
 }
 
 impl<'a, 'l> Weigher<'a, 'l> {
-    /// Looks at all a page draws. Gives an error if that is too much.
-    pub fn weigh(page: &Page<'a>, layers: &'l Layers<'a>) -> Outcome<Self> {
+    /// Looks at all a page draws, and at the looks of its fields if they are
+    /// drawn too. Gives an error if that is too much.
+    pub fn weigh(page: &Page<'a>, layers: &'l Layers<'a>, looks: &[&Stream<'a>]) -> Outcome<Self> {
         let mut all = Self {
             layers,
             contents: HashMap::new(),
@@ -252,6 +259,10 @@ impl<'a, 'l> Weigher<'a, 'l> {
         };
         let cost = all.content(page.typed_operations(), &names, &State::default())?;
         all.spend(cost)?;
+        for look in looks {
+            let cost = all.drawing(look, &names, &State::default())?;
+            all.spend(cost)?;
+        }
         Ok(all)
     }
 

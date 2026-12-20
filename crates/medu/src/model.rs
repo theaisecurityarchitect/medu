@@ -1884,13 +1884,57 @@ keyword! {
     pub enum ImageScaling { Smooth = "smooth", Pixelated = "pixelated" }
 }
 
+/// Pages of a file: each the first and the last of a range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRanges(pub Vec<(u32, u32)>);
+
+impl PageRanges {
+    fn read(text: &str) -> Option<Self> {
+        if text.trim() == "all" {
+            return Some(Self(vec![(1, u32::MAX)]));
+        }
+        let number = |s: &str| {
+            let s = s.trim();
+            let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| s.parse::<u32>().ok())?.filter(|n| *n > 0)
+        };
+        let range = |part: &str| match part.split_once('-') {
+            None => number(part).map(|n| (n, n)),
+            Some((from, to)) if to.trim().is_empty() => number(from).map(|n| (n, u32::MAX)),
+            Some((from, to)) => Some((number(from)?, number(to)?)).filter(|(a, b)| a <= b),
+        };
+        text.split(',').map(range).collect::<Option<_>>().map(Self)
+    }
+}
+
+impl Decode for PageRanges {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let found = v.as_str().filter(|t| t.len() <= 1000).and_then(Self::read);
+        if found.is_none() {
+            cx.error(
+                "pages are \"all\", or numbers and ranges such as \"1, 3-5, 8-\"",
+                None,
+            );
+        }
+        found
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "type": "string", "description": "\"all\", or numbers and ranges such as \"1, 3-5, 8-\"." })
+    }
+}
+
 object! {
-    /// A picture: PNG, JPEG, GIF, WebP or SVG.
+    /// A picture: PNG, JPEG, GIF, WebP, SVG or a page of a PDF.
     pub struct Image {
         /// The name of a file handed over by the caller, or a `data:` address with base64 content. Medu opens no files and no web addresses on its own.
         pub src: String,
         /// The page of a PDF file that is shown, counted from 1. By default the first.
         pub page: Option<u32>,
+        /// Several pages of a PDF file, one after the other, instead of `page`: "all", or numbers and ranges such as "1, 3-5, 8-".
+        pub pages: Option<PageRanges>,
+        /// Whether the fields of a form in a PDF file are shown as they are filled in. Links and notes never are.
+        pub fields: bool,
         /// The width. By default the picture's own, at most the width available.
         pub width: Sizing,
         /// The height. By default it follows from the width.
@@ -3829,7 +3873,15 @@ impl Node {
             "line" => Self::Line(decode_map(m, cx)),
             "divider" => Self::Line(decode_map(m, cx)),
             "rect" => Self::Rect(decode_map(m, cx)),
-            "image" => Self::Image(decode_map(m, cx)),
+            "image" => {
+                let image: Image = decode_map(m, cx);
+                if image.page.is_some() && image.pages.is_some() {
+                    cx.key("pages", |cx| {
+                        cx.error("a picture has either `page` or `pages`", None)
+                    });
+                }
+                Self::Image(image)
+            }
             "chart" => {
                 let chart: Chart = decode_map(m, cx);
                 if let Err((key, message)) = chart.check() {

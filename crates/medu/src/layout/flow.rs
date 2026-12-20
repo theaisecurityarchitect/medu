@@ -1923,6 +1923,17 @@ impl Flow<'_, '_, '_> {
                 let below = spacing_of(below, style);
                 self.single(frame, style, above, below, false, idx)?;
             }
+            Node::Image(img) if img.pages.is_some() => {
+                let ranges = img.pages.as_ref().map_or(&[][..], |p| &p.0);
+                for page in self.engine.pdf_numbers(&img.src, ranges)? {
+                    let one = model::Image {
+                        page: Some(page),
+                        pages: None,
+                        ..img.clone()
+                    };
+                    self.node(&Node::Image(one), style, idx)?;
+                }
+            }
             Node::Image(img) => {
                 let regions = self.child_regions();
                 let height = if regions.full.is_finite() {
@@ -2587,7 +2598,7 @@ fn layout_image(
 ) -> Result<Frame> {
     use model::ImageFit;
     const MAX: Abs = 1.0e6;
-    let picture = engine.picture_page(&img.src, img.page)?;
+    let picture = engine.picture_page(&img.src, img.page, img.fields)?;
     let Size { w: pw, h: ph } = picture.natural();
     let ratio = pw / ph;
     let fs = style.size;
