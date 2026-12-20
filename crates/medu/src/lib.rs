@@ -28,6 +28,7 @@ pub mod highlight;
 pub mod image;
 pub mod invoice;
 pub mod layout;
+mod letter;
 pub mod math;
 pub mod model;
 pub mod numbering;

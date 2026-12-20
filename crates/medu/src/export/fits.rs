@@ -169,9 +169,10 @@ pub fn outcome(program: &[u8], inputs: usize, reach: f64) -> Option<usize> {
             (words.0.clone(), false)
         }
         _ => {
-            words.number()?;
+            // The point lies where the coordinates begin.
+            (words.number()? == 0.0).then_some(())?;
             words.are("sub exch")?;
-            words.number()?;
+            (words.number()? == 0.0).then_some(())?;
             words.are("sub dup dup 0.0001 lt exch -0.0001 gt and { pop 0.0001 } if atan")?;
             (words.0.clone(), true)
         }
@@ -195,6 +196,9 @@ pub fn outcome(program: &[u8], inputs: usize, reach: f64) -> Option<usize> {
         words.are("add 3 1 roll pop pop")?;
     }
     let (mut depth, mut count) = (0, None);
+    // Where the parts end: each one begins where the last one ended, so that
+    // there is a colour for every place.
+    let mut ends: Vec<f64> = Vec::new();
     loop {
         let before = words.0.clone();
         if words.0.next()? != "dup" {
@@ -211,18 +215,32 @@ pub fn outcome(program: &[u8], inputs: usize, reach: f64) -> Option<usize> {
         words.are("le {")?;
         let before = words.0.clone();
         let now = if words.0.next()? == "pop" {
+            // Two colours at one place have nothing between them.
+            ends.last().is_none_or(|e| *e == end).then_some(())?;
             words.colors()?
         } else {
             words.0 = before;
-            words.between(end)?
+            words.between(&mut ends, end)?
         };
+        ends.push(end);
         (*count.get_or_insert(now) == now).then_some(())?;
         words.are("{")?;
     }
     for _ in 0..depth {
         words.are("ifelse }")?;
     }
-    words.0.next().is_none().then_some(count?)
+    let (first, last) = (*ends.first()?, *ends.last()?);
+    if is_turn {
+        (first >= 0.0 && last <= 360.0).then_some(())?;
+    }
+    // Shorter parts could vanish in numbers with few digits.
+    let whole = last - first;
+    (whole == 0.0 || whole > 1e-6).then_some(())?;
+    let least = whole * 1e-6;
+    let is_long = ends
+        .windows(2)
+        .all(|two| two[1] == two[0] || two[1] - two[0] >= least);
+    (words.0.next().is_none() && is_long).then_some(count?)
 }
 
 /// The words of a program.
@@ -262,9 +280,15 @@ impl Words<'_> {
         (count > 0).then_some(count)
     }
 
-    /// The way from one colour to the next one, and the end of the part.
-    fn between(&mut self, wanted: f64) -> Option<usize> {
+    /// The way from one colour to the next one, and the end of the part. The
+    /// first part is also for what lies before it, so it has one colour.
+    fn between(&mut self, ends: &mut Vec<f64>, wanted: f64) -> Option<usize> {
         let from = self.number()?;
+        let is_first = ends.is_empty();
+        if is_first {
+            ends.push(from);
+        }
+        (ends.last() == Some(&from)).then_some(())?;
         self.are("sub")?;
         let to = self.number()?;
         (to == wanted && to > from).then_some(())?;
@@ -282,7 +306,8 @@ impl Words<'_> {
             (word == count.to_string()).then_some(())?;
             let one = self.share()?;
             self.are("exch")?;
-            self.share()?;
+            let other = self.share()?;
+            (!is_first || other == one).then_some(())?;
             (self.share()? == one).then_some(())?;
             self.are("sub mul add")?;
             count += 1;
@@ -325,12 +350,29 @@ mod tests {
         assert_eq!(is(short), Some(1));
         let turn = line.replacen(
             "pop dup",
-            "3.0 sub exch 4.0 sub dup dup 0.0001 lt exch -0.0001 gt and \
+            "0.0 sub exch 0.0 sub dup dup 0.0001 lt exch -0.0001 gt and \
              { pop 0.0001 } if atan dup",
             1,
         );
         assert_eq!(is(&turn), Some(2));
+        let hard = line.replacen(
+            "{ 0.5 0.5 }",
+            "{ dup 5.0 le { pop 1.0 1.0 } { 0.5 0.5 } ifelse }",
+            1,
+        );
+        assert_eq!(is(&hard), Some(2));
+        let even = "{ pop dup 5.0 le { 1.0 sub 5.0 1.0 sub div 0 index 0.5 exch 0.5 0.5 sub \
+            mul add 2 -1 roll pop } { 0.5 } ifelse }";
+        assert_eq!(is(even), Some(1));
         for (good, from, to) in [
+            (even, "0.5 exch 0.5 0.5 sub", "0.5 exch 0.6 0.5 sub"),
+            (even, "1.0 sub 5.0 1.0 sub", "0.0 sub 5.0 1.0 sub"),
+            (&hard, "dup 5.0 le { pop", "dup 6.0 le { pop"),
+            (&hard, "dup 5.0 le { pop", "dup 4.0 le { pop"),
+            (line, "0.0 le", "-1.0 le"),
+            (line, "0.0 le", "1.0 le"),
+            (&turn, "exch 0.0 sub", "exch 3.0 sub"),
+            (&turn, "dup 0.0 le", "dup -1.0 le"),
             (line, "5.0 0.0 sub div", "5.0 5.0 sub div"),
             (line, "0.0 sub 5.0 0.0 sub", "5.0 sub 5.0 5.0 sub"),
             (line, "0.5 0.5 }", "0.5 }"),
@@ -352,6 +394,21 @@ mod tests {
             assert_ne!(program, good);
             assert_eq!(is(&program), None, "{program}");
         }
+        // A part that is too short for numbers with few digits.
+        let tiny = "0.00000000000000000000000000000000000001";
+        let program = hard
+            .replacen("0.0 le", "-5.0 le", 1)
+            .replace("0.0 sub", "-5.0 sub");
+        assert_eq!(is(&program), None);
+        let thin = line.replacen("5.0 le", &format!("{tiny} le"), 1);
+        let thin = thin.replacen("5.0 0.0 sub", &format!("{tiny} 0.0 sub"), 1);
+        assert_eq!(is(&thin), None);
+        let after = format!(
+            "{{ dup 5.0 le {{ {tiny} sub 5.0 {tiny} sub div 0 index 0.5 exch \
+            0.5 0.5 sub mul add 1 index 0.5 exch 0.5 0.5 sub mul add 3 -1 roll pop }} \
+            {{ 0.5 0.5 }} ifelse }}"
+        );
+        assert_eq!(is(&thin.replacen("{ 0.5 0.5 }", &after, 1)), None);
         for program in [
             "",
             "{ }",

@@ -782,9 +782,9 @@ fn values_that_make_no_sense_are_not_signed() {
         sign("/s sh", gradient, &[function])
     };
     let range = "0 1 0 1 0 1";
-    let line = "{ pop dup 9.0 le { 0.0 sub 9.0 0.0 sub div 0 index 1.0 exch 0.0 1.0 sub mul add \
+    let line = "{ pop dup 0.0 le { pop 1.0 0.0 0.0 } { dup 9.0 le { 0.0 sub 9.0 0.0 sub div 0 index 1.0 exch 0.0 1.0 sub mul add \
                 1 index 0.0 exch 0.0 0.0 sub mul add 2 index 0.0 exch 1.0 0.0 sub mul add \
-                4 -1 roll pop } { 0.0 0.0 1.0 } ifelse }";
+                4 -1 roll pop } { 0.0 0.0 1.0 } ifelse } ifelse }";
     assert!(program(line, range));
     assert!(!program(line, "0 1"));
     assert!(!program(
@@ -834,8 +834,16 @@ fn unusual_looks_can_be_signed() {
         "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>\
          <path d='M0 9h50' stroke='red' stroke-dasharray='{dashes}'/></svg>"
     );
-    let mut looks = vec![json!({ "type": "image", "alt": "x",
-        "src": format!("data:image/svg+xml;base64,{}", base64(drawing.as_bytes())) })];
+    // A gradient that begins again a billion times.
+    let dense = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'>\
+         <linearGradient id='a' gradientUnits='userSpaceOnUse' x2='0.00000005' \
+         spreadMethod='repeat'><stop stop-color='red'/><stop offset='1' stop-color='blue'/>\
+         </linearGradient><path d='M0 0h50v50H0z' fill='url(#a)'/></svg>";
+    let image = |drawing: &str| {
+        json!({ "type": "image", "alt": "x",
+            "src": format!("data:image/svg+xml;base64,{}", base64(drawing.as_bytes())) })
+    };
+    let mut looks = vec![image(&drawing), image(dense)];
     for last in ["90%", "99.99999%", "100%"] {
         for (a, b) in [
             ("red", "blue"),

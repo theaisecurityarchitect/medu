@@ -19,9 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Limits;
-use crate::font::{Font, FontBook, Glyphs};
+use crate::font::{Font, FontBook};
 use crate::frame::{Destination, Frame};
 use crate::geom::Abs;
+use crate::letter;
 use crate::model::{Node, RunningPick};
 use crate::numbering::Numbering;
 use crate::style::Style;
@@ -339,10 +340,8 @@ pub struct Engine<'a> {
     missing: BTreeSet<char>,
     /// The glyphs that were looked at: their fonts and numbers.
     glyphs: std::collections::HashSet<(usize, u16)>,
-    /// How much time is left for that.
-    glyph_time: std::time::Duration,
-    /// How many lines and curves the letters may still have.
-    glyph_strokes: usize,
+    /// How much they may still weigh, in bytes.
+    glyph_weight: usize,
     /// How deep block layout is nested right now.
     pub depth: usize,
     /// The lists of font families that were checked already, by their place.
@@ -426,8 +425,7 @@ impl<'a> Engine<'a> {
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
             glyphs: std::collections::HashSet::new(),
-            glyph_time: std::time::Duration::from_secs(1),
-            glyph_strokes: 20_000_000,
+            glyph_weight: 64 * 1024 * 1024,
             depth: 0,
             balancing: false,
             caption: None,
@@ -934,34 +932,38 @@ impl<'a> Engine<'a> {
     }
 
     /// Looks once at each glyph that is written, and at the one that stands for
-    /// those that are missing, which is always in the file.
+    /// those that are missing, which is always in the file. Each variant of a
+    /// font is written on its own.
     pub fn look_at_glyph(&mut self, font: &Font, id: u16) -> Result<()> {
-        if !self.glyphs.insert((font.base(), id)) {
+        if !self.glyphs.insert((font.id(), id)) {
             return Ok(());
         }
         self.look_at_glyph(font, 0)?;
-        let begun = Instant::now();
-        let found = font.look_at(id);
-        self.glyph_time = self.glyph_time.saturating_sub(begun.elapsed());
         let name = &font.info().family;
-        match found {
-            Glyphs::Broken => {
-                return Err(Error::Font(format!(
-                    "the font \"{name}\" is damaged: its glyph {id} cannot be drawn"
-                )));
-            }
-            Glyphs::Odd => self.warn(format!(
-                "the font \"{name}\" is damaged: programs show one of its letters in different ways, and the PDF cannot be signed"
+        let heavy = || {
+            Error::Limit(format!(
+                "the letters of the font \"{name}\" have too many lines, curves or pixels"
+            ))
+        };
+        let found = letter::look_at(font, id).map_err(|fault| match fault {
+            letter::Fault::Broken => Error::Font(format!(
+                "the font \"{name}\" is damaged: its glyph {id} cannot be drawn"
             )),
-            Glyphs::Fine(strokes) => {
-                self.glyph_strokes = self.glyph_strokes.saturating_sub(strokes);
-            }
+            letter::Fault::Heavy => heavy(),
+        })?;
+        if found.is_odd {
+            self.warn(format!(
+                "the font \"{name}\" is damaged: programs show one of its letters in different ways, and the PDF cannot be signed"
+            ));
         }
-        if self.glyph_strokes == 0 || self.glyph_time.is_zero() {
-            return Err(Error::Limit(format!(
-                "the letters of the font \"{name}\" have too many lines and curves"
-            )));
-        }
+        let left = (
+            self.glyph_weight.checked_sub(found.weight),
+            self.photo_pixels.checked_sub(found.pixels),
+        );
+        let (Some(weight), Some(pixels)) = left else {
+            return Err(heavy());
+        };
+        (self.glyph_weight, self.photo_pixels) = (weight, pixels);
         Ok(())
     }
 

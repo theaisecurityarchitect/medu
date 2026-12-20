@@ -135,16 +135,59 @@ fn a_font_with_a_zero_in_its_name_is_not_taken() {
     assert_eq!(medu::FontBook::empty().add(broken), 0);
 }
 
+/// What happens to a text in a font with just one letter, "A".
+fn with_font(font: &[u8], more: serde_json::Value) -> Result<(), String> {
+    let mut fonts = medu::FontBook::new();
+    assert_eq!(fonts.add(font.to_vec()), 1);
+    let mut text = serde_json::json!(
+        { "type": "paragraph", "font": "Zz Slow", "text": "A" });
+    for (name, value) in more.as_object().expect("an object") {
+        text[name] = value.clone();
+    }
+    let doc = serde_json::json!({ "medu": 1, "content": [text] });
+    let made = medu::render_pdf(&doc.to_string(), &fonts, &medu::Limits::default());
+    made.map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Each letter of this font calls parts that call others, thousands of times.
-/// A PDF would hold all of that written out. The font was made for this test.
+/// A PDF would hold all of that written out. The font was made for this test,
+/// like the next ones.
 #[test]
 fn a_small_font_with_endless_letters_is_refused() {
-    let mut fonts = medu::FontBook::new();
-    assert_eq!(fonts.add(include_bytes!("data/calls.otf").to_vec()), 1);
     let text: String = ('\u{4e00}'..='\u{4f20}').collect();
-    let doc = serde_json::json!({ "medu": 1, "content": [
-        { "type": "paragraph", "font": "Zz Slow", "text": text }] });
-    let made = medu::render_pdf(&doc.to_string(), &fonts, &medu::Limits::default());
-    let error = made.unwrap_err().to_string();
+    let text = serde_json::json!({ "text": text });
+    let error = with_font(include_bytes!("data/calls.otf"), text).unwrap_err();
     assert!(error.contains("too many lines"), "{error}");
+}
+
+/// Letters made of letters that are made of others, a letter whose layers
+/// hold each other twice, many times, and pictures that are much larger than
+/// their files, or their colour profiles.
+#[test]
+fn small_fonts_that_become_large_are_refused() {
+    let fonts: [&[u8]; 3] = [
+        include_bytes!("data/parts.ttf"),
+        include_bytes!("data/layers.ttf"),
+        include_bytes!("data/picture.ttf"),
+    ];
+    for font in fonts {
+        let error = with_font(font, serde_json::json!({})).unwrap_err();
+        assert!(error.contains("too many lines"), "{error}");
+    }
+}
+
+/// A coloured letter without an outline, and one with a colour that the font
+/// does not have. The library that writes PDF files stops the program at both.
+#[test]
+fn broken_coloured_letters_are_refused() {
+    let fonts: [&[u8]; 2] = [
+        include_bytes!("data/bare.ttf"),
+        include_bytes!("data/hue.ttf"),
+    ];
+    for font in fonts {
+        let error = with_font(font, serde_json::json!({})).unwrap_err();
+        assert!(error.contains("cannot be drawn"), "{error}");
+    }
+    let good = include_bytes!("data/colored.ttf");
+    assert_eq!(with_font(good, serde_json::json!({})), Ok(()));
 }

@@ -1779,6 +1779,7 @@ impl Prepared {
                 if let Some(anchor) = anchor.cloned()
                     && let Some((id, adv)) = engine.hyphen(&anchor.font, style.size)
                 {
+                    engine.look_at_glyph(&anchor.font, id)?;
                     let g = SGlyph {
                         font: anchor.font.clone(),
                         id,
@@ -1827,6 +1828,7 @@ impl Prepared {
                     ..before.clone()
                 });
             if let Some(hyphen) = hyphen {
+                engine.look_at_glyph(&hyphen.font, hyphen.id)?;
                 items.insert(
                     0,
                     LItem::Text {

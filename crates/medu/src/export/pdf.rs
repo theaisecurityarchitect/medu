@@ -1,6 +1,6 @@
 //! Writes frames as PDF. The file format itself is the work of `krilla`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use krilla::action::{Action, LinkAction};
@@ -32,6 +32,7 @@ use crate::geom::{Color, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::invoice::EInvoice;
 use crate::layout::pages::{Layout, anchor_positions};
 use crate::layout::unseen::Around;
+use crate::letter::{self, Letter};
 use crate::model::Info;
 use crate::paint::{Gradient, GradientShape, Paint, Pattern, Placed, PlacedKind, Spread, Tile};
 
@@ -67,17 +68,44 @@ fn color_of(color: Color) -> (krilla::paint::Paint, NormalizedF32) {
 }
 
 fn stops_of(stops: &[(f64, Color)]) -> Vec<Stop> {
+    let mut last = 0.0;
     stops
         .iter()
         .map(|(at, color)| {
             let (color, opacity) = solid_of(*color);
+            // Programs could not tell places so close to each other apart.
+            if !(0.0..2e-6).contains(&(*at - last)) {
+                last = if (1.0 - *at).abs() < 2e-6 { 1.0 } else { *at };
+            }
+            let at = last;
             Stop {
-                offset: NormalizedF32::new(*at as f32).unwrap_or(NormalizedF32::ZERO),
+                offset: NormalizedF32::new(at as f32).unwrap_or(NormalizedF32::ZERO),
                 color,
                 opacity,
             }
         })
         .collect()
+}
+
+/// The colour that a gradient has on average.
+fn average(stops: &[(f64, Color)]) -> Color {
+    let mut sum = [0.0; 4];
+    let mut whole = 0.0;
+    for two in stops.windows(2) {
+        let share = two[1].0 - two[0].0;
+        let (a, b) = (two[0].1.to_rgba(), two[1].1.to_rgba());
+        for (i, sum) in sum.iter_mut().enumerate() {
+            *sum += share * f64::from(a[i] + b[i]) / 2.0;
+        }
+        whole += share;
+    }
+    match stops.first() {
+        Some(first) if whole < 1e-9 => first.1,
+        _ => {
+            let [r, g, b, a] = sum.map(|v| (v / whole).clamp(0.0, 1.0) as f32);
+            Color::Rgb(r, g, b, a)
+        }
+    }
 }
 
 fn least(v: &[f64]) -> f64 {
@@ -326,6 +354,13 @@ struct Exporter {
     /// is kept here so that no other can get the same one.
     drawings: HashMap<usize, (Arc<Frame>, krilla::graphic::Graphic)>,
     fonts: HashMap<usize, krilla::text::Font>,
+    /// What the glyphs weigh, by font and number.
+    letters: HashMap<(usize, u16), Letter>,
+    /// The coloured glyphs that were written, with the colour of the text.
+    colored: HashSet<(usize, u16, [u32; 4])>,
+    /// How much may still be written for glyphs that are written more than
+    /// once, in bytes.
+    letter_weight: usize,
     /// Pictures by the address of their data, so that one file is embedded once.
     images: HashMap<(usize, bool), krilla::image::Image>,
     anchors: HashMap<Arc<str>, (usize, Point)>,
@@ -406,15 +441,20 @@ impl Exporter {
                 spread: s,
             } => {
                 let d = *to - *from;
-                let written = corners
-                    .map(|c| {
-                        c.map(|p| {
-                            ((p - *from).x * d.x + (p - *from).y * d.y) / (d.x * d.x + d.y * d.y)
-                        })
-                    })
-                    .and_then(|t| repeated(stops, *s, least(&t), most(&t), false));
+                let places = corners.map(|c| {
+                    c.map(|p| ((p - *from).x * d.x + (p - *from).y * d.y) / (d.x * d.x + d.y * d.y))
+                });
+                let written = places.and_then(|t| repeated(stops, *s, least(&t), most(&t), false));
+                // So many turns are one colour to the eye, and more than
+                // programs can count.
+                let is_fine = |t: [f64; 4]| t.iter().any(|t| t.is_nan() || t.abs() > 1e6);
                 let (first, last, stops, method) = match written {
                     Some((first, last, stops)) => (first, last, stops, SpreadMethod::Pad),
+                    None if *s != Spread::Pad && places.is_some_and(is_fine) => {
+                        let one = average(stops);
+                        let both = stops_of(&[(0.0, one), (1.0, one)]);
+                        (0.0, 1.0, both, SpreadMethod::Pad)
+                    }
                     None => (0.0, 1.0, stops_of(stops), spread(s)),
                 };
                 let at = |t: f64| *from + Point::new(d.x * t, d.y * t);
@@ -697,6 +737,42 @@ impl Exporter {
         Ok(kf)
     }
 
+    /// Counts the glyphs that are written more than once: as outlines for a
+    /// line around them that is see-through or a pattern, and coloured ones for each
+    /// colour of a text.
+    fn weigh(&mut self, run: &TextRun) -> Result<(), PdfError> {
+        let is_plain =
+            |p: &Paint| !p.is_see_through() && !matches!(p, Paint::Pattern(..) | Paint::Tile(..));
+        let line = run.stroke.as_ref().filter(|s| s.thickness > 0.0);
+        let is_outline = line.is_some_and(|s| !is_plain(&s.paint) || !is_plain(&run.fill));
+        for glyph in &run.glyphs {
+            let key = (run.font.id(), glyph.id);
+            let found = *self.letters.entry(key).or_insert_with(|| {
+                letter::look_at(&run.font, glyph.id).unwrap_or(Letter {
+                    weight: letter::MAX_WEIGHT,
+                    ..Letter::default()
+                })
+            });
+            let is_new = found.is_colored && {
+                let color = match &run.fill {
+                    Paint::Solid(c) => c.to_rgba().map(f32::to_bits),
+                    _ => [0; 4],
+                };
+                self.colored.insert((key.0, key.1, color))
+            };
+            if is_new || is_outline {
+                let left = self.letter_weight.checked_sub(found.weight);
+                self.letter_weight = left.ok_or_else(|| {
+                    PdfError(format!(
+                        "the letters of the font \"{}\" are drawn too often as outlines",
+                        run.font.info().family
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn text(
         &mut self,
         surface: &mut Surface,
@@ -708,6 +784,7 @@ impl Exporter {
         self.structure
             .text(surface, place, run.link, &run.lang, &run.text);
         let font = self.font(&run.font)?;
+        self.weigh(run)?;
         let size = run.size;
         let glyphs: Vec<KrillaGlyph> = run
             .glyphs
@@ -1490,6 +1567,9 @@ pub fn export_pdf(
         in_drawings: 0,
         drawings: HashMap::new(),
         fonts: HashMap::new(),
+        letters: HashMap::new(),
+        colored: HashSet::new(),
+        letter_weight: 256 * 1024 * 1024,
         images: HashMap::new(),
         anchors: anchor_positions(&layout.pages),
         links: Vec::new(),

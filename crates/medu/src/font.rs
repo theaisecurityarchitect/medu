@@ -1,6 +1,5 @@
 //! Fonts: loading, the facts layout needs about them, and choosing one.
 
-use read_fonts::types::Fixed;
 use std::fmt;
 use std::sync::Arc;
 
@@ -460,88 +459,6 @@ fn measure(face: &harfrust::Font) -> Option<FontMetrics> {
         strikethrough,
         overline: (cap_height + 0.1, underline.1),
     })
-}
-
-/// How a glyph is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Glyphs {
-    /// It can be drawn with so many steps.
-    Fine(usize),
-    /// Programs show it in their own ways.
-    Odd,
-    /// It cannot be drawn.
-    Broken,
-}
-
-/// Counts what draws a glyph.
-#[derive(Default)]
-struct Strokes(usize);
-
-impl read_fonts::ps::charstring::CommandSink for Strokes {
-    fn move_to(&mut self, _: Fixed, _: Fixed) {
-        self.0 += 1;
-    }
-    fn line_to(&mut self, _: Fixed, _: Fixed) {
-        self.0 += 1;
-    }
-    fn curve_to(&mut self, _: Fixed, _: Fixed, _: Fixed, _: Fixed, _: Fixed, _: Fixed) {
-        self.0 += 1;
-    }
-    fn close(&mut self) {}
-    fn hstem(&mut self, _: Fixed, _: Fixed) {
-        self.0 += 1;
-    }
-    fn vstem(&mut self, _: Fixed, _: Fixed) {
-        self.0 += 1;
-    }
-    fn hint_mask(&mut self, _: &[u8]) {
-        self.0 += 1;
-    }
-    fn counter_mask(&mut self, _: &[u8]) {
-        self.0 += 1;
-    }
-}
-
-impl Font {
-    /// Looks at a glyph before it is written. A PDF holds it with all that it
-    /// calls written out, so that a few bytes can become many.
-    pub(crate) fn look_at(&self, id: u16) -> Glyphs {
-        use read_fonts::ps::cff::CffFontRef;
-        use read_fonts::{FontRef, TableProvider, types::GlyphId, types::Tag};
-        let id = GlyphId::new(u32::from(id));
-        let Ok(font) = FontRef::from_index((**self.data()).as_ref(), self.index()) else {
-            return Glyphs::Broken;
-        };
-        let mut strokes = Strokes::default();
-        for name in [b"CFF ", b"CFF2"] {
-            let Some(data) = font.table_data(Tag::new(name)) else {
-                continue;
-            };
-            let outlines = if name == b"CFF2" {
-                CffFontRef::new_cff2(data.as_bytes(), None)
-            } else {
-                CffFontRef::new_cff(data.as_bytes(), 0, None)
-            };
-            let drawn = outlines.and_then(|font| {
-                let part = font.subfont(font.subfont_index(id).unwrap_or(0), &[])?;
-                font.evaluate_charstring(&part, id, &[], &mut strokes)
-            });
-            if drawn.is_err() {
-                return Glyphs::Broken;
-            }
-        }
-        if let (Ok(loca), Ok(glyf)) = (font.loca(None), font.glyf())
-            && loca.get_glyf(id, &glyf).is_err()
-        {
-            return Glyphs::Odd;
-        }
-        // Wider ones would be written with a width below zero.
-        let width = font.hmtx().ok().and_then(|all| all.advance(id));
-        if width.is_none_or(|w| w > i16::MAX as u16) {
-            return Glyphs::Odd;
-        }
-        Glyphs::Fine(strokes.0)
-    }
 }
 
 /// Whether the name that a font gets in a PDF can stand there. A PDF may not
