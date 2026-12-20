@@ -1,4 +1,5 @@
-//! Charts: numbers as columns, bars, lines, areas, slices and dots.
+//! Charts: numbers as columns, bars, lines, areas, slices and dots, how often
+//! values occur, and how they spread.
 //!
 //! The marks carry the data and everything else stays quiet: thin bars that
 //! grow from zero, hairlines behind them, text in text colours, and a legend
@@ -16,6 +17,7 @@ use crate::frame::{
 use crate::geom::{Abs, Color, Corners, LineCap, LineJoin, Point, Size, Stroke, Transform};
 use crate::model::{Chart, ChartKind, LegendPlace, Node, ValueFormat};
 use crate::paint::Paint;
+use crate::spread::{Bins, Spread};
 use crate::style::Style;
 
 /// Colours for series, in an order in which neighbours stay apart for people
@@ -543,6 +545,15 @@ fn legend(p: &mut Painter, chart: &Chart, width: Abs, column: bool) -> Result<Fr
     Ok(out)
 }
 
+/// The ranges, if it is a histogram.
+fn ranges(chart: &Chart) -> Option<Bins> {
+    if chart.kind == ChartKind::Histogram {
+        chart.ranges()
+    } else {
+        None
+    }
+}
+
 /// The lowest and highest place that marks reach.
 fn extent(chart: &Chart) -> (f64, f64) {
     let mut all = (f64::INFINITY, f64::NEG_INFINITY);
@@ -561,8 +572,15 @@ fn extent(chart: &Chart) -> (f64, f64) {
             see(up);
             see(down);
         }
+    } else if let Some(ranges) = ranges(chart) {
+        see(0.0);
+        see(ranges.counts.iter().copied().max().unwrap_or(0) as f64);
     } else {
-        for v in chart.series.iter().flat_map(|s| &s.values).flatten() {
+        let samples = chart.series.iter().flat_map(|s| s.samples.iter().flatten());
+        for v in (chart.series.iter().flat_map(|s| &s.values))
+            .chain(samples)
+            .flatten()
+        {
             see(*v);
         }
     }
@@ -633,10 +651,11 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
     let quiet = p.quiet.clone();
     let lying = chart.kind == ChartKind::Bar;
     let scatter = chart.kind == ChartKind::Scatter;
+    let bins = ranges(chart);
     let from_zero = chart.stacked
         || matches!(
             chart.kind,
-            ChartKind::Column | ChartKind::Bar | ChartKind::Area
+            ChartKind::Column | ChartKind::Bar | ChartKind::Area | ChartKind::Histogram
         );
     let gap = size * 0.5;
 
@@ -662,18 +681,24 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
     };
 
     let count = |length: Abs, each: Abs| (length / each).floor();
-    let value_format = chart
-        .value_axis
-        .format
-        .clone()
-        .unwrap_or_else(|| p.format.clone());
-    let label_format = chart.label_axis.format.clone().unwrap_or_default();
+    let (mut value_format, mut label_format) = (p.format.clone(), ValueFormat::Auto);
+    if bins.is_some() {
+        // One axis counts, the other has what was measured.
+        std::mem::swap(&mut value_format, &mut label_format);
+        p.format = ValueFormat::Auto;
+    }
+    let value_format = chart.value_axis.format.clone().unwrap_or(value_format);
+    let label_format = chart.label_axis.format.clone().unwrap_or(label_format);
     let row = size * 1.2;
-    let (scale, across, left, right);
+    let (mut scale, across, left, right);
     // Numbers at the tips of columns and bars, and what they need beyond the
     // lowest mark.
-    let tips =
-        p.show_values && !chart.stacked && matches!(chart.kind, ChartKind::Column | ChartKind::Bar);
+    let tips = p.show_values
+        && !chart.stacked
+        && matches!(
+            chart.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Histogram
+        );
     let mut aside = 0.0;
     let mut name_frames = Vec::new();
     let mut tick_frames = Vec::new();
@@ -731,6 +756,12 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
             from_zero,
             count(room, size * 2.2),
         );
+        if bins.is_some() && chart.value_axis.step.is_none() && scale.step.fract() != 0.0 {
+            // There is no half of a value.
+            let mut axis = chart.value_axis.clone();
+            axis.step = Some(if scale.step < 1.0 { 1.0 } else { 5.0 });
+            scale = Scale::new(&axis, extent(chart), true, 1.0);
+        }
         let lowest = extent(chart).0;
         if tips && lowest < 0.0 {
             let below = scale.at(lowest).max(0.0) * room.max(1.0);
@@ -742,7 +773,29 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
             tick_frames.push(p.text(&text, &quiet)?);
         }
         let numbers = tick_frames.iter().map(|f| f.size.w).fold(0.0, f64::max) + gap;
-        if scatter {
+        if let Some(bins) = &bins {
+            let s = bin_scale(bins);
+            // As many of their ends as there is room for.
+            let shift = if bins.single { 0.5 } else { 0.0 };
+            for t in &s.ticks {
+                let text = written(&p.locale, &label_format, *t - shift, Some(s.step));
+                name_frames.push(p.text(&text, &quiet)?);
+            }
+            let widest = name_frames.iter().map(|f| f.size.w).fold(0.0, f64::max);
+            let each = (area.w - numbers - widest / 2.0).max(1.0) / bins.counts.len() as f64;
+            let every = ((widest + size * 0.8) / each).ceil().max(1.0) as usize;
+            for (i, name) in name_frames.iter_mut().enumerate() {
+                if !i.is_multiple_of(every) {
+                    *name = Frame::default();
+                }
+            }
+            let half = |f: Option<&Frame>| f.map_or(0.0, |f| f.size.w / 2.0);
+            let inner = shift * each;
+            left = numbers.max(half(name_frames.first()) - inner);
+            right = (half(name_frames.last()) - inner).max(0.0);
+            across = Some(s);
+            bottom += row;
+        } else if scatter {
             let mut ends = (f64::INFINITY, f64::NEG_INFINITY);
             for point in chart.series.iter().flat_map(|s| &s.points) {
                 let x = point.first().copied().unwrap_or(0.0);
@@ -775,7 +828,7 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
     let plot_w = (area.w - left - right).max(1.0);
     let places = chart.labels.len().max(1) as f64;
     let mut level = None;
-    if !lying && !scatter {
+    if !lying && across.is_none() {
         let (names, h) = names(p, chart, plot_w / places, area.h * 0.4)?;
         // Long names leave more than half of the height to the data.
         bottom += h.min(area.h * 0.4) + gap;
@@ -888,7 +941,10 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
         let y = y_of(zero, &scale);
         (Point::new(plot.x, y), Point::new(plot.x + plot.w, y))
     };
-    let grown = matches!(chart.kind, ChartKind::Column | ChartKind::Bar);
+    let grown = matches!(
+        chart.kind,
+        ChartKind::Column | ChartKind::Bar | ChartKind::Histogram
+    );
     if !grown {
         p.rule(a, b, 0xa8, 0.75)?;
     }
@@ -926,7 +982,11 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
     }
     let whole = p.out.size;
     let outer = std::mem::replace(&mut p.out, Frame::new(whole));
-    if let Some(s) = &across {
+    if let Some(bins) = &bins {
+        counted(p, chart, bins, plot, &scale)?;
+    } else if chart.kind == ChartKind::BoxPlot {
+        boxes(p, chart, plot, &scale)?;
+    } else if let Some(s) = &across {
         for (i, series) in chart.series.iter().enumerate() {
             let paint = colour(chart, i);
             for point in &series.points {
@@ -969,6 +1029,144 @@ fn plot(p: &mut Painter, chart: &Chart, area: Area) -> Result<()> {
 
     if grown {
         p.rule(a, b, 0xa8, 0.75)?;
+    }
+    Ok(())
+}
+
+/// The axis of what was measured, with a place for a number at each end of a
+/// range, or in the middle of those that hold a single number.
+fn bin_scale(bins: &Bins) -> Scale {
+    let (min, max) = match bins.edges[..] {
+        [min, .., max] => (min, max),
+        _ => (0.0, 1.0),
+    };
+    let mut ticks = bins.edges.clone();
+    if bins.single {
+        ticks.pop();
+        for t in &mut ticks {
+            *t += 0.5;
+        }
+    }
+    Scale {
+        min,
+        max,
+        step: (max - min) / bins.counts.len().max(1) as f64,
+        ticks,
+    }
+}
+
+/// The columns of a histogram. They stand side by side, since the ranges do.
+fn counted(p: &mut Painter, chart: &Chart, bins: &Bins, plot: Area, scale: &Scale) -> Result<()> {
+    let paint = colour(chart, 0);
+    let slot = plot.w / bins.counts.len().max(1) as f64;
+    let gap = (GAP * 0.6).min(slot * 0.1);
+    for (i, count) in bins.counts.iter().enumerate() {
+        let top = scale.at(*count as f64).clamp(0.0, 2.0) * plot.h;
+        let bar = Size::new(slot - gap, top);
+        let at = Point::new(plot.x + slot * i as f64 + gap / 2.0, plot.y + plot.h - top);
+        if *count > 0 && top > 0.0 {
+            let r = (bar.w * 0.1).min(2.0);
+            let radius = Corners {
+                top_left: r,
+                top_right: r,
+                bottom_left: 0.0,
+                bottom_right: 0.0,
+            };
+            p.fill(at, rounded_rect_path(bar, radius), paint.clone())?;
+        }
+        if p.show_values && *count > 0 {
+            let label = p.value(*count as f64)?;
+            let Size { w, h } = label.size;
+            if w <= slot + 1.0 {
+                let y = at.y - h - p.style.size * 0.3;
+                p.out
+                    .push_frame(Point::new(at.x + (bar.w - w) / 2.0, y), label);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Boxes around the middle half of the values, with lines to the others.
+fn boxes(p: &mut Painter, chart: &Chart, plot: Area, scale: &Scale) -> Result<()> {
+    let slot = plot.w / chart.labels.len().max(1) as f64;
+    let beside = chart.series.len().max(1) as f64;
+    let gap = (GAP * 3.0).min(slot * 0.06);
+    let thick = ((slot * 0.64 - gap * (beside - 1.0)) / beside)
+        .min(THICKEST * 1.25)
+        .max(slot * 0.02);
+    let group = thick * beside + gap * (beside - 1.0);
+    let y_of = |v: f64| plot.y + plot.h * (1.0 - scale.at(v).clamp(-50.0, 50.0));
+    for i in 0..chart.labels.len() {
+        for (k, series) in chart.series.iter().enumerate() {
+            let Some(values) = series.samples.get(i) else {
+                continue;
+            };
+            let paint = colour(chart, k);
+            let left = plot.x + slot * (i as f64 + 0.5) - group / 2.0 + k as f64 * (thick + gap);
+            let middle = left + thick / 2.0;
+            let radius = (thick * 0.12).clamp(0.8, 2.2);
+            let Some(s) = Spread::of(values) else {
+                // Too few to say how they spread: they are shown themselves.
+                for v in values.iter().flatten() {
+                    p.dot(Point::new(middle, y_of(*v)), radius, &paint)?;
+                }
+                continue;
+            };
+            let line = |p: &mut Painter, (x0, v0): (Abs, f64), (x1, v1): (Abs, f64), thickness| {
+                let (from, to) = (Point::new(x0, y_of(v0)), Point::new(x1, y_of(v1)));
+                let stroke = Stroke {
+                    paint: paint.clone(),
+                    thickness,
+                    ..Stroke::default()
+                };
+                let way = Point::new(to.x - from.x, to.y - from.y);
+                p.shape(from, Shape::line(way, stroke))
+            };
+            let [first, median, third] = s.quarters;
+            for (end, side) in [(s.low, first), (s.high, third)] {
+                if end != side {
+                    line(p, (middle, side), (middle, end), 1.0)?;
+                    let cap = thick * 0.2;
+                    line(p, (middle - cap, end), (middle + cap, end), 1.0)?;
+                }
+            }
+            let high = y_of(first) - y_of(third);
+            let fill = matches!(paint, Paint::Solid(_)).then(|| wash(&paint, false));
+            p.shape(
+                Point::new(left, y_of(third)),
+                Shape {
+                    path: rect_path(Size::new(thick, high)),
+                    fill,
+                    even_odd: false,
+                    stroke: Some(Stroke {
+                        paint: paint.clone(),
+                        thickness: 1.0,
+                        join: LineJoin::Round,
+                        ..Stroke::default()
+                    }),
+                },
+            )?;
+            line(p, (left, median), (left + thick, median), 2.2)?;
+            for v in &s.outside {
+                p.dot(Point::new(middle, y_of(*v)), radius, &paint)?;
+            }
+            if p.show_values {
+                // The median stands beside its line, where nothing else is.
+                let label = p.value(median)?;
+                let pad = p.style.size * 0.3;
+                let free = slot - thick;
+                let room = match i + 1 < chart.labels.len() {
+                    _ if beside > 1.0 => 0.0,
+                    true => free,
+                    false => free / 2.0,
+                };
+                if label.size.w + pad <= room {
+                    let y = y_of(median) - label.size.h / 2.0;
+                    p.out.push_frame(Point::new(left + thick + pad, y), label);
+                }
+            }
+        }
     }
     Ok(())
 }

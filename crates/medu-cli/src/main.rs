@@ -11,7 +11,7 @@ Usage:
   medu render <input.json> -o <output.pdf, .svg, .png or .html> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
               [--separator <sign or tab>] [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--font <file>]... [--json]
               [--format <pdf, svg, png or html>] [--pages <1,3-5>] [--ppi <number>] [--transparent]
-  medu check  <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
+  medu check  <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]... [--font <file>]... [--file [name=]<file>]... [--json]
   medu expand <input.json> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu invoice <input.json> -o <invoice.xml> [--theme <theme.json>] [--data <data.json>]... [--csv <name>=<table.csv>]...
   medu sign <input.pdf> -o <output.pdf> --key <key.pem> --certificates <chain.pem> [--field <name>]
@@ -1009,20 +1009,23 @@ fn run() -> Result<ExitCode, String> {
                 });
             }
             if args.command == "check" {
-                let files = load_files(&args.files)?;
-                return Ok(match medu::parse_with_data(&text, data.as_ref(), &limits) {
-                    Ok(doc) => {
-                        let warnings = medu::check_literature(&doc, &files, &limits);
+                let (fonts, files) = (load_fonts(&args.fonts)?, load_files(&args.files)?);
+                let input = medu::Input {
+                    json: &text,
+                    data: data.as_ref(),
+                    fonts: &fonts,
+                    files: &files,
+                    limits: &limits,
+                };
+                return Ok(match medu::check(&input) {
+                    Ok(seen) => {
                         if args.json {
-                            println!(
-                                "{}",
-                                safe_json(
-                                    &serde_json::json!({ "ok": true, "warnings": warnings })
-                                        .to_string()
-                                )
-                            );
+                            let about = serde_json::json!({
+                                "ok": true, "pages": seen.pages, "warnings": seen.warnings
+                            });
+                            println!("{}", safe_json(&about.to_string()));
                         } else {
-                            for w in &warnings {
+                            for w in &seen.warnings {
                                 eprintln!("warning: {}", shown(w));
                             }
                         }

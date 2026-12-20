@@ -662,8 +662,8 @@ the `series` gives one number for each label, or `null` where there is none.
 ```
 
 - `kind`: `column`, `bar` (lying, good for long names), `line`, `area`, `pie`,
-  `donut` or `scatter`. A scatter chart has no labels; its series hold
-  `points`, each as `[x, y]`. A pie takes one series.
+  `donut`, `scatter`, `histogram` or `box-plot`. A scatter chart has no labels;
+  its series hold `points`, each as `[x, y]`. A pie takes one series.
 - `stacked` puts columns, bars or areas on each other.
 - `value-axis` and `label-axis` take a `title`, `grid`, and where there are
   numbers `min`, `max`, `step` and a `format` of their own. Columns, bars and
@@ -679,7 +679,45 @@ the `series` gives one number for each label, or `null` where there is none.
   are eight, in an order that people who do not see all colours can follow;
   with more series or slices, combine the small ones.
 - `alt` describes the chart for those who cannot see it. Without one, all its
-  numbers are the description.
+  numbers are the description; of a histogram how many values each range has,
+  and of a box the ends and quarters.
+
+Two kinds take values as they were measured, in any order, and work out the
+rest; `null` is passed over:
+
+```json
+{
+  "medu": 1,
+  "content": [
+    { "type": "chart", "kind": "histogram", "height": "4cm", "bin_width": 10,
+      "series": [{ "name": "Colleagues", "values": [23, 31, 34, 35, 38, 41, 42, 42, 47, 58] }],
+      "label_axis": { "title": "Age" } },
+    { "type": "chart", "kind": "box-plot", "height": "5cm",
+      "labels": ["Line A", "Line B"],
+      "series": [{ "name": "Weight", "samples": [
+        [101.2, 99.8, 100.4, 102.0, 100.9, 107.5],
+        [98.1, 99.0, 97.6, 98.8, 98.3, 98.4]
+      ] }],
+      "value_axis": { "title": "Grams" } }
+  ]
+}
+```
+
+- A `histogram` sorts the `values` of one series into ranges and shows how many
+  fall into each. `bins` says how many ranges there are, up to 100, or
+  `bin_width` how wide each is; without them it chooses some that suit the
+  values, with round ends. A value at an end belongs to the range that begins
+  there, and only the last range keeps both of its ends. Where each range is one
+  whole number, it stands below the middle. `format` is for what was measured,
+  that of `value_axis` for how many there are.
+- A `box-plot` shows how the values of each label spread. `samples` has one list
+  for each label and takes the place of `values`. The box is the middle half of
+  them, the thick line the median, and the thin lines reach to the last values
+  within one and a half times the length of the box; what lies beyond is a dot
+  of its own. Quarters are counted as `QUARTILE.EXC` does in spreadsheets. Fewer
+  than five values say nothing about that and are shown as dots. The axis begins
+  near the values, not at zero, unless zero is near. `show_values` writes the
+  median beside the box if there is one series.
 
 ## Diagrams
 
@@ -1852,14 +1890,16 @@ tell, the fix:
 /content/1/color: "blu" is not a colour; did you mean "blue"? ...
 ```
 
-`medu check --json` and `Error::to_json` give the same as data.
+`medu check` sets the document as `medu render` would and says what is wrong,
+but writes nothing; it needs the same files, data and fonts. `--json` and
+`Error::to_json` give the same as data.
 
 A document that worked may still bring warnings, for things that are probably
 not as meant: a label that does not exist, a word wider than its column, or
 text that is in the file but cannot be seen on the page, because it stands
 outside of it, is cut off, see-through, smaller than one point or in the colour
-of what is behind it. Look at them before the document goes out; `medu render --json`
-gives them as data.
+of what is behind it. Look at them before the document goes out; `medu check --json`
+and `medu render --json` give them as data.
 
 ## Limits
 

@@ -39,6 +39,7 @@ pub(crate) mod profile;
 pub mod quotes;
 #[cfg(feature = "signatures")]
 pub mod sign;
+mod spread;
 pub mod style;
 pub mod templates;
 pub mod theme;
@@ -503,7 +504,16 @@ fn render_here(input: &Input) -> Result<Rendered, Error> {
     render_document_here(&doc, input.fonts, input.files, input.limits)
 }
 
-/// What is known about a document whose pages became pictures.
+/// Sets a document as [`render`] does and tells what that says, without
+/// keeping the PDF.
+pub fn check(input: &Input) -> Result<RenderedPages, Error> {
+    render(input).map(|made| RenderedPages {
+        pages: made.pages,
+        warnings: made.warnings,
+    })
+}
+
+/// What is known about a document whose pages were set, but not as a PDF.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedPages {
     /// The number of pages of the whole document.

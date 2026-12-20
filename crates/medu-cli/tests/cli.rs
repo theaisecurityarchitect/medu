@@ -145,6 +145,22 @@ fn check_accepts_a_valid_document() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// What only shows once the pages are set is told as well.
+#[test]
+fn check_gives_the_warnings_of_the_pages() {
+    let doc = r#"{"medu":1,"content":[{"type":"paragraph","text":"hidden","color":"white"},["See ",{"type":"ref","to":"x"}]]}"#;
+    let input = write("warned.json", doc);
+    let out = medu(&["check", &input, "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let seen: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let output = scratch("warned.pdf");
+    let made = medu(&["render", &input, "-o", &output.to_string_lossy(), "--json"]);
+    let made: serde_json::Value = serde_json::from_slice(&made.stdout).expect("json");
+    assert_eq!(seen, made);
+    assert_eq!(seen["pages"], 1);
+    assert_eq!(seen["warnings"].as_array().map(Vec::len), Some(2));
+}
+
 #[test]
 fn invalid_documents_write_nothing() {
     let input = write("bad2.json", r#"{"medu":1,"content":[{"type":"nope"}]}"#);

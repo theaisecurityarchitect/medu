@@ -108,5 +108,5 @@ compared page by page with Typst's output where Typst has it, and is documented.
 - [ ] Large and deeply nested documents: less time and less memory
 - [x] Form fields that stand turned; a picture in a signature
 - [x] All pages of a PDF, or some of them, shown one after the other
-- [ ] Charts: histogram and box plot
-- [ ] `medu check` gives the warnings of the layout too
+- [x] Charts: histogram and box plot
+- [x] `medu check` gives the warnings of the layout too

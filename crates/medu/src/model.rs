@@ -1977,7 +1977,7 @@ keyword! {
 
 keyword! {
     /// The form of a chart.
-    pub enum ChartKind { Column = "column", Bar = "bar", Line = "line", Area = "area", Pie = "pie", Donut = "donut", Scatter = "scatter" }
+    pub enum ChartKind { Column = "column", Bar = "bar", Line = "line", Area = "area", Pie = "pie", Donut = "donut", Scatter = "scatter", Histogram = "histogram", BoxPlot = "box-plot" }
 }
 
 impl ChartKind {
@@ -2051,8 +2051,10 @@ object! {
     pub struct ChartSeries {
         /// What they are called in the legend.
         pub name: String,
-        /// One number for each of the labels; null where there is none.
+        /// One number for each of the labels; null where there is none. For "histogram" all that was measured, in any order.
         pub values: Vec<Option<f64>>,
+        /// For "box-plot": all that was measured, one list of numbers for each of the labels.
+        pub samples: Vec<Vec<Option<f64>>>,
         /// For "scatter": the dots, each as [x, y].
         pub points: Vec<Vec<f64>>,
         /// The colour. By default one that is easy to tell from its neighbours.
@@ -2081,17 +2083,21 @@ object! {
 object! {
     /// A chart of numbers.
     pub struct Chart {
-        /// The form: "column", "bar", "line", "area", "pie", "donut" or "scatter".
+        /// The form: "column", "bar", "line", "area", "pie", "donut", "scatter", "histogram" (how often values occur) or "box-plot" (how values spread).
         pub kind: ChartKind,
         /// What the numbers belong to: months, products, parts. All series share them.
         pub labels: Vec<String>,
         /// The numbers.
         pub series: Vec<ChartSeries>,
+        /// For "histogram": how many ranges the values are sorted into, 1 to 100. By default as many as suit them.
+        pub bins: Option<u32>,
+        /// For "histogram": how wide each range is, instead of `bins`.
+        pub bin_width: Option<f64>,
         /// Whether columns, bars or areas of several series stand on each other.
         pub stacked: bool,
         /// The axis of the numbers.
         pub value_axis: ChartAxis,
-        /// The axis of the labels; for "scatter" that of the first number of each dot.
+        /// The axis of the labels; for "scatter" that of the first number of each dot, for "histogram" that of what was measured.
         pub label_axis: ChartAxis,
         /// Where the names of the series stand. By default there is a legend as soon as there is more than one.
         pub legend: LegendPlace,
@@ -2121,19 +2127,26 @@ impl Chart {
         /// Larger numbers are no longer exact.
         const LARGEST: f64 = 1e15;
         let scatter = self.kind == ChartKind::Scatter;
+        let (histogram, boxes) = (
+            self.kind == ChartKind::Histogram,
+            self.kind == ChartKind::BoxPlot,
+        );
         if self.series.is_empty() {
             return Err((
                 "series",
                 "a chart needs at least one series of numbers".into(),
             ));
         }
-        if self.labels.is_empty() && !scatter {
+        if self.labels.is_empty() && !scatter && !histogram {
             return Err(("labels", "a chart needs labels, one for each value".into()));
         }
         let marks: usize = self
             .series
             .iter()
-            .map(|s| s.values.len().max(s.points.len()))
+            .map(|s| {
+                let samples: usize = s.samples.iter().map(Vec::len).sum();
+                s.values.len().max(s.points.len()).max(samples)
+            })
             .sum();
         if marks > 20_000 || self.labels.len() > 5000 || self.series.len() > 50 {
             return Err((
@@ -2143,7 +2156,32 @@ impl Chart {
         }
         for s in &self.series {
             let name = s.name.chars().take(40).collect::<String>();
-            if scatter {
+            if !boxes && !s.samples.is_empty() {
+                return Err((
+                    "series",
+                    format!("\"{name}\": \"samples\" are for a \"box-plot\""),
+                ));
+            }
+            if boxes {
+                if !s.values.is_empty() || !s.points.is_empty() {
+                    return Err((
+                        "series",
+                        format!(
+                            "\"{name}\": a box plot takes \"samples\", one list of numbers for each label"
+                        ),
+                    ));
+                }
+                if s.samples.len() != self.labels.len() {
+                    return Err((
+                        "series",
+                        format!(
+                            "\"{name}\" has {} lists in \"samples\" for {} labels; write [] where nothing was measured",
+                            s.samples.len(),
+                            self.labels.len()
+                        ),
+                    ));
+                }
+            } else if scatter {
                 if !s.values.is_empty() || s.points.iter().any(|p| p.len() != 2) {
                     return Err((
                         "series",
@@ -2157,7 +2195,7 @@ impl Chart {
                         "\"{name}\": \"points\" are for scatter charts; this one takes \"values\""
                     ),
                 ));
-            } else if s.values.len() != self.labels.len() {
+            } else if !histogram && s.values.len() != self.labels.len() {
                 return Err((
                     "series",
                     format!(
@@ -2167,7 +2205,9 @@ impl Chart {
                     ),
                 ));
             }
-            let mut all = s.values.iter().flatten().chain(s.points.iter().flatten());
+            let mut all = (s.values.iter().flatten())
+                .chain(s.points.iter().flatten())
+                .chain(s.samples.iter().flatten().flatten());
             if all.any(|v| v.abs() > LARGEST) {
                 return Err((
                     "series",
@@ -2182,6 +2222,74 @@ impl Chart {
                 "labels",
                 "a scatter chart has no labels; its points say where they are".into(),
             ));
+        }
+        if !histogram && (self.bins.is_some() || self.bin_width.is_some()) {
+            let key = if self.bins.is_some() {
+                "bins"
+            } else {
+                "bin_width"
+            };
+            return Err((key, format!("\"{key}\" is for a \"histogram\"")));
+        }
+        if histogram {
+            let [only] = &self.series[..] else {
+                return Err((
+                    "series",
+                    "a histogram shows the values of one series; to compare some, take a \"box-plot\" or a chart for each"
+                        .into(),
+                ));
+            };
+            if !self.labels.is_empty() {
+                return Err((
+                    "labels",
+                    "a histogram has no labels; its ranges follow from the values".into(),
+                ));
+            }
+            if only.values.iter().flatten().next().is_none() {
+                return Err(("series", "a histogram needs at least one value".into()));
+            }
+            if self.bins.is_some() && self.bin_width.is_some() {
+                return Err((
+                    "bin_width",
+                    "give \"bins\" or \"bin_width\", not both".into(),
+                ));
+            }
+            let most = crate::spread::MAX_BINS;
+            if self.bins.is_some_and(|n| n == 0 || n as usize > most) {
+                return Err(("bins", format!("a histogram has 1 to {most} ranges")));
+            }
+            if self.bin_width.is_some_and(|w| w <= 0.0 || w > LARGEST) {
+                return Err((
+                    "bin_width",
+                    "the width of a range has to be above zero".into(),
+                ));
+            }
+            if self.ranges().is_none() {
+                let key = if self.bins.is_some() {
+                    "bins"
+                } else {
+                    "bin_width"
+                };
+                return Err((
+                    key,
+                    format!("these values cannot be sorted that way into at most {most} ranges"),
+                ));
+            }
+            let axis = &self.label_axis;
+            if axis.min.is_some() || axis.max.is_some() || axis.step.is_some() {
+                return Err((
+                    "label_axis",
+                    "the ranges of a histogram follow from \"bins\" or \"bin_width\"".into(),
+                ));
+            }
+        }
+        if boxes
+            && self
+                .series
+                .iter()
+                .all(|s| s.samples.iter().flatten().flatten().next().is_none())
+        {
+            return Err(("series", "a box plot needs at least one value".into()));
         }
         if self.kind.round() {
             let [only] = &self.series[..] else {
@@ -2242,7 +2350,7 @@ impl Chart {
         }
         for (key, axis, numbers) in [
             ("value_axis", &self.value_axis, true),
-            ("label_axis", &self.label_axis, scatter),
+            ("label_axis", &self.label_axis, scatter || histogram),
         ] {
             let (min, max) = (axis.min, axis.max);
             if [min, max, axis.step]
@@ -2271,7 +2379,14 @@ impl Chart {
                         .points
                         .iter()
                         .filter_map(move |p| p.get(usize::from(key == "value_axis")).copied());
-                    s.values.iter().flatten().copied().chain(points)
+                    let samples = s.samples.iter().flatten().flatten().copied();
+                    // The axis of a histogram counts them.
+                    let how_many = histogram.then_some(s.values.len() as f64);
+                    let values = s.values.iter().flatten().copied();
+                    (values.filter(move |_| !histogram))
+                        .chain(how_many)
+                        .chain(points)
+                        .chain(samples)
                 });
                 let reach = if self.stacked {
                     self.series.len() as f64
@@ -2291,7 +2406,7 @@ impl Chart {
         // A bar that does not begin at zero shows a wrong proportion.
         let grows = matches!(
             self.kind,
-            ChartKind::Column | ChartKind::Bar | ChartKind::Area
+            ChartKind::Column | ChartKind::Bar | ChartKind::Area | ChartKind::Histogram
         );
         if grows
             && (self.value_axis.min.is_some_and(|m| m > 0.0)
@@ -2306,10 +2421,20 @@ impl Chart {
         Ok(())
     }
 
+    /// The ranges of a histogram with how many values fall into each.
+    pub(crate) fn ranges(&self) -> Option<crate::spread::Bins> {
+        crate::spread::Bins::of(&self.series.first()?.values, self.bins, self.bin_width)
+    }
+
     /// All its numbers in words, as far as they fit into a description.
     pub fn words(&self) -> String {
         const LONGEST: usize = 1500;
         let mut out = String::new();
+        let ranges = if self.kind == ChartKind::Histogram {
+            self.ranges()
+        } else {
+            None
+        };
         'all: for s in &self.series {
             if !out.is_empty() {
                 out.push_str("; ");
@@ -2323,11 +2448,31 @@ impl Chart {
                 .iter()
                 .zip(&s.values)
                 .filter_map(|(l, v)| v.map(|v| format!("{l} {v}")));
+            let counted = ranges.iter().flat_map(|r| {
+                r.counts.iter().zip(r.edges.windows(2)).map(|(n, e)| {
+                    if r.single {
+                        format!("{}: {n}", e[0])
+                    } else {
+                        format!("{}\u{2013}{}: {n}", e[0], e[1])
+                    }
+                })
+            });
+            let boxes = self.labels.iter().zip(&s.samples).map(|(l, values)| {
+                let numbers = match crate::spread::Spread::of(values) {
+                    Some(s) => {
+                        let [first, median, third] = s.quarters;
+                        vec![s.low, first, median, third, s.high]
+                    }
+                    None => values.iter().flatten().copied().collect(),
+                };
+                let numbers: Vec<_> = numbers.iter().map(f64::to_string).collect();
+                format!("{l} {}", numbers.join(" / "))
+            });
             let points = s.points.iter().filter_map(|p| match p[..] {
                 [x, y] => Some(format!("{x} / {y}")),
                 _ => None,
             });
-            for (i, part) in values.chain(points).enumerate() {
+            for (i, part) in values.chain(points).chain(counted).chain(boxes).enumerate() {
                 if out.len() > LONGEST {
                     out.push_str(" \u{2026}");
                     break 'all;
