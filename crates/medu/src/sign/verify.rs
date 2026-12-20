@@ -316,33 +316,39 @@ fn message(digits: &[u8]) -> Option<Vec<u8>> {
             None => half = Some(n),
         }
     }
-    // Some programs do not say how long the outer parts are.
-    let (len, plain) = match value(&out) {
-        Some(v) => (v.1.len(), None),
-        None => {
-            let mut plain = Vec::with_capacity(out.len());
-            let rest = definite(&out, &mut plain, 0)?;
-            (out.len() - rest.len(), Some(plain))
-        }
-    };
+    // Some programs do not say how long some parts are.
+    let mut plain = Vec::with_capacity(out.len());
+    let len = out.len() - definite(&out, &mut plain, 0)?.len();
     // Only empty room may follow.
     if out[len..].iter().any(|b| *b != 0) {
         return None;
     }
-    out.truncate(len);
-    Some(plain.unwrap_or(out))
+    Some(plain)
 }
 
 /// Writes a value with the length of each of its parts, which BER allows to
-/// leave out (X.690, 8.1.3.6). Parts that have one stay as they are, byte by
-/// byte. Gives back what follows.
+/// leave out (X.690, 8.1.3.6). Parts in which none is missing stay as they are,
+/// byte by byte. Gives back what follows.
 fn definite<'d>(data: &'d [u8], out: &mut Vec<u8>, depth: usize) -> Option<&'d [u8]> {
     // Zero only marks an end.
     if data.first() == Some(&0) {
         return None;
     }
-    if let Some((_, whole, _, rest)) = value(data) {
-        out.extend_from_slice(whole);
+    if let Some((kind, whole, inside, rest)) = value(data) {
+        let mut inner = Vec::new();
+        let mut left = inside;
+        let mut is_read = kind & 0x20 != 0 && depth < 16;
+        while is_read && !left.is_empty() {
+            match definite(left, &mut inner, depth + 1) {
+                Some(next) => left = next,
+                None => is_read = false,
+            }
+        }
+        if is_read && (inner != inside || kind == OCTETS | 0x20) {
+            put(kind, inner, out)?;
+        } else {
+            out.extend_from_slice(whole);
+        }
         return Some(rest);
     }
     let (&kind, rest) = data.split_first()?;
@@ -355,18 +361,30 @@ fn definite<'d>(data: &'d [u8], out: &mut Vec<u8>, depth: usize) -> Option<&'d [
     while !rest.starts_with(&[0, 0]) {
         rest = definite(rest, &mut inner, depth + 1)?;
     }
-    if kind == OCTETS | 0x20 {
-        // Bytes in pieces are the same bytes.
-        let mut whole = Vec::with_capacity(inner.len());
-        let mut pieces = Der(&inner);
-        while !pieces.0.is_empty() {
-            whole.extend_from_slice(pieces.take(OCTETS)?);
-        }
-        out.extend(super::der(OCTETS, &[&whole]));
-    } else {
-        out.extend(super::der(kind, &[&inner]));
-    }
+    put(kind, inner, out)?;
     Some(&rest[2..])
+}
+
+/// Writes a value that holds others. Bytes in pieces are the same bytes.
+fn put(kind: u8, inner: Vec<u8>, out: &mut Vec<u8>) -> Option<()> {
+    if kind != OCTETS | 0x20 {
+        out.extend(super::der(kind, &[&inner]));
+        return Some(());
+    }
+    let mut whole = Vec::with_capacity(inner.len());
+    let mut pieces = Der(&inner);
+    while !pieces.0.is_empty() {
+        whole.extend_from_slice(pieces.take(OCTETS)?);
+    }
+    out.extend(super::der(OCTETS, &[&whole]));
+    Some(())
+}
+
+/// Whether two numbers of certificates are the same, however many zeros some
+/// program wrote before them.
+fn is_same_serial(a: &[u8], b: &[u8]) -> bool {
+    let short = |n: &[u8]| -> usize { n.iter().take_while(|b| **b == 0).count() };
+    a[short(a)..] == b[short(b)..]
 }
 
 /// A signed message (CMS) with its one signer.
@@ -670,7 +688,7 @@ impl<'d> List<'d> {
         let mut found = None;
         while !rest.0.is_empty() {
             let mut one = Der(rest.take(SEQUENCE).ok_or_else(odd)?);
-            let is_this = one.take(0x02).ok_or_else(odd)? == serial;
+            let is_this = is_same_serial(one.take(0x02).ok_or_else(odd)?, serial);
             let mut end = End {
                 time: one.time().ok_or_else(odd)?,
                 is_harmless: false,
@@ -813,7 +831,7 @@ impl<'d> Answer<'d> {
             let mut which = Der(which);
             let kind = which.take(SEQUENCE)?;
             let (name, key) = (which.take(OCTETS)?, which.take(OCTETS)?);
-            if which.take(0x02)? != cert.serial {
+            if !is_same_serial(which.take(0x02)?, cert.serial) {
                 return Some(false);
             }
             let kind = match kind.starts_with(SHA_1) {
@@ -834,16 +852,24 @@ impl<'d> Answer<'d> {
         };
         let mut out = Vec::new();
         let mut rest = Der(self.entries);
-        while let Some(one) = rest.take(SEQUENCE) {
-            let mut one = Der(one);
-            let Some(which) = one.take(SEQUENCE) else {
+        let mut is_open = false;
+        while !rest.0.is_empty() {
+            let Some(one) = rest.take(SEQUENCE) else {
+                out.push(None);
                 break;
             };
-            if is_this(which) == Some(true) {
+            let mut one = Der(one);
+            match one.take(SEQUENCE).and_then(&mut is_this) {
+                Some(false) => {}
                 // 2 says that the office does not know it.
-                let is_open = matches!(one.kind(), Some(0x82));
-                out.extend((!is_open).then(|| Said::read(one)));
+                Some(true) if one.kind() == Some(0x82) => is_open = true,
+                Some(true) => out.push(Said::read(one)),
+                // It may be about this one, or not.
+                None => out.push(None),
             }
+        }
+        if is_open && !out.is_empty() {
+            out.push(None);
         }
         out
     }

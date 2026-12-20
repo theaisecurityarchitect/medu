@@ -165,27 +165,35 @@ impl Person {
 
     /// The answer about one certificate of an office, given by this person.
     fn answers(&self, office: &Person, serial: u8, withdrawn: Option<&str>) -> Vec<u8> {
+        let status = withdrawn.map_or(vec![0x80, 0], |t| der(0xa1, &[&time(t)]));
+        self.answers_with(&[Self::entry(office, SHA_256, &[serial], &status)])
+    }
+
+    /// What an answer says about one certificate.
+    fn entry(office: &Person, kind: &[u8], serial: &[u8], status: &[u8]) -> Vec<u8> {
         let public = office.public();
         // The bits of the key stand at the end.
         let bits = &public[public.len() - 65..];
         let which = der(
             0x30,
             &[
-                &der(0x30, &[SHA_256, b"\x05\x00"]),
+                &der(0x30, &[kind, b"\x05\x00"]),
                 &der(4, &[&Sha256::digest(name(office.name))]),
                 &der(4, &[&Sha256::digest(bits)]),
-                &[2, 1, serial],
+                &der(2, &[serial]),
             ],
         );
-        let status = withdrawn.map_or(vec![0x80, 0], |t| der(0xa1, &[&time(t)]));
         let until = der(0xa0, &[&time("2026070100")]);
-        let one = der(0x30, &[&which, &status, &time("2026050100"), &until]);
+        der(0x30, &[&which, status, &time("2026050100"), &until])
+    }
+
+    fn answers_with(&self, entries: &[Vec<u8>]) -> Vec<u8> {
         let inner = der(
             0x30,
             &[
                 &der(0xa1, &[&name(self.name)]),
                 &time("2026050100"),
-                &der(0x30, &[&one]),
+                &der(0x30, &[&entries.concat()]),
             ],
         );
         let basic = self.sealed(&inner, &der(0xa0, &[&der(0x30, &[&self.cert])]));
@@ -742,6 +750,41 @@ fn signatures_that_are_written_oddly_are_told() {
     assert!(start.elapsed().as_secs() < 5);
 }
 
+/// An answer can say several things, and none of them is passed over.
+#[test]
+fn every_entry_of_an_answer_is_read() {
+    let (root, office, person) = all();
+    let file = person.signs(&pdf(), &[&office], false);
+    let mut other_sum = SHA_256.to_vec();
+    *other_sum.last_mut().unwrap() = 4;
+    let entry =
+        |kind: &[u8], serial: &[u8], status: &[u8]| Person::entry(&office, kind, serial, status);
+    let gone = der(0xa1, &[&time("2026020100")]);
+    let good = entry(SHA_256, &[3], &[0x80, 0]);
+    let is_good = |more: Vec<u8>| {
+        let mut trust = trust(&[&root]);
+        trust
+            .add_list(&root.list(("2026040100", "2026120100"), &[], &[]))
+            .unwrap();
+        let answer = office.answers_with(&[good.clone(), more]);
+        trust.add_answer(&answer).unwrap();
+        look(&file, &trust).is_good
+    };
+    assert!(is_good(Vec::new()));
+    assert!(is_good(entry(SHA_256, &[9], &gone)));
+    for more in [
+        entry(SHA_256, &[3], &gone),
+        entry(SHA_256, &[0, 3], &gone),
+        entry(&other_sum, &[3], &gone),
+        entry(SHA_256, &[3], &[0x82, 0]),
+        entry(SHA_256, &[3], &[0x83, 0]),
+        [der(0x30, &[&der(0x31, &[])]), entry(SHA_256, &[3], &gone)].concat(),
+        [der(0x31, &[]), entry(SHA_256, &[3], &gone)].concat(),
+    ] {
+        assert!(!is_good(more.clone()), "{more:02x?}");
+    }
+}
+
 /// The same message as other programs write it: the outer parts end with two
 /// zeros instead of saying how long they are.
 #[test]
@@ -794,6 +837,9 @@ fn parts_without_a_length_are_read() {
         let verdict = with(&open(&bytes[..len], depth));
         assert!(verdict.is_good, "{depth}: {verdict:?}");
     }
+    // Only a part within it is open.
+    let inner = open(&bytes[..len], 1);
+    assert!(with(&der(0x30, &[&inner[2..inner.len() - 2]])).is_good);
     // Without an end, without end within each other, and with more behind it.
     let mut cut = open(&bytes[..len], 1);
     cut.truncate(cut.len() - 1);

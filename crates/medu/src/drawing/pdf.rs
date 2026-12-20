@@ -34,7 +34,7 @@ use hayro_interpret::{
 };
 
 use super::fields;
-use super::watch::{Mark, Watch, area_of_line};
+use super::watch::{Letterform, Mark, Watch, area_of_line};
 use super::weigh::{Layers, Weigher};
 use super::{MAX_DEPTH, MAX_DRAWN, MAX_PIECES, put};
 use crate::font::Font;
@@ -1102,6 +1102,7 @@ fn draw(
             }
         }
         // One field can lie over another, so that it takes all to tell.
+        painter.watches.iter_mut().for_each(Watch::arrange);
         let all = found.iter().zip(&painter.watches);
         said.extend(all.filter_map(|(field, watch)| field.differs(watch)));
         if hidden > 0 {
@@ -1585,7 +1586,7 @@ impl<'a> Painter<'_, '_, '_> {
             PdfPaint::Color(c) => c.to_rgba().components(),
             PdfPaint::Pattern(_) => [0.0, 0.0, 0.0, 1.0],
         };
-        if !self.is_watching || color[3] < 0.05 || matches!(mode, DrawMode::Invisible) {
+        if !self.is_watching || color[3] < 0.002 || matches!(mode, DrawMode::Invisible) {
             return;
         }
         let path = by * path.clone();
@@ -1599,7 +1600,9 @@ impl<'a> Painter<'_, '_, '_> {
             DrawMode::Invisible => return,
         };
         let seen = self.seen();
-        if let Some(last) = self.watches.last_mut() {
+        if color[3] >= 0.05
+            && let Some(last) = self.watches.last_mut()
+        {
             let drawn = Mark {
                 path: &path,
                 line,
@@ -1609,23 +1612,21 @@ impl<'a> Painter<'_, '_, '_> {
             };
             last.draw(&drawn, seen);
         }
-        if color[3] > 0.5 {
-            match line {
-                None => self.cover(&path, even_odd, seen),
-                Some(wide) => {
-                    if let Some(area) = area_of_line(&path, wide) {
-                        self.cover(&area, false, seen);
-                    }
+        match line {
+            None => self.cover(&path, even_odd, seen, color[3]),
+            Some(wide) => {
+                if let Some(area) = area_of_line(&path, wide) {
+                    self.cover(&area, false, seen, color[3]);
                 }
             }
         }
     }
 
     /// What lies below an area is no longer seen.
-    fn cover(&mut self, path: &BezPath, even_odd: bool, seen: Rect) {
+    fn cover(&mut self, path: &BezPath, even_odd: bool, seen: Rect, alpha: f32) {
         let around = path.bounding_box().intersect(seen);
         for one in &mut self.watches {
-            one.cover(path, even_odd, around, &mut self.comparing);
+            one.cover(path, even_odd, around, alpha, &mut self.comparing);
         }
         if let Err(e) = self.engine.ticks(1 + self.watches.len() / 256) {
             self.stop(e);
@@ -2877,7 +2878,20 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
                 };
                 let around = around.unwrap_or(Rect::new(-1e9, -1e9, -1e9, -1e9));
                 if let Some(watch) = self.watches.last_mut() {
-                    watch.letter(text, around, (at * kurbo::Point::ZERO).y, seen);
+                    let line = match mode {
+                        DrawMode::Stroke(line) | DrawMode::FillAndStroke(_, line) => {
+                            f64::from(line.line_width).abs() * most_scale(props.transform)
+                        }
+                        _ => 0.0,
+                    };
+                    let glyph = Letterform {
+                        text,
+                        around,
+                        place: at,
+                        is_drawn_freely: matches!(**positioned, PdfGlyph::Type3(_)),
+                        line,
+                    };
+                    watch.letter(glyph, seen);
                 }
             }
         }
@@ -2967,7 +2981,7 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
             if let Some(last) = self.watches.last_mut() {
                 last.picture(path.bounding_box(), seen);
             }
-            self.cover(&path, false, seen);
+            self.cover(&path, false, seen, 1.0);
         }
         self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
             let mut inner = Frame::new(size);

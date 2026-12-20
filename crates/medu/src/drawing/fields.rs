@@ -69,6 +69,7 @@ impl Field<'_> {
     pub fn differs(&self, watch: &Watch) -> Option<String> {
         let name = &self.name;
         let short = |text: &str| -> String {
+            let text = text.replace('\u{ad}', "-");
             let mut out: String = text.trim().chars().take(60).collect();
             if text.trim().chars().nth(60).is_some() {
                 out.push('…');
@@ -142,6 +143,18 @@ impl Field<'_> {
                         short(value)
                     ));
                 }
+                for (is_so, how) in [
+                    (watch.is_covered, "that are covered in part"),
+                    (watch.is_cut, "that are cut off in part"),
+                    (watch.is_odd, "that are turned, blurred or lie over each other"),
+                ] {
+                    if is_so {
+                        return Some(format!(
+                            "shows letters in the field \"{name}\" {how}, so that they may look like others; its value is \"{}\"",
+                            short(value)
+                        ));
+                    }
+                }
                 (watch.draws_more || watch.draws_button && !self.opens).then(|| {
                     format!(
                         "shows something else than letters in the field \"{name}\", whose value is \"{}\"",
@@ -160,7 +173,20 @@ impl Field<'_> {
                         short(missing)
                     ));
                 }
-                let mut marked = watch.marked()?;
+                if watch.is_covered || watch.is_odd {
+                    return Some(format!(
+                        "shows letters in the list \"{name}\" that are covered, turned or lie over each other, so that they may look like others"
+                    ));
+                }
+                let Some(mut marked) = watch.marked() else {
+                    let is_all = values.iter().map(|v| plain(v).len()).sum::<usize>() == shown.len();
+                    return (!values.is_empty() && !is_all).then(|| {
+                        format!(
+                            "does not mark in the list \"{name}\" that \"{}\" is its value",
+                            short(&values.join(", "))
+                        )
+                    });
+                };
                 marked.retain(|m| !plain(m).is_empty());
                 let are_worth = marked.iter().all(|m| values.iter().any(|v| is_alike(m, v)));
                 let are_marked = values.iter().all(|v| marked.iter().any(|m| is_alike(m, v)));
@@ -187,35 +213,37 @@ fn is_turned(c: char) -> bool {
 /// in the order in which they stand, which is not the one in which they are
 /// read if some go from right to left.
 fn is_alike(shown: &str, value: &str) -> bool {
-    let (shown, value) = (plain(shown), plain(value));
+    // A place for a hyphen shows one, if it is there at all.
+    let shown = plain(&shown.replace('\u{ad}', "-"));
+    if value.contains('\u{ad}') && shown == plain(&value.replace('\u{ad}', "-")) {
+        return true;
+    }
+    let value = plain(value);
     if shown == value {
         return true;
     }
     if !value.contains(is_turned) {
         return false;
     }
-    // Numbers stand whole in them; the rest may be turned.
-    let pieces = |text: &str| {
-        let (mut numbers, mut letters) = (Vec::new(), Vec::new());
-        let mut last = false;
-        for c in text.chars() {
-            let is_digit = c.is_numeric();
-            match (is_digit, last) {
-                (true, false) => numbers.push(c.to_string()),
-                (true, true) => {
-                    if let Some(number) = numbers.last_mut() {
-                        number.push(c);
-                    }
-                }
-                _ => letters.push(c),
-            }
-            last = is_digit;
-        }
-        numbers.sort_unstable();
-        letters.sort_unstable();
-        (numbers, letters)
+    // Brackets are turned too, and are named by what they were or became.
+    let same = |text: &str| -> String {
+        text.chars()
+            .map(|c| match c {
+                ')' | '(' => '(',
+                '[' | ']' => '[',
+                '<' | '>' => '<',
+                c => c,
+            })
+            .collect()
     };
-    pieces(&shown) == pieces(&value)
+    let shown = same(&shown);
+    let stands = |level| {
+        let info = unicode_bidi::BidiInfo::new(&value, Some(level));
+        let all = info.paragraphs.iter();
+        let all = all.map(|p| info.reorder_line(p, p.range.clone()).into_owned());
+        same(&all.collect::<String>()) == shown
+    };
+    stands(unicode_bidi::Level::rtl()) || stands(unicode_bidi::Level::ltr())
 }
 
 /// Whether the plain text of a list has an entry.
@@ -234,6 +262,23 @@ fn is_same_number(shown: &str, value: &str) -> bool {
     let Ok(value) = value.trim().replace(',', ".").parse::<f64>() else {
         return false;
     };
+    let shown = shown.trim();
+    // Telephone numbers and the like are numbers with signs in between.
+    let groups: Vec<usize> = shown
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::len)
+        .filter(|n| *n > 0)
+        .collect();
+    let digits: String = shown.chars().filter(char::is_ascii_digit).collect();
+    if matches!(groups[..], [3, 2, 4] | [3, 3, 4] | [3, 4] | [5, 4])
+        && shown.starts_with(|c: char| c == '(' || c.is_ascii_digit())
+        && shown
+            .chars()
+            .all(|c| c.is_ascii_digit() || "()- ".contains(c))
+        && digits.parse::<f64>().is_ok_and(|d| d == value)
+    {
+        return true;
+    }
     let is_below = shown.contains(['-', '\u{2212}', '(']);
     let is_share = shown.contains('%');
     let digits: String = shown
@@ -250,9 +295,21 @@ fn is_same_number(shown: &str, value: &str) -> bool {
     let by_sign = digits.rfind(['.', ',']);
     let number = |cut: Option<usize>| {
         let (whole, rest) = cut.map_or((digits, ""), |at| (&digits[..at], &digits[at + 1..]));
+        // Groups have three digits, or two in India before the last one.
+        let mut groups = whole.rsplit(['.', ',']);
+        let first = groups.next().unwrap_or_default();
+        let groups: Vec<usize> = groups.map(str::len).collect();
+        let is_even = groups.split_last().is_none_or(|(last, others)| {
+            first.len() == 3
+                && (1..=3).contains(last)
+                && (others.iter().all(|n| *n == 3) || others.iter().all(|n| *n == 2) && *last <= 2)
+        });
+        if !is_even {
+            return false;
+        }
         let whole: String = whole.chars().filter(char::is_ascii_digit).collect();
         let places = rest.len() as i32;
-        let got = format!("{whole}.{rest}0").parse::<f64>();
+        let got: Result<f64, _> = format!("{whole}.{rest}0").parse();
         got.is_ok_and(|got| (got - want).abs() <= 0.5000001 * 10f64.powi(-places))
     };
     (value < 0.0) == is_below && (number(by_sign) || number(None))
@@ -477,8 +534,12 @@ impl Reader {
                     Some(Object::String(s)) => Some(s.as_bytes().to_vec()),
                     value => value.and_then(Object::into_name).map(|n| n.to_vec()),
                 };
+                // A box on its own has no others its value could be about.
+                let is_alone = !has(16) && widget.contains_key("T");
                 let is_on = |name: Option<Vec<u8>>| {
-                    name.is_some_and(|n| n != b"Off" && states.is_none_or(|s| s.contains_key(&n)))
+                    name.is_some_and(|n| {
+                        n != b"Off" && (is_alone || states.is_none_or(|s| s.contains_key(&n)))
+                    })
                 };
                 Worth::Box(
                     is_on(value),
@@ -640,7 +701,8 @@ pub fn of<'a>(page: &Page<'a>, layers: &Layers<'_>) -> Found<'a> {
         match field.worth {
             Worth::Box(..) => field.is_same = reader.is_same(&looks).unwrap_or_default(),
             Worth::Text(_) => {
-                field.opens = chain.iter().any(|d| d.contains_key("Opt"));
+                let kind = chain.iter().find_map(|d| d.get::<Name<'_>>("FT"));
+                field.opens = kind.is_some_and(|k| *k == *b"Ch");
                 let scripts = chain.iter().find_map(|d| d.get::<Dict<'_>>("AA"));
                 let scripts = scripts.filter(|d| reader.take(d.data().len()).is_ok());
                 field.is_formatted = scripts.is_some_and(|d| d.contains_key("F"));

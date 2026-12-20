@@ -979,15 +979,20 @@ the fields of a form are drawn as they are filled in; otherwise a warning says
 that filled ones are missing. A file says twice what is in a field, as a value
 for programs and as a look for people, and the two can differ, by mistake or on
 purpose. Medu draws the look and warns of every field whose look is not its
-value: another text, text that is covered, cut off or beside the field, lines or
-pictures instead of letters, a missing look, a tick that is not there or that
-looks like none, another entry marked in a list, a password that can be read. It
+value: another text, text that is covered or cut off, also in part, or beside the
+field, letters that are turned or lie over each other, lines or pictures instead
+of letters, a missing look, a tick that is not there or that
+looks like none, another entry marked in a list or none at all, a password that can be read. It
 also says how many filled fields the file hides. Where a script of the file
 writes the number of a field in its own way, such as `1.234,50` for `1234.5`, that
-is the same value, also if it is rounded; a share in percent as well. Some things it cannot find: a
+is the same value, also if it is rounded; a share in percent and telephone
+numbers with their signs as well. Dates written in another way are named, and so
+are negative numbers that only a red colour marks. Some things it cannot find: a
 font whose letters look other than the file says, a drawing that passes as the
 frame of a field, and what buttons and the looks of signatures say, for which
-there is no value. If it matters, look at the page.
+there is no value. Text from right to left in several lines is named too, since
+the order of its letters is not known there. The warnings help to find what is
+wrong; they prove nothing. If it matters, look at the page.
 
 ```jsonc
 { "type": "image", "src": "application.pdf", "pages": "all", "fields": true,
