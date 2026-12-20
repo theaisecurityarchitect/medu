@@ -15,6 +15,7 @@
 pub mod barcode;
 pub mod bib;
 mod border;
+mod cff;
 pub mod curve;
 pub mod decode;
 pub mod diagram;

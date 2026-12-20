@@ -1,10 +1,12 @@
 //! Fonts: loading, the facts layout needs about them, and choosing one.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use harfrust::font::name::NameId;
 use harfrust::font::{Format, Kind};
+
+use crate::cff::Outlines;
 
 /// The bytes of a font file, shared without copying.
 pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
@@ -143,6 +145,9 @@ struct FontInner {
     place: Place,
     /// The number of the face in its book that this is an instance of.
     base: usize,
+    /// Its letters that are programs, as soon as one was looked at: of the
+    /// first and the second version, `None` for a damaged table.
+    programs: [OnceLock<Option<Outlines>>; 2],
 }
 
 /// One face of a font, ready for shaping and embedding.
@@ -186,6 +191,13 @@ impl Font {
     /// The number of the face in its book, also for an instance of it.
     pub fn base(&self) -> usize {
         self.0.base
+    }
+
+    /// Its letters that are programs, by the bytes of their table.
+    pub(crate) fn programs(&self, data: &[u8], is_second: bool) -> Option<&Outlines> {
+        self.0.programs[usize::from(is_second)]
+            .get_or_init(|| Outlines::read(data, is_second))
+            .as_ref()
     }
 
     /// Family and style.
@@ -288,6 +300,7 @@ impl Font {
             axes: self.0.axes.clone(),
             place,
             base: self.0.base,
+            programs: Default::default(),
         })))
     }
 
@@ -479,6 +492,16 @@ fn has_sound_name(data: &[u8], index: u32) -> bool {
         .all(|name| name.chars().all(|c| c != '\0'))
 }
 
+/// Whether the tables stand in their order and none is there twice. Programs
+/// that read fonts search for them in different ways.
+fn has_sound_tables(data: &[u8], index: u32) -> bool {
+    let Ok(font) = read_fonts::FontRef::from_index(data, index) else {
+        return false;
+    };
+    let all = font.table_directory().table_records();
+    all.windows(2).all(|two| two[0].tag() < two[1].tag())
+}
+
 /// Whether the table with the names of the glyphs is long enough. The library
 /// that writes PDF files stops the program if it is not.
 fn has_sound_post(data: &[u8], index: u32) -> bool {
@@ -496,7 +519,10 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
     if !matches!(face.kind(), Kind::Sfnt(..)) {
         return None;
     }
-    if !has_sound_name((**data).as_ref(), index) || !has_sound_post((**data).as_ref(), index) {
+    if !has_sound_tables((**data).as_ref(), index)
+        || !has_sound_name((**data).as_ref(), index)
+        || !has_sound_post((**data).as_ref(), index)
+    {
         return None;
     }
     let metrics = measure(&face)?;
@@ -543,6 +569,7 @@ fn load_face(data: &FontBytes, index: u32, id: usize) -> Option<Font> {
         axes,
         place: Place::new(),
         base: id,
+        programs: Default::default(),
     })))
 }
 
@@ -577,6 +604,7 @@ impl Font {
             axes: Arc::new([]),
             place: Place::new(),
             base: id,
+            programs: Default::default(),
         })))
     }
 }

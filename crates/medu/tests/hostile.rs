@@ -136,7 +136,7 @@ fn a_font_with_a_zero_in_its_name_is_not_taken() {
 }
 
 /// What happens to a text in a font with just one letter, "A".
-fn with_font(font: &[u8], more: serde_json::Value) -> Result<(), String> {
+fn with_font(font: &[u8], more: serde_json::Value) -> Result<Vec<u8>, String> {
     let mut fonts = medu::FontBook::new();
     assert_eq!(fonts.add(font.to_vec()), 1);
     let mut text = serde_json::json!(
@@ -146,7 +146,7 @@ fn with_font(font: &[u8], more: serde_json::Value) -> Result<(), String> {
     }
     let doc = serde_json::json!({ "medu": 1, "content": [text] });
     let made = medu::render_pdf(&doc.to_string(), &fonts, &medu::Limits::default());
-    made.map(|_| ()).map_err(|e| e.to_string())
+    made.map(|made| made.pdf).map_err(|e| e.to_string())
 }
 
 /// Each letter of this font calls parts that call others, thousands of times.
@@ -178,13 +178,19 @@ fn small_fonts_that_become_large_are_refused() {
 }
 
 /// Letters whose programs some readers understand in another way: with a stem
-/// after a mask, which makes later masks longer, and with a command that not
-/// all of them know. Calls could hide there.
+/// after a mask, which makes later masks longer, with a command that not all
+/// of them know, with two lists of what can be called, a list with a place
+/// that is wrong, a table of parts that ends too early, and an end within a
+/// call. Other programs could hide there.
 #[test]
 fn letters_that_can_be_read_in_two_ways_are_refused() {
-    let fonts: [&[u8]; 2] = [
+    let fonts: [&[u8]; 6] = [
         include_bytes!("data/mask.otf"),
         include_bytes!("data/drop.otf"),
+        include_bytes!("data/twice.otf"),
+        include_bytes!("data/places.otf"),
+        include_bytes!("data/chosen.otf"),
+        include_bytes!("data/end.otf"),
     ];
     for font in fonts {
         let error = with_font(font, serde_json::json!({})).unwrap_err();
@@ -208,5 +214,27 @@ fn broken_coloured_letters_are_refused() {
         assert!(error.contains("cannot be drawn"), "{error}");
     }
     let good = include_bytes!("data/colored.ttf");
-    assert_eq!(with_font(good, serde_json::json!({})), Ok(()));
+    assert!(with_font(good, serde_json::json!({})).is_ok());
+}
+
+/// Pictures in black and white in a font are not drawn, so that the letters
+/// keep the colour of the text.
+#[test]
+fn letters_with_old_pictures_keep_their_colour() {
+    let in_color =
+        |font: &[u8], color: &str| with_font(font, serde_json::json!({ "color": color })).unwrap();
+    let font = include_bytes!("data/bitmap.ttf");
+    assert_ne!(in_color(font, "red"), in_color(font, "black"));
+    // This one brings its own colours.
+    let font = include_bytes!("data/colored.ttf");
+    assert_eq!(in_color(font, "red"), in_color(font, "black"));
+}
+
+/// The library that writes PDF files stops the program at this font, whose
+/// table of pictures is damaged. That is an error and no more.
+#[test]
+fn a_mistake_in_the_library_is_an_error() {
+    let font = include_bytes!("data/sizes.ttf");
+    let error = with_font(font, serde_json::json!({})).unwrap_err();
+    assert!(error.contains("damaged font"), "{error}");
 }

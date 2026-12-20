@@ -749,12 +749,13 @@ impl Exporter {
             .iter()
             .map(|(tag, value)| (krilla::text::Tag::new(tag), *value as f32))
             .collect();
-        let kf = krilla::text::Font::new_variable(data, font.index(), &place).ok_or_else(|| {
-            PdfError(format!(
-                "the font \"{}\" cannot be embedded",
-                font.info().family
-            ))
-        })?;
+        let kf = guarded(|| krilla::text::Font::new_variable(data, font.index(), &place))?
+            .ok_or_else(|| {
+                PdfError(format!(
+                    "the font \"{}\" cannot be embedded",
+                    font.info().family
+                ))
+            })?;
         self.fonts.insert(font.id(), kf.clone());
         Ok(kf)
     }
@@ -848,6 +849,9 @@ impl Exporter {
             .map(|s| self.stroke_of(surface, s, &canvas))
             .transpose()?;
         let at = KPoint::from_xy(pos.x as f32, pos.y as f32);
+        let draw = |surface: &mut Surface, font, outlined| {
+            guarded(|| surface.draw_glyphs(at, &glyphs, font, &run.text, size as f32, outlined))
+        };
         surface.set_fill(Some(fill));
         surface.set_stroke(None);
         // With both at once krilla paints a see-through fill twice.
@@ -858,16 +862,14 @@ impl Exporter {
                     .as_ref()
                     .is_some_and(|s| s.paint.is_see_through());
             if see_through {
-                surface.draw_glyphs(at, &glyphs, font.clone(), &run.text, size as f32, false);
+                draw(surface, font.clone(), false)?;
                 surface.set_fill(None);
                 surface.set_stroke(Some(stroke));
-                surface.draw_glyphs(at, &glyphs, font, &run.text, size as f32, true);
-                return Ok(());
+                return draw(surface, font, true);
             }
             surface.set_stroke(Some(stroke));
         }
-        surface.draw_glyphs(at, &glyphs, font, &run.text, size as f32, false);
-        Ok(())
+        draw(surface, font, false)
     }
 
     fn shape(
@@ -1572,6 +1574,14 @@ fn parse_date(s: &str) -> Option<DateTime> {
     Some(dt)
 }
 
+/// Does something with a font within the library. If it stops there, this is an
+/// error: while other things are being written, the program could not go on.
+fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, PdfError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| {
+        PdfError("the library that writes it stopped, perhaps at a damaged font".into())
+    })
+}
+
 /// Writes the layout as a PDF file.
 pub fn export_pdf(
     layout: &Layout,
@@ -1582,12 +1592,7 @@ pub fn export_pdf(
     max_time: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, PdfError> {
     // A mistake within the library must not take the program with it.
-    let work = || write(layout, info, lang, setup, files, max_time);
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
-        Err(PdfError(
-            "the library that writes it stopped, perhaps at a damaged font".into(),
-        ))
-    })
+    guarded(|| write(layout, info, lang, setup, files, max_time))?
 }
 
 fn write(

@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use harfrust::font::glyph::bitmap::{BitmapGlyph, Pixels};
 use harfrust::font::glyph::color::{Brush, CompositeMode, PaintSink};
 use read_fonts::model::Error as ReadError;
+use read_fonts::ps::cff::CffFontRef;
 use read_fonts::ps::cff::blend::BlendState;
-use read_fonts::ps::cff::{CffFontRef, index::Index};
 use read_fonts::ps::charstring::NullSink;
 use read_fonts::tables::glyf::Glyph;
 use read_fonts::types::{BoundingBox, GlyphId, Matrix, Tag};
 use read_fonts::{FontRef, TableProvider};
 
+use crate::cff::List;
 use crate::font::Font;
 
 /// The most that a glyph may weigh, in bytes.
@@ -68,6 +69,7 @@ pub(crate) fn look_at(font: &Font, id: u16) -> Result<Letter, Fault> {
     let file = FontRef::from_index((**font.data()).as_ref(), font.index());
     let file = file.map_err(|_| Fault::Broken)?;
     let mut scale = Scale {
+        font,
         file: &file,
         is_moved: !font.place().is_empty(),
         is_odd: false,
@@ -107,16 +109,21 @@ pub(crate) fn look_at(font: &Font, id: u16) -> Result<Letter, Fault> {
         return Err(Fault::Heavy);
     }
     let is_drawn = found.is_colored;
+    let mut has_shape = false;
     for strike in strikes.iter() {
         if let Some(picture) = strike.get(id) {
-            found.pixels += pixels(&picture)?;
-            found.is_colored = true;
-            found.has_own_colors |= !is_drawn;
+            let work = pixels(&picture)?;
+            // Those in black and white are not drawn, only the outline is.
+            found.is_colored |= work > 0;
+            has_shape |= work == 0;
+            found.has_own_colors |= !is_drawn && work > 0;
+            found.pixels += work;
             if found.pixels > 4 * MAX_PIXELS {
                 return Err(Fault::Heavy);
             }
         }
     }
+    found.has_own_colors &= !has_shape;
     // With drawings in a font all letters are written as if they had colours.
     if file.table_data(Tag::new(b"SVG ")).is_some() {
         found.is_colored = true;
@@ -180,6 +187,7 @@ fn pixels(picture: &BitmapGlyph) -> Result<u64, Fault> {
 
 /// Weighs outlines.
 struct Scale<'a> {
+    font: &'a Font,
     file: &'a FontRef<'a>,
     /// Whether the font is another one than the file holds at first.
     is_moved: bool,
@@ -207,7 +215,7 @@ impl Scale<'_> {
             };
             let data = data.as_bytes();
             let mut spent = 0;
-            let drawn = run(data, name == b"CFF2", id, &mut spent);
+            let drawn = run(self.font, data, name == b"CFF2", id, &mut spent);
             if spent > MAX_WEIGHT {
                 return Err(Fault::Heavy);
             }
@@ -260,25 +268,31 @@ impl Scale<'_> {
 }
 
 /// Goes through a glyph that is a program and weighs it.
-fn run(data: &[u8], is_second: bool, id: GlyphId, spent: &mut usize) -> Result<(), ReadError> {
-    let font = if is_second {
+fn run(
+    font: &Font,
+    data: &[u8],
+    is_second: bool,
+    id: GlyphId,
+    spent: &mut usize,
+) -> Result<(), ReadError> {
+    let place = font.programs(data, is_second).and_then(|all| {
+        let (place, own) = all.letter(id.to_u32() as usize)?;
+        Some((data.get(place)?, &all.shared, own))
+    });
+    let (program, shared, own) = place.ok_or(ReadError::Malformed)?;
+    let outlines = if is_second {
         CffFontRef::new_cff2(data, None)?
     } else {
         CffFontRef::new_cff(data, 0, None)?
     };
-    let part = font.subfont(font.subfont_index(id).unwrap_or(0), &[])?;
-    let own = match part.subrs_offset() as usize {
-        0 => Index::Empty,
-        at => Index::new(data.get(at..).ok_or(ReadError::Malformed)?, is_second)?,
-    };
-    let program = font.charstrings().get(id.to_u32() as usize);
-    let program = program.ok_or(ReadError::Malformed)?;
-    let blend = font
+    let part = outlines.subfont(outlines.subfont_index(id).unwrap_or(0), &[])?;
+    let blend = outlines
         .var_store()
         .and_then(|store| BlendState::new(store.clone(), &[], part.vs_index()).ok());
     let mut reader = Program {
-        shared: font.global_subrs(),
-        own: &own,
+        data,
+        shared,
+        own,
         is_second,
         blend,
         stack: Vec::new(),
@@ -287,7 +301,7 @@ fn run(data: &[u8], is_second: bool, id: GlyphId, spent: &mut usize) -> Result<(
         spent,
     };
     reader.read(program, 0).ok_or(ReadError::Malformed)?;
-    font.evaluate_charstring(&part, id, &[], &mut NullSink)?;
+    outlines.evaluate_charstring(&part, id, &[], &mut NullSink)?;
     Ok(())
 }
 
@@ -295,8 +309,10 @@ fn run(data: &[u8], is_second: bool, id: GlyphId, spent: &mut usize) -> Result<(
 /// on in their own ways after a mistake, so that one of them could find calls
 /// where another one sees nothing.
 struct Program<'a> {
-    shared: &'a Index<'a>,
-    own: &'a Index<'a>,
+    /// The table that holds it.
+    data: &'a [u8],
+    shared: &'a List,
+    own: &'a List,
     /// Whether it is one of the second version, which has no end.
     is_second: bool,
     blend: Option<BlendState<'a>>,
@@ -367,9 +383,10 @@ impl Program<'_> {
                         10 | 29 => {
                             let index = self.stack.pop()??;
                             let all = if byte == 10 { self.own } else { self.shared };
-                            let at = usize::try_from(index + all.subr_bias()).ok()?;
-                            let called = all.get(at)?;
+                            let called = self.data.get(all.called(index)?)?;
                             if self.read(called, depth + 1)? {
+                                // Some programs would go on here.
+                                left.next().is_none().then_some(())?;
                                 return Some(true);
                             }
                         }

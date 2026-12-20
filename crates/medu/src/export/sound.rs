@@ -1168,7 +1168,29 @@ impl<'p, 'd> Check<'p, 'd> {
                 matches!(entry(value, "DescendantFonts"), Some(List(all)) if all.len() == 1)
                     .then_some(FONT)?
             }
-            Role::Pattern => (size(value, "PatternType") == Some(2.0)).then_some(SHADED)?,
+            Role::Pattern => {
+                (size(value, "PatternType") == Some(2.0)).then_some(())?;
+                // Numbers with few digits would show much enlarged places in
+                // their own ways.
+                let shown = self.at(entry(value, "Shading")?)?;
+                let most = |name: &str, from: &Value<'_>| match entry(from, name) {
+                    Some(List(all)) => all.iter().fold(0.0_f64, |most, v| match v {
+                        Number(n) => most.max(n.abs()),
+                        _ => most,
+                    }),
+                    _ => 0.0,
+                };
+                let turn = match entry(value, "Matrix") {
+                    Some(List(all)) => all.iter().take(4).fold(0.0_f64, |most, v| match v {
+                        Number(n) => most.max(n.abs()),
+                        _ => most,
+                    }),
+                    _ => 1.0,
+                };
+                let is_free = size(shown, "ShadingType") == Some(1.0);
+                (!is_free || most("Domain", shown) * turn <= 5e6).then_some(())?;
+                SHADED
+            }
             Role::Function => matches!(size(value, "FunctionType"), Some(2.0 | 3.0))
                 .then_some(FUNCTION)
                 .filter(|_| entry(value, "Length").is_none())?,

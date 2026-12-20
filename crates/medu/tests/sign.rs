@@ -845,7 +845,12 @@ fn unusual_looks_can_be_signed() {
         json!({ "type": "image", "alt": "x",
             "src": format!("data:image/svg+xml;base64,{}", base64(drawing.as_bytes())) })
     };
-    let mut looks = vec![image(&drawing), image(dense)];
+    // One that repeats is written out, so that archives may have it, too.
+    let wide = dense.replace("0.00000005", "9");
+    for again in [dense, &wide, &wide.replace("'repeat'", "'reflect'")] {
+        render(json!({ "standard": "a-2b" }), json!([image(again)]));
+    }
+    let mut looks = vec![image(&drawing), image(dense), image(&wide)];
     for last in ["90%", "99.99999%", "100%"] {
         for (a, b) in [
             ("red", "blue"),
