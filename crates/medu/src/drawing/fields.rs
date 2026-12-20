@@ -8,9 +8,10 @@ use std::collections::HashMap;
 
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, Rect, Stream};
 use hayro_interpret::hayro_syntax::page::Page;
-use hayro_interpret::kurbo::{Affine, BezPath, PathEl, Point, Rect as Area, Shape};
+use hayro_interpret::kurbo::{Affine, Shape};
 
 use super::pdf::unpacked;
+use super::watch::Watch;
 use super::weigh::Layers;
 
 /// The most fields that are looked at on a page.
@@ -45,181 +46,11 @@ pub struct Field<'a> {
     pub look: Option<(Stream<'a>, Affine)>,
     /// Whether a box looks the same with its tick and without.
     is_same: bool,
-}
-
-/// What is drawn in a field, or over it.
-pub struct Watch {
-    /// Where it stands on the page.
-    area: Area,
-    /// Its letters and where they stand.
-    letters: Vec<(String, Area)>,
-    /// How many bytes these are.
-    size: usize,
-    /// Whether all letters have a meaning.
-    is_known: bool,
-    /// Whether something is drawn at all, and besides letters, frames and
-    /// what lies behind them.
-    draws: bool,
-    draws_more: bool,
-    /// Whether something is drawn that could be a tick.
-    ticks: bool,
-    /// Areas that mark one of several entries.
-    marks: Vec<Area>,
-}
-
-impl Watch {
-    /// `place` is the way from the look to the page.
-    pub fn new(look: Option<&Stream<'_>>, place: Affine) -> Self {
-        let area = look.and_then(|l| l.dict().get::<[f64; 4]>("BBox"));
-        let [x0, y0, x1, y1] = area.unwrap_or_default();
-        Self {
-            area: place.transform_rect_bbox(Area::new(x0, y0, x1, y1).abs()),
-            letters: Vec::new(),
-            size: 0,
-            is_known: true,
-            draws: false,
-            draws_more: false,
-            ticks: false,
-            marks: Vec::new(),
-        }
-    }
-
-    /// A letter was drawn. `around` is where its outline lies, and `seen` what
-    /// can be seen of the page there.
-    pub fn letter(&mut self, text: Option<String>, around: Area, seen: Area) {
-        let blank = text.as_ref().is_some_and(|t| plain(t).is_empty());
-        if !blank && !seen.contains(around.center()) {
-            return;
-        }
-        self.draws |= !blank;
-        self.ticks |= !blank;
-        match text {
-            Some(text) if self.size <= MAX_READ / 64 => {
-                self.size += text.len() + 1;
-                self.letters.push((text, around));
-            }
-            _ => self.is_known = false,
-        }
-    }
-
-    /// A picture was drawn.
-    pub fn picture(&mut self, around: Area, seen: Area) {
-        if is_there(around.intersect(seen)) {
-            self.draws = true;
-            self.draws_more = true;
-            self.ticks = true;
-        }
-    }
-
-    /// Something else was drawn: an area, or lines. `path` is on the page.
-    pub fn path(&mut self, path: &BezPath, seen: Area, is_filled: bool, is_dark: bool) {
-        let around = path.bounding_box();
-        let around = around.intersect(seen);
-        if around.width() < 0.0 || around.height() < 0.0 {
-            return;
-        }
-        self.draws = true;
-        let wide = around.width() / self.area.width().max(1e-6);
-        let high = around.height() / self.area.height().max(1e-6);
-        if around.width().max(around.height()) < 1.5 {
-            return;
-        }
-        let straight = is_straight(path);
-        if is_filled && straight && wide.min(high) < 0.9 {
-            if self.marks.len() < 100 {
-                self.marks.push(around);
-            }
-            // What marks an entry lies behind letters.
-            self.draws_more |= is_dark;
-        } else {
-            self.draws_more |= wide.max(high) < 0.9;
-        }
-        // Frames are closed and about as large as the box, or drawn side by
-        // side; ticks and crosses are open lines, or smaller.
-        let small = wide.min(high);
-        let ends = path.elements().contains(&PathEl::ClosePath);
-        let is_frame = (is_filled || ends) && small >= 0.85
-            || (is_round(path) || straight && ends) && small >= 0.5
-            || straight && path.elements().len() <= 2 && wide.max(high) >= 0.85;
-        self.ticks |= !is_frame || (is_filled && is_dark && wide.max(high) < 0.85);
-    }
-
-    /// Something that hides what lies below was drawn, in this field or in one
-    /// that came later. Gives back how much work it was to find out.
-    pub fn cover(&mut self, path: &BezPath, around: Area) -> usize {
-        if !is_there(around.intersect(self.area)) || self.letters.is_empty() {
-            return 1;
-        }
-        let mut work = self.letters.len();
-        self.letters.retain(|(_, letter)| {
-            let at = letter.center();
-            let is_hidden = around.contains(at) && {
-                work += path.elements().len();
-                path.winding(at) != 0
-            };
-            !is_hidden
-        });
-        work
-    }
-
-    /// Its text in the order in which it is drawn. `only` takes the letters
-    /// of certain areas.
-    fn text(&self, only: Option<&[Area]>) -> String {
-        let is_wanted = |at: Point| only.is_none_or(|all| all.iter().any(|a| a.contains(at)));
-        let letters = self.letters.iter();
-        let letters = letters.filter(|(_, around)| is_wanted(around.center()));
-        letters.map(|(text, _)| text.as_str()).collect()
-    }
-}
-
-fn is_there(area: Area) -> bool {
-    area.width() > 0.0 && area.height() > 0.0
-}
-
-/// Whether an outline has only lines along the sides of the page.
-fn is_straight(path: &BezPath) -> bool {
-    let mut last = Point::ZERO;
-    path.elements().iter().all(|e| match *e {
-        PathEl::MoveTo(p) => {
-            last = p;
-            true
-        }
-        PathEl::LineTo(p) => {
-            let is_so = (p.x - last.x).abs() < 0.05 || (p.y - last.y).abs() < 0.05;
-            last = p;
-            is_so
-        }
-        PathEl::ClosePath => true,
-        _ => false,
-    })
-}
-
-/// Whether an outline is closed and turns in one way only, such as a circle.
-fn is_round(path: &BezPath) -> bool {
-    let mut all = Vec::new();
-    let mut ends = 0;
-    for e in path.elements().iter().take(1000) {
-        match *e {
-            PathEl::MoveTo(p) | PathEl::LineTo(p) => all.push(p),
-            PathEl::QuadTo(a, p) => all.extend([a, p]),
-            PathEl::CurveTo(a, b, p) => all.extend([a, b, p]),
-            PathEl::ClosePath => ends += 1,
-        }
-    }
-    let (Some(first), Some(last)) = (all.first().copied(), all.last().copied()) else {
-        return false;
-    };
-    all.dedup_by(|a, b| a.distance(*b) < 0.01);
-    if ends > 1 || (ends == 0 && first.distance(last) > 0.1) || all.len() < 4 {
-        return false;
-    }
-    let turn = |i: usize| {
-        let at = |i: usize| all[i % all.len()];
-        let (a, b) = (at(i + 1) - at(i), at(i + 2) - at(i + 1));
-        a.cross(b)
-    };
-    let turns = || (0..all.len()).map(turn);
-    turns().all(|t| t > -0.01) || turns().all(|t| t < 0.01)
+    /// Whether it is a list that opens.
+    opens: bool,
+    /// Whether a script of the file writes the value in a way of its own, such
+    /// as with two decimal places.
+    is_formatted: bool,
 }
 
 impl Field<'_> {
@@ -251,11 +82,12 @@ impl Field<'_> {
         };
         match &self.worth {
             Worth::None => None,
-            Worth::Large => Some(format!(
+            worth if watch.is_large || *worth == Worth::Large => Some(format!(
                 "has so much in the field \"{name}\" that its look was not compared with its value"
             )),
+            Worth::Large => None,
             Worth::Secret => {
-                let shown = watch.text(None);
+                let shown = watch.text();
                 let tells = shown.chars().any(char::is_alphanumeric) || !watch.is_known;
                 tells.then(|| {
                     format!(
@@ -272,12 +104,12 @@ impl Field<'_> {
             Worth::Box(..) if self.is_same => Some(format!(
                 "shows the box \"{name}\", which looks the same with a tick and without"
             )),
-            Worth::Box(true, true) => (!watch.draws).then(|| {
+            Worth::Box(true, true) => (!watch.is_ticked).then(|| {
                 format!(
-                    "shows nothing in the box \"{name}\", while its value is that it has a tick"
+                    "shows nothing in the box \"{name}\" that looks like a tick, while its value is that it has one"
                 )
             }),
-            Worth::Box(false, false) => watch.ticks.then(|| {
+            Worth::Box(false, false) => watch.is_ticked.then(|| {
                 format!(
                     "shows something in the box \"{name}\" that may be a tick, while its value is that it has none"
                 )
@@ -294,8 +126,10 @@ impl Field<'_> {
                 if !watch.is_known {
                     return unread();
                 }
-                let shown = watch.text(None);
-                if plain(&shown) != plain(value) {
+                let shown = watch.text();
+                let is_so = is_alike(&shown, value)
+                    || self.is_formatted && is_same_number(&shown, value);
+                if !is_so {
                     if plain(&shown).is_empty() {
                         return Some(format!(
                             "shows no letters in the field \"{name}\" that can be seen, while its value is \"{}\"",
@@ -308,7 +142,7 @@ impl Field<'_> {
                         short(value)
                     ));
                 }
-                watch.draws_more.then(|| {
+                (watch.draws_more || watch.draws_button && !self.opens).then(|| {
                     format!(
                         "shows something else than letters in the field \"{name}\", whose value is \"{}\"",
                         short(value)
@@ -319,21 +153,21 @@ impl Field<'_> {
                 if self.look.is_some() && !watch.is_known {
                     return unread();
                 }
-                let shown = plain(&watch.text(None));
-                if let Some(missing) = values.iter().find(|v| !shown.contains(&plain(v))) {
+                let shown = plain(&watch.text());
+                if let Some(missing) = values.iter().find(|v| !holds(&shown, v)) {
                     return Some(format!(
                         "does not show \"{}\" in the list \"{name}\", while that is its value",
                         short(missing)
                     ));
                 }
-                if watch.marks.is_empty() {
+                let mut marked = watch.marked()?;
+                marked.retain(|m| !plain(m).is_empty());
+                let are_worth = marked.iter().all(|m| values.iter().any(|v| is_alike(m, v)));
+                let are_marked = values.iter().all(|v| marked.iter().any(|m| is_alike(m, v)));
+                if are_worth && are_marked {
                     return None;
                 }
-                let marked = plain(&watch.text(Some(&watch.marks)));
-                let other = values.iter().find(|v| !marked.contains(&plain(v)));
-                if other.is_none() && !(values.is_empty() && !marked.is_empty()) {
-                    return None;
-                }
+                let marked = marked.join(", ");
                 Some(format!(
                     "marks \"{}\" in the list \"{name}\", while its value is \"{}\"",
                     short(&marked),
@@ -344,8 +178,88 @@ impl Field<'_> {
     }
 }
 
-/// A text without what a look may write in another way: spaces, line ends and
-/// letters that were joined.
+/// Whether letters are written from right to left.
+fn is_turned(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}')
+}
+
+/// Whether two texts are the same for those who read them. Looks have letters
+/// in the order in which they stand, which is not the one in which they are
+/// read if some go from right to left.
+fn is_alike(shown: &str, value: &str) -> bool {
+    let (shown, value) = (plain(shown), plain(value));
+    if shown == value {
+        return true;
+    }
+    if !value.contains(is_turned) {
+        return false;
+    }
+    // Numbers stand whole in them; the rest may be turned.
+    let pieces = |text: &str| {
+        let (mut numbers, mut letters) = (Vec::new(), Vec::new());
+        let mut last = false;
+        for c in text.chars() {
+            let is_digit = c.is_numeric();
+            match (is_digit, last) {
+                (true, false) => numbers.push(c.to_string()),
+                (true, true) => {
+                    if let Some(number) = numbers.last_mut() {
+                        number.push(c);
+                    }
+                }
+                _ => letters.push(c),
+            }
+            last = is_digit;
+        }
+        numbers.sort_unstable();
+        letters.sort_unstable();
+        (numbers, letters)
+    };
+    pieces(&shown) == pieces(&value)
+}
+
+/// Whether the plain text of a list has an entry.
+fn holds(shown: &str, entry: &str) -> bool {
+    let entry = plain(entry);
+    if !entry.contains(is_turned) {
+        return shown.contains(&entry);
+    }
+    let turned: String = entry.chars().rev().collect();
+    shown.contains(&entry) || shown.contains(&turned)
+}
+
+/// Whether a number is shown as it is, but for how it is written: with groups,
+/// another sign for the decimal places, fewer or more of these, a currency.
+fn is_same_number(shown: &str, value: &str) -> bool {
+    let Ok(value) = value.trim().replace(',', ".").parse::<f64>() else {
+        return false;
+    };
+    let is_below = shown.contains(['-', '\u{2212}', '(']);
+    let is_share = shown.contains('%');
+    let digits: String = shown
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+        .collect();
+    let digits = digits.trim_matches(['.', ',']);
+    let others = shown.chars().filter(|c| c.is_alphabetic()).count();
+    if digits.is_empty() || digits.len() > 40 || others > 4 {
+        return false;
+    }
+    let want = value.abs() * if is_share { 100.0 } else { 1.0 };
+    // The last sign parts off the decimal places, or only groups.
+    let by_sign = digits.rfind(['.', ',']);
+    let number = |cut: Option<usize>| {
+        let (whole, rest) = cut.map_or((digits, ""), |at| (&digits[..at], &digits[at + 1..]));
+        let whole: String = whole.chars().filter(char::is_ascii_digit).collect();
+        let places = rest.len() as i32;
+        let got = format!("{whole}.{rest}0").parse::<f64>();
+        got.is_ok_and(|got| (got - want).abs() <= 0.5000001 * 10f64.powi(-places))
+    };
+    (value < 0.0) == is_below && (number(by_sign) || number(None))
+}
+
+/// A text without what a look may write in another way: spaces, line ends,
+/// letters that were joined, and accents that stand on their own.
 fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -356,6 +270,10 @@ fn plain(text: &str) -> String {
             '\u{fb03}' => out.push_str("ffi"),
             '\u{fb04}' => out.push_str("ffl"),
             '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{feff}' => {}
+            '\u{300}'..='\u{36f}' => match out.pop() {
+                Some(letter) => crate::bib::latex::accented(letter, c, &mut out),
+                None => out.push(c),
+            },
             c if c.is_whitespace() || c.is_control() => {}
             c => out.push(c),
         }
@@ -373,6 +291,15 @@ fn text(data: &[u8]) -> String {
             .map(|two| u16::from_be_bytes(*two))
             .collect();
         return String::from_utf16_lossy(&units);
+    }
+    // Not in the standard, and written all the same.
+    if let Some(rest) = data.strip_prefix(b"\xff\xfe") {
+        let units = rest
+            .as_chunks()
+            .0
+            .iter()
+            .map(|two| u16::from_le_bytes(*two));
+        return String::from_utf16_lossy(&units.collect::<Vec<_>>());
     }
     if let Some(rest) = data.strip_prefix(b"\xef\xbb\xbf") {
         return String::from_utf8_lossy(rest).into_owned();
@@ -486,7 +413,12 @@ impl Reader {
         Ok(out)
     }
 
-    fn worth(&mut self, chain: &[Dict<'_>], widget: &Dict<'_>) -> Result<Worth, TooMuch> {
+    fn worth(
+        &mut self,
+        chain: &[Dict<'_>],
+        widget: &Dict<'_>,
+        looks: &Looks<'_>,
+    ) -> Result<Worth, TooMuch> {
         // Fields take over what those above them say.
         fn first<'a>(chain: &[Dict<'a>], key: &str) -> Option<Object<'a>> {
             chain.iter().find_map(|d| d.get::<Object<'a>>(key))
@@ -539,15 +471,18 @@ impl Reader {
             }
             // Buttons that only do something have no value.
             Some(b"Btn") if !has(17) => {
-                let states = states(widget);
-                let is_on = |name: Option<Name<'_>>| {
-                    name.is_some_and(|n| {
-                        *n != *b"Off" && states.as_ref().is_none_or(|s| s.contains_key(&*n))
-                    })
+                let states = looks.states();
+                // Some programs write the name as a text.
+                let value = match value {
+                    Some(Object::String(s)) => Some(s.as_bytes().to_vec()),
+                    value => value.and_then(Object::into_name).map(|n| n.to_vec()),
+                };
+                let is_on = |name: Option<Vec<u8>>| {
+                    name.is_some_and(|n| n != b"Off" && states.is_none_or(|s| s.contains_key(&n)))
                 };
                 Worth::Box(
-                    is_on(value.and_then(Object::into_name)),
-                    is_on(widget.get("AS")),
+                    is_on(value),
+                    is_on(widget.get::<Name<'_>>("AS").map(|n| n.to_vec())),
                 )
             }
             _ => Worth::None,
@@ -555,8 +490,8 @@ impl Reader {
     }
 
     /// Whether a box has a look without a tick that is that with one.
-    fn is_same(&mut self, widget: &Dict<'_>) -> Result<bool, TooMuch> {
-        let Some(states) = states(widget) else {
+    fn is_same(&mut self, looks: &Looks<'_>) -> Result<bool, TooMuch> {
+        let Some(states) = looks.states() else {
             return Ok(false);
         };
         let Some(off) = states.get::<Stream<'_>>("Off") else {
@@ -585,20 +520,52 @@ impl Reader {
     }
 }
 
-/// The looks of a box by their names.
-fn states<'a>(widget: &Dict<'a>) -> Option<Dict<'a>> {
-    widget.get::<Dict<'a>>("AP")?.get::<Dict<'a>>("N")
+/// How a field looks: in one way, or by the names of its states.
+enum Looks<'a> {
+    None,
+    One(Stream<'a>),
+    Many(Dict<'a>),
+}
+
+impl<'a> Looks<'a> {
+    fn states(&self) -> Option<&Dict<'a>> {
+        match self {
+            Self::Many(states) => Some(states),
+            _ => None,
+        }
+    }
+}
+
+impl Reader {
+    /// Reads them once, since many fields can name a dictionary that is large.
+    fn looks<'a>(&mut self, widget: &Dict<'a>) -> Result<Looks<'a>, TooMuch> {
+        let Some(all) = widget.get::<Dict<'a>>("AP") else {
+            return Ok(Looks::None);
+        };
+        self.take(all.data().len())?;
+        Ok(match all.get::<Object<'a>>("N") {
+            Some(Object::Stream(look)) => {
+                self.take(look.dict().data().len())?;
+                Looks::One(look)
+            }
+            Some(Object::Dict(states)) => {
+                self.take(states.data().len())?;
+                Looks::Many(states)
+            }
+            _ => Looks::None,
+        })
+    }
 }
 
 /// The look of a field and where it stands, as ISO 32000-2, 12.5.5 says.
-fn look<'a>(widget: &Dict<'a>) -> Option<(Stream<'a>, Affine)> {
-    let look = match widget.get::<Dict<'a>>("AP")?.get::<Object<'a>>("N")? {
-        Object::Stream(look) => look,
-        Object::Dict(states) => {
+fn look<'a>(widget: &Dict<'a>, looks: Looks<'a>) -> Option<(Stream<'a>, Affine)> {
+    let look = match looks {
+        Looks::One(look) => look,
+        Looks::Many(states) => {
             let state = widget.get::<Name<'_>>("AS");
             states.get::<Stream<'a>>(state.as_deref().unwrap_or(b"Off"))?
         }
-        _ => return None,
+        Looks::None => return None,
     };
     let place = widget.get::<Rect>("Rect")?;
     let dict = look.dict();
@@ -648,7 +615,7 @@ pub fn of<'a>(page: &Page<'a>, layers: &Layers<'_>) -> Found<'a> {
             continue;
         }
         count += 1;
-        let Ok(chain) = reader.chain(&widget) else {
+        let (Ok(chain), Ok(looks)) = (reader.chain(&widget), reader.looks(&widget)) else {
             found.has_more = true;
             break;
         };
@@ -658,18 +625,29 @@ pub fn of<'a>(page: &Page<'a>, layers: &Layers<'_>) -> Found<'a> {
             flags & (1 << 1 | 1 << 5) != 0 || layers.hides(&widget) || layers.is_off(&widget);
         let mut field = Field {
             name: reader.name(&chain).unwrap_or_else(|_| "…".into()),
-            worth: reader.worth(&chain, &widget).unwrap_or(Worth::Large),
+            worth: reader
+                .worth(&chain, &widget, &looks)
+                .unwrap_or(Worth::Large),
             look: None,
             is_same: false,
+            opens: false,
+            is_formatted: false,
         };
         if is_hidden {
             found.hidden += usize::from(field.is_filled());
             continue;
         }
-        field.look = look(&widget);
-        if matches!(field.worth, Worth::Box(..)) {
-            field.is_same = reader.is_same(&widget).unwrap_or_default();
+        match field.worth {
+            Worth::Box(..) => field.is_same = reader.is_same(&looks).unwrap_or_default(),
+            Worth::Text(_) => {
+                field.opens = chain.iter().any(|d| d.contains_key("Opt"));
+                let scripts = chain.iter().find_map(|d| d.get::<Dict<'_>>("AA"));
+                let scripts = scripts.filter(|d| reader.take(d.data().len()).is_ok());
+                field.is_formatted = scripts.is_some_and(|d| d.contains_key("F"));
+            }
+            _ => {}
         }
+        field.look = look(&widget, looks);
         found.seen.push(field);
     }
     found

@@ -126,7 +126,7 @@ pub fn base(c: char) -> Option<char> {
 }
 
 /// Puts an accent on a letter.
-fn accented(letter: char, accent: char, out: &mut String) {
+pub fn accented(letter: char, accent: char, out: &mut String) {
     // An i or j without its dot is the same letter with one.
     let letter = match letter {
         'ı' => 'i',

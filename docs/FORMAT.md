@@ -982,7 +982,9 @@ purpose. Medu draws the look and warns of every field whose look is not its
 value: another text, text that is covered, cut off or beside the field, lines or
 pictures instead of letters, a missing look, a tick that is not there or that
 looks like none, another entry marked in a list, a password that can be read. It
-also says how many filled fields the file hides. Some things it cannot find: a
+also says how many filled fields the file hides. Where a script of the file
+writes the number of a field in its own way, such as `1.234,50` for `1234.5`, that
+is the same value, also if it is rounded; a share in percent as well. Some things it cannot find: a
 font whose letters look other than the file says, a drawing that passes as the
 frame of a field, and what buttons and the looks of signatures say, for which
 there is no value. If it matters, look at the page.
@@ -1739,8 +1741,8 @@ service put on the whole file vouches for nothing but the time, so a file with
 additions that only such a mark covers is not good, although some programs add
 certificates to a file in this way.
 
-Read are signatures with SHA-256, SHA-384 and SHA-512 by RSA (also PSS) with 2048
-bits or more, and by the curves P-256 and P-384. Older kinds count as not good,
+Read are signatures with SHA-256, SHA-384 and SHA-512 by RSA (also PSS, and
+with keys that are meant for PSS alone) with 2048 bits or more, and by the curves P-256 and P-384. Older kinds count as not good,
 and other curves are not read. A rule in a certificate that Medu does not know,
 such as one that limits the names an office may vouch for, is never passed over:
 that certificate does not count. Certificates that name their purposes have to name

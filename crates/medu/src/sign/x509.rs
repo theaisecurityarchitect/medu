@@ -3,6 +3,7 @@
 //! What is not understood is not trusted: a certificate with a rule that has
 //! to be kept and is not known here counts as no good.
 
+use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -178,6 +179,15 @@ impl How {
     }
 }
 
+/// Whether a key for PSS alone may be used with this sum.
+fn is_meant(named: &[u8], sum: Sum) -> bool {
+    match named.strip_prefix(RSA_PSS) {
+        Some([]) => true,
+        Some(rest) => matches!(How::pss(rest), Some(How::Pss(own, _)) if own == sum),
+        None => false,
+    }
+}
+
 /// Whether a key signed something. The key is written as in a certificate.
 pub fn is_signed(
     key: &[u8],
@@ -191,13 +201,19 @@ pub fn is_signed(
     let unread = || "its key is of a kind that is not read".to_owned();
     let named = Der(key).take(SEQUENCE).and_then(|k| Der(k).take(SEQUENCE));
     let named = named.ok_or_else(unread)?;
-    let is_rsa = named.starts_with(RSA_KEY);
+    // A key may be kept to the newer kind of signature.
+    let is_rsa = named.starts_with(RSA_KEY)
+        || named.starts_with(RSA_PSS) && matches!(&how, How::Pss(sum, _) if is_meant(named, *sum));
     match how {
         How::Rsa(sum) | How::Pss(sum, _) if is_rsa => {
             if key.len() > 4096 {
                 return Err(unread());
             }
-            let key = rsa::PublicKey::from_public_key_der(key).map_err(|_| unread())?;
+            let mut inner = Der(Der(key).take(SEQUENCE).ok_or_else(unread)?);
+            inner.skip();
+            let bits = inner.take(BITS).and_then(|b| b.strip_prefix(&[0]));
+            let key = rsa::PublicKey::from_pkcs1_der(bits.ok_or_else(unread)?);
+            let key = key.map_err(|_| unread())?;
             if !(2048..=8192).contains(&key.n().bit_width()) {
                 return Err("its key is too short or too long".into());
             }
@@ -496,7 +512,13 @@ pub fn shown(name: &[u8]) -> String {
     });
     found.map_or_else(
         || "(without a name)".into(),
-        |n| n.chars().take(200).collect(),
+        // A line of its own could pass for one of the verdict.
+        |n| {
+            let letters = n.chars().take(200);
+            letters
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        },
     )
 }
 

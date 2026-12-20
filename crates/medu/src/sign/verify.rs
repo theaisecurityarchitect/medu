@@ -215,12 +215,16 @@ fn find(pdf: &[u8]) -> Vec<Result<Found, usize>> {
         let Some(rest) = after_name(&pdf[at..], b"ByteRange") else {
             continue;
         };
-        let text = &rest[..rest.len().min(120)];
-        let Some(inner) = text.trim_ascii_start().strip_prefix(b"[") else {
+        let is_blank = |b: &u8| b.is_ascii_whitespace() || *b == 0;
+        let start = rest.iter().position(|b| !is_blank(b));
+        let rest = &rest[start.unwrap_or(rest.len())..];
+        let Some(inner) = rest[..rest.len().min(120)].strip_prefix(b"[") else {
             // The numbers may stand elsewhere, which no signer does. Other
             // than that, these are only words.
-            let next = rest.iter().find(|b| !b.is_ascii_whitespace());
-            if next.is_some_and(|b| b.is_ascii_digit() || *b == b'%') {
+            if rest
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'%')
+            {
                 out.push(Err(at));
             }
             if out.len() > MAX_SIGNATURES {
@@ -312,13 +316,57 @@ fn message(digits: &[u8]) -> Option<Vec<u8>> {
             None => half = Some(n),
         }
     }
-    let len = value(&out)?.1.len();
+    // Some programs do not say how long the outer parts are.
+    let (len, plain) = match value(&out) {
+        Some(v) => (v.1.len(), None),
+        None => {
+            let mut plain = Vec::with_capacity(out.len());
+            let rest = definite(&out, &mut plain, 0)?;
+            (out.len() - rest.len(), Some(plain))
+        }
+    };
     // Only empty room may follow.
     if out[len..].iter().any(|b| *b != 0) {
         return None;
     }
     out.truncate(len);
-    Some(out)
+    Some(plain.unwrap_or(out))
+}
+
+/// Writes a value with the length of each of its parts, which BER allows to
+/// leave out (X.690, 8.1.3.6). Parts that have one stay as they are, byte by
+/// byte. Gives back what follows.
+fn definite<'d>(data: &'d [u8], out: &mut Vec<u8>, depth: usize) -> Option<&'d [u8]> {
+    // Zero only marks an end.
+    if data.first() == Some(&0) {
+        return None;
+    }
+    if let Some((_, whole, _, rest)) = value(data) {
+        out.extend_from_slice(whole);
+        return Some(rest);
+    }
+    let (&kind, rest) = data.split_first()?;
+    // Only what holds other parts can end where they end.
+    let mut rest = rest.strip_prefix(&[0x80]).filter(|_| kind & 0x20 != 0)?;
+    if depth >= 16 {
+        return None;
+    }
+    let mut inner = Vec::new();
+    while !rest.starts_with(&[0, 0]) {
+        rest = definite(rest, &mut inner, depth + 1)?;
+    }
+    if kind == OCTETS | 0x20 {
+        // Bytes in pieces are the same bytes.
+        let mut whole = Vec::with_capacity(inner.len());
+        let mut pieces = Der(&inner);
+        while !pieces.0.is_empty() {
+            whole.extend_from_slice(pieces.take(OCTETS)?);
+        }
+        out.extend(super::der(OCTETS, &[&whole]));
+    } else {
+        out.extend(super::der(kind, &[&inner]));
+    }
+    Some(&rest[2..])
 }
 
 /// A signed message (CMS) with its one signer.
@@ -747,8 +795,9 @@ impl<'d> Answer<'d> {
     }
 
     /// All it says about a certificate: from when and until when that holds,
-    /// and whether the certificate was withdrawn.
-    fn about(&self, cert: &Cert<'_>, office: &Cert<'_>) -> Vec<Said> {
+    /// and whether the certificate was withdrawn. `None` for what it says in a
+    /// way that cannot be read.
+    fn about(&self, cert: &Cert<'_>, office: &Cert<'_>) -> Vec<Option<Said>> {
         use sha1::{Digest, Sha1};
         // Sums only to find the right one; it is the signature that counts.
         let bits = || {
@@ -790,10 +839,10 @@ impl<'d> Answer<'d> {
             let Some(which) = one.take(SEQUENCE) else {
                 break;
             };
-            if is_this(which) == Some(true)
-                && let Some(said) = Said::read(one)
-            {
-                out.push(said);
+            if is_this(which) == Some(true) {
+                // 2 says that the office does not know it.
+                let is_open = matches!(one.kind(), Some(0x82));
+                out.extend((!is_open).then(|| Said::read(one)));
             }
         }
         out
@@ -808,7 +857,6 @@ struct Said {
 }
 
 impl Said {
-    /// `None` if it says that nothing is known.
     fn read(mut one: Der<'_>) -> Option<Self> {
         let end = match one.kind()? {
             0x80 => {
@@ -1054,6 +1102,11 @@ impl<'t> Judge<'t> {
                 continue;
             }
             for said in said {
+                let Some(said) = said else {
+                    is_odd = true;
+                    why.replace("an answer of an office says something that cannot be read".into());
+                    continue;
+                };
                 if let Some(bad) = ended(said.end) {
                     return bad;
                 }
@@ -1119,9 +1172,9 @@ impl<'t> Judge<'t> {
         }
         let mut of_time = Status::Good;
         if let Some(added) = message.added
-            && let Some(token) = Message::says(added, TIME_TOKEN)?
+            && let Some(token) = Message::says(added, TIME_TOKEN).transpose()
         {
-            match self.time(&message, token) {
+            match token.and_then(|token| self.time(&message, token)) {
                 Ok((time, known)) => {
                     proven = Some(time);
                     of_time = known;
@@ -1288,10 +1341,7 @@ pub fn verify(pdf: &[u8], trust: &Trust, now: &str) -> Result<Verdict, String> {
         why.push("the file has no signature".to_owned());
     } else if signatures.iter().all(|s| s.is_time_mark) {
         why.push("the file has only the mark of a time service, and nobody signed it".to_owned());
-    } else if !signatures
-        .iter()
-        .any(|s| s.is_last && !s.is_time_mark && s.intact.is_ok())
-    {
+    } else if !signatures.iter().any(|s| s.is_last && !s.is_time_mark) {
         // The mark of a time service does not help: it is given to any file.
         why.push(
             "the file was added to after the last signature, and nobody signed what was added"

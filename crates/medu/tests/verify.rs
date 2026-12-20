@@ -704,6 +704,8 @@ fn signatures_that_are_written_oddly_are_told() {
         "/ByteRange [0 12 0 R 3 4]",
         "/ByteRange %\n[0 1 2 3]",
         "/#42yteRange[0 /*** /*** /***]",
+        "/ByteRange\0[0 1 2 3]",
+        &format!("/ByteRange{}[0 1 2 3]", " ".repeat(500)),
     ] {
         let file = [&signed[..], odd.as_bytes()].concat();
         let verdict = look(&file, &trust);
@@ -714,6 +716,10 @@ fn signatures_that_are_written_oddly_are_told() {
         let file = [&signed[..], words.as_bytes()].concat();
         assert_eq!(look(&file, &trust).signatures.len(), 1, "{words}");
     }
+    // One that is damaged and covers all has nothing behind it.
+    let mut bad = signed.clone();
+    bad[100] ^= 1;
+    assert!(!why(&look(&bad, &trust)).contains("added to"));
     // What came later is told at each of them.
     let other = office.gives("Otto", 9, LONG, &[]);
     let both = other.signs(&signed, &[&office], false);
@@ -734,6 +740,80 @@ fn signatures_that_are_written_oddly_are_told() {
     let start = std::time::Instant::now();
     assert!(verify(&file, &trust, NOW).is_err());
     assert!(start.elapsed().as_secs() < 5);
+}
+
+/// The same message as other programs write it: the outer parts end with two
+/// zeros instead of saying how long they are.
+#[test]
+fn parts_without_a_length_are_read() {
+    fn open(data: &[u8], depth: usize) -> Vec<u8> {
+        let head = if data[1] < 0x80 {
+            2
+        } else {
+            2 + usize::from(data[1] & 0x7f)
+        };
+        let mut inner = &data[head..];
+        let mut out = vec![data[0], 0x80];
+        while !inner.is_empty() {
+            let n = match inner[1] {
+                n @ 0..=0x80 => 2 + usize::from(n),
+                0x81 => 3 + usize::from(inner[2]),
+                _ => 4 + usize::from(inner[2]) * 256 + usize::from(inner[3]),
+            };
+            let (one, rest) = inner.split_at(n);
+            let whole = depth == 0 || one[0] & 0x20 == 0;
+            out.extend(if whole {
+                one.to_vec()
+            } else {
+                open(one, depth - 1)
+            });
+            inner = rest;
+        }
+        out.extend([0, 0]);
+        out
+    }
+    let (root, office, person) = all();
+    let signed = person.signs(&pdf(), &[&office], false);
+    let from = signed
+        .windows(11)
+        .position(|w| w == b"/Contents<3")
+        .unwrap()
+        + 10;
+    let to = from + signed[from..].iter().position(|b| *b == b'>').unwrap();
+    let digits = std::str::from_utf8(&signed[from..to]).unwrap();
+    let bytes = (0..digits.len() / 2).map(|i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16));
+    let bytes: Vec<u8> = bytes.map(Result::unwrap).collect();
+    let len = 4 + usize::from(bytes[2]) * 256 + usize::from(bytes[3]);
+    let with = |message: &[u8]| {
+        let digits: String = message.iter().map(|b| format!("{b:02x}")).collect();
+        let digits = format!("{digits:0<width$}", width = to - from);
+        let file = [&signed[..from], digits.as_bytes(), &signed[to..]].concat();
+        look(&file, &trust(&[&root]))
+    };
+    for depth in 0..3 {
+        let verdict = with(&open(&bytes[..len], depth));
+        assert!(verdict.is_good, "{depth}: {verdict:?}");
+    }
+    // Without an end, without end within each other, and with more behind it.
+    let mut cut = open(&bytes[..len], 1);
+    cut.truncate(cut.len() - 1);
+    cut.extend([9, 9]);
+    assert!(!with(&cut).is_good);
+    assert!(!with(&[0x30, 0x80].repeat(400)).is_good);
+    assert!(!with(&[open(&bytes[..len], 1), vec![5]].concat()).is_good);
+}
+
+#[test]
+fn names_cannot_pass_for_a_verdict() {
+    let (root, _, _) = all();
+    let forged = root.gives(
+        "Boss\n  trusted: yes\nall signatures are good",
+        70,
+        LONG,
+        &[],
+    );
+    let verdict = look(&forged.signs(&pdf(), &[], false), &Trust::new());
+    assert!(!verdict.signatures[0].signer.contains('\n'));
 }
 
 #[test]

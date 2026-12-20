@@ -34,6 +34,7 @@ use hayro_interpret::{
 };
 
 use super::fields;
+use super::watch::{Mark, Watch, area_of_line};
 use super::weigh::{Layers, Weigher};
 use super::{MAX_DEPTH, MAX_DRAWN, MAX_PIECES, put};
 use crate::font::Font;
@@ -925,6 +926,9 @@ pub fn pages(source: &Source) -> usize {
     source.0.pages().len()
 }
 
+/// How many pieces of outlines are compared with letters of fields on a page.
+const MAX_COMPARED: usize = 30_000_000;
+
 /// How many fields of a page are named that look other than they are worth.
 const MAX_SAID: usize = 10;
 
@@ -1054,6 +1058,7 @@ fn draw(
         profiles: std::mem::take(&mut known.profiles),
         watches: Vec::new(),
         is_watching: false,
+        comparing: MAX_COMPARED,
     };
     let mut said = Vec::new();
     let done = catch_unwind(AssertUnwindSafe(|| {
@@ -1080,13 +1085,20 @@ fn draw(
         for field in &found {
             let place = field.look.as_ref().map(|l| to_page * l.1);
             let stream = field.look.as_ref().map(|l| &l.0);
-            let watch = fields::Watch::new(stream, place.unwrap_or_default());
-            painter.watches.push(watch);
+            let area = stream.and_then(|s| s.dict().get::<[f64; 4]>("BBox"));
+            let [x0, y0, x1, y1] = area.unwrap_or_default();
+            let area = Rect::new(x0, y0, x1, y1);
+            painter
+                .watches
+                .push(Watch::new(area, place.unwrap_or_default()));
             if let (Some(look), Some(place)) = (stream, place) {
                 let context = Context::new(place, all, &cache, page.xref(), settings.clone());
                 painter.is_watching = true;
                 painter.field(look, page.resources(), place, context);
                 painter.is_watching = false;
+            }
+            if let Some(watch) = painter.watches.last_mut() {
+                watch.finish();
             }
         }
         // One field can lie over another, so that it takes all to tell.
@@ -1364,7 +1376,9 @@ struct Painter<'e, 'f, 'p> {
     profiles: Profiles,
     /// What the fields show that were drawn so far, and whether the last of
     /// them is being drawn.
-    watches: Vec<fields::Watch>,
+    watches: Vec<Watch>,
+    /// How much may still be compared to find out what hides letters.
+    comparing: usize,
     is_watching: bool,
 }
 
@@ -1473,7 +1487,7 @@ fn stroke(props: &StrokeProps, scale: f64, later: f64, paint: Paint) -> Stroke {
     Stroke {
         paint,
         // A line without width is as thin as can be.
-        thickness: (sound(props.line_width).abs() * scale).max(0.05 / later.max(1e-6)),
+        thickness: (sound(props.line_width).abs() * scale).clamp(0.05 / later.max(1e-6), 1e7),
         cap: match props.line_cap {
             kurbo::Cap::Butt => LineCap::Butt,
             kurbo::Cap::Round => LineCap::Round,
@@ -1575,25 +1589,45 @@ impl<'a> Painter<'_, '_, '_> {
             return;
         }
         let path = by * path.clone();
-        let is_filled = !matches!(mode, DrawMode::Stroke(_));
-        let is_dark = color[0] * 0.3 + color[1] * 0.59 + color[2] * 0.11 < 0.5;
+        let (even_odd, line) = match mode {
+            DrawMode::Fill(rule) => (*rule == FillRule::EvenOdd, None),
+            DrawMode::FillAndStroke(rule, _) => (*rule == FillRule::EvenOdd, None),
+            DrawMode::Stroke(line) => {
+                let wide = f64::from(line.line_width).abs() * most_scale(by);
+                (false, Some(if wide.is_finite() { wide } else { 0.0 }))
+            }
+            DrawMode::Invisible => return,
+        };
         let seen = self.seen();
         if let Some(last) = self.watches.last_mut() {
-            last.path(&path, seen, is_filled, is_dark);
+            let drawn = Mark {
+                path: &path,
+                line,
+                even_odd,
+                color: matches!(paint, PdfPaint::Color(_))
+                    .then_some([color[0], color[1], color[2]]),
+            };
+            last.draw(&drawn, seen);
         }
-        if is_filled && color[3] > 0.5 {
-            self.cover(&path, seen);
+        if color[3] > 0.5 {
+            match line {
+                None => self.cover(&path, even_odd, seen),
+                Some(wide) => {
+                    if let Some(area) = area_of_line(&path, wide) {
+                        self.cover(&area, false, seen);
+                    }
+                }
+            }
         }
     }
 
     /// What lies below an area is no longer seen.
-    fn cover(&mut self, path: &BezPath, seen: Rect) {
+    fn cover(&mut self, path: &BezPath, even_odd: bool, seen: Rect) {
         let around = path.bounding_box().intersect(seen);
-        let mut work = 0;
         for one in &mut self.watches {
-            work += one.cover(path, around);
+            one.cover(path, even_odd, around, &mut self.comparing);
         }
-        if let Err(e) = self.engine.ticks(1 + work / 256) {
+        if let Err(e) = self.engine.ticks(1 + self.watches.len() / 256) {
             self.stop(e);
         }
     }
@@ -2843,7 +2877,7 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
                 };
                 let around = around.unwrap_or(Rect::new(-1e9, -1e9, -1e9, -1e9));
                 if let Some(watch) = self.watches.last_mut() {
-                    watch.letter(text, around, seen);
+                    watch.letter(text, around, (at * kurbo::Point::ZERO).y, seen);
                 }
             }
         }
@@ -2933,7 +2967,7 @@ impl<'a> Device<'a> for Painter<'_, '_, '_> {
             if let Some(last) = self.watches.last_mut() {
                 last.picture(path.bounding_box(), seen);
             }
-            self.cover(&path, seen);
+            self.cover(&path, false, seen);
         }
         self.over(props.soft_mask.as_ref(), props.blend_mode, |this| {
             let mut inner = Frame::new(size);

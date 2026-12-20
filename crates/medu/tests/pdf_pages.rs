@@ -62,7 +62,8 @@ fn packed(data: &[u8]) -> Vec<u8> {
     to.finish().unwrap()
 }
 
-const HELVETICA: &str = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>";
+const HELVETICA: &str =
+    "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>>>";
 
 fn doc(number: u32) -> Value {
     json!({ "medu": 1, "page": { "width": 200, "height": 100, "margin": 0 },
@@ -1624,7 +1625,7 @@ fn fields_that_look_other_than_they_are_worth_are_reported() {
     // In two bytes, in pieces and in other kinds of text.
     assert_eq!(says("/FT/Tx/T(a)/V<FEFF00410042>", &text("A B")), "");
     assert_eq!(says("/FT/Tx/T(a)/V<EFBBBF4142>", &text("AB")), "");
-    assert_eq!(says("/FT/Tx/T(a)/V<80>", &text("\\267")), "");
+    assert_eq!(says("/FT/Tx/T(a)/V<80>", &text("\\225")), "");
     // With a value and no look, or the other way round.
     let found = says("/FT/Tx/T(a)/V(Yes)", "");
     assert!(found.contains("does not say how it looks; its value is \"Yes\""));
@@ -1679,6 +1680,13 @@ fn looks_that_hide_the_value_are_reported() {
         assert_eq!(one(format!("{usual} {hundred}")), "", "{usual}");
         assert_eq!(says(&[("/FT/Tx/T(sum)", usual)]), "", "{usual}");
     }
+    // Nine as large as the field, and a line so wide that it hides all.
+    let nine =
+        "0 g 0 0 .1 .1 re 49.9 9.9 .1 .1 re 20 2 5 1 re 24 2 1 6 re 20 7 5 1 re 20 4 1 4 re f";
+    assert!(one(format!("{hundred} {nine}")).contains("something else than letters"));
+    assert!(one(format!("{hundred} 1 G 20 w 0 5 m 50 5 l S")).contains("no letters"));
+    // Two areas that leave a narrow line of it.
+    assert!(one(format!("{hundred} 1 g 0 0 50 4.6 re 0 4.8 50 6 re f")).contains("no letters"));
     // A field that comes later lies over it.
     let over = form(&[(sum, &hundred), ("/FT/Sig/T(s)", "1 g 0 0 50 10 re f")]);
     let over = String::from_utf8_lossy(&over).replace("[10 40 110 60]", "[10 10 110 30]");
@@ -1696,6 +1704,50 @@ fn looks_that_hide_the_value_are_reported() {
     assert_eq!(list("/V(B)"), "");
     assert!(list("/V(A)").contains("marks \"B\" in the list \"l\", while its value is \"A\""));
     assert!(list("").contains("marks \"B\""));
+    let marked = |look: &str, value: &str, at: &str| {
+        let about = format!("/FT/Ch/T(l)/Opt[(1)(10)(1000)]{value}");
+        let text = format!("0 g BT /F 8 Tf 2 2 Td (10) Tj ET BT /F 8 Tf {at} Td (1000) Tj ET");
+        says(&[(&about, &format!("{look} {text}"))])
+    };
+    for look in [
+        "0.6 g 25 0 25 10 re f",
+        "0.6 g 27 0 m 50 0 l 50 10 l 25 10 l 25 2 l 25 1 26 0 27 0 c f",
+        "0 G 25 1 24 8 re S",
+    ] {
+        assert!(
+            marked(look, "/V(10)", "30 2").contains("marks \"1000\""),
+            "{look}"
+        );
+        assert_eq!(marked(look, "/V(1000)", "30 2"), "", "{look}");
+    }
+    assert!(marked("0.6 g 2 0 44 10 re f", "/V(10)", "30 2").contains("marks \"101000\""));
+    // Numbers that a script writes in another way, and letters that stand from
+    // right to left or have accents of their own.
+    let number = "/FT/Tx/T(n)/V(1234.5)";
+    let script = "/AA<</F<</S/JavaScript/JS(x)>>>>";
+    let shown = |t: &str| says(&[(&format!("{number}{script}"), &text(t))]);
+    for good in ["1.234,50", "1,234.50", "1 234,5", "EUR 1234.5", "1235"] {
+        assert_eq!(shown(good), "", "{good}");
+    }
+    for bad in [
+        "1.334,50",
+        "-1.234,50",
+        "12,345",
+        "1234.5 not paid",
+        "1236",
+        "",
+    ] {
+        assert!(shown(bad).contains("value is \"1234.5\""), "{bad}");
+    }
+    assert!(says(&[(number, &text("1.234,50"))]).contains("1.234,50"));
+    assert_eq!(says(&[("/FT/Tx/T(n)/V<FEFF00750308>", &text("\\374"))]), "");
+    // The arrow of a list that opens.
+    let arrow = format!("{} 0 g 44 6 m 48 6 l 46 4 l h f", text("A"));
+    assert_eq!(
+        says(&[("/FT/Ch/Ff 131072/Opt[(A)(B)]/T(n)/V(A)", &arrow)]),
+        ""
+    );
+    assert!(says(&[("/FT/Tx/T(n)/V(A)", &arrow)]).contains("something else"));
     // A password that can be read.
     let secret = "/FT/Tx/Ff 8192/T(a)/V(x)";
     assert!(says(&[(secret, &text("PAID"))]).contains("for a password"));
@@ -1718,6 +1770,16 @@ fn what_fields_hold_is_read_with_limits() {
         (
             "/FT/Ch/T(a)/Opt 5 0 R/V 6 0 R",
             format!("[{options}]").into_bytes(),
+        ),
+        (
+            "/FT/Btn/T(a)/V/x/AP<</N 5 0 R>>",
+            format!(
+                "<<{}>>",
+                (0..50_000)
+                    .map(|i| format!("/k{i} 1 0 R"))
+                    .collect::<String>()
+            )
+            .into_bytes(),
         ),
         (
             "/FT/Tx/T(a)/V 5 0 R",
@@ -1745,6 +1807,12 @@ fn what_fields_hold_is_read_with_limits() {
             );
         }
     }
+    // Many letters under an outline with many pieces.
+    doc["content"][0]["fields"] = json!(true);
+    let letters = format!("BT /F 8 Tf 2 2 Td ({}) Tj ET", "1".repeat(40_000));
+    let outline = format!("0 0 m {} f", "50 10 l 0 0 l ".repeat(20_000));
+    let data = form(&[("/FT/Tx/T(a)/V(1)", &format!("0 Tc {letters} {outline}"))]);
+    let _ = draw(&doc, data, PageFormat::Svg);
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
@@ -1793,11 +1861,17 @@ fn boxes_whose_looks_are_wrong_are_reported() {
     };
     let frame = "0.5 0.5 9 9 re S";
     let circle = "9 5 m 9 7.2 7.2 9 5 9 c 2.8 9 1 7.2 1 5 c 1 2.8 2.8 1 5 1 c 7.2 1 9 2.8 9 5 c s";
-    let dot = "3 3 4 4 re f";
+    let dot = "0 g 3 3 4 4 re f";
     let tick = "2 5 m 4 3 l 8 8 l S";
     let cross = "0 0 m 10 10 l 0 10 m 10 0 l S";
     let letter = "0 g BT /F 8 Tf 2 2 Td (4) Tj ET";
-    for plain in [frame, circle, "", "1 g 0 0 10 10 re f 0 G 0 0 10 10 re S"] {
+    let arcs =
+        "9 5 m 9 7.2 7.2 9 5 9 c 2.8 9 1 7.2 1 5 c S 1 5 m 1 2.8 2.8 1 5 1 c 7.2 1 9 2.8 9 5 c S";
+    let bevel = "0.9 g 0 0 10 10 re f 1 g 1 1 m 1 9 l 9 9 l 8 8 l 2 8 l 2 2 l f\
+                 0.5 g 9 9 m 9 1 l 1 1 l 2 2 l 8 2 l 8 8 l f 0 G .5 .5 9 9 re s";
+    let sides = "0 g 0 0 10 1 re f 0 9 10 1 re f 0 0 1 10 re f 9 0 1 10 re f";
+    let ground = "1 g 0 0 10 10 re f 0 G 0 0 10 10 re S";
+    for plain in [frame, circle, "", ground, arcs, bevel, sides] {
         for mark in [dot, tick, cross, letter] {
             let on = format!("{plain} {mark}");
             assert_eq!(boxed("Yes", &on, plain), "", "{on}");
@@ -1806,6 +1880,11 @@ fn boxes_whose_looks_are_wrong_are_reported() {
         }
         if !plain.is_empty() {
             assert!(boxed("Yes", plain, plain).contains("looks the same"));
+            let spaced = format!("{plain} ");
+            assert!(
+                boxed("Yes", &spaced, plain).contains("nothing in the box"),
+                "{plain}"
+            );
         }
     }
     assert!(boxed("Yes", "", tick).contains("shows nothing in the box"));

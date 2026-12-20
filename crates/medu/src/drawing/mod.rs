@@ -14,6 +14,8 @@ mod paint;
 pub mod pdf;
 mod text;
 #[cfg(feature = "pdf-pages")]
+mod watch;
+#[cfg(feature = "pdf-pages")]
 mod weigh;
 
 use std::borrow::Cow;
