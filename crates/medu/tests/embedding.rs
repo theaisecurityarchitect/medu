@@ -101,3 +101,94 @@ fn schema_and_examples_come_in_pieces() {
     assert!(medu::schema_of("no such thing").is_none());
     assert!(medu::example("no such thing").is_none());
 }
+
+#[test]
+fn names_people_look_for_lead_to_the_topic() {
+    let like = |name| medu::topics_like(name);
+    assert_eq!(like("formula")[..2], ["math", "equation"]);
+    assert_eq!(like("each"), ["data"]);
+    assert_eq!(like("heading-numbering")[0], "heading");
+    assert!(like("heading-numbering").contains(&"counter"));
+    assert_eq!(like("e_invoice"), ["invoice"]);
+    assert_eq!(like("Document"), ["document"]);
+    assert_eq!(like("page-break")[0], "pagebreak");
+    assert_eq!(like("pictures"), ["image"]);
+    assert!(like("").is_empty());
+    assert!(like("zzzzzz").is_empty());
+    let said = medu::unknown_topic("formula");
+    assert!(
+        said.contains("did you mean one of math, equation?"),
+        "{said}"
+    );
+    assert!(said.contains("There are: document"));
+    let long = "x\u{1b}".repeat(10_000);
+    assert!(medu::unknown_topic(&long).len() < 4000);
+    assert_eq!(like("signature")[0], "field");
+    assert_eq!(like("line-height")[0], "text");
+    assert_eq!(like("table-of-contents")[0], "outline");
+    assert_eq!(like("use-image"), ["image"]);
+    assert_eq!(like("use"), ["data"]);
+    let turned = medu::unknown_topic("ab\u{202e}cd\u{2066}");
+    assert!(turned.contains("\"abcd\""), "{turned}");
+}
+
+#[test]
+fn a_style_that_is_not_there_says_where_styles_are_defined() {
+    let json = r#"{ "medu": 1, "styles": { "heading": { "size": "14pt" } },
+        "content": [{ "type": "paragraph", "style": "note", "text": "x" }] }"#;
+    let err = medu::parse(json, &Limits::default()).unwrap_err().to_json();
+    let hint = err["problems"][0]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains(r#""styles":{"note":{"size":"9pt"}}"#),
+        "{hint}"
+    );
+    let long = "n".repeat(50);
+    let json = format!(
+        r#"{{ "medu": 1, "content": [{{ "type": "paragraph", "style": "{long}", "text": "x" }}] }}"#
+    );
+    let err = medu::parse(&json, &Limits::default())
+        .unwrap_err()
+        .to_json();
+    let hint = err["problems"][0]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains(r#""styles":{"<name>":{"size":"9pt"}}"#),
+        "{hint}"
+    );
+    // A style that is there but no object is told once, where it is written.
+    let json = r#"{ "medu": 1, "styles": { "note": "9pt" },
+        "content": [{ "type": "paragraph", "style": "note", "text": "x" }] }"#;
+    let err = medu::parse(json, &Limits::default()).unwrap_err().to_json();
+    assert_eq!(err["problems"].as_array().unwrap().len(), 1, "{err}");
+}
+
+#[test]
+fn a_numbering_that_counts_from_two_is_shown_how_to_count() {
+    let fonts = FontBook::new();
+    let input = Input {
+        json: r#"{ "medu": 1, "content": [{ "type": "heading", "text": "A", "numbering": "2." }] }"#,
+        data: None,
+        fonts: &fonts,
+        files: &Files::new(),
+        limits: &Limits::default(),
+    };
+    let warnings = medu::check(&input).unwrap().warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(r#"so "1." numbers 1, 2, 3"#)),
+        "{warnings:?}"
+    );
+    // Digits between quotes are words; "'No. 1'" would not count either.
+    let input = Input {
+        json: r#"{ "medu": 1, "content": [{ "type": "heading", "text": "A", "numbering": "'No. 2'" }] }"#,
+        ..input
+    };
+    let warnings = medu::check(&input).unwrap().warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("such as 1, a, A, i or I"))
+            && !warnings.iter().any(|w| w.contains("numbers 1, 2, 3")),
+        "{warnings:?}"
+    );
+}

@@ -1282,7 +1282,10 @@ fn check_encryption(setup: &crate::model::PdfSetup, cx: &mut crate::decode::Cx) 
             );
         }
         #[cfg(not(feature = "encryption"))]
-        cx.error("this build of Medu cannot encrypt files", None);
+        cx.error(
+            "this build of Medu cannot encrypt files; that needs the feature \"encryption\"",
+            None,
+        );
         #[cfg(feature = "encryption")]
         for (key, value) in [("password", opening), ("owner_password", owner)] {
             if let Some(Err(message)) = value.as_deref().map(super::encrypt::password) {

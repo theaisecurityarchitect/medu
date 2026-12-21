@@ -651,15 +651,56 @@ fn equation_info(
     HeadingInfo { number, anchor }
 }
 
+/// A pattern such as "2." that looks as if it counted, but does not: the same
+/// with 1 for each number written out ("1."), if that counts. Digits between
+/// quotes stay, as they are words there.
+fn counts_instead(pattern: &str) -> Option<String> {
+    if pattern.chars().count() > 40
+        || !pattern.chars().any(|c| c.is_ascii_digit())
+        || pattern.chars().any(crate::is_hidden)
+    {
+        return None;
+    }
+    let mut counting = String::new();
+    let mut quoted = false;
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == '\'' {
+            quoted = !quoted;
+        }
+        if quoted || !c.is_ascii_digit() {
+            counting.push(c);
+            i += 1;
+            continue;
+        }
+        // A number written out: zeros in front stay, they set the width.
+        let run = chars[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let zeros = chars[i..i + run].iter().take_while(|c| **c == '0').count();
+        counting.extend(std::iter::repeat_n('0', zeros.min(run - 1)));
+        counting.push('1');
+        i += run;
+    }
+    Numbering::parse(&counting).map(|_| counting)
+}
+
 /// Reads a numbering pattern, and notes one that cannot count.
 fn counting(info: &mut DocInfo, pattern: &str) -> Option<Numbering> {
     let found = Numbering::parse(pattern);
     if found.is_none() && pattern != "none" && info.notes.len() < 100 {
-        let shown: String = pattern.chars().take(40).collect();
+        let shown: String = pattern
+            .chars()
+            .filter(|c| !crate::is_hidden(*c))
+            .take(40)
+            .collect();
         let note = if pattern.chars().nth(Numbering::MAX).is_some() {
             format!(
                 "the numbering \"{shown}…\" is longer than {} characters and is ignored",
                 Numbering::MAX
+            )
+        } else if let Some(counting) = counts_instead(pattern) {
+            format!(
+                "the numbering \"{shown}\" has no sign that counts: a pattern counts with 1, a, A, i or I, so \"{counting}\" numbers 1, 2, 3 in this form"
             )
         } else {
             format!(

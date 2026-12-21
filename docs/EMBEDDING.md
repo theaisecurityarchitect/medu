@@ -67,8 +67,8 @@ Other steps, all from text and bytes:
 | `medu::theme::apply(json, &theme, &limits)` | lays a theme (JSON value) over a document; returns the new JSON text |
 | `medu::csv::read(bytes, CsvOptions::default())` | reads a CSV table as data |
 | `medu::templates::get(name)` | ready documents (invoice, letter, ...) by name |
-| `medu::parse_with_data` and then `doc.pdf.e_invoice` → `invoice.xml(date)` | the XML of an e-invoice alone |
-| `medu::sign::{sign, sign_encrypted, time_request, add_time, verify}` | signatures; keys and certificates come in as PEM text, PDFs as bytes |
+| `medu::parse_with_data`, then `if let Some(EInvoice::Data(invoice)) = &doc.pdf.e_invoice` → `invoice.xml(doc.info.date.as_deref())` | the XML of an e-invoice alone |
+| `medu::sign::{sign, sign_encrypted, time_request, add_time, verify}` | signatures; keys and certificates come in as PEM text, PDFs as bytes; `sign_encrypted` needs the features `signatures` and `encryption` |
 
 ## Checking
 
@@ -99,6 +99,8 @@ the file was made, but something is probably not as meant.
 | `medu::topics()` | the names that have a schema and an example of their own: parts of a document, then every element |
 | `medu::schema_of(topic)` | the schema of one of them, small enough to read at once; `None` for an unknown name |
 | `medu::example(topic)` | a short complete document that shows it, as JSON text; `None` for an unknown name |
+| `medu::topics_like(name)` | for a name that is no topic, the topics it probably means, best first: `formula` gives `math`, `equation`; `each` gives `data`; `heading-numbering` gives `heading`, ... |
+| `medu::unknown_topic(name)` | the sentence to answer such a name with: what it probably means, and all topics there are |
 
 `docs/FORMAT.md` describes the same in words.
 
@@ -113,14 +115,21 @@ the file was made, but something is probably not as meant.
 | `max_pages` | pages (2000) |
 | `max_paragraph_bytes` | one paragraph (256 KiB) |
 | `max_rounds` | layouts until page numbers settle (5) |
-| `max_time` | wall-clock time of the whole call, including filling in data and writing the file (30 s); `None` for none |
-| `template.max_nodes`, `max_bytes`, `max_work`, `max_depth` | what filling in data may produce and cost (2 million values, 64 MiB, 50 million steps, nesting) |
+| `max_time` | wall-clock time of one call of `render`, `check`, `render_pages` or `render_html`, shared by its steps: filling in data, reading diagrams, layout and writing the file (30 s); `None` for none. The clock is looked at now and then, so a call ends a little after the time, not to the microsecond |
+| `template.max_nodes`, `max_bytes`, `max_work`, `max_depth` | what filling in data may produce and cost (2 million values, 64 MiB, 50 million steps, nesting 160) |
 | `max_image_pixels` | one picture (40 million) |
 | `max_total_image_pixels` | all different pictures of a document together (250 million) |
 | `max_page_pixels` | one page as PNG (100 million) |
 
-Fixed bounds: one file in `Files` 64 MiB, 4096 files, 512 MiB together; one
-font 256 MiB. Reaching any bound is an error, never a crash.
+Fixed bounds: one file in `Files` 64 MiB, 4096 files, 512 MiB together, names
+of 1 to 1024 bytes (`insert` returns `false` otherwise); one font 256 MiB.
+Reaching any bound is an error, never a crash.
+
+`expand` and `parse*` take `max_time` from the moment they are called, for
+filling in data and reading diagrams. `theme::apply` is bounded by the size of
+the document and the theme (`max_input_bytes`), `csv::read` by the size of the
+table, and `sign::*` by the size of the PDF; they have no clock. A caller that
+needs a hard end bounds the process from outside, which a sandbox does anyway.
 
 Memory is not bounded by a number of bytes; it follows from the bounds above.
 A program that has to be sure should also bound its process (for example with
@@ -132,25 +141,40 @@ A program that has to be sure should also bound its process (for example with
   only from what is handed over.
 - **Network**: none.
 - **Environment variables**: none.
-- **Threads**: each call that reads or sets a document runs on one thread of
-  its own with a 64 MiB stack, started and joined within the call, so that
-  deep documents cannot overflow the caller's stack. A call made on that thread
-  does not start another. A panic inside becomes an `Error::Output`, provided
-  the program is not built with `panic = "abort"`. Nothing runs in the
-  background, and nothing is left behind.
+- **Threads**: each call that reads or sets a document (`parse*`, `layout*`,
+  `render*`, `check`, `check_literature`) runs on one thread of its own with a
+  64 MiB stack, started and joined within the call, so that deep documents
+  cannot overflow the caller's stack. A call made on that thread does not start
+  another. A panic inside becomes an `Error::Output` (for `check_literature`, a
+  sentence in the list it returns), provided the program is not built with
+  `panic = "abort"`. `expand`, `theme::apply`, `csv::read` and
+  `sign::*` run on the caller's thread, and a panic in them is not caught.
+  Nothing runs in the background, and nothing is left behind.
 - **Clock**: the monotonic clock (`Instant::now`), for `max_time`. The date in a
-  document is what the document says; the library does not read the time of
-  day. (Only the command line fills in today's date for a signature that has
-  none.)
+  document is what the document says; Medu does not read the time of day.
+  (Only the command line fills in today's date for a signature that has
+  none.) One dependency does: `moxcms`, which reads colour profiles, asks for
+  the time of day while it builds a profile and throws it away; it reaches no
+  output.
 - **Random bytes**: only for PDFs with passwords (feature `encryption`), from
-  the operating system (`getrandom`; on Linux the `getrandom` system call).
-- **Global state**: the thread-local flag above, a counter that numbers
-  diagrams, and, with `diagrams` and `bundled-fonts`, the formula font that is
-  lent to Iteru once per process. Nothing of one document reaches another.
+  the operating system through `getrandom`: on Linux the `getrandom` system
+  call, and if the kernel lacks it or a filter (seccomp) refuses it, the files `/dev/random` (to wait until the
+  system has enough chance) and `/dev/urandom`.
+- **Global state**: the thread-local flag above; a thread-local colour profile
+  for print while a document that has one is set, and the usual profile, read
+  once; a counter that numbers diagrams; with `diagrams`, Iteru's fonts and its
+  memory of the widths of up to 20,000 short words (at most 48 bytes each) for
+  each of normal and bold,
+  which outlives the call, so words of one document's diagrams stay in the
+  memory of the process; and, with `diagrams` and `bundled-fonts`, the formula
+  font that is lent to Iteru once per process. None of it changes what another
+  document looks like.
 
 In a sandbox the library therefore needs: memory, starting a thread
-(`clone`, `mmap` for its stack), the clock, and `getrandom` if documents may
-have passwords.
+(`clone`, `mmap` for its stack), the clock, and `getrandom` (or `/dev/random`
+and `/dev/urandom`) if documents may have passwords. A process that sets documents
+for several people one after another keeps the remembered diagram words above;
+start a fresh process per person if that matters.
 
 ## Features
 
@@ -162,6 +186,8 @@ have passwords.
 | `signatures` | yes | `medu::sign` (RSA, P-256, P-384, SHA-1 only to check what others signed) | no PDFs are signed or verified |
 | `pdf-pages` | yes | PDF files as pictures in a document and as PNG, with the fonts of PDFium | PDFs are never put into documents |
 
-A document that uses something whose feature is off gets an error that names
-the feature (`invalid`, or `layout` for a PDF used as a picture); it does not
-fail silently.
+A document that uses diagrams, passwords or PDFs as pictures while the feature
+is off gets an error that names the feature (`invalid`, or `layout` for a PDF
+used as a picture); it does not fail silently. Without `bundled-fonts` and
+without fonts handed over, text cannot be set: a `layout` error says that no
+fonts are available. Without `signatures` there is no `medu::sign`.

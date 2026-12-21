@@ -23,6 +23,147 @@ pub fn topics() -> Vec<&'static str> {
     examples().map(|(name, _)| name).collect()
 }
 
+/// Words that people look for, and the topics where what they mean is shown.
+const ALSO: &[(&str, &[&str])] = &[
+    ("formula", &["math", "equation"]),
+    ("latex", &["math", "equation"]),
+    ("tex", &["math", "equation"]),
+    ("each", &["data"]),
+    ("if", &["data"]),
+    ("use", &["data"]),
+    ("loop", &["data"]),
+    ("for", &["data"]),
+    ("condition", &["data"]),
+    ("placeholder", &["data"]),
+    ("template", &["data"]),
+    ("component", &["data", "document"]),
+    ("numbering", &["heading", "enum", "counter", "page"]),
+    ("number", &["heading", "counter", "page_number"]),
+    ("style", &["document", "text"]),
+    ("font", &["text"]),
+    ("color", &["text", "paint"]),
+    ("colour", &["text", "paint"]),
+    ("header", &["page"]),
+    ("footer", &["page"]),
+    ("margin", &["page"]),
+    ("paper", &["page"]),
+    ("watermark", &["page"]),
+    ("toc", &["outline"]),
+    ("contents", &["outline"]),
+    ("picture", &["image"]),
+    ("img", &["image"]),
+    ("photo", &["image"]),
+    ("graph", &["chart", "diagram"]),
+    ("plot", &["chart"]),
+    ("mermaid", &["diagram"]),
+    ("flowchart", &["diagram"]),
+    ("qr", &["barcode"]),
+    ("bullet", &["list"]),
+    ("numbered", &["enum"]),
+    ("url", &["link"]),
+    ("hyperlink", &["link"]),
+    ("caption", &["figure"]),
+    ("citation", &["cite", "bibliography"]),
+    ("reference", &["ref", "cite"]),
+    ("literature", &["bibliography", "work"]),
+    ("source", &["work", "bibliography"]),
+    ("form", &["field"]),
+    ("input", &["field"]),
+    ("checkbox", &["field"]),
+    ("signature", &["field", "pdf"]),
+    ("sign", &["field", "pdf"]),
+    ("password", &["pdf"]),
+    ("encryption", &["pdf"]),
+    ("attachment", &["pdf"]),
+    ("metadata", &["document"]),
+    ("info", &["document"]),
+    ("bold", &["strong"]),
+    ("italic", &["emph"]),
+    ("cell", &["table"]),
+    ("row", &["table"]),
+    ("column", &["columns", "table"]),
+    ("break", &["pagebreak", "linebreak"]),
+    ("schema", &["document"]),
+    ("variable", &["data"]),
+    ("emoji", &["text"]),
+    ("lineheight", &["text"]),
+    ("leading", &["text"]),
+    ("spacing", &["text"]),
+    ("tableofcontents", &["outline"]),
+    ("pagenumber", &["page_number", "page"]),
+    ("fontsize", &["text"]),
+];
+
+/// The topics that a name which is none probably means, best first: a known
+/// word for something Medu calls otherwise, a part of a name such as
+/// `heading` in `heading-numbering`, or a name that is almost the same.
+pub fn topics_like(name: &str) -> Vec<&'static str> {
+    let all = topics();
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut add = |found: &[&'static str]| {
+        for t in found {
+            if all.contains(t) && !out.contains(t) {
+                out.push(t);
+            }
+        }
+    };
+    let lower: String = name.chars().take(64).collect::<String>().to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let joined = words.concat();
+    let snake = words.join("_");
+    for whole in [&joined, &snake] {
+        if let Some(t) = all.iter().find(|t| *t == whole) {
+            add(&[t]);
+        }
+        if let Some((_, found)) = ALSO.iter().find(|(also, _)| also == whole) {
+            add(found);
+        }
+    }
+    // Short words that stand in many names count only as the whole name.
+    const WHOLE_ONLY: [&str; 3] = ["if", "for", "use"];
+    for &word in &words {
+        if words.len() > 1 && WHOLE_ONLY.contains(&word) {
+            continue;
+        }
+        let single = word.strip_suffix('s').filter(|w| w.len() > 2);
+        for w in [Some(word), single].into_iter().flatten() {
+            if let Some(t) = all.iter().find(|t| **t == w) {
+                add(&[t]);
+            }
+            if let Some((_, found)) = ALSO.iter().find(|(also, _)| *also == w) {
+                add(found);
+            }
+        }
+    }
+    if let Some(t) = crate::decode::closest(&lower, all.iter().copied()) {
+        add(&[t]);
+    }
+    out
+}
+
+/// What to say when there is no topic of a name: what it probably means, and
+/// all there are.
+pub fn unknown_topic(name: &str) -> String {
+    let shown: String = name
+        .chars()
+        .filter(|c| !crate::is_hidden(*c))
+        .take(64)
+        .collect();
+    let near = topics_like(name);
+    let near = match near.as_slice() {
+        [] => ".".to_owned(),
+        [one] => format!("; did you mean {one}?"),
+        many => format!("; did you mean one of {}?", many.join(", ")),
+    };
+    format!(
+        "there is no element or part \"{shown}\"{near} There are: {}",
+        topics().join(", ")
+    )
+}
+
 /// A short document that shows an element or a part, as JSON. `None` if there
 /// is no such topic.
 pub fn example(topic: &str) -> Option<String> {
@@ -348,5 +489,22 @@ fn unfold(schema: &mut Value) {
         }
         Value::Array(all) => all.iter_mut().for_each(unfold),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_word_leads_to_topics_that_exist() {
+        let all = topics();
+        for (word, found) in ALSO {
+            assert!(!found.is_empty(), "{word}");
+            for t in *found {
+                assert!(all.contains(t), "{word} -> {t}");
+            }
+            assert!(!all.contains(word), "{word} is a topic of its own");
+        }
     }
 }

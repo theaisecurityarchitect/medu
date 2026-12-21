@@ -471,3 +471,87 @@ fn one_part_has_a_schema_and_an_example_of_its_own() {
         );
     }
 }
+
+#[test]
+fn a_pdf_given_as_document_is_shown_the_way_to_a_picture() {
+    let input = write("shown.json", r#"{"medu":1,"content":["Hello"]}"#);
+    let pdf = scratch("shown.pdf");
+    let pdf = pdf.to_string_lossy();
+    assert_eq!(medu(&["render", &input, "-o", &pdf]).status.code(), Some(0));
+    let picture = scratch("shown.png");
+    let out = medu(&[
+        "render",
+        &pdf,
+        "-o",
+        &picture.to_string_lossy(),
+        "--pages",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("is a PDF"), "{said}");
+    assert!(!said.contains("Usage:"), "{said}");
+    // What the message says to do works.
+    let doc = said
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .expect("an example document");
+    assert!(said.contains("--file page.pdf='"), "{said}");
+    let page = write("show-page.json", doc);
+    let file = format!("page.pdf={pdf}");
+    let out = medu(&[
+        "render",
+        &page,
+        "--file",
+        &file,
+        "-o",
+        &picture.to_string_lossy(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+}
+
+#[test]
+fn a_topic_that_is_not_there_is_found_under_its_name() {
+    let out = medu(&["example", "formula"]);
+    assert_eq!(out.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("did you mean one of math, equation?"),
+        "{said}"
+    );
+    assert!(!said.contains("Usage:"), "{said}");
+}
+
+#[test]
+fn a_document_that_speaks_of_pdf_is_no_pdf() {
+    let input = write(
+        "speaks.json",
+        r#"{"medu":1,"content":["A file starts with %PDF-1.7 as its header."]}"#,
+    );
+    assert_eq!(medu(&["check", &input]).status.code(), Some(0));
+}
+
+#[test]
+fn a_text_that_speaks_of_pdf_is_no_pdf() {
+    let input = write("notes.md", "# Notes\nA file starts with %PDF-1.7.\n");
+    let out = medu(&["check", &input]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("is a PDF"), "{said}");
+}
+
+#[test]
+fn a_pdf_given_to_invoice_is_told_what_invoice_does() {
+    let input = write("bill.json", r#"{"medu":1,"content":["Hello"]}"#);
+    let pdf = scratch("bill.pdf");
+    let pdf = pdf.to_string_lossy();
+    assert_eq!(medu(&["render", &input, "-o", &pdf]).status.code(), Some(0));
+    let out = medu(&[
+        "invoice",
+        &pdf,
+        "-o",
+        &scratch("bill.xml").to_string_lossy(),
+    ]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("does not read it out of a PDF"), "{said}");
+}

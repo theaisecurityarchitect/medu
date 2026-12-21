@@ -54,6 +54,14 @@ pub use image::Files;
 pub use medu_template::{Problem, csv, format};
 pub use model::Document;
 
+/// Whether a sign is invisible or changes how the text around it is shown:
+/// such signs are left out where names of a document are repeated in a
+/// message, which a program may show as it is.
+pub(crate) fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
 /// Bounds on what a document may cost. Reaching one is an error, never a
 /// crash.
 #[derive(Debug, Clone, PartialEq)]
@@ -228,11 +236,13 @@ fn parse_here(
     limits: &Limits,
 ) -> Result<Document, Error> {
     use decode::{Cx, Decode};
+    let limits = &with_deadline(limits, std::time::Instant::now());
     let value = expand(json, data, limits)?;
     let serde_json::Value::Object(map) = &value else {
         return Err(Error::Invalid(Vec::new()));
     };
     let mut cx = Cx::new(limits.max_depth);
+    cx.until = limits.template.deadline;
     if let Some(styles) = map.get("styles") {
         match styles {
             serde_json::Value::Object(styles) => {
@@ -309,6 +319,8 @@ fn read_json(json: &str, limits: &Limits) -> Result<serde_json::Value, Error> {
             hint: None,
         }]));
     }
+    // A mark of the byte order, which some editors write, is no content.
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     serde_json::from_str(json).map_err(|e| Error::Syntax {
         message: {
             // serde_json appends the position; it is reported separately.
@@ -472,8 +484,13 @@ pub fn render(input: &Input) -> Result<Rendered, Error> {
 
 /// Reads the document and has its colours for print look as its profile says,
 /// for as long as the second part lives.
-fn opened(input: &Input) -> Result<(Document, Option<press::Press>), Error> {
-    let read = || parse_with_data(input.json, input.data, input.limits);
+fn opened(
+    input: &Input,
+    started: std::time::Instant,
+) -> Result<(Document, Option<press::Press>), Error> {
+    // Both readings share the time of the call.
+    let limits = with_deadline(input.limits, started);
+    let read = || parse_with_data(input.json, input.data, &limits);
     let doc = read()?;
     let Some(press) = press_of(&doc, input.files)? else {
         return Ok((doc, None));
@@ -500,8 +517,30 @@ fn press_of(doc: &Document, files: &Files) -> Result<Option<press::Press>, Error
 }
 
 fn render_here(input: &Input) -> Result<Rendered, Error> {
-    let (doc, _press) = opened(input)?;
-    render_document_here(&doc, input.fonts, input.files, input.limits)
+    let started = std::time::Instant::now();
+    let (doc, _press) = opened(input, started)?;
+    let limits = rest(input.limits, started);
+    render_document_here(&doc, input.fonts, input.files, &limits)
+}
+
+/// The limits with the end of the time of a call that began at `started`
+/// written down, so that the steps that look at the end and not at the length
+/// (filling in data, reading diagrams) share it.
+fn with_deadline(limits: &Limits, started: std::time::Instant) -> Limits {
+    let mut out = limits.clone();
+    if out.template.deadline.is_none() {
+        out.template.deadline = limits.max_time.and_then(|t| started.checked_add(t));
+    }
+    out
+}
+
+/// The limits for what is still to do of a call that began at `started`: its
+/// time is one for all steps together.
+fn rest(limits: &Limits, started: std::time::Instant) -> Limits {
+    Limits {
+        max_time: limits.max_time.map(|t| t.saturating_sub(started.elapsed())),
+        ..limits.clone()
+    }
 }
 
 /// Sets a document as [`render`] does and tells what that says, without
@@ -539,8 +578,10 @@ pub fn render_pages(
 ) -> Result<RenderedPages, Error> {
     options.check().map_err(Error::Options)?;
     roomy(|| {
-        let (doc, _press) = opened(input)?;
-        let layout = layout_with_files(&doc, input.fonts, input.files, input.limits)?;
+        let started = std::time::Instant::now();
+        let (doc, _press) = opened(input, started)?;
+        let left = rest(input.limits, started);
+        let layout = layout_with_files(&doc, input.fonts, input.files, &left)?;
         let count = layout.pages.len();
         options.chosen(count).map_err(Error::Options)?;
         export::pages::export_pages(
@@ -549,7 +590,7 @@ pub fn render_pages(
             doc.style.lang.as_deref().unwrap_or("en"),
             options,
             input.limits.max_page_pixels,
-            input.limits.max_time,
+            rest(input.limits, started).max_time,
             &mut |number, file| take(number, count, file),
         )
         .map_err(Error::Output)?;
@@ -575,18 +616,14 @@ pub struct RenderedHtml {
 /// nothing and runs nothing.
 pub fn render_html(input: &Input) -> Result<RenderedHtml, Error> {
     roomy(|| {
-        let (doc, _press) = opened(input)?;
-        let Input {
-            fonts,
-            files,
-            limits,
-            ..
-        } = *input;
+        let started = std::time::Instant::now();
+        let (doc, _press) = opened(input, started)?;
+        let Input { fonts, files, .. } = *input;
+        let limits = &rest(input.limits, started);
         let layout = layout::pages::layout_document_for(&doc, fonts, files, limits, true)
             .map_err(Error::Layout)?;
-        let until = limits.max_time;
         let clock = export::draw::Clock {
-            until: until.and_then(|t| std::time::Instant::now().checked_add(t)),
+            until: input.limits.max_time.and_then(|t| started.checked_add(t)),
         };
         let lang = doc.style.lang.as_deref().unwrap_or("en");
         let mut warnings = layout.warnings.clone();
@@ -629,9 +666,11 @@ fn render_document_here(
     files: &Files,
     limits: &Limits,
 ) -> Result<Rendered, Error> {
+    let started = std::time::Instant::now();
     let layout = layout_with_files(doc, fonts, files, limits)?;
     let lang = doc.style.lang.as_deref().unwrap_or("en");
-    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf, files, limits.max_time)
+    let until = rest(limits, started).max_time;
+    let pdf = export::pdf::export_pdf(&layout, &doc.info, lang, &doc.pdf, files, until)
         .map_err(|e| Error::Output(e.to_string()))?;
     Ok(Rendered {
         pdf,
@@ -640,7 +679,7 @@ fn render_document_here(
     })
 }
 
-pub use topics::{example, schema_of, topics};
+pub use topics::{example, schema_of, topics, topics_like, unknown_topic};
 
 /// The JSON Schema of the document format.
 pub fn schema() -> serde_json::Value {
@@ -682,4 +721,32 @@ pub fn schema() -> serde_json::Value {
         "allOf": [root],
         "$defs": defs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_of_a_call_is_shared_by_its_steps() {
+        let limits = Limits {
+            max_time: Some(Duration::from_secs(10)),
+            ..Limits::default()
+        };
+        let now = std::time::Instant::now();
+        let Some(earlier) = now.checked_sub(Duration::from_secs(4)) else {
+            return;
+        };
+        let left = rest(&limits, earlier).max_time.unwrap();
+        assert!(left <= Duration::from_secs(6) && left > Duration::from_secs(5));
+        let gone = now.checked_sub(Duration::from_secs(20)).unwrap_or(earlier);
+        if gone < earlier {
+            assert_eq!(rest(&limits, gone).max_time, Some(Duration::ZERO));
+        }
+        let free = Limits {
+            max_time: None,
+            ..Limits::default()
+        };
+        assert_eq!(rest(&free, earlier).max_time, None);
+    }
 }

@@ -75,9 +75,15 @@ fn plain(error: &iteru::Error) -> String {
 
 #[cfg(feature = "diagrams")]
 impl Parsed {
-    /// Reads a diagram. The error says what is wrong with it, and where.
-    pub fn read(source: &DiagramSource) -> Result<Self, String> {
-        let document = iteru::read(&source.0, &iteru::Limits::default()).map_err(|e| plain(&e))?;
+    /// Reads a diagram, by `until` if it is given. The error says what is
+    /// wrong with it, and where.
+    pub fn read(source: &DiagramSource, until: Option<std::time::Instant>) -> Result<Self, String> {
+        let mut limits = iteru::Limits::default();
+        if let Some(until) = until {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            limits.max_time = limits.max_time.min(left);
+        }
+        let document = iteru::read(&source.0, &limits).map_err(|e| plain(&e))?;
         let meta = &document.meta;
         let words: Vec<&str> = [
             meta.acc_title.as_ref().or(meta.title.as_ref()),
@@ -129,7 +135,7 @@ impl Parsed {
 #[cfg(not(feature = "diagrams"))]
 impl Parsed {
     /// This build cannot read diagrams.
-    pub fn read(_: &DiagramSource) -> Result<Self, String> {
+    pub fn read(_: &DiagramSource, _: Option<std::time::Instant>) -> Result<Self, String> {
         Err("this build of Medu draws no diagrams; they need the feature \"diagrams\"".into())
     }
 

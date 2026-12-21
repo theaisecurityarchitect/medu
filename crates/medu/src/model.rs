@@ -3852,13 +3852,31 @@ fn collect_styles<'a>(
         }
         return;
     }
-    let Some(Value::Object(style)) = styles.get(name) else {
-        let names: Vec<&str> = styles.keys().map(String::as_str).collect();
-        cx.error(
-            format!("there is no style named \"{name}\""),
-            suggest(name, &names),
-        );
-        return;
+    let style = match styles.get(name) {
+        Some(Value::Object(style)) => style,
+        // Reading "styles" has said what is wrong with it.
+        Some(_) => return,
+        None => {
+            let names: Vec<&str> = styles.keys().map(String::as_str).collect();
+            // A name of no style at all is most likely one still to be defined.
+            let plain = name.chars().count() <= 40 && !name.chars().any(crate::is_hidden);
+            let key = if plain { name } else { "<name>" };
+            let defined = serde_json::json!({ "styles": { key: { "size": "9pt" } } });
+            let define = format!(
+                "a style is defined under \"styles\" at the top of the document, as in {}",
+                defined
+                    .to_string()
+                    .strip_prefix('{')
+                    .and_then(|t| t.strip_suffix('}'))
+                    .unwrap_or_default()
+            );
+            let hint = match suggest(name, &names) {
+                Some(near) => format!("{near}; or {define}"),
+                None => define,
+            };
+            cx.error(format!("there is no style named \"{name}\""), Some(hint));
+            return;
+        }
     };
     chain.push(name);
     match style.get("extends") {
@@ -4115,7 +4133,7 @@ impl Node {
                 if !matches!(m.get("source"), Some(Value::String(_) | Value::Object(_))) {
                     return None;
                 }
-                match crate::diagram::Parsed::read(&d.source) {
+                match crate::diagram::Parsed::read(&d.source, cx.until) {
                     Ok(parsed) => Self::Diagram(Box::new(d), std::sync::Arc::new(parsed)),
                     Err(message) => {
                         cx.key("source", |cx| cx.error(message, None));

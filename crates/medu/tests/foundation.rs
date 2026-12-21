@@ -329,7 +329,7 @@ fn limit_time() {
     );
     let started = std::time::Instant::now();
     let err = medu::render_pdf(&json, &FontBook::new(), &limits).expect_err("too slow");
-    assert!(err.to_string().contains("longer"), "{err}");
+    assert!(err.to_string().contains("max_time"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 

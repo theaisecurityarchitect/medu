@@ -66,3 +66,7 @@ unicode-bidi = { version = "0.3.18", default-features = false, features = ["hard
 
 [lints]
 workspace = true
+
+[[example]]
+name = "fuzz"
+required-features = ["signatures"]
