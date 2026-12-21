@@ -447,7 +447,10 @@ fn load_files(specs: &[String]) -> Result<medu::Files, String> {
 }
 
 fn read_json(path: &str) -> Result<serde_json::Value, String> {
-    serde_json::from_slice(&read_input(path)?).map_err(|e| format!("{path} is not valid JSON: {e}"))
+    let bytes = read_input(path)?;
+    // A mark of the byte order, which some editors write, is no content.
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    serde_json::from_slice(body).map_err(|e| format!("{path} is not valid JSON: {e}"))
 }
 
 /// Reads the data for a template. Files after the first add their values to
@@ -1280,9 +1283,15 @@ fn is_pdf(bytes: &[u8]) -> bool {
         .iter()
         .position(|b| !b.is_ascii_whitespace())
         .unwrap_or(0);
-    head[start..].starts_with(b"%PDF-")
-        || (std::str::from_utf8(head).is_err_and(|e| e.error_len().is_some())
-            && head.windows(5).any(|w| w == b"%PDF-"))
+    // "%PDF-1.7": the header with its version.
+    let header = |w: &[u8]| {
+        w.starts_with(b"%PDF-") && w[5].is_ascii_digit() && w[6] == b'.' && w[7].is_ascii_digit()
+    };
+    let first = head.get(start);
+    head[start..].windows(8).next().is_some_and(header)
+        || (first != Some(&b'{')
+            && std::str::from_utf8(head).is_err_and(|e| e.error_len().is_some())
+            && head.windows(8).any(header))
 }
 
 /// Whether a path can be written into a command as it is, between single

@@ -3874,7 +3874,16 @@ fn collect_styles<'a>(
                 Some(near) => format!("{near}; or {define}"),
                 None => define,
             };
-            cx.error(format!("there is no style named \"{name}\""), Some(hint));
+            let shown: String = name
+                .chars()
+                .filter(|c| !crate::is_hidden(*c))
+                .take(64)
+                .collect();
+            let more = if name.chars().count() > 64 { "…" } else { "" };
+            cx.error(
+                format!("there is no style named \"{shown}{more}\""),
+                Some(hint),
+            );
             return;
         }
     };

@@ -59,7 +59,7 @@ pub use model::Document;
 /// message, which a program may show as it is.
 pub(crate) fn is_hidden(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Bounds on what a document may cost. Reaching one is an error, never a
@@ -76,7 +76,8 @@ pub struct Limits {
     pub max_paragraph_bytes: usize,
     /// How often the document is laid out again until page numbers settle.
     pub max_rounds: usize,
-    /// The longest time layout may take. `None` for no limit.
+    /// The longest time one call may take, for all its steps together.
+    /// `None` for no limit. `template.deadline`, if set, ends a call as well.
     pub max_time: Option<Duration>,
     /// What filling data into a template may cost.
     pub template: medu_template::Limits,
@@ -528,17 +529,28 @@ fn render_here(input: &Input) -> Result<Rendered, Error> {
 /// (filling in data, reading diagrams) share it.
 fn with_deadline(limits: &Limits, started: std::time::Instant) -> Limits {
     let mut out = limits.clone();
-    if out.template.deadline.is_none() {
-        out.template.deadline = limits.max_time.and_then(|t| started.checked_add(t));
-    }
+    let own = limits.max_time.and_then(|t| started.checked_add(t));
+    // The earlier end counts: the caller's or that of the time of the call.
+    out.template.deadline = match (limits.template.deadline, own) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     out
 }
 
 /// The limits for what is still to do of a call that began at `started`: its
 /// time is one for all steps together.
 fn rest(limits: &Limits, started: std::time::Instant) -> Limits {
+    let own = limits.max_time.map(|t| t.saturating_sub(started.elapsed()));
+    let caller = limits
+        .template
+        .deadline
+        .map(|d| d.saturating_duration_since(std::time::Instant::now()));
     Limits {
-        max_time: limits.max_time.map(|t| t.saturating_sub(started.elapsed())),
+        max_time: match (own, caller) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        },
         ..limits.clone()
     }
 }
@@ -636,8 +648,7 @@ pub fn render_html(input: &Input) -> Result<RenderedHtml, Error> {
 
 /// Sets a document as PDF.
 pub fn render_pdf(json: &str, fonts: &FontBook, limits: &Limits) -> Result<Rendered, Error> {
-    let doc = parse(json, limits)?;
-    render_document_pdf(&doc, fonts, limits)
+    render_pdf_with_data(json, None, fonts, limits)
 }
 
 /// Fills data into a document and sets it as PDF.
@@ -647,8 +658,10 @@ pub fn render_pdf_with_data(
     fonts: &FontBook,
     limits: &Limits,
 ) -> Result<Rendered, Error> {
-    let doc = parse_with_data(json, data, limits)?;
-    render_document_pdf(&doc, fonts, limits)
+    // Reading and setting share the time of the call.
+    let started = std::time::Instant::now();
+    let doc = parse_with_data(json, data, &with_deadline(limits, started))?;
+    render_document_pdf(&doc, fonts, &rest(limits, started))
 }
 
 /// Sets a checked document as PDF.
@@ -748,5 +761,30 @@ mod tests {
             ..Limits::default()
         };
         assert_eq!(rest(&free, earlier).max_time, None);
+        // An end the caller set counts too, the earlier of the two.
+        let soon = Limits {
+            template: medu_template::Limits {
+                deadline: now.checked_add(Duration::from_secs(1)),
+                ..medu_template::Limits::default()
+            },
+            ..limits.clone()
+        };
+        assert!(rest(&soon, now).max_time.unwrap() <= Duration::from_secs(1));
+        assert_eq!(
+            with_deadline(&soon, now).template.deadline,
+            soon.template.deadline
+        );
+        let late = Limits {
+            template: medu_template::Limits {
+                deadline: now.checked_add(Duration::from_secs(3600)),
+                ..medu_template::Limits::default()
+            },
+            ..limits.clone()
+        };
+        assert!(rest(&late, now).max_time.unwrap() <= Duration::from_secs(10));
+        assert_eq!(
+            with_deadline(&late, now).template.deadline,
+            now.checked_add(Duration::from_secs(10))
+        );
     }
 }

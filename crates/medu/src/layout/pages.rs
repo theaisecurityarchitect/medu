@@ -700,7 +700,7 @@ fn counting(info: &mut DocInfo, pattern: &str) -> Option<Numbering> {
             )
         } else if let Some(counting) = counts_instead(pattern) {
             format!(
-                "the numbering \"{shown}\" has no sign that counts: a pattern counts with 1, a, A, i or I, so \"{counting}\" numbers 1, 2, 3 in this form"
+                "the numbering \"{shown}\" has no sign that counts: a pattern counts with 1, a, A, i or I, so \"{counting}\" is the pattern that counts in this form, as in 1, 2, 3"
             )
         } else {
             format!(

@@ -175,7 +175,7 @@ fn a_numbering_that_counts_from_two_is_shown_how_to_count() {
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains(r#"so "1." numbers 1, 2, 3"#)),
+            .any(|w| w.contains(r#"so "1." is the pattern that counts"#)),
         "{warnings:?}"
     );
     // Digits between quotes are words; "'No. 1'" would not count either.
@@ -188,7 +188,42 @@ fn a_numbering_that_counts_from_two_is_shown_how_to_count() {
         warnings
             .iter()
             .any(|w| w.contains("such as 1, a, A, i or I"))
-            && !warnings.iter().any(|w| w.contains("numbers 1, 2, 3")),
+            && !warnings
+                .iter()
+                .any(|w| w.contains("is the pattern that counts")),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn names_in_messages_lose_signs_that_hide_or_turn() {
+    let json = "{ \"medu\": 1, \"content\": [{ \"type\": \"paragraph\", \"style\": \"a\u{202e}b\u{2028}c\", \"text\": \"x\" }] }";
+    let err = medu::parse(json, &Limits::default()).unwrap_err().to_json();
+    let message = err["problems"][0]["message"].as_str().unwrap();
+    assert!(message.contains("\"abc\""), "{message}");
+}
+
+#[test]
+fn zeros_in_front_of_a_numbering_stay() {
+    let fonts = FontBook::new();
+    let input = Input {
+        json: r#"{ "medu": 1, "content": [{ "type": "heading", "text": "A", "numbering": "02." }] }"#,
+        data: None,
+        fonts: &fonts,
+        files: &Files::new(),
+        limits: &Limits::default(),
+    };
+    let warnings = medu::check(&input).unwrap().warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(r#"so "01." is the pattern"#)),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_mark_of_the_byte_order_is_no_content() {
+    let json = "\u{feff}{ \"medu\": 1, \"content\": [\"Hello.\"] }";
+    assert!(medu::parse(json, &Limits::default()).is_ok());
 }

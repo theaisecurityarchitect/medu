@@ -533,6 +533,28 @@ fn a_document_that_speaks_of_pdf_is_no_pdf() {
 }
 
 #[test]
+fn data_with_a_mark_of_the_byte_order_is_read() {
+    let input = write("bom.json", r#"{"medu":1,"content":["Hello {{ name }}"]}"#);
+    let data = scratch("bom-data.json");
+    std::fs::write(&data, b"\xef\xbb\xbf{\"name\": \"Ada\"}").unwrap();
+    let out = medu(&["check", &input, "--data", &data.to_string_lossy()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[test]
+fn a_document_in_another_encoding_is_no_pdf() {
+    let input = scratch("latin1.json");
+    std::fs::write(
+        &input,
+        b"{\"medu\":1,\"content\":[\"Gr\xf6\xdfe %PDF-1.7\"]}",
+    )
+    .unwrap();
+    let out = medu(&["check", &input.to_string_lossy()]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("not UTF-8"), "{said}");
+}
+
+#[test]
 fn a_text_that_speaks_of_pdf_is_no_pdf() {
     let input = write("notes.md", "# Notes\nA file starts with %PDF-1.7.\n");
     let out = medu(&["check", &input]);

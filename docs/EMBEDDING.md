@@ -115,7 +115,7 @@ the file was made, but something is probably not as meant.
 | `max_pages` | pages (2000) |
 | `max_paragraph_bytes` | one paragraph (256 KiB) |
 | `max_rounds` | layouts until page numbers settle (5) |
-| `max_time` | wall-clock time of one call of `render`, `check`, `render_pages` or `render_html`, shared by its steps: filling in data, reading diagrams, layout and writing the file (30 s); `None` for none. The clock is looked at now and then, so a call ends a little after the time, not to the microsecond |
+| `max_time` | wall-clock time of one call of `render`, `check`, `render_pages` or `render_html`, shared by its steps: filling in data, reading diagrams, layout and writing the file (30 s); `None` for none, though Iteru still gives one diagram at most 20 s. If `template.deadline` is set as well, the earlier end counts for all steps. `render_pdf` and `render_pdf_with_data` share one budget as well. The clock is looked at now and then, so a call ends a little after the time, not to the microsecond |
 | `template.max_nodes`, `max_bytes`, `max_work`, `max_depth` | what filling in data may produce and cost (2 million values, 64 MiB, 50 million steps, nesting 160) |
 | `max_image_pixels` | one picture (40 million) |
 | `max_total_image_pixels` | all different pictures of a document together (250 million) |
