@@ -509,10 +509,10 @@ impl<'a> Engine<'a> {
             && let Some(max) = self.limits.max_time
             && self.started.elapsed() > max
         {
-            return Err(Error::Limit(format!(
-                "layout took longer than {} ms",
-                max.as_millis()
-            )));
+            // What is left of the time of the call is no number to tell.
+            return Err(Error::Limit(
+                "the time for the document (max_time) ran out during layout".into(),
+            ));
         }
         Ok(())
     }

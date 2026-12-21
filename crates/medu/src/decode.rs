@@ -48,6 +48,9 @@ pub struct Cx<'a> {
     /// How many more modules the codes to scan may have, for the same reason.
     /// `None` once it was said that there are too many.
     pub barcode_room: Option<usize>,
+    /// When the time for reading the document is over, for the steps that take
+    /// long, such as reading diagrams.
+    pub until: Option<std::time::Instant>,
     /// How many more tiles the document may have; each is laid out.
     pub tile_room: usize,
     /// The tiles read so far by how they are written. One that is used in
@@ -81,6 +84,7 @@ impl<'a> Cx<'a> {
             style_room: 64 << 20,
             gradient_room: 1 << 20,
             barcode_room: Some(3 << 20),
+            until: None,
             tile_room: 1000,
             tiles: std::collections::HashMap::new(),
             in_tile: false,

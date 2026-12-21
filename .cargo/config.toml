@@ -1,0 +1,4 @@
+# Git itself fetches Iteru, with the credentials it already has, so that this
+# also works while its repository is not public.
+[net]
+git-fetch-with-cli = true

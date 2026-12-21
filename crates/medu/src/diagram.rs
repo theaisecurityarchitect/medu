@@ -73,11 +73,42 @@ fn plain(error: &iteru::Error) -> String {
     }
 }
 
+/// What a diagram may cost: Iteru's own bounds, and no more time than the
+/// document has left.
+#[cfg(feature = "diagrams")]
+fn within(until: Option<std::time::Instant>) -> Result<iteru::Limits, String> {
+    let mut limits = iteru::Limits::default();
+    if let Some(until) = until {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(OUT_OF_TIME.into());
+        }
+        limits.max_time = limits.max_time.min(left);
+    }
+    Ok(limits)
+}
+
+/// Said when the time of the document ran out while a diagram was made.
+#[cfg(feature = "diagrams")]
+const OUT_OF_TIME: &str = "the time for the document (max_time) ran out while a diagram was made";
+
+/// Iteru's error, or that the time of the document ran out: Iteru would name
+/// only what was left of it.
+#[cfg(feature = "diagrams")]
+fn told(e: &iteru::Error, until: Option<std::time::Instant>) -> String {
+    if until.is_some_and(|u| std::time::Instant::now() >= u) {
+        return OUT_OF_TIME.into();
+    }
+    plain(e)
+}
+
 #[cfg(feature = "diagrams")]
 impl Parsed {
-    /// Reads a diagram. The error says what is wrong with it, and where.
-    pub fn read(source: &DiagramSource) -> Result<Self, String> {
-        let document = iteru::read(&source.0, &iteru::Limits::default()).map_err(|e| plain(&e))?;
+    /// Reads a diagram, by `until` if it is given. The error says what is
+    /// wrong with it, and where.
+    pub fn read(source: &DiagramSource, until: Option<std::time::Instant>) -> Result<Self, String> {
+        let limits = within(until)?;
+        let document = iteru::read(&source.0, &limits).map_err(|e| told(&e, until))?;
         let meta = &document.meta;
         let words: Vec<&str> = [
             meta.acc_title.as_ref().or(meta.title.as_ref()),
@@ -108,15 +139,11 @@ impl Parsed {
             return Ok(svg.clone());
         }
         provide_math();
-        let mut limits = iteru::Limits::default();
-        if let Some(until) = until {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            limits.max_time = limits.max_time.min(left);
-        }
+        let limits = within(until)?;
         let Some(document) = &self.document else {
             return Err("there is no diagram".into());
         };
-        let drawn = iteru::render_with(document, &[], &limits).map_err(|e| plain(&e))?;
+        let drawn = iteru::render_with(document, &[], &limits).map_err(|e| told(&e, until))?;
         for name in drawn.missing.iter().take(5) {
             let name: String = name.chars().take(60).collect();
             warn(format!("a diagram asks for \"{name}\", which is not there"));
@@ -129,7 +156,7 @@ impl Parsed {
 #[cfg(not(feature = "diagrams"))]
 impl Parsed {
     /// This build cannot read diagrams.
-    pub fn read(_: &DiagramSource) -> Result<Self, String> {
+    pub fn read(_: &DiagramSource, _: Option<std::time::Instant>) -> Result<Self, String> {
         Err("this build of Medu draws no diagrams; they need the feature \"diagrams\"".into())
     }
 

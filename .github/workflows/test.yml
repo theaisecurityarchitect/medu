@@ -1,6 +1,5 @@
-# Lints and tests Medu. Iteru, the private sister project that draws the
-# diagrams, is fetched into the folder beside it with a key that can only read
-# that one repository.
+# Lints and tests Medu. Iteru, the sister project that draws the diagrams, is
+# fetched by Cargo from its public repository at the commit Cargo.toml names.
 name: Test
 
 on:
@@ -31,14 +30,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: medu
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: theaisecurityarchitect/iteru
-          # The state Medu was last tested with; raise it on purpose.
-          ref: cd17ab431e59e8615ad69631a8a1d8ae807eb797
-          path: iteru
-          ssh-key: ${{ secrets.ITERU_DEPLOY_KEY }}
           persist-credentials: false
       - name: Rust
         run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1

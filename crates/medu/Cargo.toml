@@ -26,7 +26,7 @@ pdf-pages = ["dep:hayro-interpret", "dep:hayro-jbig2", "dep:subsetter"]
 
 [dependencies]
 medu-template = { path = "../medu-template", version = "0.0.1" }
-iteru = { path = "../../../iteru/crates/iteru", version = "0.0.1", default-features = false, optional = true }
+iteru = { git = "https://github.com/theaisecurityarchitect/iteru.git", rev = "3569ce823ac1cc54fe1e4d2db42f52d669411835", version = "0.0.1", default-features = false, optional = true }
 serde_json = "1"
 krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
 harfrust = "0.16.2"
@@ -66,3 +66,7 @@ unicode-bidi = { version = "0.3.18", default-features = false, features = ["hard
 
 [lints]
 workspace = true
+
+[[example]]
+name = "fuzz"
+required-features = ["signatures"]

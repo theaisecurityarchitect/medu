@@ -256,7 +256,16 @@ fn time_of(seconds: u64) -> String {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+    // A name that is no UTF-8 is refused here; std::env::args would stop
+    // the program instead.
+    let given: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| {
+            a.into_string()
+                .map_err(|a| format!("{} is not UTF-8 text", shown(&a.to_string_lossy())))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut args = given.into_iter();
     let command = args.next().ok_or("no command given")?;
     let mut out = Args {
         command,
@@ -438,7 +447,10 @@ fn load_files(specs: &[String]) -> Result<medu::Files, String> {
 }
 
 fn read_json(path: &str) -> Result<serde_json::Value, String> {
-    serde_json::from_slice(&read_input(path)?).map_err(|e| format!("{path} is not valid JSON: {e}"))
+    let bytes = read_input(path)?;
+    // A mark of the byte order, which some editors write, is no content.
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    serde_json::from_slice(body).map_err(|e| format!("{path} is not valid JSON: {e}"))
 }
 
 /// Reads the data for a template. Files after the first add their values to
@@ -461,13 +473,7 @@ fn load_data(paths: &[String]) -> Result<Option<serde_json::Value>, String> {
 
 /// Lists the ready-made documents, or writes one of them.
 fn no_topic(name: &str) -> String {
-    let all = medu::topics();
-    let near = medu::decode::closest(name, all.iter().copied())
-        .map_or(".".to_owned(), |n| format!("; did you mean {n}?"));
-    format!(
-        "there is no element or part {name}{near} There are: {}",
-        all.join(", ")
-    )
+    medu::unknown_topic(name)
 }
 
 fn template(args: &Args) -> Result<ExitCode, String> {
@@ -980,6 +986,9 @@ fn run() -> Result<ExitCode, String> {
         "check" | "render" | "expand" | "invoice" => {
             let input = args.input.as_deref().ok_or("no input file given")?;
             let bytes = read_input(input)?;
+            if is_pdf(&bytes) {
+                return Err(pdf_given(&args.command, input, bytes.len()));
+            }
             let text =
                 String::from_utf8(bytes).map_err(|_| format!("{input} is not UTF-8 text"))?;
             let limits = medu::Limits::default();
@@ -1259,12 +1268,82 @@ fn run() -> Result<ExitCode, String> {
     }
 }
 
+/// How the message about a name that is no element or part begins.
+const NO_TOPIC: &str = "there is no element or part ";
+
+/// How a message about an input that is no document begins.
+const NOT_JSON: &str = "this is no Medu document: ";
+
+/// Whether the bytes are a PDF file and no document: `%PDF-` comes first, or
+/// near the beginning of something that is no text at all, as readers of PDF
+/// allow some bytes before it.
+fn is_pdf(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let start = head
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(0);
+    // "%PDF-1.7": the header with its version.
+    let header = |w: &[u8]| {
+        w.starts_with(b"%PDF-") && w[5].is_ascii_digit() && w[6] == b'.' && w[7].is_ascii_digit()
+    };
+    let first = head.get(start);
+    head[start..].windows(8).next().is_some_and(header)
+        || (first != Some(&b'{')
+            && std::str::from_utf8(head).is_err_and(|e| e.error_len().is_some())
+            && head.windows(8).any(header))
+}
+
+/// Whether a path can be written into a command as it is, between single
+/// quotes, and be read back the same by a person.
+fn is_plain_path(path: &str) -> bool {
+    !path.is_empty() && path != "-" && path.chars().all(|c| !acts(c) && c != '\'')
+}
+
+/// What to do with a PDF that was given where a document was wanted.
+fn pdf_given(command: &str, input: &str, size: usize) -> String {
+    let name = shown(input);
+    let start = format!("{NOT_JSON}{name} is a PDF, and Medu reads documents written as JSON.");
+    if command == "invoice" {
+        return format!(
+            "{start} medu invoice writes the XML of an invoice from the document it was made from; it does not read it out of a PDF."
+        );
+    }
+    if size > medu::image::MAX_FILE_BYTES {
+        return format!(
+            "{start} It is too large to be shown as a picture: a file may have at most {} bytes.",
+            medu::image::MAX_FILE_BYTES
+        );
+    }
+    let path = if is_plain_path(input) {
+        format!("'{input}'")
+    } else {
+        "<the PDF, saved as a file>".into()
+    };
+    // The name inside the document is fixed, so that nothing of the path has
+    // to be written in JSON or can be taken for "name=".
+    let doc = serde_json::json!({
+        "medu": 1,
+        "page": { "margin": "0pt" },
+        "content": [{ "type": "image", "src": "page.pdf", "page": 1, "width": "100%", "alt": "page 1" }]
+    });
+    format!(
+        "{start} To see a page of a PDF as a picture, show it in a document and render that, \
+for example with page.json holding
+{doc}
+and then: medu render page.json --file page.pdf={path} -o page.png"
+    )
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(message) => {
             // How Medu is used does not help with a file that is missing.
-            let usage = if message.starts_with("cannot ") {
+            let usage = if ["cannot ", NOT_JSON, NO_TOPIC]
+                .iter()
+                .any(|start| message.starts_with(start))
+            {
                 String::new()
             } else {
                 format!("\n\n{USAGE}")
