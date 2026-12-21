@@ -10,8 +10,9 @@ file path.
 medu = { git = "https://github.com/theaisecurityarchitect/medu.git", rev = "<commit>", default-features = false, features = ["bundled-fonts"] }
 ```
 
-The repository is private: git needs read access to it and to Iteru, which
-Medu fetches by itself (also pinned to a commit, in `crates/medu/Cargo.toml`).
+Medu fetches Iteru by itself, also pinned to a commit, in
+`crates/medu/Cargo.toml`. While a repository is not public, git needs read
+access to it.
 A program that uses Iteru as well should name the same commit of Iteru, or
 patch both to one source; otherwise Cargo builds two copies of it.
 

@@ -1,4 +1,4 @@
-# Iteru is a private repository. Git itself fetches it, with the credentials
-# it already has (on GitHub Actions: the deploy key; see the workflow).
+# Git itself fetches Iteru, with the credentials it already has, so that this
+# also works while its repository is not public.
 [net]
 git-fetch-with-cli = true

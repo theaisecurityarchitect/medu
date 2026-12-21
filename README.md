@@ -65,9 +65,9 @@ that differ. Typst is not part of Medu and is not shipped with it.
 ## Building
 
 Medu fetches its sister project Iteru, which draws the diagrams, from its
-private repository on GitHub, pinned to one commit in `crates/medu/Cargo.toml`.
-Git needs read access to it; `.cargo/config.toml` lets git use the credentials
-it already has. Cargo asks for Iteru even when the feature `diagrams` is off.
+repository on GitHub, pinned to one commit in `crates/medu/Cargo.toml`.
+`.cargo/config.toml` has git itself fetch it, with the credentials it already
+has, should the repository not be public. Cargo asks for Iteru even when the feature `diagrams` is off.
 To embed Medu in a program, see `docs/EMBEDDING.md`.
 
 ## Fonts
