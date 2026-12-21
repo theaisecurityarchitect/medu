@@ -31,3 +31,5 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Iteru, the private sister project that draws diagrams, pinned to a commit.
+allow-git = ["https://github.com/theaisecurityarchitect/iteru.git"]

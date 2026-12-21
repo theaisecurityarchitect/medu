@@ -1,6 +1,6 @@
 # Lints and tests Medu. Iteru, the private sister project that draws the
-# diagrams, is fetched into the folder beside it with a key that can only read
-# that one repository.
+# diagrams, is fetched by Cargo at the commit Cargo.toml names, with a key that
+# can only read that one repository.
 name: Test
 
 on:
@@ -32,14 +32,18 @@ jobs:
         with:
           path: medu
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: theaisecurityarchitect/iteru
-          # The state Medu was last tested with; raise it on purpose.
-          ref: cd17ab431e59e8615ad69631a8a1d8ae807eb797
-          path: iteru
-          ssh-key: ${{ secrets.ITERU_DEPLOY_KEY }}
-          persist-credentials: false
+      - name: Iteru
+        # Cargo fetches Iteru with git over SSH, with a key that can only
+        # read that one repository. GitHub's host key is written here, not
+        # asked for.
+        env:
+          KEY: ${{ secrets.ITERU_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/iteru && chmod 600 ~/.ssh/iteru
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > ~/.ssh/known_hosts
+          git config --global core.sshCommand 'ssh -i ~/.ssh/iteru -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes'
+          git config --global url.'ssh://git@github.com/theaisecurityarchitect/iteru.git'.insteadOf 'https://github.com/theaisecurityarchitect/iteru.git'
       - name: Rust
         run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
