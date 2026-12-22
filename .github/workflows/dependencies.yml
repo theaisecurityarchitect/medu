@@ -1,0 +1,38 @@
+# Checks the packages in Cargo.lock against deny.toml: known holes, yanked
+# versions, licences and sources. Runs once a week too, because a hole can
+# become known without anyone changing the code.
+name: Dependencies
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependencies-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DENY: "0.22.3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: deny-${{ runner.os }}-${{ env.DENY }}
+      - run: command -v cargo-deny || cargo install --locked "cargo-deny@$DENY"
+      - run: cargo deny --locked check
