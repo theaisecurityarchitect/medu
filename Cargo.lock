@@ -720,7 +720,7 @@ dependencies = [
 [[package]]
 name = "iteru"
 version = "0.0.1"
-source = "git+https://github.com/theaisecurityarchitect/iteru.git?rev=3569ce823ac1cc54fe1e4d2db42f52d669411835#3569ce823ac1cc54fe1e4d2db42f52d669411835"
+source = "git+https://github.com/theaisecurityarchitect/iteru.git?rev=1416e5f5453daa3f2cb9509b07819dbba53ac663#1416e5f5453daa3f2cb9509b07819dbba53ac663"
 dependencies = [
  "harfrust",
  "png",
