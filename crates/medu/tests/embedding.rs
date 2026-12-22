@@ -660,6 +660,144 @@ fn letters_after_missing_ones_are_found_in_other_fonts() {
     assert!(all[0].contains("\"日\"") && all[0].contains("\"本\"") && !all[0].contains('☃'));
 }
 
+#[cfg(feature = "bundled-fonts")]
+#[test]
+fn letters_beside_missing_ones_are_found_from_right_to_left() {
+    // Whether there are as many empty boxes as letters that no font has: the
+    // three letters are other shapes than the box of the first one.
+    let svg = |text: &str| {
+        let json = format!(r#"{{ "medu": 1, "dir": "rtl", "content": ["{text}"] }}"#);
+        let fonts = FontBook::new();
+        let input = Input {
+            json: &json,
+            data: None,
+            fonts: &fonts,
+            files: &Files::new(),
+            limits: &Limits::default(),
+        };
+        let options = PageOptions {
+            format: PageFormat::Svg,
+            ..PageOptions::default()
+        };
+        let mut page = String::new();
+        let made = medu::render_pages(&input, &options, &mut |_, _, file| {
+            page = String::from_utf8(file).unwrap();
+            Ok(())
+        });
+        (page, made.unwrap().warnings)
+    };
+    let shapes = |svg: &str| -> std::collections::BTreeSet<String> {
+        svg.split(" d=\"")
+            .skip(1)
+            .map(|d| d.split('"').next().unwrap().to_owned())
+            .collect()
+    };
+    let (known, none) = svg("\u{628}\u{62a}");
+    assert!(none.is_empty(), "{none:?}");
+    for text in [
+        "\u{710} \u{628}\u{62a}",
+        "\u{710}\u{628}\u{62a}",
+        "\u{628}\u{62a}\u{710}",
+    ] {
+        let (all, warnings) = svg(text);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("U+0710") && !warnings[0].contains("U+0628"));
+        assert!(shapes(&all).len() > shapes(&known).len(), "{text}");
+        if text.contains(' ') {
+            assert!(shapes(&all).is_superset(&shapes(&known)));
+        }
+    }
+}
+
+#[cfg(feature = "bundled-fonts")]
+#[test]
+fn a_mark_on_a_missing_letter_is_still_found() {
+    let all = checked(r#"{ "medu": 1, "dir": "rtl", "content": ["\u0628\u062a\u08a0\u064e"] }"#);
+    let all = all.unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(
+        all[0].contains("U+08A0") && !all[0].contains("U+064E"),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn missing_letters_are_told_however_many_warnings_there_are() {
+    let rows: Vec<String> = (0..60)
+        .map(|i| format!("[\"{i}Donaudampfschifffahrtsgesellschaft\"]"))
+        .collect();
+    let json = format!(
+        r#"{{ "medu": 1, "content": ["日", {{ "type": "table", "columns": [20], "rows": [{}] }}] }}"#,
+        rows.join(",")
+    );
+    let all = checked(&json).unwrap();
+    assert!(all.iter().any(|w| w.contains("\"日\"")), "{all:?}");
+
+    let many: String = (0x4e00..0x4e00 + 1500).filter_map(char::from_u32).collect();
+    let all = checked(&format!(r#"{{ "medu": 1, "content": ["{many}"] }}"#)).unwrap();
+    assert!(all[0].contains("and at least 988 more"), "{all:?}");
+    // What is not printed is not missing.
+    let json = r#"{ "medu": 1, "content": [{ "type": "choose", "width": 50, "height": 20,
+        "options": ["日日日日日日日日日日日日日日日日日日", "ok"] }] }"#;
+    assert_eq!(checked(json).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn hints_help_and_stay_short() {
+    let table = |rest: &str| {
+        checked(&format!(
+            r#"{{ "medu": 1, "content": [{{ "type": "table", {rest} }}] }}"#
+        ))
+    };
+    let hint = |rest: &str| {
+        let all = problems(table(rest).unwrap_err());
+        assert_eq!(all.len(), 1, "{all:?}");
+        all[0].2.clone()
+    };
+    let ones = vec!["1"; 5000].join(",");
+    let long = hint(&format!(r#""header": [{ones}], "rows": [["a"]]"#));
+    assert!(long.len() < 100, "{long}");
+    // A list with other cells than words is one row as well.
+    for row in [
+        r#"["A", { "type": "cell", "content": "x" }]"#,
+        r#"["A", null]"#,
+    ] {
+        assert!(hint(&format!(r#""header": {row}, "rows": [["a", "b"]]"#)).contains("for one row"));
+    }
+    let wide = vec!["\"a\""; 1001].join(",");
+    assert!(hint(&format!(r#""rows": [[{wide}]]"#)).contains("at most 1000 columns"));
+    let taken = r#""rows": [[{ "type": "cell", "rowspan": 2, "content": "a" }, "b"],
+        ["c", "d", { "type": "cell", "column": 2, "content": "e" }]]"#;
+    assert!(!hint(taken).contains("\"columns\":"));
+    // A row is told along with a fault in one of its cells.
+    let inner = r#""columns": 1, "rows": [["a", "b"], [{ "type": "table", "columns": 1, "rows": [["1", "2"]] }]]"#;
+    assert_eq!(problems(table(inner).unwrap_err()).len(), 2);
+
+    // Where a row, a cell or a column could not be read, none is blamed for it.
+    for rest in [
+        r#""columns": ["bad", 50], "rows": [["a", "b"]]"#,
+        r#""columns": 1, "rows": [["a"], "x", ["a", "b"]]"#,
+        r#""columns": 2, "rows": [[{ "type": "cell", "rowspan": 5, "content": "a" }, "b"],
+            { "type": "rwo", "header": 1, "cells": ["g", "h"] }, ["d", "e"]]"#,
+        r#""columns": 1, "rows": [["a", { "type": "cell", "colum": 1, "content": "b" }]]"#,
+    ] {
+        let all = problems(table(rest).unwrap_err());
+        assert!(all.iter().all(|p| !p.1.contains("this row has")), "{all:?}");
+    }
+
+    // Neither an address nor code is divided because a table says so.
+    for cell in [
+        r#""https://example.com/documentation/information""#,
+        r#"[{ "type": "code", "text": "documentationinformation" }]"#,
+    ] {
+        let all = table(&format!(r#""columns": [40], "rows": [[{cell}]]"#)).unwrap();
+        assert!(
+            all[0].contains("wider") && !all[0].contains("hyphenate"),
+            "{all:?}"
+        );
+    }
+}
+
 #[test]
 fn rows_of_all_tables_are_looked_at() {
     let json = r#"{ "medu": 1, "content": [

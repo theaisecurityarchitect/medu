@@ -4045,12 +4045,17 @@ fn flat_rows(m: &Map<String, Value>, cx: &mut Cx) {
         let Some(Value::Array(rows)) = m.get(key) else {
             continue;
         };
-        let is_cell = |v: &Value| matches!(v, Value::String(_) | Value::Number(_));
-        if rows.is_empty() || !rows.iter().all(is_cell) {
+        // A row is a list, or an object with "cells".
+        let is_text = |v: &Value| matches!(v, Value::String(_) | Value::Number(_));
+        let is_cell = |v: &Value| match v {
+            Value::Object(m) => !m.contains_key("cells"),
+            v => !v.is_array(),
+        };
+        if !rows.iter().any(is_text) || !rows.iter().all(is_cell) {
             continue;
         }
-        let size: usize = rows.iter().take(80).map(value_weight).sum();
-        let row = (size <= 80)
+        let is_short = rows.len() <= 80 && rows.iter().map(value_weight).sum::<usize>() <= 80;
+        let row = is_short
             .then(|| Value::Array(rows.clone()).to_string())
             .filter(|row| !row.chars().any(crate::is_hidden))
             .unwrap_or_else(|| "[\"A\", \"B\"]".into());
@@ -4063,6 +4068,19 @@ fn flat_rows(m: &Map<String, Value>, cx: &mut Cx) {
         flat.push(key);
     }
     cx.skip = flat;
+}
+
+/// Whether a place in a table lies within what one of its cells holds. A
+/// fault anywhere else may have left out a row, a cell or a column.
+fn is_within_cell(path: &str) -> bool {
+    let mut steps = path.split('/').skip(1);
+    let is_part = matches!(steps.next(), Some("header" | "rows" | "footer"));
+    let _row = steps.next();
+    if steps.next() == Some("cells") {
+        steps.next();
+    }
+    // The next one is a property of the cell or its first element.
+    is_part && steps.count() >= 2
 }
 
 /// Finds rows with cells that no column is left for. They would be lost.
@@ -4117,13 +4135,18 @@ fn crowded_rows(t: &Table, cx: &mut Cx) {
                         0 => String::new(),
                         n => format!(", {n} of them taken by cells from rows above"),
                     };
-                    let hint = if t.columns.0.is_empty() {
-                        let wanted: usize =
-                            cells[i..].iter().map(|c| c.0.colspan.min(MAX_TRACKS)).sum();
+                    let wanted: usize =
+                        cells[i..].iter().map(|c| c.0.colspan.min(MAX_TRACKS)).sum();
+                    let wanted = ncols.saturating_add(wanted);
+                    let hint = if wanted > MAX_TRACKS {
                         format!(
-                            "write \"columns\": {} for this row, or take cells out of it",
-                            ncols.saturating_add(wanted).min(MAX_TRACKS)
+                            "a table has at most {MAX_TRACKS} columns: take cells out of this row"
                         )
+                    } else if cells.iter().any(|c| c.0.column.is_some()) {
+                        "give each cell a \"column\" that is free, or take cells out of this row"
+                            .to_owned()
+                    } else if t.columns.0.is_empty() {
+                        format!("write \"columns\": {wanted} for this row, or take cells out of it")
                     } else {
                         "add to \"columns\", or take cells out; where a row has fewer cells than others, a cell can cover several columns with \"colspan\"".to_owned()
                     };
@@ -4211,7 +4234,15 @@ impl Node {
                 flat_rows(m, cx);
                 let mut t: Table = decode_map(m, cx);
                 // Rows that could not be read are not there to be counted.
-                if cx.count() == before {
+                // Where the number of columns is given, faults within what the
+                // cells hold are not in the way.
+                let table = cx.pointer();
+                if cx.count() == before
+                    || !t.columns.0.is_empty()
+                        && cx.all_since(before, |path| {
+                            path.strip_prefix(&table).is_some_and(is_within_cell)
+                        })
+                {
                     crowded_rows(&t, cx);
                 }
                 for (key, rows) in [("header", &t.header), ("footer", &t.footer)] {

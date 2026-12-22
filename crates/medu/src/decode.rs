@@ -209,6 +209,16 @@ impl<'a> Cx<'a> {
         self.problems.len() + self.dropped
     }
 
+    /// Whether each problem since the first `n` is at a place that `holds`.
+    pub(crate) fn all_since(&self, n: usize, holds: impl Fn(&str) -> bool) -> bool {
+        self.count() == n
+            || self.dropped == 0
+                && self
+                    .problems
+                    .get(n..)
+                    .is_some_and(|new| new.iter().all(|p| holds(&p.path)))
+    }
+
     /// Whether the current value lies within one of these properties.
     pub(crate) fn is_within(&self, keys: &[&str]) -> bool {
         self.path

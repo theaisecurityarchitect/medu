@@ -90,27 +90,61 @@ fn found(text: &str, in_cell: bool) -> [bool; KINDS.len()] {
         // in the middle.
         let point = line.strip_prefix("- ").filter(|p| !p.ends_with(" -"));
         let is_point = |c: char| c.is_alphabetic() || "*[(\"„“»«".contains(c);
-        out[2] |= point.is_some_and(|p| p.trim_start().starts_with(is_point));
+        let point = point.map(str::trim_start);
+        out[2] |= point.is_some_and(|p| p.starts_with(is_point) && !is_amount(p));
         let is_rule = |c| matches!(c, '|' | '-' | ':' | ' ');
         out[5] |= line.starts_with('|') && line.contains("--") && line.chars().all(is_rule);
     }
     out[1] = has_pair(text, "**");
     out[3] = text.contains("```") || has_pair(text, "`");
-    // Looked for once, so that long texts take no longer than they are.
-    if let (Some(first), Some(last)) = (text.find('['), text.rfind(')')) {
-        out[4] = text.match_indices("](").any(|(at, _)| {
-            first < at
-                && at + 2 < last
-                && ["http://", "https://", "www.", "mailto:", "#", "/"]
-                    .iter()
-                    .any(|start| text[at + 2..].starts_with(start))
-        });
-    }
+    out[4] = has_link(text);
     out
 }
 
+/// Whether there is a link such as `[text](https://...)`. What only looks
+/// like a path may be a formula: `a[i](/b)` is no link.
+fn has_link(text: &str) -> bool {
+    // Goes through the text once, so that long ones take no longer than they
+    // are.
+    let last = text.rfind(')').unwrap_or(0);
+    // The bracket before: whether there is one, and apart from a word.
+    let mut open = None;
+    let mut before = None;
+    for (at, c) in text.char_indices() {
+        if c == '[' {
+            open = Some(before.is_none_or(|c: char| !c.is_alphanumeric()));
+        }
+        let to = text[at..].strip_prefix("](").filter(|_| at + 2 < last);
+        if let (Some(is_apart), Some(to)) = (open, to) {
+            let is = |starts: &[&str]| starts.iter().any(|start| to.starts_with(start));
+            if is(&["http://", "https://", "www.", "mailto:"]) || is_apart && is(&["#", "/"]) {
+                return true;
+            }
+        }
+        before = Some(c);
+    }
+    false
+}
+
+/// Whether a line that begins with "- " and this is rather a number below
+/// zero or a formula, as in "- EUR 5" and "- x + 5".
+fn is_amount(point: &str) -> bool {
+    let mut words = point.split_whitespace();
+    let (Some(first), Some(second)) = (words.next(), words.next()) else {
+        return false;
+    };
+    let is_money = [
+        "EUR", "EURO", "Euro", "USD", "CHF", "GBP", "JPY", "SEK", "NOK", "DKK", "PLN", "CZK", "Fr.",
+    ]
+    .contains(&first);
+    let is_sign = ["+", "-", "−", "*", "/", "=", "·", "×", "<", ">"].contains(&second);
+    is_money && second.starts_with(|c: char| c.is_ascii_digit())
+        || is_sign && first.chars().nth(2).is_none()
+}
+
 /// Whether a mark stands before and after some words, as in `a **b** c`. The
-/// powers in `2**3**4` are none.
+/// powers in `2**3**4`, the remarks in `5 €**/6 €**` and the folders in
+/// `src/**/*.rs` are none.
 fn has_pair(text: &str, mark: &str) -> bool {
     let is_edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
     let mut open = false;
@@ -118,14 +152,18 @@ fn has_pair(text: &str, mark: &str) -> bool {
     for (at, _) in text.match_indices(mark) {
         let before = text[..at].chars().next_back();
         let after = text[at + mark.len()..].chars().next();
-        let ends =
-            before.is_some_and(|c| !c.is_whitespace()) && (is_edge(after) || before == Some(':'));
+        // In paths it stands for any folders: "src/**/*.rs".
+        let is_path = |c| mark == "**" && c == Some('/');
+        let ends = before.is_some_and(|c| !c.is_whitespace())
+            && (is_edge(after) || before == Some(':'))
+            && !is_path(before);
         if open && ends && at > last {
             return true;
         }
         // "**)" marks a remark.
         let is_start = |c: char| !c.is_whitespace() && !")].,;:!?".contains(c);
-        if is_edge(before) && after.is_some_and(is_start) {
+        let is_apart = |c: char| c.is_whitespace() || "/([{<>\"'„“”‚‘’»«›‹|*_~:;,–—-".contains(c);
+        if before.is_none_or(is_apart) && after.is_some_and(is_start) && !is_path(after) {
             open = true;
             last = at + mark.len();
         }
@@ -154,6 +192,19 @@ mod tests {
             ("```rust\nfn main() {}\n```", 3),
             ("siehe [hier](https://example.com)", 4),
             ("| a | b |\n|---|---|", 5),
+            ("„**so**“ und |**x**|", 1),
+            ("***sehr***", 1),
+            ("(`/etc/hosts`)", 3),
+            ("- EUR und USD", 2),
+            ("- Kapitel 3", 2),
+            ("[a] siehe[hier](https://example.com)", 4),
+            ("[hier](/start)", 4),
+            ("**5 €**/Monat", 1),
+            ("5 €/**6 €**", 1),
+            ("- E-Mail einrichten", 2),
+            ("- C++ Kenntnisse", 2),
+            ("- ISO 9001 einhalten", 2),
+            ("- Salz + Pfeffer", 2),
         ] {
             assert!(found(text, false)[kind], "{text}");
         }
@@ -179,6 +230,17 @@ mod tests {
             "[x]",
             "|x| -- y",
             "####### seven",
+            "src/**/*.rs, tests/**/*.rs",
+            "**/*.rs und **/*.toml",
+            "(10 €**/12 €**)",
+            "100 %**/50 %**",
+            "(a)**(b)+(c)**(d)",
+            "- EUR 5,00",
+            "- x + 5",
+            "- x² + 5",
+            "- Fr. 5.–",
+            "src/** und tests/**",
+            "a[i](/b)",
         ] {
             let all = found(text, false);
             assert!(!all.contains(&true), "{text}: {all:?}");

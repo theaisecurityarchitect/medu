@@ -599,11 +599,12 @@ impl<'e, 'a> Setter<'e, 'a> {
             let found =
                 self.engine
                     .fonts
-                    .select_fallback(&style.fonts, style.face(), first, &tried);
+                    .select_fallback(&style.fonts, style.face(), &tried, |f| f.covers(first));
             match found {
                 Some(font) => self.engine.instance(font, style),
                 None => {
-                    self.engine.warn_missing_glyph(first);
+                    let style = self.style.clone();
+                    self.engine.warn_missing_glyph(first, &style);
                     self.font.clone()
                 }
             }

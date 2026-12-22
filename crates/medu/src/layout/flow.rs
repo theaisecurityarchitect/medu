@@ -4503,6 +4503,9 @@ fn layout_fitted(
         Node::Choose(c) => {
             let last = c.options.len().saturating_sub(1);
             for (i, option) in c.options.iter().enumerate() {
+                // Letters are missing only in the version that is printed.
+                let missing = std::mem::take(&mut engine.missing);
+                let apart_only = std::mem::take(&mut engine.apart_only);
                 let (frame, size) = lay(engine, &option.0, room.w)?;
                 let found = fits(size, 1.0);
                 if i == last && !found && size.w > room.w + 0.5 {
@@ -4511,7 +4514,14 @@ fn layout_fitted(
                         size.w - room.w
                     ));
                 }
-                if i == last || found {
+                let is_printed = i == last || found;
+                if !is_printed {
+                    engine.missing.clear();
+                    engine.apart_only.clear();
+                }
+                engine.missing.extend(missing);
+                engine.apart_only.extend(apart_only);
+                if is_printed {
                     return Ok((frame, st));
                 }
             }

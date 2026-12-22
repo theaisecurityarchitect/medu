@@ -801,7 +801,7 @@ fn has_script_glyphs(engine: &mut Engine, style: &Rc<Style>, text: &str, raised:
         let tried = [font.base()];
         let other = engine
             .fonts
-            .select_fallback(&style.fonts, style.face(), c, &tried);
+            .select_fallback(&style.fonts, style.face(), &tried, |f| f.covers(c));
         let Some(other) = other else { return false };
         font = engine.instance(other, style);
     }
@@ -865,6 +865,25 @@ fn is_invisible(c: char) -> bool {
             c,
             SHY | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
         )
+}
+
+/// Another font that has all letters of a sign, looked for once.
+fn other_font<'t>(
+    engine: &Engine,
+    style: &Style,
+    sign: &'t str,
+    tried: &[usize],
+    known: &mut HashMap<&'t str, Option<Font>>,
+) -> Option<Font> {
+    known
+        .entry(sign)
+        .or_insert_with(|| {
+            let (fonts, face) = (&engine.fonts, style.face());
+            fonts.select_fallback(&style.fonts, face, tried, |font| {
+                sign.chars().all(|c| is_invisible(c) || font.covers(c))
+            })
+        })
+        .clone()
 }
 
 /// Shapes `text[range]` with `font`, sending characters the font lacks to
@@ -948,9 +967,10 @@ fn shape_with(
     let base = range.start as u32;
     let kept = out.len();
     let mut i = 0;
-    // Up to where a stretch of missing glyphs was found to have no fallback,
-    // so that it is looked at once and not again for each of its glyphs.
+    // Up to where a sign was found to be in no other font, so that it is
+    // looked at once and not again for each of its glyphs.
     let mut hopeless = 0usize;
+    let mut others = HashMap::new();
     while i < n {
         let info = &infos[i];
         let cstart = info.cluster.min(len);
@@ -960,18 +980,13 @@ fn shape_with(
             .next()
             .unwrap_or(' ');
         if info.glyph_id == 0 && !is_invisible(c) && i >= hopeless {
-            // A stretch of missing glyphs: find its extent in the text.
-            let mut lo = cstart;
-            let mut hi = cend;
+            // A sign without a glyph. Its glyphs stand together.
             let mut j = i + 1;
-            // Signs that are joined into one stay together.
-            while j < n && (infos[j].glyph_id == 0 || infos[j].cluster == infos[j - 1].cluster) {
-                lo = lo.min(infos[j].cluster.min(len));
-                hi = hi.max(ends[j]);
+            while j < n && infos[j].cluster == info.cluster {
                 j += 1;
             }
-            let sub = range.start + lo as usize..range.start + hi as usize;
-            let first = text[sub.clone()]
+            let sign = &text[range.start + cstart as usize..range.start + cend as usize];
+            let first = sign
                 .chars()
                 .find(|c| !is_invisible(*c) && !font.covers(*c))
                 .unwrap_or(c);
@@ -983,68 +998,77 @@ fn shape_with(
                 .take_while(|g| g.start == base + cstart)
                 .count();
             tried.push(font.base());
+            // A font that has all of the sign, or else what is missing here,
+            // or at least a part of it.
             let fallback = if tried.len() <= 8 {
-                engine
-                    .fonts
-                    .select_fallback(&style.fonts, style.face(), first, tried)
-                    .filter(|font| begun == 0 || font.covers(c))
-                    .map(|font| engine.instance(font, style))
+                other_font(engine, style, sign, tried, &mut others).or_else(|| {
+                    let at = sign.find(first).unwrap_or(0);
+                    let one = &sign[at..at + first.len_utf8()];
+                    other_font(engine, style, one, tried, &mut others)
+                        .filter(|font| begun == 0 || font.covers(c))
+                        .or_else(|| {
+                            let mut parts = sign.char_indices().filter(|(_, c)| !is_invisible(*c));
+                            (begun == 0 && !sign.chars().any(|c| font.covers(c)))
+                                .then(|| {
+                                    parts.find_map(|(at, c)| {
+                                        let one = &sign[at..at + c.len_utf8()];
+                                        other_font(engine, style, one, tried, &mut others)
+                                    })
+                                })
+                                .flatten()
+                        })
+                })
             } else {
                 None
             };
             if let Some(fb) = fallback {
+                // The signs after it go along, up to one that is not in this
+                // font but in another, so that fonts are not looked for
+                // within fonts and each letter that is somewhere is found.
+                while j < n && infos[j].glyph_id == 0 {
+                    let from = infos[j].cluster.min(len);
+                    let to = ends[j].max(from);
+                    let next = &text[range.start + from as usize..range.start + to as usize];
+                    let is_elsewhere = next.char_indices().any(|(at, c)| {
+                        !is_invisible(c)
+                            && !fb.covers(c)
+                            && other_font(
+                                engine,
+                                style,
+                                &next[at..at + c.len_utf8()],
+                                tried,
+                                &mut others,
+                            )
+                            .is_some()
+                    });
+                    if is_elsewhere {
+                        break;
+                    }
+                    let cluster = infos[j].cluster;
+                    while j < n && infos[j].cluster == cluster {
+                        j += 1;
+                    }
+                }
+                let (lo, hi) = if rtl {
+                    (infos[j - 1].cluster.min(len), cend)
+                } else {
+                    (cstart, ends[j - 1].max(cstart))
+                };
+                let sub = range.start + lo as usize..range.start + hi as usize;
                 out.truncate(out.len() - begun);
+                let fb = engine.instance(fb, style);
                 shape_with(engine, text, sub, style, rtl, &fb, tried, out);
                 tried.pop();
                 i = j;
                 continue;
             }
             tried.pop();
-            // What stands after it may be in another font all the same. From
-            // right to left the glyphs come the other way round, and the
-            // stretch stays whole.
             hopeless = j;
-            let mut has = std::collections::HashMap::new();
-            let mut at = lo;
-            for k in i + 1..j {
-                let from = infos[k].cluster.min(len);
-                if rtl || infos[k].cluster == infos[k - 1].cluster || from <= at {
-                    continue;
-                }
-                at = from;
-                let next = text[range.start + from as usize..].chars().next();
-                let is_there = next.is_some_and(|c| {
-                    !is_invisible(c)
-                        && *has.entry(c).or_insert_with(|| {
-                            let face = style.face();
-                            let fonts = &engine.fonts;
-                            fonts
-                                .select_fallback(&style.fonts, face, c, &[font.base()])
-                                .is_some()
-                        })
-                });
-                if is_there {
-                    hopeless = k;
-                    break;
-                }
-            }
-            let end = if hopeless < j {
-                infos[hopeless].cluster.min(len)
-            } else {
-                hi
-            };
-            for c in text[range.start + lo as usize..range.start + end as usize].chars() {
-                let is_lost = !is_invisible(c)
-                    && !font.covers(c)
-                    && !*has.entry(c).or_insert_with(|| {
-                        let (fonts, face) = (&engine.fonts, style.face());
-                        fonts
-                            .select_fallback(&style.fonts, face, c, &[font.base()])
-                            .is_some()
-                    });
-                if is_lost {
-                    engine.warn_missing_glyph(c);
-                }
+            for c in sign
+                .chars()
+                .filter(|c| !is_invisible(*c) && !font.covers(*c))
+            {
+                engine.warn_missing_glyph(c, style);
             }
             // Fall through and keep the missing-glyph boxes of this font.
         }
@@ -3185,16 +3209,27 @@ pub fn layout_par(
             }
             // Nothing but a picture or a box says itself that it is too wide.
             if shown.chars().any(char::is_alphanumeric) {
-                // Numbers and addresses have no syllables.
-                let lang = hyph_lang(&style.lang);
-                let mut parts = words
+                // Numbers and addresses have no syllables, and code is
+                // divided only where it says so itself.
+                let start = to - p.text[from..to].trim_start().len();
+                let mut at = start;
+                let near = words
                     .get(..words.floor_char_boundary(400))
-                    .unwrap_or_default()
-                    .split(|c: char| !c.is_alphabetic())
-                    .filter(|w| w.len() <= 200);
-                let can_be_divided =
-                    lang.is_some_and(|l| parts.any(|w| hypher::hyphenate(w, l).count() > 1));
-                let first = if style.hyphenates() || !can_be_divided {
+                    .unwrap_or_default();
+                let can_be_divided = near.split_inclusive(|c: char| !c.is_alphabetic()).any(|w| {
+                    let place = at;
+                    at += w.len();
+                    let word = w.trim_end_matches(|c: char| !c.is_alphabetic());
+                    word.len() <= 200
+                        && !p.in_address(place)
+                        && p.style_at(place).is_some_and(|s| {
+                            s.hyphenate.is_none()
+                                && !s.hyphenates()
+                                && hyph_lang(&s.lang)
+                                    .is_some_and(|l| hypher::hyphenate(word, l).count() > 1)
+                        })
+                });
+                let first = if !can_be_divided {
                     ""
                 } else {
                     "set \"hyphenate\": true, with \"lang\" for the language of the text, or "

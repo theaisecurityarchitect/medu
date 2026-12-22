@@ -1931,7 +1931,9 @@ of what is behind it. Look at them before the document goes out; `medu check --j
 and `medu render --json` give them as data.
 
 Medu reads no Markdown: `# Title` or `**bold**` in a text is printed as it
-stands, and a warning says where and what to write instead.
+stands. Where a text looks like it, a warning says where and what to write
+instead; it is a guess, and what may well be meant as it stands, such as `# 5`,
+brings none.
 
 ## Limits
 

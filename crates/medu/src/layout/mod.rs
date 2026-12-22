@@ -342,7 +342,10 @@ pub struct Engine<'a> {
     /// The work that went into leaving just enough room for notes.
     note_work: u32,
     hyphens: HashMap<(usize, u64), Option<(u16, Abs)>>,
-    missing: BTreeSet<char>,
+    /// The letters that no font has.
+    pub missing: BTreeSet<char>,
+    /// Those that a font has, but none together with the rest of their sign.
+    pub apart_only: BTreeSet<char>,
     /// The glyphs that were looked at: their fonts and numbers.
     glyphs: std::collections::HashSet<(usize, u16)>,
     /// How much they may still weigh, in bytes.
@@ -397,6 +400,8 @@ pub type MeasureKey = (u32, usize, u64, usize, usize, usize, Vec<u64>);
 const DRAWING_ROOM: usize = 1 << 30;
 /// The most notes for the author.
 const MAX_WARNINGS: usize = 50;
+/// How many letters without a glyph are counted.
+const MAX_MISSING: usize = 1000;
 
 /// How many natural widths are remembered.
 pub const MAX_MEASURED: usize = 400_000;
@@ -436,6 +441,7 @@ impl<'a> Engine<'a> {
             note_work: 0,
             hyphens: HashMap::new(),
             missing: BTreeSet::new(),
+            apart_only: BTreeSet::new(),
             glyphs: std::collections::HashSet::new(),
             glyph_weight: 128 * 1024 * 1024,
             depth: 0,
@@ -1030,19 +1036,42 @@ impl<'a> Engine<'a> {
         h
     }
 
-    /// Notes that no font has a glyph for a character.
-    pub fn warn_missing_glyph(&mut self, c: char) {
-        if self.missing.len() < 1000 {
-            self.missing.insert(c);
+    /// Notes that a character is printed as an empty box.
+    pub fn warn_missing_glyph(&mut self, c: char, style: &crate::style::Style) {
+        if self.missing.contains(&c) || self.apart_only.contains(&c) {
+            return;
+        }
+        let found = self
+            .fonts
+            .select_fallback(&style.fonts, style.face(), &[], |f| f.covers(c));
+        let set = match found {
+            None => &mut self.missing,
+            Some(_) => &mut self.apart_only,
+        };
+        if set.len() < MAX_MISSING {
+            set.insert(c);
         }
     }
 
-    /// Warns of the characters that no font has, all at once.
+    /// Warns of the characters that are printed as boxes, all at once, and
+    /// however many warnings there are.
     pub fn report_missing(&mut self) {
-        const SHOWN: usize = 12;
-        if self.missing.is_empty() {
-            return;
+        let here = self.fonts_here();
+        if !self.missing.is_empty() {
+            let shown = Self::letters(&self.missing);
+            self.warnings
+                .push(format!("no font has a glyph for {shown}; {here}"));
         }
+        if !self.apart_only.is_empty() {
+            let shown = Self::letters(&self.apart_only);
+            self.warnings.push(format!(
+                "no font has all of the signs that {shown} is a part of, so that a box is printed; {here}"
+            ));
+        }
+    }
+
+    fn letters(set: &BTreeSet<char>) -> String {
+        const SHOWN: usize = 12;
         let one = |c: &char| {
             let code = *c as u32;
             if crate::is_hidden(*c) {
@@ -1051,16 +1080,13 @@ impl<'a> Engine<'a> {
                 format!("\"{c}\" (U+{code:04X})")
             }
         };
-        let shown: Vec<String> = self.missing.iter().take(SHOWN).map(one).collect();
-        let more = match self.missing.len().saturating_sub(SHOWN) {
+        let shown: Vec<String> = set.iter().take(SHOWN).map(one).collect();
+        let more = match set.len().saturating_sub(SHOWN) {
             0 => String::new(),
+            n if set.len() >= MAX_MISSING => format!(" and at least {n} more"),
             n => format!(" and {n} more"),
         };
-        self.warn(format!(
-            "no font has a glyph for {}{more}; {}",
-            shown.join(", "),
-            self.fonts_here()
-        ));
+        format!("{}{more}", shown.join(", "))
     }
 
     /// Which fonts there are, and how to get others.

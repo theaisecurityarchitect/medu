@@ -763,26 +763,26 @@ impl FontBook {
             })
     }
 
-    /// A face that has a glyph for `c`: from the wanted families first, then
+    /// A face that has what is needed: from the wanted families first, then
     /// from any family, in the closest style. Faces in `tried` are skipped.
     pub fn select_fallback(
         &self,
         families: &[String],
         face: Face,
-        c: char,
         tried: &[usize],
+        has: impl Fn(&Font) -> bool,
     ) -> Option<Font> {
         for family in families {
             if let Some(font) = self.select(family, face)
                 && !tried.contains(&font.id())
-                && font.covers(c)
+                && has(&font)
             {
                 return Some(font);
             }
         }
         self.fonts
             .iter()
-            .filter(|f| !tried.contains(&f.id()) && f.covers(c))
+            .filter(|f| !tried.contains(&f.id()) && has(f))
             .min_by_key(|f| (style_distance(f, face), f.id()))
             .cloned()
     }
