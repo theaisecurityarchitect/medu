@@ -3709,7 +3709,13 @@ impl Node {
     }
 }
 
-/// Element names and what they decode to.
+/// What an element is, in one line.
+pub(crate) fn about(name: &str) -> Option<&'static str> {
+    let found = ELEMENTS.iter().find(|(n, _)| *n == name);
+    found.map(|(_, about)| *about)
+}
+
+/// Element names and what they are.
 const ELEMENTS: &[(&str, &str)] = &[
     ("paragraph", "A paragraph of text."),
     ("heading", "A section heading."),
@@ -4127,6 +4133,17 @@ impl Node {
                         cx.error("a picture has either `page` or `pages`", None)
                     });
                 }
+                if cx.pictures.is_some() {
+                    let one = crate::layout::faults::Placed {
+                        place: cx.pointer(),
+                        src: image.src.clone(),
+                        page: image.page,
+                        pages: image.pages.clone(),
+                        fields: image.fields,
+                        is_choice: cx.in_choice,
+                    };
+                    cx.pictures.get_or_insert_default().push(one);
+                }
                 Self::Image(Box::new(image))
             }
             "chart" => {
@@ -4405,7 +4422,9 @@ impl Node {
                 Self::Fit(Box::new(f))
             }
             "choose" => {
+                let outside = std::mem::replace(&mut cx.in_choice, true);
                 let c: Choose = decode_map(m, cx);
+                cx.in_choice = outside;
                 if c.options.is_empty() || c.options.len() > 16 {
                     cx.error("there are 1 to 16 \"options\" to choose from", None);
                     return None;
@@ -4424,7 +4443,15 @@ impl Node {
                 }
                 Self::Field(Box::new(field))
             }
-            "redact" => return decode_map::<Redact>(m, cx).shown_as(cx),
+            "redact" => {
+                let before = cx.pictures.as_ref().map(Vec::len);
+                let redact: Redact = decode_map(m, cx);
+                // What is blacked out is not looked at any more.
+                if let (false, Some(all), Some(n)) = (redact.shown, &mut cx.pictures, before) {
+                    all.truncate(n);
+                }
+                return redact.shown_as(cx);
+            }
             _ => {
                 let mut names: Vec<&str> = ELEMENTS.iter().map(|(n, _)| *n).collect();
                 names.extend(SPAN_KINDS);

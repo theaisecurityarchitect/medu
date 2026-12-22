@@ -895,7 +895,11 @@ fn a_picture_that_was_not_handed_over_is_an_error() {
     ] {
         let json = format!(r#"{{"medu":1,"content":[{{"type":"image","src":"{src}"}}]}}"#);
         let err = render_with(&json, &files, &Limits::default()).expect_err("no such file");
-        assert!(matches!(err, Error::Layout(_)), "{err:?}");
+        let Error::Invalid(problems) = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(problems[0].path, "/content/0/src");
+        assert!(problems[0].message.starts_with("there is no file named"));
     }
     let json = r#"{"medu":1,"content":[{"type":"image","src":"logo.pgn"}]}"#;
     let err = render_with(json, &files, &Limits::default()).expect_err("no such file");

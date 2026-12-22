@@ -1917,7 +1917,8 @@ tell, the fix:
 ```
 
 `medu check` sets the document as `medu render` would and says what is wrong,
-but writes nothing; it needs the same files, data and fonts. `--json` and
+but writes nothing; it needs the same files, data and fonts. A picture that is
+missing, damaged or too large is named like any other problem, with its place. `--json` and
 `Error::to_json` give the same as data.
 
 A document that worked may still bring warnings, for things that are probably
@@ -1932,14 +1933,13 @@ and `medu render --json` give them as data.
 Input is treated as hostile. The limits, all adjustable through `Limits` in
 the library: 16 MB of input, 48 elements inside one another, 2000 pages,
 256 KB per paragraph, 100 000 signs and parts in a formula and a million in all
-formulas, and 30 seconds for the literature and the layout of the
-whole document together. A citation style may do only so much work for the
+formulas, and 30 seconds for the whole call: filling in data, diagrams,
+literature, layout and writing the file share them. A citation style may do only so much work for the
 sources it is given. A document has at most 20 000 works and 1000 in one
 citation.
 A page drawn as a PNG has at most 100 million pixels, one
 written as SVG at most 256 MB, as has a web page.
 Reaching one is an error. Page numbers that refer to each other are settled
 in at most 5 layout rounds; if they still move then, the document is written
-as it stands and a warning says so. Writing the PDF may take another 30
-seconds, and so may drawing the pages as pictures. Reading the JSON is not timed; its work grows with the size of the
-input. Filling in data may take 30 seconds too.
+as it stands and a warning says so. Reading the JSON is not timed; its work grows with the size of the
+input.

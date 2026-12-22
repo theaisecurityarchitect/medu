@@ -89,7 +89,12 @@ documents:
 
 `path` is a JSON Pointer into the document; after data was filled in, it points
 into what `expand` returns. `hint` may be `null`. All problems of a document
-come at once, not only the first. Warnings are plain sentences (`Vec<String>`):
+come at once, not only the first. Pictures that are missing, damaged or too
+large are such problems too (`"path": "/content/1/src"`). Damage within the
+pixels is found where they are read, that is for PDF and PNG, and not for
+HTML. A `layout` or `output` error has no path: it is about a limit for the
+whole document, a font, a source of literature, an attachment that is missing
+or the writing itself. Warnings are plain sentences (`Vec<String>`):
 the file was made, but something is probably not as meant.
 
 ## Schema and examples
@@ -98,6 +103,7 @@ the file was made, but something is probably not as meant.
 |---|---|
 | `medu::schema()` | the whole JSON Schema (draft 2020-12) as `serde_json::Value` |
 | `medu::topics()` | the names that have a schema and an example of their own: parts of a document, then every element |
+| `medu::parts()` | the same names, each with one line that says what it is, for an overview; it builds no schema, so it takes no time |
 | `medu::schema_of(topic)` | the schema of one of them, small enough to read at once; `None` for an unknown name |
 | `medu::example(topic)` | a short complete document that shows it, as JSON text; `None` for an unknown name |
 | `medu::topics_like(name)` | for a name that is no topic, the topics it probably means, best first: `formula` gives `math`, `equation`; `each` gives `data`; `heading-numbering` gives `heading`, ... |
@@ -188,7 +194,9 @@ start a fresh process per person if that matters.
 | `pdf-pages` | yes | PDF files as pictures in a document and as PNG, with the fonts of PDFium | PDFs are never put into documents |
 
 A document that uses diagrams, passwords or PDFs as pictures while the feature
-is off gets an error that names the feature (`invalid`, or `layout` for a PDF
-used as a picture); it does not fail silently. Without `bundled-fonts` and
+is off gets an `invalid` error that names the feature; it does not fail
+silently. `medu::font::MATH` is the font for formulas as bytes, there with
+`bundled-fonts`: a program that has other libraries set formulas can lend it to
+them instead of carrying it twice. Without `bundled-fonts` and
 without fonts handed over, text cannot be set: a `layout` error says that no
 fonts are available. Without `signatures` there is no `medu::sign`.

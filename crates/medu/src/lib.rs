@@ -228,13 +228,15 @@ pub fn parse_with_data(
     data: Option<&serde_json::Value>,
     limits: &Limits,
 ) -> Result<Document, Error> {
-    roomy(|| parse_here(json, data, limits))
+    roomy(|| parse_here(json, data, limits, None))
 }
 
+/// `pictures` gets the pictures of the document, if they are asked for.
 fn parse_here(
     json: &str,
     data: Option<&serde_json::Value>,
     limits: &Limits,
+    pictures: Option<&mut Vec<layout::faults::Placed>>,
 ) -> Result<Document, Error> {
     use decode::{Cx, Decode};
     let limits = &with_deadline(limits, std::time::Instant::now());
@@ -244,6 +246,7 @@ fn parse_here(
     };
     let mut cx = Cx::new(limits.max_depth);
     cx.until = limits.template.deadline;
+    cx.pictures = pictures.is_some().then(Vec::new);
     if let Some(styles) = map.get("styles") {
         match styles {
             serde_json::Value::Object(styles) => {
@@ -299,6 +302,9 @@ fn parse_here(
             .and_then(|pdf| pdf.get("attachments"))
             .is_some_and(serde_json::Value::is_array);
         export::pdf::check(doc, listed, &mut cx);
+    }
+    if let (Some(out), Some(found)) = (pictures, cx.pictures.take()) {
+        *out = found;
     }
     let problems = cx.finish();
     match doc {
@@ -521,7 +527,44 @@ fn render_here(input: &Input) -> Result<Rendered, Error> {
     let started = std::time::Instant::now();
     let (doc, _press) = opened(input, started)?;
     let limits = rest(input.limits, started);
-    render_document_here(&doc, input.fonts, input.files, &limits)
+    let made = render_document_here(&doc, input.fonts, input.files, &limits);
+    // Makes room for a second look.
+    drop(doc);
+    made.map_err(|e| placed(input, started, e))
+}
+
+/// Says of pictures that cannot be used where they stand, all at once. The
+/// layout and what writes the file know a picture, but not its place; so the
+/// document is looked at again, which costs nothing as long as all is well.
+/// Other errors stay as they are.
+fn placed(input: &Input, started: std::time::Instant, error: Error) -> Error {
+    let told = match &error {
+        Error::Layout(e @ (layout::Error::Image(_) | layout::Error::Limit(_))) => Some(e),
+        // As all say it who read the pixels of a picture.
+        Error::Output(m) => {
+            let why = m.strip_prefix(export::pdf::NOT_WRITTEN).unwrap_or(m);
+            if !why.starts_with("the picture \"") && !why.starts_with(export::pdf::BAD_PICTURE) {
+                return error;
+            }
+            None
+        }
+        _ => return error,
+    };
+    let limits = rest(input.limits, started);
+    if limits.max_time.is_some_and(|t| t.is_zero()) {
+        return error;
+    }
+    let mut pictures = Vec::new();
+    let timed = with_deadline(input.limits, started);
+    if parse_here(input.json, input.data, &timed, Some(&mut pictures)).is_err() {
+        return error;
+    }
+    let info = layout::pages::DocInfo::default();
+    let mut engine = layout::Engine::new(input.fonts, input.files, &limits, &info);
+    match layout::faults::faults(&mut engine, &pictures, told) {
+        Some(problems) => Error::Invalid(problems),
+        None => error,
+    }
 }
 
 /// The limits with the end of the time of a call that began at `started`
@@ -593,19 +636,37 @@ pub fn render_pages(
         let started = std::time::Instant::now();
         let (doc, _press) = opened(input, started)?;
         let left = rest(input.limits, started);
-        let layout = layout_with_files(&doc, input.fonts, input.files, &left)?;
+        let layout = match layout_with_files(&doc, input.fonts, input.files, &left) {
+            Ok(layout) => layout,
+            Err(e) => {
+                drop(doc);
+                return Err(placed(input, started, e));
+            }
+        };
         let count = layout.pages.len();
         options.chosen(count).map_err(Error::Options)?;
-        export::pages::export_pages(
+        let mut is_refused = false;
+        let made = export::pages::export_pages(
             &layout,
             &doc.info,
             doc.style.lang.as_deref().unwrap_or("en"),
             options,
             input.limits.max_page_pixels,
             rest(input.limits, started).max_time,
-            &mut |number, file| take(number, count, file),
-        )
-        .map_err(Error::Output)?;
+            &mut |number, file| {
+                let taken = take(number, count, file);
+                is_refused = taken.is_err();
+                taken
+            },
+        );
+        if let Err(e) = made {
+            drop((layout, doc));
+            return Err(match Error::Output(e) {
+                // What the caller says is not about the document.
+                e if is_refused => e,
+                e => placed(input, started, e),
+            });
+        }
         let mut warnings = layout.warnings;
         warnings.extend(only_in_pdf(&doc));
         Ok(RenderedPages {
@@ -632,16 +693,22 @@ pub fn render_html(input: &Input) -> Result<RenderedHtml, Error> {
         let (doc, _press) = opened(input, started)?;
         let Input { fonts, files, .. } = *input;
         let limits = &rest(input.limits, started);
-        let layout = layout::pages::layout_document_for(&doc, fonts, files, limits, true)
-            .map_err(Error::Layout)?;
+        let layout = match layout::pages::layout_document_for(&doc, fonts, files, limits, true) {
+            Ok(layout) => layout,
+            Err(e) => {
+                drop(doc);
+                return Err(placed(input, started, Error::Layout(e)));
+            }
+        };
         let clock = export::draw::Clock {
             until: input.limits.max_time.and_then(|t| started.checked_add(t)),
         };
         let lang = doc.style.lang.as_deref().unwrap_or("en");
         let mut warnings = layout.warnings.clone();
         warnings.extend(only_in_pdf(&doc));
-        let html =
-            export::html::export_html(&layout, &doc.info, lang, clock).map_err(Error::Output)?;
+        let html = export::html::export_html(&layout, &doc.info, lang, clock);
+        drop((layout, doc));
+        let html = html.map_err(|e| placed(input, started, Error::Output(e)))?;
         Ok(RenderedHtml { html, warnings })
     })
 }
@@ -661,7 +728,18 @@ pub fn render_pdf_with_data(
     // Reading and setting share the time of the call.
     let started = std::time::Instant::now();
     let doc = parse_with_data(json, data, &with_deadline(limits, started))?;
-    render_document_pdf(&doc, fonts, &rest(limits, started))
+    let input = Input {
+        json,
+        data,
+        fonts,
+        files: &Files::new(),
+        limits,
+    };
+    roomy(|| {
+        let made = render_document_here(&doc, fonts, input.files, &rest(limits, started));
+        drop(doc);
+        made.map_err(|e| placed(&input, started, e))
+    })
 }
 
 /// Sets a checked document as PDF.
@@ -692,7 +770,7 @@ fn render_document_here(
     })
 }
 
-pub use topics::{example, schema_of, topics, topics_like, unknown_topic};
+pub use topics::{example, parts, schema_of, topics, topics_like, unknown_topic};
 
 /// The JSON Schema of the document format.
 pub fn schema() -> serde_json::Value {

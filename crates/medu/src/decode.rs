@@ -65,6 +65,11 @@ pub struct Cx<'a> {
     pub formula_left: Option<usize>,
     /// Whether it was said that this formula, or all together, are too large.
     pub formulas_told: (bool, bool),
+    /// The pictures with the places of their elements, if somebody wants to
+    /// know them.
+    pub(crate) pictures: Option<Vec<crate::layout::faults::Placed>>,
+    /// Whether one of several versions is read.
+    pub(crate) in_choice: bool,
     serial: u32,
 }
 
@@ -91,6 +96,8 @@ impl<'a> Cx<'a> {
             formula_room: 1_000_000,
             formula_left: None,
             formulas_told: (false, false),
+            pictures: None,
+            in_choice: false,
             serial: 0,
         }
     }

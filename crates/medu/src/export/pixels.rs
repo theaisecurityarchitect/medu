@@ -70,6 +70,18 @@ fn decode(picture: &Picture) -> Decoded {
     Ok((w, h, pixels))
 }
 
+/// What a reader of pictures says, without the insides of the program that
+/// some of its messages show.
+pub fn in_words(why: &str) -> String {
+    if why.starts_with("CRC error") {
+        return "a checksum in the file is wrong".into();
+    }
+    if why.contains(['{', '}']) {
+        return "its parts are damaged or out of order".into();
+    }
+    why.chars().take(300).collect()
+}
+
 fn opaque(rgb: &[u8]) -> Vec<[u8; 4]> {
     rgb.as_chunks::<3>()
         .0
@@ -225,7 +237,10 @@ impl Pixels {
     /// Reads a picture. Its size has been checked against the limits before
     /// it was placed; a file that turns out to have another is refused.
     pub fn read(picture: &Picture) -> Result<Self, String> {
-        let bad = |e: String| format!("the picture \"{}\" cannot be read: {e}", picture.name);
+        let bad = |e: String| {
+            let why = in_words(&e);
+            format!("the picture \"{}\" cannot be read: {why}", picture.name)
+        };
         // What a file says about its size must hold before room is made.
         let (_, w, h, _) = crate::image::probe(&picture.data).map_err(bad)?;
         if (w, h) != (picture.width, picture.height) {

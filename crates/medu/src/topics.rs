@@ -23,6 +23,43 @@ pub fn topics() -> Vec<&'static str> {
     examples().map(|(name, _)| name).collect()
 }
 
+/// The same names, each with a line that says what it is: an overview to
+/// choose from, made without building a schema.
+pub fn parts() -> Vec<(&'static str, &'static str)> {
+    let named = topics().into_iter();
+    named.map(|name| (name, about(name))).collect()
+}
+
+fn about(name: &str) -> &'static str {
+    if let Some(about) = crate::model::about(name) {
+        return about;
+    }
+    match name {
+        "document" => "The whole document: version, information, page setup, styles and content.",
+        "text" => "The properties of text, such as font, size, colour and alignment.",
+        "paint" => "What something is painted with: a colour, a gradient, a pattern or a tile.",
+        "page" => "The page setup: paper, margins, columns, header, footer and watermark.",
+        "data" => "Data filled into a document: placeholders, repetition, conditions, components.",
+        "pdf" => "How the PDF is written: standard, attachments, password, electronic invoice.",
+        "invoice" => "The data of an electronic invoice.",
+        "work" => "An entry of the literature.",
+        "span" => "A piece of text with properties of its own.",
+        "strong" => "Text that stands out, in bold.",
+        "emph" => "Emphasised text, in italics.",
+        "underline" => "Text with a line below it.",
+        "strike" => "Text that is struck through.",
+        "overline" => "Text with a line above it.",
+        "highlight" => "Text on a coloured ground, as with a marker.",
+        "sub" => "Text set lower and smaller.",
+        "super" => "Text set higher and smaller.",
+        "smallcaps" => "Text in small capitals.",
+        "upper" => "Text in capital letters.",
+        "lower" => "Text in small letters.",
+        "divider" => "A line across the page between two parts.",
+        _ => "",
+    }
+}
+
 /// Words that people look for, and the topics where what they mean is shown.
 const ALSO: &[(&str, &[&str])] = &[
     ("formula", &["math", "equation"]),
@@ -495,6 +532,16 @@ fn unfold(schema: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_topic_says_what_it_is_in_one_line() {
+        for (name, about) in parts() {
+            assert!(about.ends_with('.') && about.len() <= 90, "{name}: {about}");
+            assert!(!about.contains('\n'), "{name}");
+        }
+        let names: Vec<_> = parts().into_iter().map(|p| p.0).collect();
+        assert_eq!(names, topics());
+    }
 
     #[test]
     fn every_word_leads_to_topics_that_exist() {

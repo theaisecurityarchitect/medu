@@ -59,15 +59,21 @@ impl Files {
         match data_uri(src) {
             Some(bytes) => bytes.map(Arc::new),
             None => self.get(src).cloned().ok_or_else(|| {
-                let names: Vec<&str> = self.names().take(2000).collect();
-                let hint =
-                    crate::decode::suggest(src, &names).map_or(String::new(), |h| format!("; {h}"));
-                let shown: String = src.chars().take(60).collect();
-                format!(
-                    "there is no file named \"{shown}\"{hint}; a file is handed over by name or written as a data: address"
-                )
+                let (message, hint) = self.missing(src);
+                format!("{message}; {hint}")
             }),
         }
+    }
+
+    /// What to say of a file that is not there, and what to do about it.
+    pub(crate) fn missing(&self, src: &str) -> (String, String) {
+        let names: Vec<&str> = self.names().take(2000).collect();
+        let near = crate::decode::suggest(src, &names).map_or(String::new(), |h| format!("{h}; "));
+        let shown: String = src.chars().take(60).collect();
+        (
+            format!("there is no file named \"{shown}\""),
+            format!("{near}a file is handed over by name or written as a data: address"),
+        )
     }
 
     /// The names, sorted.

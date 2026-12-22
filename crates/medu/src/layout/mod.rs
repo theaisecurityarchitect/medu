@@ -3,6 +3,7 @@
 pub mod chart;
 pub mod cites;
 mod cjk;
+pub(crate) mod faults;
 pub mod flow;
 mod form;
 pub mod grid;

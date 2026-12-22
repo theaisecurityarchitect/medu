@@ -36,13 +36,18 @@ use crate::letter::{self, Letter};
 use crate::model::Info;
 use crate::paint::{Gradient, GradientShape, Paint, Pattern, Placed, PlacedKind, Spread, Tile};
 
+/// How the message of a PDF that could not be written begins.
+pub(crate) const NOT_WRITTEN: &str = "the PDF could not be written: ";
+/// How it goes on if that is because of the pixels of a picture.
+pub(crate) const BAD_PICTURE: &str = "a picture cannot be read: ";
+
 /// Why a PDF could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfError(pub String);
 
 impl std::fmt::Display for PdfError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the PDF could not be written: {}", self.0)
+        write!(f, "{NOT_WRITTEN}{}", self.0)
     }
 }
 
@@ -1898,7 +1903,12 @@ fn write(
                 reasons.join("; ")
             ))
         }
-        other => PdfError(format!("{other:?}").chars().take(300).collect()),
+        // The picture itself would be written out as numbers.
+        krilla::error::KrillaError::Image(_, _, why) => {
+            let why = crate::export::pixels::in_words(&why);
+            PdfError(format!("{BAD_PICTURE}{why}"))
+        }
+        other => PdfError(other.to_string().chars().take(300).collect()),
     })?;
     let pdf = if ex.fields.is_empty() {
         pdf

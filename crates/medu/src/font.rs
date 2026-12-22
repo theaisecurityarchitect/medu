@@ -631,9 +631,12 @@ const BUNDLED: &[&[u8]] = &[
     MATH,
 ];
 
-/// The font for formulas.
+/// The font for formulas that comes with Medu: New Computer Modern Math, under
+/// the GUST Font License (`fonts/README.md`). Public, so that a program can
+/// lend it to others that set formulas and need not carry it twice. Only there
+/// with the feature `bundled-fonts`.
 #[cfg(feature = "bundled-fonts")]
-pub(crate) const MATH: &[u8] = include_bytes!("../fonts/NewCMMath-Regular.otf");
+pub const MATH: &[u8] = include_bytes!("../fonts/NewCMMath-Regular.otf");
 
 impl FontBook {
     /// A book without fonts.

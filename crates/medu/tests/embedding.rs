@@ -227,3 +227,320 @@ fn a_mark_of_the_byte_order_is_no_content() {
     let json = "\u{feff}{ \"medu\": 1, \"content\": [\"Hello.\"] }";
     assert!(medu::parse(json, &Limits::default()).is_ok());
 }
+
+/// The picture above with a digit of a checksum changed.
+fn damaged() -> Vec<u8> {
+    let mut png = PNG.to_vec();
+    let at = png.len() - 13;
+    png[at] ^= 1;
+    png
+}
+
+fn problems(error: medu::Error) -> Vec<(String, String, String)> {
+    let json = error.to_json();
+    assert_eq!(json["error"], "invalid", "{json}");
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    let all = json["problems"].as_array().unwrap().iter();
+    all.map(|p| (text(&p["path"]), text(&p["message"]), text(&p["hint"])))
+        .collect()
+}
+
+/// What each way to set a document says of it.
+fn refused(json: &str, files: &Files, limits: &Limits) -> Vec<medu::Error> {
+    let fonts = FontBook::new();
+    let input = Input {
+        json,
+        data: None,
+        fonts: &fonts,
+        files,
+        limits,
+    };
+    let png = PageOptions {
+        format: PageFormat::Png { ppi: 36.0 },
+        transparent: false,
+        pages: vec![(1, 1)],
+    };
+    vec![
+        medu::render(&input).unwrap_err(),
+        medu::check(&input).unwrap_err(),
+        medu::render_pages(&input, &png, &mut |_, _, _| Ok(())).unwrap_err(),
+    ]
+}
+
+#[test]
+fn pictures_that_cannot_be_used_are_named_with_their_places() {
+    let mut files = Files::new();
+    assert!(files.insert("logo.png", PNG.to_vec()));
+    assert!(files.insert("broken.png", damaged()));
+    assert!(files.insert("notes.txt", b"Hello".to_vec()));
+    let json = r#"{ "medu": 1, "content": [
+        { "type": "image", "src": "logo.png", "alt": "" },
+        { "type": "table", "columns": ["1fr"], "rows": [[{ "type": "image", "src": "lgo.png", "alt": "" }]] },
+        { "type": "image", "src": "broken.png", "alt": "" },
+        { "type": "image", "src": "notes.txt", "alt": "" },
+        { "type": "image", "src": "logo.png", "page": 2, "alt": "" },
+        { "type": "image", "src": "broken.png", "alt": "" }
+    ] }"#;
+    for error in refused(json, &files, &Limits::default()) {
+        let all = problems(error);
+        let paths: Vec<&str> = all.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/content/1/rows/0/0/src",
+                "/content/2/src",
+                "/content/3/src",
+                "/content/4/page",
+                "/content/5/src",
+            ]
+        );
+        assert_eq!(all[0].1, "there is no file named \"lgo.png\"");
+        assert!(all[0].2.contains("logo.png"), "{all:?}");
+        assert!(all[1].1.contains("broken.png"), "{all:?}");
+        assert!(all[1].2.contains("damaged"), "{all:?}");
+        assert!(all[2].1.contains("not a PNG"), "{all:?}");
+    }
+}
+
+#[test]
+fn a_picture_that_is_found_damaged_while_the_file_is_written_has_a_place() {
+    let mut files = Files::new();
+    assert!(files.insert("logo.png", damaged()));
+    let json =
+        r#"{ "medu": 1, "content": ["Hello", { "type": "image", "src": "logo.png", "alt": "" }] }"#;
+    for error in refused(json, &files, &Limits::default()) {
+        assert!(!error.to_string().contains(['{', '}']), "{error}");
+        let all = problems(error);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "/content/1/src");
+        assert!(all[0].1.contains("logo.png") && all[0].1.len() < 200);
+        assert!(!all[0].2.is_empty());
+    }
+    // One within a drawing leads to the drawing.
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image width="9" height="9" href="data:image/png;base64,{}"/></svg>"#,
+        base64(&damaged())
+    );
+    assert!(files.insert("drawing.svg", svg.into_bytes()));
+    let json =
+        r#"{ "medu": 1, "content": [{ "type": "image", "src": "drawing.svg", "alt": "" }] }"#;
+    for error in refused(json, &files, &Limits::default()) {
+        assert_eq!(problems(error)[0].0, "/content/0/src");
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for three in bytes.chunks(3) {
+        let n = three
+            .iter()
+            .chain([0, 0].iter())
+            .take(3)
+            .fold(0, |n, b| n << 8 | usize::from(*b));
+        for i in 0..4 {
+            let sign = SIGNS[n >> (18 - 6 * i) & 63];
+            out.push(if i > three.len() { '=' } else { sign.into() });
+        }
+    }
+    out
+}
+
+#[test]
+fn a_picture_that_is_too_large_has_a_place() {
+    let mut files = Files::new();
+    assert!(files.insert("logo.png", PNG.to_vec()));
+    let limits = Limits {
+        max_image_pixels: 0,
+        ..Limits::default()
+    };
+    let json = r#"{ "medu": 1, "content": [{ "type": "image", "src": "logo.png", "alt": "" }] }"#;
+    for error in refused(json, &files, &limits) {
+        let all = problems(error);
+        assert_eq!(all[0].0, "/content/0/src");
+        assert!(all[0].1.contains("1 x 1"), "{all:?}");
+    }
+}
+
+/// The places of the problems, the same for each way to set the document.
+fn places(json: &str, files: &Files, limits: &Limits) -> Vec<String> {
+    let mut all: Vec<Vec<String>> = refused(json, files, limits)
+        .into_iter()
+        .map(|e| problems(e).into_iter().map(|p| p.0).collect())
+        .collect();
+    let first = all.remove(0);
+    assert!(all.iter().all(|a| *a == first), "{first:?} {all:?}");
+    first
+}
+
+#[test]
+fn every_picture_that_is_too_large_is_named_and_the_others_as_well() {
+    let mut files = Files::new();
+    let logo = include_bytes!("data/logo.png");
+    assert!(files.insert("big.png", logo.to_vec()));
+    assert!(files.insert("big has no page.png", logo.to_vec()));
+    let limits = Limits {
+        max_image_pixels: 500,
+        ..Limits::default()
+    };
+    let json = r#"{ "medu": 1, "content": [
+        { "type": "image", "src": "big.png", "alt": "" },
+        { "type": "image", "src": "big has no page.png", "alt": "" },
+        { "type": "image", "src": "nope.png", "alt": "" } ] }"#;
+    assert_eq!(
+        places(json, &files, &limits),
+        ["/content/0/src", "/content/1/src", "/content/2/src"]
+    );
+    // All together are too much: only the one where it was reached is named.
+    let limits = Limits {
+        max_total_image_pixels: 14_400,
+        ..Limits::default()
+    };
+    let json = r#"{ "medu": 1, "content": [
+        { "type": "image", "src": "big.png", "alt": "" },
+        { "type": "image", "src": "big.png", "alt": "" },
+        { "type": "image", "src": "big has no page.png", "alt": "" },
+        { "type": "image", "src": "big has no page.png", "alt": "" } ] }"#;
+    assert_eq!(places(json, &files, &limits), ["/content/2/src"]);
+}
+
+#[test]
+fn pictures_that_are_not_used_are_not_blamed() {
+    let mut files = Files::new();
+    assert!(files.insert("big.png", include_bytes!("data/logo.png").to_vec()));
+    assert!(files.insert("broken.png", damaged()));
+    let limits = Limits {
+        max_image_pixels: 500,
+        ..Limits::default()
+    };
+    let json = r#"{ "medu": 1, "content": [
+        { "type": "redact", "content": [{ "type": "image", "src": "secret.png", "alt": "" }] },
+        { "type": "redact", "content": [{ "type": "image", "src": "big.png", "alt": "" }] },
+        { "type": "choose", "options": ["short", [{ "type": "image", "src": "big.png", "alt": "" }]] },
+        { "type": "image", "src": "broken.png", "alt": "" } ] }"#;
+    assert_eq!(places(json, &files, &limits), ["/content/3/src"]);
+    let missing = json.replace("broken.png", "nope.png");
+    assert_eq!(places(&missing, &files, &limits), ["/content/3/src"]);
+    // One that is chosen is named.
+    let json = r#"{ "medu": 1, "content": [
+        { "type": "choose", "options": [[{ "type": "image", "src": "nope.png", "alt": "" }], "short"] } ] }"#;
+    assert_eq!(
+        places(json, &files, &limits),
+        ["/content/0/options/0/0/src"]
+    );
+}
+
+#[test]
+fn a_file_that_is_missing_elsewhere_is_no_picture() {
+    let mut files = Files::new();
+    assert!(files.insert("broken.png", damaged()));
+    let fonts = FontBook::new();
+    let input = Input {
+        json: r#"{ "medu": 1,
+            "pdf": { "attachments": [{ "file": "the picture cannot be read.txt" }] },
+            "content": [{ "type": "choose", "options": ["short", [{ "type": "image", "src": "broken.png", "alt": "" }]] }] }"#,
+        data: None,
+        fonts: &fonts,
+        files: &files,
+        limits: &Limits::default(),
+    };
+    let error = medu::render(&input).unwrap_err().to_string();
+    assert!(error.contains("the picture cannot be read.txt"), "{error}");
+    assert!(!error.contains("/content/"), "{error}");
+}
+
+#[test]
+fn damage_in_drawings_is_told_the_same_way_each_time() {
+    let mut files = Files::new();
+    let one = base64(&damaged());
+    let mut other = damaged();
+    // Another file with the same fault.
+    other.extend_from_slice(b"more");
+    let other = base64(&other);
+    let svg = |pictures: &[&String]| {
+        let all: String = pictures
+            .iter()
+            .map(|p| format!(r#"<image width="9" height="9" href="data:image/png;base64,{p}"/>"#))
+            .collect();
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{all}</svg>"#)
+    };
+    assert!(files.insert("both.svg", svg(&[&one, &other]).into_bytes()));
+    assert!(files.insert("one.svg", svg(&[&one]).into_bytes()));
+    let json = format!(
+        r#"{{ "medu": 1, "content": [
+        {{ "type": "image", "src": "both.svg", "alt": "" }},
+        {{ "type": "image", "src": "one.svg", "alt": "" }},
+        {{ "type": "image", "src": "data:image/png;base64,{other}", "alt": "" }} ] }}"#
+    );
+    let first = refused(&json, &files, &Limits::default()).remove(0);
+    let first = problems(first);
+    let paths: Vec<&str> = first.iter().map(|p| p.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["/content/0/src", "/content/1/src", "/content/2/src"]
+    );
+    for _ in 0..8 {
+        for error in refused(&json, &files, &Limits::default()) {
+            assert_eq!(problems(error), first);
+        }
+    }
+}
+
+#[test]
+fn many_missing_pictures_are_counted() {
+    let one = r#"{ "type": "image", "src": "nope.png", "alt": "" }"#;
+    let json = format!(
+        r#"{{ "medu": 1, "content": [{}] }}"#,
+        vec![one; 150].join(",")
+    );
+    for error in refused(&json, &Files::new(), &Limits::default()) {
+        let all = problems(error);
+        assert_eq!(all.len(), 101);
+        assert_eq!(all[100].1, "50 more problems are not shown");
+    }
+}
+
+#[test]
+fn a_damaged_picture_takes_no_blame_for_others() {
+    let fonts = FontBook::new();
+    let mut files = Files::new();
+    assert!(files.insert("broken.png", damaged()));
+    let limits = Limits {
+        max_pages: 1,
+        ..Limits::default()
+    };
+    let json = r#"{ "medu": 1, "content": ["a", { "type": "pagebreak" }, "b", { "type": "pagebreak" },
+        { "type": "image", "src": "broken.png", "alt": "" }] }"#;
+    let input = |json, limits| Input {
+        json,
+        data: None,
+        fonts: &fonts,
+        files: &files,
+        limits,
+    };
+    let error = medu::render(&input(json, &limits)).unwrap_err().to_json();
+    assert_eq!(error["error"], "layout", "{error}");
+    // What the caller says while pages are handed over stays as it is.
+    let limits = Limits::default();
+    let options = PageOptions {
+        format: PageFormat::Png { ppi: 36.0 },
+        transparent: false,
+        pages: vec![(1, 1)],
+    };
+    let mut take = |_, _, _| Err("the picture cannot be read by the caller".to_owned());
+    let error = medu::render_pages(&input(json, &limits), &options, &mut take).unwrap_err();
+    assert_eq!(error.to_json()["error"], "output", "{error}");
+}
+
+#[test]
+fn parts_say_what_they_are() {
+    let parts = medu::parts();
+    assert_eq!(parts.len(), medu::topics().len());
+    assert!(parts.contains(&("image", "A picture.")));
+}
+
+#[cfg(feature = "bundled-fonts")]
+#[test]
+fn the_font_for_formulas_can_be_lent() {
+    assert!(medu::font::MATH.starts_with(b"OTTO"));
+}
