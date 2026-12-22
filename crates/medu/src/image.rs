@@ -230,12 +230,15 @@ fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
     out.push(0..d.len().min(2));
     let mut at = 2;
     let mut scanned = false;
-    while let (Some(0xff), Some(&marker)) = (d.get(at), d.get(at + 1)) {
+    while let (Some(&mark), Some(&marker)) = (d.get(at), d.get(at + 1)) {
+        // What stands between two segments belongs to neither. Programs pass
+        // over it to the next marker, so it is left out, and what follows is
+        // read like the rest.
+        if mark != 0xff || matches!(marker, 0 | 0xff) {
+            at += 1;
+            continue;
+        }
         match marker {
-            0xff => {
-                at += 1;
-                continue;
-            }
             0x01 | 0xd0..=0xd8 => {
                 out.push(at..at + 2);
                 at += 2;
@@ -248,11 +251,16 @@ fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
             }
             _ => {}
         }
+        // A segment says how long it is; one that cannot be so long is none.
         let Some(len) = be16(d, at + 2).filter(|l| *l >= 2) else {
+            at += 2;
+            continue;
+        };
+        let end = at + 2 + len as usize;
+        // Nobody can use a segment in which the file breaks off.
+        let Some(body) = d.get(at + 4..end) else {
             break;
         };
-        let end = (at + 2 + len as usize).min(d.len());
-        let body = &d[(at + 4).min(end)..end];
         let keep = match marker {
             0xe1 => {
                 if let Some(tiff) = body.strip_prefix(b"Exif\0\0") {
@@ -260,13 +268,15 @@ fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
                 }
                 false
             }
-            // The resolution without its small picture, colours, and how they
-            // were mixed.
-            0xe0 => body.starts_with(b"JFIF\0"),
+            // The resolution, if no small picture comes with it, colours, and
+            // how they were mixed.
+            0xe0 => len == 16 && body.starts_with(b"JFIF\0"),
             0xe2 => !scanned && body.starts_with(b"ICC_PROFILE\0"),
             0xee => body.starts_with(b"Adobe"),
-            0xe3..=0xef | 0xfe => false,
-            _ => true,
+            // The size, the tables and the scans. No other kind is needed to
+            // show a photo, whatever it holds.
+            0xc0..=0xcf | 0xda..=0xdf => true,
+            _ => false,
         };
         if keep {
             out.push(at..end);
@@ -283,7 +293,7 @@ fn jpeg_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
             at = end;
         }
     }
-    out.push(at.min(d.len())..d.len());
+    // What is left could not be read, so it does not go on.
     (turn, out)
 }
 
@@ -299,23 +309,26 @@ fn png_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
         if kind == b"eXIf" {
             turn = d.get(at + 8..end).and_then(orientation).unwrap_or(turn);
         }
-        // A capital letter says that nobody can show it without this part.
-        let keep = kind[0].is_ascii_uppercase()
-            || matches!(
-                kind,
-                b"tRNS"
-                    | b"gAMA"
-                    | b"cHRM"
-                    | b"sRGB"
-                    | b"iCCP"
-                    | b"cICP"
-                    | b"sBIT"
-                    | b"pHYs"
-                    | b"bKGD"
-                    | b"acTL"
-                    | b"fcTL"
-                    | b"fdAT"
-            );
+        // The pixels and what says how they are to be read.
+        let keep = matches!(
+            kind,
+            b"IHDR"
+                | b"PLTE"
+                | b"IDAT"
+                | b"IEND"
+                | b"tRNS"
+                | b"gAMA"
+                | b"cHRM"
+                | b"sRGB"
+                | b"iCCP"
+                | b"cICP"
+                | b"sBIT"
+                | b"pHYs"
+                | b"bKGD"
+                | b"acTL"
+                | b"fcTL"
+                | b"fdAT"
+        );
         if keep {
             out.push(at..end);
         }
@@ -324,7 +337,7 @@ fn png_parts(d: &[u8]) -> (u8, Vec<std::ops::Range<usize>>) {
             return (turn, out);
         }
     }
-    out.push(at.min(d.len())..d.len());
+    // What is left is no chunk, so it does not go on.
     (turn, out)
 }
 
@@ -458,6 +471,10 @@ fn jpeg_frame(d: &[u8]) -> Option<(u32, u32, f64, u8)> {
         if marker == 0xff {
             at += 1;
             continue;
+        }
+        // No segment is of this kind; programs look for the next one within.
+        if marker == 0 {
+            return None;
         }
         if (0xd0..=0xd9).contains(&marker) || marker == 0x01 {
             at += 2;
@@ -633,14 +650,99 @@ mod tests {
         d
     }
 
+    fn segment(marker: u8, body: &[u8]) -> Vec<u8> {
+        let mut s = vec![0xff, marker];
+        s.extend((body.len() as u16 + 2).to_be_bytes());
+        s.extend(body);
+        s
+    }
+
+    /// A file that does not keep to the rules loses its notes all the same,
+    /// and nothing of it goes on unread.
+    #[test]
+    fn irregular_photos_lose_their_notes_too() {
+        let mut note = b"Exif\0\0".to_vec();
+        note.extend(exif(6));
+        let note = segment(0xe1, &note);
+        let plain = [
+            vec![0xff, 0xd8],
+            segment(0xe0, b"JFIF\0\x01\x01\x01\0\x48\0\x48\0\0"),
+            segment(0xdb, b"q"),
+            segment(0xc2, b"frame"),
+            segment(0xc4, b"x"),
+            segment(0xda, b"\x01"),
+            vec![1, 0xff, 0, 2],
+            segment(0xc4, b"y"),
+            segment(0xda, b"\x02"),
+            vec![3],
+            vec![0xff, 0xd9],
+        ];
+        let whole = plain.concat();
+        assert_eq!(cleaned(&whole, ImageFormat::Jpeg), (1, None));
+        // Bytes that belong to no segment, and segments that say a length
+        // they cannot have.
+        let strays: [&[u8]; 7] = [
+            b"",
+            b"\0",
+            b"\0\0",
+            b"GPS",
+            b"\xff\0",
+            b"\xff\x02\0\0",
+            b"\xff\xe1\0\x01",
+        ];
+        // In front of the tables, behind the size, and behind each scan,
+        // where the pixels reach to the next marker.
+        for place in [2, 4, 7, 10] {
+            for stray in strays {
+                let first = if place < 6 { stray } else { b"" };
+                let mut parts = plain.to_vec();
+                parts.insert(place, [first, &note[..], stray].concat());
+                let found = cleaned(&parts.concat(), ImageFormat::Jpeg);
+                assert_eq!(found, (6, Some(whole.clone())), "{place} {stray:x?}");
+            }
+        }
+        // Kinds that no photo needs, and a small picture beside the
+        // resolution.
+        let mut small = b"JFIF\0\x01\x01\x01\0\x48\0\x48\x01\x01".to_vec();
+        small.extend(b"GPS");
+        for (name, odd) in [
+            ("reserved", segment(0x02, b"GPS")),
+            ("extension", segment(0xf0, b"GPS")),
+            ("small picture", segment(0xe0, &small)),
+        ] {
+            let mut parts = plain.to_vec();
+            parts.insert(2, odd);
+            let found = cleaned(&parts.concat(), ImageFormat::Jpeg).1;
+            assert_eq!(found, Some(whole.clone()), "{name}");
+        }
+        // A file that breaks off within a segment ends in front of it.
+        let short = whole.strip_suffix(&[0xff, 0xd9]).expect("an end");
+        for marker in [0xdb, 0xe1, 0xf0] {
+            let mut cut = short.to_vec();
+            cut.extend([0xff, marker, 0, 9]);
+            cut.extend(b"GPS");
+            assert!(is_cut(&cut, ImageFormat::Jpeg));
+            let found = cleaned(&cut, ImageFormat::Jpeg).1;
+            assert_eq!(found, Some(whole.clone()), "{marker:x}");
+        }
+        // PNG: a kind nobody knows, and what is left where a file breaks off.
+        let png = base64(PNG).expect("base64");
+        let mut odd = png[..33].to_vec();
+        odd.extend([0, 0, 0, 3]);
+        odd.extend(b"GPSxGPS\0\0\0\0");
+        odd.extend(&png[33..]);
+        assert_eq!(cleaned(&odd, ImageFormat::Png).1, Some(png.clone()));
+        let end = png.len() - 12;
+        let mut cut = png[..end].to_vec();
+        cut.extend(b"\0\0\0GPS");
+        assert_eq!(
+            cleaned(&cut, ImageFormat::Png).1.as_deref(),
+            Some(&png[..end])
+        );
+    }
+
     #[test]
     fn photos_do_not_tell_where_they_were_taken() {
-        let segment = |marker: u8, body: &[u8]| {
-            let mut s = vec![0xff, marker];
-            s.extend((body.len() as u16 + 2).to_be_bytes());
-            s.extend(body);
-            s
-        };
         let mut secret = b"Exif\0\0".to_vec();
         secret.extend(exif(6));
         let parts = [
@@ -750,6 +852,10 @@ mod tests {
         assert!(probe(b"\x89PNG\r\n\x1a\n").is_err());
         assert!(probe(&[0xff, 0xd8, 0xff]).is_err());
         assert!(probe(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00]).is_err());
+        // A size within what is no segment is not the size of the photo.
+        let mut within = vec![0xff, 0xd8, 0xff, 0, 0, 12];
+        within.extend([0xff, 0xc0, 0, 8, 8, 0, 1, 0, 1, 1]);
+        assert!(probe(&within).is_err());
         assert!(probe(b"GIF89a\0").is_err());
         assert!(probe(b"RIFF\0\0\0\0WEBPVP8 ").is_err());
         assert!(probe(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
