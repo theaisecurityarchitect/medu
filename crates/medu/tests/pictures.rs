@@ -821,6 +821,47 @@ fn photos_stand_upright() {
     }
 }
 
+/// A photo of 8 x 8 pixels of the colour 200, 120, 60. Behind its size stands
+/// what is given.
+fn flat_jpeg(behind_size: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+    out.extend([8; 64]);
+    // Brightness and two colours, each by itself.
+    out.extend([0xff, 0xc0, 0, 17, 8, 0, 8, 0, 8, 3]);
+    out.extend([1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    out.extend(behind_size);
+    // Codes of one and two bits for numbers of four and six bits, and one
+    // that says that nothing follows.
+    out.extend([0xff, 0xc4, 0, 21, 0, 1, 1]);
+    out.extend([0; 14]);
+    out.extend([4, 6]);
+    out.extend([0xff, 0xc4, 0, 20, 0x10, 1]);
+    out.extend([0; 15]);
+    out.push(0);
+    out.extend([0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+    out.extend([0x4a, 0x4d, 0x5a, 0xff, 0xd9]);
+    out
+}
+
+/// A photo whose file does not keep to the rules is shown like any other, and
+/// its notes stay out of the document all the same.
+#[test]
+fn notes_of_irregular_photos_stay_out_of_the_document() {
+    let plain = flat_jpeg(b"");
+    let note = b"\xff\xe1\0\x15Exif\0\0GPS 52.5 13.4";
+    let strays: [&[u8]; 4] = [b"", b"\0", b"\0\0", b"\xff\x02\0\0"];
+    for stray in strays {
+        let photo = flat_jpeg(&[stray, &note[..]].concat());
+        let (shot, warnings) = drawn(&photo);
+        assert!(warnings.is_empty(), "{stray:x?}: {warnings:?}");
+        shot.near(5, 5, [200, 120, 60, 255]);
+        let pdf = as_pdf(&photo, &json!({}));
+        assert!(!holds(&pdf, "GPS"), "{stray:x?}");
+        // The file in the document is the regular one.
+        assert!(pdf.windows(plain.len()).any(|w| w == plain), "{stray:x?}");
+    }
+}
+
 /// A PNG file of one row, with a profile if there is one.
 fn with_profile(profile: Option<&[u8]>, kind: png::ColorType, bytes: &[u8]) -> Vec<u8> {
     let mut file = Vec::new();
