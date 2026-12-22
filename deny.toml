@@ -1,4 +1,4 @@
-# Dependency policy, checked with `cargo deny check` before each push.
+# Dependency policy, checked with `cargo deny check` before each push and in CI.
 
 [graph]
 all-features = true
