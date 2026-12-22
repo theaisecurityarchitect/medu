@@ -222,7 +222,10 @@ fn math_font(engine: &mut Engine, wanted: Option<&[String]>) -> Result<Font> {
             Some(_) => engine.warn(format!(
                 "the font \"{family}\" has no measures for formulas; another one is used for them"
             )),
-            None => engine.warn(format!("the font \"{family}\" is not available")),
+            None => {
+                let here = engine.fonts_here();
+                engine.warn(format!("the font \"{family}\" is not available; {here}"));
+            }
         }
     }
     if let Some(font) = &engine.math_font {

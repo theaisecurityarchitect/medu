@@ -1000,8 +1000,52 @@ fn shape_with(
                 continue;
             }
             tried.pop();
+            // What stands after it may be in another font all the same. From
+            // right to left the glyphs come the other way round, and the
+            // stretch stays whole.
             hopeless = j;
-            engine.warn_missing_glyph(first);
+            let mut has = std::collections::HashMap::new();
+            let mut at = lo;
+            for k in i + 1..j {
+                let from = infos[k].cluster.min(len);
+                if rtl || infos[k].cluster == infos[k - 1].cluster || from <= at {
+                    continue;
+                }
+                at = from;
+                let next = text[range.start + from as usize..].chars().next();
+                let is_there = next.is_some_and(|c| {
+                    !is_invisible(c)
+                        && *has.entry(c).or_insert_with(|| {
+                            let face = style.face();
+                            let fonts = &engine.fonts;
+                            fonts
+                                .select_fallback(&style.fonts, face, c, &[font.base()])
+                                .is_some()
+                        })
+                });
+                if is_there {
+                    hopeless = k;
+                    break;
+                }
+            }
+            let end = if hopeless < j {
+                infos[hopeless].cluster.min(len)
+            } else {
+                hi
+            };
+            for c in text[range.start + lo as usize..range.start + end as usize].chars() {
+                let is_lost = !is_invisible(c)
+                    && !font.covers(c)
+                    && !*has.entry(c).or_insert_with(|| {
+                        let (fonts, face) = (&engine.fonts, style.face());
+                        fonts
+                            .select_fallback(&style.fonts, face, c, &[font.base()])
+                            .is_some()
+                    });
+                if is_lost {
+                    engine.warn_missing_glyph(c);
+                }
+            }
             // Fall through and keep the missing-glyph boxes of this font.
         }
         let pos = &positions[i];
@@ -3141,8 +3185,22 @@ pub fn layout_par(
             }
             // Nothing but a picture or a box says itself that it is too wide.
             if shown.chars().any(char::is_alphanumeric) {
+                // Numbers and addresses have no syllables.
+                let lang = hyph_lang(&style.lang);
+                let mut parts = words
+                    .get(..words.floor_char_boundary(400))
+                    .unwrap_or_default()
+                    .split(|c: char| !c.is_alphabetic())
+                    .filter(|w| w.len() <= 200);
+                let can_be_divided =
+                    lang.is_some_and(|l| parts.any(|w| hypher::hyphenate(w, l).count() > 1));
+                let first = if style.hyphenates() || !can_be_divided {
+                    ""
+                } else {
+                    "set \"hyphenate\": true, with \"lang\" for the language of the text, or "
+                };
                 engine.warn(format!(
-                    "\"{shown}\" is {:.0} pt wider than the room it has, and no line can end within it",
+                    "\"{shown}\" is {:.0} pt wider than the room it has, and no line can end within it, so that it may run over what stands beside it; {first}choose a smaller \"size\", fewer or wider \"columns\", or a page with \"landscape\": true",
                     widest + hang - width
                 ));
             }

@@ -609,34 +609,63 @@ impl Font {
     }
 }
 
+/// A font file that `build.rs` has packed.
+#[cfg(feature = "bundled-fonts")]
+macro_rules! packed {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".z"))
+    };
+}
+
 /// The fonts a document may use.
 #[derive(Clone, Default)]
 pub struct FontBook {
     fonts: Vec<Font>,
 }
 
-/// The fonts that come with Medu.
+/// The fonts that come with Medu, packed by `build.rs`.
 #[cfg(feature = "bundled-fonts")]
 const BUNDLED: &[&[u8]] = &[
-    include_bytes!("../fonts/LibertinusSerif-Regular.otf"),
-    include_bytes!("../fonts/LibertinusSerif-Italic.otf"),
-    include_bytes!("../fonts/LibertinusSerif-Semibold.otf"),
-    include_bytes!("../fonts/LibertinusSerif-SemiboldItalic.otf"),
-    include_bytes!("../fonts/LibertinusSerif-Bold.otf"),
-    include_bytes!("../fonts/LibertinusSerif-BoldItalic.otf"),
-    include_bytes!("../fonts/DejaVuSansMono.ttf"),
-    include_bytes!("../fonts/DejaVuSansMono-Oblique.ttf"),
-    include_bytes!("../fonts/DejaVuSansMono-Bold.ttf"),
-    include_bytes!("../fonts/DejaVuSansMono-BoldOblique.ttf"),
-    MATH,
+    packed!("LibertinusSerif-Regular.otf"),
+    packed!("LibertinusSerif-Italic.otf"),
+    packed!("LibertinusSerif-Semibold.otf"),
+    packed!("LibertinusSerif-SemiboldItalic.otf"),
+    packed!("LibertinusSerif-Bold.otf"),
+    packed!("LibertinusSerif-BoldItalic.otf"),
+    packed!("DejaVuSansMono.ttf"),
+    packed!("DejaVuSansMono-Oblique.ttf"),
+    packed!("DejaVuSansMono-Bold.ttf"),
+    packed!("DejaVuSansMono-BoldOblique.ttf"),
+    packed!("NewCMMath-Regular.otf"),
 ];
 
-/// The font for formulas that comes with Medu: New Computer Modern Math, under
-/// the GUST Font License (`fonts/README.md`). Public, so that a program can
-/// lend it to others that set formulas and need not carry it twice. Only there
-/// with the feature `bundled-fonts`.
+/// The same as font files. They are unpacked once for the whole program.
 #[cfg(feature = "bundled-fonts")]
-pub const MATH: &[u8] = include_bytes!("../fonts/NewCMMath-Regular.otf");
+fn bundled() -> &'static [Vec<u8>] {
+    use std::io::Read;
+    static FONTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let unpacked = BUNDLED.iter().map(|packed| {
+            let mut font = Vec::with_capacity(2 * packed.len());
+            let mut reader = flate2::read::ZlibDecoder::new(*packed);
+            // They were packed when Medu was built; a test compares them all.
+            if reader.read_to_end(&mut font).is_err() {
+                font.clear();
+            }
+            font
+        });
+        unpacked.collect()
+    })
+}
+
+/// The font for formulas that comes with Medu: New Computer Modern Math, under
+/// the GUST Font License (`fonts/README.md`). It is public, so that a program
+/// can lend it to others that set formulas and need not carry it twice. Only
+/// there with the feature `bundled-fonts`.
+#[cfg(feature = "bundled-fonts")]
+pub fn math() -> &'static [u8] {
+    bundled().last().map_or(&[], Vec::as_slice)
+}
 
 impl FontBook {
     /// A book without fonts.
@@ -650,8 +679,8 @@ impl FontBook {
         #[allow(unused_mut)]
         let mut book = Self::default();
         #[cfg(feature = "bundled-fonts")]
-        for data in BUNDLED {
-            let bytes: FontBytes = Arc::new(*data);
+        for data in bundled() {
+            let bytes: FontBytes = Arc::new(data.as_slice());
             book.add_bytes(bytes);
         }
         #[cfg(all(feature = "bundled-fonts", feature = "diagrams"))]
@@ -800,4 +829,29 @@ fn style_distance(font: &Font, face: Face) -> (u8, u32, u32) {
         1000 + diff
     };
     (style, stretch, weight_dist)
+}
+
+#[cfg(all(test, feature = "bundled-fonts"))]
+mod packed_tests {
+    #[test]
+    fn packed_fonts_are_the_files() {
+        let names = [
+            "LibertinusSerif-Regular.otf",
+            "LibertinusSerif-Italic.otf",
+            "LibertinusSerif-Semibold.otf",
+            "LibertinusSerif-SemiboldItalic.otf",
+            "LibertinusSerif-Bold.otf",
+            "LibertinusSerif-BoldItalic.otf",
+            "DejaVuSansMono.ttf",
+            "DejaVuSansMono-Oblique.ttf",
+            "DejaVuSansMono-Bold.ttf",
+            "DejaVuSansMono-BoldOblique.ttf",
+            "NewCMMath-Regular.otf",
+        ];
+        assert_eq!(super::bundled().len(), names.len());
+        for (font, name) in super::bundled().iter().zip(names) {
+            let file = format!("{}/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
+            assert!(*font == std::fs::read(file).unwrap(), "{name}");
+        }
+    }
 }

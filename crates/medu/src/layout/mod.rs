@@ -641,7 +641,10 @@ impl<'a> Engine<'a> {
                 let hint = crate::decode::closest(family, known.iter().copied())
                     .map(|c| format!("; did you mean \"{c}\"?"))
                     .unwrap_or_default();
-                self.warn(format!("the font \"{family}\" is not available{hint}"));
+                let here = self.fonts_here();
+                self.warn(format!(
+                    "the font \"{family}\" is not available{hint}; {here}"
+                ));
             }
         }
         self.fonts
@@ -1029,12 +1032,54 @@ impl<'a> Engine<'a> {
 
     /// Notes that no font has a glyph for a character.
     pub fn warn_missing_glyph(&mut self, c: char) {
-        if self.missing.len() < 16 && self.missing.insert(c) {
-            self.warn(format!(
-                "no font has a glyph for \"{c}\" (U+{:04X})",
-                c as u32
-            ));
+        if self.missing.len() < 1000 {
+            self.missing.insert(c);
         }
+    }
+
+    /// Warns of the characters that no font has, all at once.
+    pub fn report_missing(&mut self) {
+        const SHOWN: usize = 12;
+        if self.missing.is_empty() {
+            return;
+        }
+        let one = |c: &char| {
+            let code = *c as u32;
+            if crate::is_hidden(*c) {
+                format!("U+{code:04X}")
+            } else {
+                format!("\"{c}\" (U+{code:04X})")
+            }
+        };
+        let shown: Vec<String> = self.missing.iter().take(SHOWN).map(one).collect();
+        let more = match self.missing.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        self.warn(format!(
+            "no font has a glyph for {}{more}; {}",
+            shown.join(", "),
+            self.fonts_here()
+        ));
+    }
+
+    /// Which fonts there are, and how to get others.
+    pub fn fonts_here(&self) -> String {
+        const SHOWN: usize = 12;
+        let all = self.fonts.families();
+        let name = |family: &&str| {
+            let seen = family.chars().filter(|c| !crate::is_hidden(*c));
+            format!("\"{}\"", seen.take(64).collect::<String>())
+        };
+        let shown: Vec<String> = all.iter().take(SHOWN).map(name).collect();
+        let more = match all.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        format!(
+            "the fonts here are {}{more}; another one can be handed over as a font file (.ttf or .otf)",
+            shown.join(", ")
+        )
     }
 
     /// Looks once at each glyph that is written, and at the one that stands for

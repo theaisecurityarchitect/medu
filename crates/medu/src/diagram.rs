@@ -177,7 +177,7 @@ fn provide_math() {
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            iteru::formula::MathFont::provide(crate::font::MATH);
+            iteru::formula::MathFont::provide(crate::font::math());
         });
     }
 }

@@ -3905,7 +3905,7 @@ impl Placer<'_> {
 }
 
 /// How many columns a table has that does not say it.
-fn count_columns(t: &model::Table) -> usize {
+pub(crate) fn count_columns(t: &model::Table) -> usize {
     let rows = t.header.iter().chain(&t.rows).chain(&t.footer);
     let width = |row: &model::RowSpec| {
         let mut x = 0usize;

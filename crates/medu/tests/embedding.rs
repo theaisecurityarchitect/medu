@@ -542,5 +542,158 @@ fn parts_say_what_they_are() {
 #[cfg(feature = "bundled-fonts")]
 #[test]
 fn the_font_for_formulas_can_be_lent() {
-    assert!(medu::font::MATH.starts_with(b"OTTO"));
+    let font = include_bytes!("../fonts/NewCMMath-Regular.otf");
+    assert!(medu::font::math() == font);
+}
+
+fn checked(json: &str) -> Result<Vec<String>, medu::Error> {
+    let fonts = FontBook::new();
+    let input = Input {
+        json,
+        data: None,
+        fonts: &fonts,
+        files: &Files::new(),
+        limits: &Limits::default(),
+    };
+    medu::check(&input).map(|made| made.warnings)
+}
+
+#[test]
+fn cells_that_no_column_is_left_for_are_refused() {
+    let table = |rest: &str| {
+        checked(&format!(
+            r#"{{ "medu": 1, "content": ["a", {{ "type": "table", {rest} }}] }}"#
+        ))
+    };
+    for (rest, path, words) in [
+        (
+            r#""columns": 2, "rows": [["1", "2"], ["1", "2", "3"]]"#,
+            "/content/1/rows/1",
+            "this row has 3 cells, but the table has 2 columns",
+        ),
+        (
+            r#""columns": 1, "header": [["1", "2"]], "rows": [["1"]]"#,
+            "/content/1/header/0",
+            "this row has 2 cells, but the table has 1 column",
+        ),
+        (
+            r#""rows": [[{ "type": "cell", "rowspan": 2, "content": "1" }, "2"], ["3", "4"]]"#,
+            "/content/1/rows/1",
+            "2 columns, 1 of them taken by cells from rows above",
+        ),
+        (
+            r#""columns": 2, "rows": [[{ "type": "cell", "column": 3, "content": "1" }]]"#,
+            "/content/1/rows/0",
+            "for column 3",
+        ),
+    ] {
+        let all = problems(table(rest).unwrap_err());
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].0, path);
+        assert!(all[0].1.contains(words), "{all:?}");
+        assert!(!all[0].2.is_empty());
+    }
+    for rest in [
+        r#""columns": 2, "rows": [["1", "2"], ["1"]]"#,
+        r#""columns": 2, "rows": [[{ "type": "cell", "colspan": 2, "content": "1" }], ["1", "2"]]"#,
+        r#""columns": 2, "rows": [[{ "type": "cell", "rowspan": 2, "content": "1" }, "2"], ["3"], ["4", "5"]]"#,
+        r#""rows": [["1"], ["1", "2", "3"]]"#,
+    ] {
+        assert_eq!(table(rest).unwrap(), Vec::<String>::new(), "{rest}");
+    }
+    // A cell of the header ends with it.
+    let rest = r#""columns": 2, "header": [[{ "type": "cell", "rowspan": 5, "content": "1" }, "2"]], "rows": [["4", "5"]]"#;
+    assert!(table(rest).unwrap()[0].contains("made smaller"));
+}
+
+#[test]
+fn a_row_in_place_of_rows_is_explained_once() {
+    let json = r#"{ "medu": 1, "content": [
+        { "type": "table", "header": ["A", "B"], "rows": [["1", "2"]] },
+        { "type": "table", "rows": ["A", 2] } ] }"#;
+    let all = problems(checked(json).unwrap_err());
+    let paths: Vec<&str> = all.iter().map(|p| p.0.as_str()).collect();
+    assert_eq!(paths, ["/content/0/header", "/content/1/rows"]);
+    assert!(all[0].1.contains("\"header\" is a list of rows"));
+    assert!(all[0].2.contains(r#"[["A","B"]]"#), "{all:?}");
+}
+
+#[test]
+fn markdown_is_noticed_with_its_place() {
+    let json = r##"{ "medu": 1, "content": ["# Titel", "gut", ["Das ist ", "**fett**"],
+        { "type": "table", "rows": [["**a**", "b"]] },
+        { "type": "code", "text": "# a **b**" } ] }"##;
+    let all = checked(json).unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[0].contains("/content/0 ") && all[0].contains("\"heading\""));
+    assert!(all[1].contains("/content/2/1 (and at 1 more place)") && all[1].contains("\"strong\""));
+}
+
+#[test]
+fn warnings_say_what_to_do() {
+    let table = |more: &str| {
+        let word = "Donaudampfschifffahrtsgesellschaftskapitän";
+        let row = vec![format!("\"{word}\""); 6].join(",");
+        format!(
+            r#"{{ "medu": 1, "lang": "de", "content": [{{ "type": "table", "columns": 6, "rows": [[{row}]]{more} }}] }}"#
+        )
+    };
+    let all = checked(&table("")).unwrap();
+    assert!(all[0].contains("\"hyphenate\": true"), "{all:?}");
+    // What it says helps.
+    assert_eq!(
+        checked(&table(r#", "hyphenate": true"#)).unwrap(),
+        Vec::<String>::new()
+    );
+    let number = r#"{ "medu": 1, "content": [{ "type": "table", "columns": [30], "rows": [["12345678901234567890"]] }] }"#;
+    let all = checked(number).unwrap();
+    assert!(
+        all[0].contains("wider") && !all[0].contains("hyphenate"),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn letters_after_missing_ones_are_found_in_other_fonts() {
+    let all = checked(r#"{ "medu": 1, "content": ["日☃日本☃"] }"#).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains("\"日\"") && all[0].contains("\"本\"") && !all[0].contains('☃'));
+}
+
+#[test]
+fn rows_of_all_tables_are_looked_at() {
+    let json = r#"{ "medu": 1, "content": [
+        { "type": "table", "columns": 1, "rows": [["1", "2"], ["1"], ["1", "2"]] },
+        { "type": "nothing" },
+        { "type": "table", "rows": [[{ "type": "cell", "rowspan": 2, "content": "a" }, "b"], ["c", "d"]] } ] }"#;
+    let all = problems(checked(json).unwrap_err());
+    let paths: Vec<&str> = all.iter().map(|p| p.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/content/0/rows/0",
+            "/content/0/rows/2",
+            "/content/1/type",
+            "/content/2/rows/1"
+        ]
+    );
+    assert!(all[3].2.contains("\"columns\": 3"), "{all:?}");
+}
+
+#[cfg(feature = "bundled-fonts")]
+#[test]
+fn missing_fonts_and_letters_say_which_fonts_there_are() {
+    let all =
+        checked(r#"{ "medu": 1, "font": "Comic Sans MS", "content": ["これは日本語の一行です。あいうえお"] }"#)
+            .unwrap();
+    let of = |start: &str| all.iter().find(|w| w.starts_with(start)).unwrap();
+    for found in [
+        of("the font \"Comic Sans MS\" is not available"),
+        of("no font has a glyph for "),
+    ] {
+        assert!(found.contains("\"Libertinus Serif\"") && found.contains("font file"));
+    }
+    assert!(of("no font has").contains("more; "), "{all:?}");
+    let count = all.iter().filter(|w| w.starts_with("no font has")).count();
+    assert_eq!(count, 1);
 }

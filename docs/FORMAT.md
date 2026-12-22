@@ -161,7 +161,8 @@ repeats are not counted, and lines beside each other in a table share a number.
 caller. Of a family the face nearest to `weight`, `italic` and `font-width`
 (50% to 200%) is taken. In a variable font these and the optical size set its
 axes; `variations` sets others, such as `{ "GRAD": 50 }`. A warning says so if
-no font has a feature or an axis that was asked for, or no italic letters.
+no font has a feature or an axis that was asked for, or no italic letters. If a
+font or a letter is missing, the warning names the fonts there are.
 
 **From right to left.** In Arabic, Hebrew and other languages written that way,
 or with `"dir": "rtl"`, lines, lists, columns of tables and pages begin on the
@@ -1337,7 +1338,8 @@ array of blocks. In an `enum` an item may bring its number,
 `columns` is a count or the size of every column. `rows` is an array of rows;
 a row is an array of cells. A cell is a string, an array of content, or a
 `cell` object with `content`, `colspan`, `rowspan`, `align`, `fill`, `inset`
-and `stroke`. `header` and `footer` rows are repeated on every page the table
+and `stroke`. A row with more cells than there are columns is an error; one
+with fewer leaves the rest empty. `header` and `footer` rows are repeated on every page the table
 covers; `"repeat": "header"` (or `"footer"`, or `false`) repeats only that. The
 total of an invoice belongs in a footer that is not repeated.
 
@@ -1927,6 +1929,9 @@ text that is in the file but cannot be seen on the page, because it stands
 outside of it, is cut off, see-through, smaller than one point or in the colour
 of what is behind it. Look at them before the document goes out; `medu check --json`
 and `medu render --json` give them as data.
+
+Medu reads no Markdown: `# Title` or `**bold**` in a text is printed as it
+stands, and a warning says where and what to write instead.
 
 ## Limits
 

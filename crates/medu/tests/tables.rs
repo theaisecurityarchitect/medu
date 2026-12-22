@@ -196,14 +196,26 @@ fn cells_go_to_their_column() {
         |column: Value, text: &str| json!({ "type": "cell", "column": column, "content": text });
     let (pieces, warnings) = layout(json!([{ "type": "table", "columns": [50, 50, 50], "rows": [
         [cell(json!(3), "c"), cell(json!(1), "a"), "b"],
-        ["x", cell(json!(1), "lost"), cell(json!(4), "lost")],
+        ["x", "y"],
     ] }]));
     let x = |t: &str| pieces.iter().find(|p| p.text == t).map(|p| p.x);
     assert_eq!(
         (x("a"), x("b"), x("c")),
         (Some(25.0), Some(75.0), Some(125.0))
     );
-    assert_eq!((x("lost"), warnings.len()), (None, 2), "{warnings:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // One that would be lost is a mistake.
+    for column in [1, 4] {
+        let doc = json!({ "medu": 1, "content": [{ "type": "table", "columns": 3,
+            "rows": [["x", cell(json!(column), "lost")]] }] });
+        let e = medu::parse(&doc.to_string(), &Limits::default()).unwrap_err();
+        assert!(e.to_string().contains("/content/0/rows/0"), "{e}");
+    }
+    // Cells end at a heading within the table, and what follows has its room.
+    let (_, warnings) = layout(json!([{ "type": "table", "columns": 2, "rows": [
+        [{ "type": "cell", "rowspan": 9, "content": "a" }, "b"], ["c"], heading(1, "g"), ["d", "e"]
+    ] }]));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
     // Columns that are only named are counted too.
     let (pieces, warnings) =
         layout(json!([{ "type": "table", "rows": [[cell(json!(3), "c")], ["a", "b", "d"]] }]));

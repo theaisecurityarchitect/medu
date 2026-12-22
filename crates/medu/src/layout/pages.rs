@@ -1461,6 +1461,7 @@ pub fn layout_document_for(
             }
             finish_tiles(&mut engine, doc, &mut pages)?;
             engine.report_wishes();
+            engine.report_missing();
             for note in super::unseen::notes(&pages) {
                 engine.warn(note);
             }

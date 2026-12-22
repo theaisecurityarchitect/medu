@@ -70,6 +70,11 @@ pub struct Cx<'a> {
     pub(crate) pictures: Option<Vec<crate::layout::faults::Placed>>,
     /// Whether one of several versions is read.
     pub(crate) in_choice: bool,
+    /// Keys of the next object that are left out, since it was said already
+    /// what is wrong with them.
+    pub(crate) skip: Vec<&'static str>,
+    /// Texts that look like Markdown.
+    pub(crate) marks: crate::markdown::Marks,
     serial: u32,
 }
 
@@ -98,6 +103,8 @@ impl<'a> Cx<'a> {
             formulas_told: (false, false),
             pictures: None,
             in_choice: false,
+            skip: Vec::new(),
+            marks: crate::markdown::Marks::default(),
             serial: 0,
         }
     }
@@ -195,6 +202,18 @@ impl<'a> Cx<'a> {
     /// Whether nothing went wrong so far.
     pub fn is_ok(&self) -> bool {
         self.problems.is_empty()
+    }
+
+    /// How many problems were found so far.
+    pub(crate) fn count(&self) -> usize {
+        self.problems.len() + self.dropped
+    }
+
+    /// Whether the current value lies within one of these properties.
+    pub(crate) fn is_within(&self, keys: &[&str]) -> bool {
+        self.path
+            .iter()
+            .any(|seg| matches!(seg, Seg::Key(k) if keys.contains(&k.as_str())))
     }
 
     /// Ends the run and hands out the problems.
@@ -391,7 +410,11 @@ fn between(key: &str, names: &[&str]) -> Option<String> {
 /// Decodes an [`Object`] from the entries of a JSON object.
 pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
     let mut out = T::default();
+    let skip = std::mem::take(&mut cx.skip);
     for (key, fv) in map {
+        if skip.contains(&key.as_str()) {
+            continue;
+        }
         if key == "type" || (key == "style" && map.contains_key("type")) {
             continue;
         }

@@ -1291,7 +1291,19 @@ fn slow_inputs_stay_fast() {
         keys.push_str(&format!(r#""{}{i:07}":1,"#, "k".repeat(50)));
     }
     let keys = format!(r#"{{{keys}"medu":1,"content":[]}}"#);
+    let text = |t: &str| format!(r#"{{"medu":1,"content":["{t}"]}}"#);
     for (name, json) in [
+        ("links", text(&"[](#".repeat(1_000_000))),
+        (
+            "links without an end",
+            text(&format!("# {}", "](".repeat(1_000_000))),
+        ),
+        ("asterisks", text(&"**a ".repeat(1_000_000))),
+        ("mixed letters", text(&"\u{4e2d}\u{2603}".repeat(20_000))),
+        (
+            "mixed letters from the right",
+            text(&"\u{4e2d}\u{2603}\u{5d0}".repeat(20_000)),
+        ),
         ("marks", marks),
         ("missing", missing),
         ("nested", nested),

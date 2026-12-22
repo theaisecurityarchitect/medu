@@ -937,7 +937,10 @@ pub struct Inline(pub Vec<Node>);
 
 fn decode_inline_into(v: &Value, cx: &mut Cx, out: &mut Vec<Node>) {
     match v {
-        Value::String(s) => out.push(Node::Text(s.clone())),
+        Value::String(s) => {
+            crate::markdown::look(s, cx);
+            out.push(Node::Text(s.clone()));
+        }
         Value::Number(n) => out.push(Node::Text(n.to_string())),
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
@@ -4034,6 +4037,127 @@ fn within_at_most_6(within: u8, cx: &mut Cx) {
     }
 }
 
+/// Says so where a table has a list of cells in place of a list of rows, and
+/// has it left out, so that not each cell is a problem of its own.
+fn flat_rows(m: &Map<String, Value>, cx: &mut Cx) {
+    let mut flat = Vec::new();
+    for key in ["header", "rows", "footer"] {
+        let Some(Value::Array(rows)) = m.get(key) else {
+            continue;
+        };
+        let is_cell = |v: &Value| matches!(v, Value::String(_) | Value::Number(_));
+        if rows.is_empty() || !rows.iter().all(is_cell) {
+            continue;
+        }
+        let size: usize = rows.iter().take(80).map(value_weight).sum();
+        let row = (size <= 80)
+            .then(|| Value::Array(rows.clone()).to_string())
+            .filter(|row| !row.chars().any(crate::is_hidden))
+            .unwrap_or_else(|| "[\"A\", \"B\"]".into());
+        cx.key(key, |cx| {
+            cx.error(
+                format!("\"{key}\" is a list of rows, and each row a list of cells"),
+                Some(format!("write [{row}] for one row")),
+            );
+        });
+        flat.push(key);
+    }
+    cx.skip = flat;
+}
+
+/// Finds rows with cells that no column is left for. They would be lost.
+fn crowded_rows(t: &Table, cx: &mut Cx) {
+    let ncols = match t.columns.0.len() {
+        0 => crate::layout::flow::count_columns(t),
+        n => n,
+    };
+    let sections = [
+        ("header", &t.header),
+        ("rows", &t.rows),
+        ("footer", &t.footer),
+    ];
+    let nrows: usize = sections.iter().map(|(_, rows)| rows.len()).sum();
+    if nrows.saturating_mul(ncols) > crate::layout::grid::MAX_CELLS {
+        // The layout refuses it.
+        return;
+    }
+    for (key, rows) in sections {
+        // Up to which row each column is taken by cells from above.
+        let mut taken = vec![0usize; ncols];
+        for (y, row) in rows.iter().enumerate() {
+            // No cell reaches over the edge of a heading within the table.
+            if y > 0 && rows[y - 1].0.header != row.0.header {
+                taken.fill(0);
+            }
+            let above = taken.iter().filter(|end| **end > y).count();
+            let cells = &row.0.cells;
+            let mut x = 0;
+            let mut fault = None;
+            for (i, cell) in cells.iter().enumerate() {
+                let cell = &cell.0;
+                if let Some(column) = cell.column {
+                    let free = |x: usize| taken.get(x).is_some_and(|end| *end <= y);
+                    if !column.checked_sub(1).is_some_and(free) {
+                        fault.get_or_insert_with(|| (
+                            format!(
+                                "a cell of this row is for column {column}, which is taken or does not exist; the table has {}",
+                                counted(ncols, "column")
+                            ),
+                            "columns count from 1, and each holds one cell of a row".to_owned(),
+                        ));
+                        continue;
+                    }
+                    x = column - 1;
+                }
+                while x < ncols && taken[x] > y {
+                    x += 1;
+                }
+                if x >= ncols {
+                    let reach = match above {
+                        0 => String::new(),
+                        n => format!(", {n} of them taken by cells from rows above"),
+                    };
+                    let hint = if t.columns.0.is_empty() {
+                        let wanted: usize =
+                            cells[i..].iter().map(|c| c.0.colspan.min(MAX_TRACKS)).sum();
+                        format!(
+                            "write \"columns\": {} for this row, or take cells out of it",
+                            ncols.saturating_add(wanted).min(MAX_TRACKS)
+                        )
+                    } else {
+                        "add to \"columns\", or take cells out; where a row has fewer cells than others, a cell can cover several columns with \"colspan\"".to_owned()
+                    };
+                    fault.get_or_insert_with(|| {
+                        (
+                            format!(
+                                "this row has {}, but the table has {}{reach}",
+                                counted(cells.len(), "cell"),
+                                counted(ncols, "column")
+                            ),
+                            hint,
+                        )
+                    });
+                    break;
+                }
+                for _ in 0..cell.colspan {
+                    if x >= ncols || taken[x] > y {
+                        break;
+                    }
+                    taken[x] = y.saturating_add(cell.rowspan.max(1));
+                    x += 1;
+                }
+            }
+            if let Some((message, hint)) = fault {
+                cx.key(key, |cx| cx.index(y, |cx| cx.error(message, Some(hint))));
+            }
+        }
+    }
+}
+
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 fn value_weight(v: &Value) -> usize {
     match v {
         Value::String(s) => 1 + s.len(),
@@ -4083,7 +4207,13 @@ impl Node {
             "box" => Self::InlineBox(Box::new(decode_map(m, cx))),
             "stack" => Self::Stack(Box::new(decode_map(m, cx))),
             "table" | "grid" => {
+                let before = cx.count();
+                flat_rows(m, cx);
                 let mut t: Table = decode_map(m, cx);
+                // Rows that could not be read are not there to be counted.
+                if cx.count() == before {
+                    crowded_rows(&t, cx);
+                }
                 for (key, rows) in [("header", &t.header), ("footer", &t.footer)] {
                     for (i, row) in rows.iter().enumerate() {
                         if row.0.header.is_some() {

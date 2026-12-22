@@ -75,7 +75,7 @@ and what not, is in `docs/THREAT-MODEL.md`.
 
 Medu carries Libertinus Serif (SIL Open Font License), DejaVu Sans Mono
 (Bitstream Vera and DejaVu licence) and New Computer Modern Math (GUST Font
-License), about 4.4 MB together; see `crates/medu/fonts`. Building without
+License), about 4.4 MB together and 3 MB in the program, where they are packed; see `crates/medu/fonts`. Building without
 the `bundled-fonts` feature leaves them out. Diagrams bring Liberation Sans
 along (SIL Open Font License, about 820 KB); it belongs to the feature
 `diagrams`. Pages of PDF files whose

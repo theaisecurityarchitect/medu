@@ -187,7 +187,7 @@ start a fresh process per person if that matters.
 
 | Feature | On by default | What it brings | Leave it out when |
 |---|---|---|---|
-| `bundled-fonts` | yes | Libertinus Serif, DejaVu Sans Mono, New Computer Modern Math (about 4.4 MB) | the program hands in fonts of its own; without any font no text can be set |
+| `bundled-fonts` | yes | Libertinus Serif, DejaVu Sans Mono, New Computer Modern Math (about 3 MB, packed; unpacked once for the whole program into 4.4 MB of memory) | the program hands in fonts of its own; without any font no text can be set |
 | `diagrams` | yes | the `diagram` element, drawn by Iteru, with Liberation Sans (about 820 KB) | no diagrams of nodes and connections are needed |
 | `encryption` | yes | PDFs with passwords (AES, random bytes) | passwords are not needed, or there is no source of random bytes |
 | `signatures` | yes | `medu::sign` (RSA, P-256, P-384, SHA-1 only to check what others signed) | no PDFs are signed or verified |
@@ -195,7 +195,7 @@ start a fresh process per person if that matters.
 
 A document that uses diagrams, passwords or PDFs as pictures while the feature
 is off gets an `invalid` error that names the feature; it does not fail
-silently. `medu::font::MATH` is the font for formulas as bytes, there with
+silently. `medu::font::math()` is the font for formulas as bytes, there with
 `bundled-fonts`: a program that has other libraries set formulas can lend it to
 them instead of carrying it twice. Without `bundled-fonts` and
 without fonts handed over, text cannot be set: a `layout` error says that no
