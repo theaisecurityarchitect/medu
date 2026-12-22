@@ -720,8 +720,9 @@ dependencies = [
 [[package]]
 name = "iteru"
 version = "0.0.1"
-source = "git+https://github.com/theaisecurityarchitect/iteru.git?rev=1416e5f5453daa3f2cb9509b07819dbba53ac663#1416e5f5453daa3f2cb9509b07819dbba53ac663"
+source = "git+https://github.com/theaisecurityarchitect/iteru.git?rev=5db7a5be666f58d665faf9689633a7834842b884#5db7a5be666f58d665faf9689633a7834842b884"
 dependencies = [
+ "flate2",
  "harfrust",
  "png",
  "read-fonts 0.47.0",
