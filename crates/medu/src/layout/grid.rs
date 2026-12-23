@@ -8,6 +8,7 @@ use super::{Engine, Error, Regions, Result};
 use crate::decode::{Blank, Lean};
 use crate::frame::{Area, ArtifactKind, Frame, Item, Role, Shape, Tag};
 use crate::geom::{Abs, Point, Sides, Size, Sizing, Stroke};
+use crate::model::Apart;
 use crate::model::{Heads, Node};
 use crate::paint::Paint;
 use crate::style::Style;
@@ -131,6 +132,8 @@ pub struct GridInput<'a> {
     pub col_gutter: Abs,
     /// Gap between rows.
     pub row_gutter: Abs,
+    /// Where rows get more room if large letters would reach into the next one.
+    pub apart: Apart,
     /// The cells.
     pub cells: Vec<GCell<'a>>,
     /// Rows at the top that repeat in every region.
@@ -185,6 +188,10 @@ struct Layouter<'a, 'g> {
     total_width: Abs,
     /// The room the table stands in.
     room: Abs,
+    /// The part of a row's height that is only for letters reaching below it.
+    below: Vec<Abs>,
+    /// The gap after each row.
+    gaps: Vec<Abs>,
     /// The first of the numbers for sections, rows and cells.
     first_element: u64,
     /// Which rows of headers and footers were placed before: what is
@@ -489,6 +496,40 @@ impl<'a, 'g> Layouter<'a, 'g> {
             let all: Abs = heights[y..=last].iter().sum::<Abs>() + g.row_gutter * (last - y) as f64;
             heights[grows] = heights[grows].max(h - (all - heights[grows]));
         }
+        if g.apart != Apart::No {
+            let mut more = vec![0.0f64; g.rows];
+            for (ci, cell) in g.cells.iter().enumerate() {
+                let last = (cell.y + cell.rowspan - 1).min(g.rows - 1);
+                // A row of a given height stays as it is. Under a cell that
+                // began above it the gap grows, or else a row before it.
+                let grows = if !fixed[last] || g.apart == Apart::Between && cell.y < last {
+                    last
+                } else if let Some(y) = (cell.y..last).rev().find(|y| !fixed[*y]) {
+                    y
+                } else {
+                    continue;
+                };
+                let frame = self.cell_frame(engine, ci)?;
+                let reach = super::flow::further(super::flow::below_edge(frame), g.font_size);
+                if reach > 0.0 {
+                    let height = heights[cell.y..=last].iter().sum::<Abs>()
+                        + g.row_gutter * (last - cell.y) as f64;
+                    let free = (height - cell.inset.vertical() - frame.size.h).max(0.0);
+                    let under = free * (1.0 - cell.style.valign.factor());
+                    more[grows] = more[grows].max(reach - under);
+                }
+            }
+            if g.apart == Apart::Within {
+                for (height, more) in heights.iter_mut().zip(&more) {
+                    *height += more;
+                }
+                self.below = more;
+            } else {
+                for (gap, more) in self.gaps.iter_mut().zip(more) {
+                    *gap += more;
+                }
+            }
+        }
         Ok(heights)
     }
 }
@@ -558,6 +599,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         frames: (0..g.cells.len()).map(|_| None).collect(),
         total_width: 0.0,
         room: regions.width,
+        below: vec![0.0; g.rows],
+        gaps: vec![g.row_gutter; g.rows],
         first_element: engine.elements_from(3 + g.rows + g.cells.len()),
         done: vec![false; g.rows],
     };
@@ -593,30 +636,36 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         group_end[y] = group_end[group_end[y] - 1];
     }
     let mut headings = Headings::new(&g.headers);
+    let gaps = l.gaps.clone();
     let span_height = |from: usize, to: usize| -> Abs {
         if to <= from {
             0.0
         } else {
-            heights[from..to].iter().sum::<Abs>() + g.row_gutter * (to - from - 1) as f64
+            heights[from..to].iter().sum::<Abs>() + gaps[from..to - 1].iter().sum::<Abs>()
         }
     };
     let header_h = span_height(0, header);
     let footer_h = span_height(body_end, g.rows);
     let header_block = if header > 0 {
-        header_h + g.row_gutter
+        header_h + gaps[header - 1]
     } else {
         0.0
     };
-    let footer_block = if footer > 0 {
-        footer_h + g.row_gutter
-    } else {
-        0.0
+    // What the footer takes below the row before `end`.
+    let footer_block = |end: usize| {
+        if footer > 0 {
+            footer_h + gaps[..end].last().unwrap_or(&g.row_gutter)
+        } else {
+            0.0
+        }
     };
 
     let mut out: Vec<Frame> = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
     let mut parts: Vec<(usize, Abs, Frame)> = Vec::new(); // split cell parts: cell, y, frame
     let mut y = 0.0;
+    // The gap after the last row placed.
+    let mut trail = g.row_gutter;
     let mut capacity = regions.height;
     let mut region_fresh = regions.fresh;
     // The region being filled and those after it.
@@ -635,7 +684,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                     split: false,
                     cont_after: false,
                 });
-                y += heights[row] + g.row_gutter;
+                y += heights[row] + gaps[row];
+                trail = gaps[row];
             }
         };
     }
@@ -645,7 +695,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             if $with_footer && footer > 0 && g.repeat_footer {
                 place_rows!(body_end, g.rows);
             }
-            let height = (y - g.row_gutter).max(0.0);
+            let height = (y - trail).max(0.0);
             let frame = l.build(engine, &placed, std::mem::take(&mut parts), height)?;
             out.push(frame);
             placed.clear();
@@ -659,8 +709,6 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
             }
         }};
     }
-
-    let reserved = if g.repeat_footer { footer_block } else { 0.0 };
 
     if header > 0 {
         place_rows!(0, header);
@@ -693,9 +741,14 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         engine.tick()?;
         let end = group_end[row].min(body_end).max(row + 1);
         let need = span_height(row, end);
+        let reserved = if g.repeat_footer {
+            footer_block(end)
+        } else {
+            0.0
+        };
         let reserve = reserved
             + if end == body_end && !g.repeat_footer {
-                footer_block
+                footer_block(end)
             } else {
                 0.0
             };
@@ -763,7 +816,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         // Decided once, as the parts are made for what is left beside them.
         let keep = above < cur.rest / 2.0;
         let above = if keep {
-            above + g.row_gutter * active.len() as f64
+            above + active.iter().map(|h| gaps[h.end - 1]).sum::<Abs>()
         } else {
             0.0
         };
@@ -813,7 +866,12 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                     h = h.max(f.size.h + g.cells[*ci].inset.vertical());
                 }
             }
-            let h = if is_last { h } else { h.max(avail) };
+            // Large letters at the end have their room here too, if there is any.
+            let h = if is_last {
+                h.max((h + l.below[row]).min(avail))
+            } else {
+                h.max(avail)
+            };
             for (ci, frames) in &mut cell_parts {
                 if let Some(f) = frames.get_mut(part) {
                     parts.push((*ci, y, std::mem::take(f)));
@@ -827,7 +885,8 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
                 split: true,
                 cont_after: !is_last,
             });
-            y += h + g.row_gutter;
+            y += h + gaps[row];
+            trail = gaps[row];
             body_rows_in_region += 1;
             if !is_last {
                 finish_region!(true);
@@ -854,7 +913,7 @@ pub fn layout_grid(engine: &mut Engine, g: &GridInput, regions: Regions) -> Resu
         }
         place_rows!(body_end, g.rows);
     }
-    let height = (y - g.row_gutter).max(0.0);
+    let height = (y - trail).max(0.0);
     let frame = l.build(engine, &placed, parts, height)?;
     out.push(frame);
     Ok(out)
@@ -935,6 +994,14 @@ impl<'a, 'g> Layouter<'a, 'g> {
                 let last = (cy + rowspan - 1).min(g.rows - 1);
                 let bottom = row_pos(last).map_or(p.y + p.height, |l| l.y + l.height);
                 let h = bottom - p.y;
+                // In a row of a given height it is that of a row before it.
+                let is_fixed = matches!(g.row_sizes.get(last), Some(Sizing::Rel(_)));
+                let mut below = self.below[cy..=last].iter().rev();
+                let below = match below.next() {
+                    Some(_) if is_fixed => below.find(|b| **b > 0.0),
+                    own => own,
+                };
+                let below = below.copied().unwrap_or(0.0);
                 let w = self.span_width(cx, colspan);
                 let pos = Point::new(self.place(self.xs[cx], w), p.y);
                 let cell = &g.cells[ci];
@@ -951,7 +1018,7 @@ impl<'a, 'g> Layouter<'a, 'g> {
                     self.frames[ci].take()
                 };
                 let f = f.unwrap_or_default();
-                let free = (h - inset.vertical() - f.size.h).max(0.0);
+                let free = (h - below - inset.vertical() - f.size.h).max(0.0);
                 content.push((
                     Point::new(pos.x + inset.left, pos.y + inset.top + free * valign),
                     f,

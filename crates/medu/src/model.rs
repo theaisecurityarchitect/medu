@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
+use crate::apart::{Edge, Side, of_cell};
 use crate::curve::{CurvePath, RelPoint};
 use crate::decode::{Blank, Cx, Decode, Defs, Lean, Object, OneOrMany, decode_map, suggest};
 use crate::geom::{
@@ -1297,7 +1298,7 @@ object! {
         pub items: Vec<StackItem>,
         /// The direction: ttb (down), btt, ltr or rtl.
         pub dir: Dir = Dir::Ttb,
-        /// The space between items.
+        /// The space between items. By default text stands as far from its neighbours as lines do, or "1em" side by side; shapes and pictures touch.
         pub spacing: Option<Spacing>,
         /// The space above.
         pub above: Option<Length>,
@@ -1392,7 +1393,7 @@ object! {
         /// What the cell is a heading of, for those who have the table read out. By default header rows name columns, and header-columns name rows.
         pub heads: Option<Heads>,
     }
-    flatten(style: Lean<StyleProps>)
+    flatten(style: Lean<StyleProps>, given: PadGiven)
 }
 
 keyword! {
@@ -1416,7 +1417,8 @@ impl Decode for CellSpec {
         {
             let merged = merge_styles("cell", m, cx);
             let m = merged.as_ref().unwrap_or(m);
-            let cell = decode_map::<Cell>(m, cx);
+            let mut cell = decode_map::<Cell>(m, cx);
+            cell.given = PadGiven::of(m);
             if cell.colspan == 0 || cell.rowspan == 0 {
                 cx.error("colspan and rowspan must be at least 1", None);
                 return None;
@@ -1716,7 +1718,7 @@ object! {
         pub rules: Vec<Rule>,
         /// The background of cells.
         pub fill: CellFill,
-        /// The space between a cell's edge and its content.
+        /// The space between a cell's edge and its content: "5pt" in a table by default, and in a grid with lines or fills around text. In other grids there is none.
         pub inset: Option<Sides<Rel>>,
         /// The alignment of each column, in order. The last one applies to further columns.
         pub column_align: Vec<Align>,
@@ -1737,7 +1739,7 @@ object! {
         /// Set by the element name: a grid has no lines and no padding by default.
         pub grid: bool,
     }
-    flatten(style: Lean<StyleProps>, serial: Serial)
+    flatten(style: Lean<StyleProps>, serial: Serial, apart: Apart)
 }
 
 object! {
@@ -3108,6 +3110,66 @@ impl Object for Serial {
     fn field_schemas(_: &mut Defs, _: &mut Map<String, Value>) {}
 }
 
+/// For which directions the padding of a table or cell was given. It is found
+/// when the document is read and not part of the format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PadGiven {
+    /// Left or right.
+    pub across: bool,
+    /// Above or below.
+    pub down: bool,
+}
+
+impl PadGiven {
+    fn of(m: &Map<String, Value>) -> Self {
+        match m.get("inset") {
+            None | Some(Value::Null) => Self::default(),
+            Some(Value::Object(sides)) => {
+                let has = |keys: [&str; 4]| keys.iter().any(|key| sides.contains_key(*key));
+                Self {
+                    across: has(["rest", "x", "left", "right"]),
+                    down: has(["rest", "y", "top", "bottom"]),
+                }
+            }
+            Some(_) => Self {
+                across: true,
+                down: true,
+            },
+        }
+    }
+}
+
+impl Object for PadGiven {
+    const NAME: &'static str = "PadGiven";
+    fn field_names(_: &mut Vec<&'static str>) {}
+    fn set_field(&mut self, _: &str, _: &Value, _: &mut Cx) -> bool {
+        false
+    }
+    fn field_schemas(_: &mut Defs, _: &mut Map<String, Value>) {}
+}
+
+/// Where the rows of a grid get more room if large letters would reach into the
+/// next one. It is found when the document is read and not part of the format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Apart {
+    /// Nowhere: the distance of the rows was given.
+    #[default]
+    No,
+    /// Between the rows.
+    Between,
+    /// Within the rows, before the line or the edge of the ground.
+    Within,
+}
+
+impl Object for Apart {
+    const NAME: &'static str = "Apart";
+    fn field_names(_: &mut Vec<&'static str>) {}
+    fn set_field(&mut self, _: &str, _: &Value, _: &mut Cx) -> bool {
+        false
+    }
+    fn field_schemas(_: &mut Defs, _: &mut Map<String, Value>) {}
+}
+
 object! {
     /// A footnote: a number in the text, and the note at the foot of the page.
     pub struct Footnote {
@@ -4084,22 +4146,26 @@ fn other_name<'v>(
     found.next().filter(|_| found.next().is_none())
 }
 
+/// The padding of the cells of a table.
+pub(crate) const TABLE_INSET: Rel = Rel::pt(5.0);
+
 /// Gives a grid gaps where none are said. Its cells have no padding and are as
 /// high as their letters, so that without a gap the lines of two rows would
-/// run into each other. Where something is drawn or measured it stays as it
-/// is: there the cells are meant to touch.
+/// run into each other. Where something is drawn the cells are meant to touch:
+/// there they get the padding of a table instead, if letters stand at their
+/// edges. Where sizes are given it stays as it is.
 fn keep_apart(t: &mut Table, m: &Map<String, Value>) {
     /// With more columns the gaps would take much of the room.
     const MOST: usize = 6;
-    let is_said = |name: &str| m.contains_key(name) || m.contains_key(&name.replace('_', "-"));
+    let is_given = |name: &str| m.get(name).is_some_and(|v| !v.is_null());
+    let is_said = |name: &str| is_given(name) || is_given(&name.replace('_', "-"));
     let rows = || t.header.iter().chain(&t.rows).chain(&t.footer);
-    if is_drawn(t) {
-        return;
-    }
     // Rows of a given height may touch, if all of them have one.
     let heights = &t.row_heights.0;
     let has_height = |(y, row): (usize, &RowSpec)| {
-        row.0.height != Sizing::Auto || heights.get(y).is_some_and(|h| *h != Sizing::Auto)
+        // A share is as high as what is in it.
+        let is_given = |h: &Sizing| matches!(h, Sizing::Rel(_));
+        is_given(&row.0.height) || heights.get(y).is_some_and(is_given)
     };
     let is_high = rows().enumerate().all(has_height);
     let columns = &t.columns.0;
@@ -4110,8 +4176,79 @@ fn keep_apart(t: &mut Table, m: &Map<String, Value>) {
     let is_measured = columns.iter().any(|c| matches!(c, Sizing::Rel(_)))
         || matches!(t.width, Sizing::Rel(width) if width.ratio == 0.0);
     let is_natural = columns.is_empty() || columns.contains(&Sizing::Auto);
+    if is_drawn(t) {
+        // Rows of a given height have no room to spare.
+        // The next row that has, for each row.
+        let mut next: Vec<usize> = rows()
+            .enumerate()
+            .map(|(y, row)| if has_height((y, row)) { usize::MAX } else { y })
+            .collect();
+        for y in (1..next.len()).rev() {
+            next[y - 1] = next[y - 1].min(next[y]);
+        }
+        let is_low = |y: usize, c: &Cell| next[y] < y.saturating_add(c.rowspan.max(1));
+        let is_fixed = |c: &Sizing| matches!(c, Sizing::Rel(width) if width.ratio == 0.0);
+        let given = PadGiven::of(m);
+        let mut wide = !is_said("column_gutter")
+            && !given.across
+            && count <= MOST
+            && !columns.iter().any(is_fixed);
+        let mut tall = !is_said("row_gutter") && !given.down;
+        wide &= rows().flat_map(|row| &row.0.cells).any(|c| {
+            let sides = [Side::Left, Side::Right];
+            !c.0.given.across && sides.iter().any(|s| of_cell(t, &c.0, *s) == Edge::Letters)
+        });
+        tall &= rows().enumerate().any(|(y, row)| {
+            row.0.cells.iter().any(|c| {
+                let sides = [Side::Top, Side::Bottom];
+                !c.0.given.down
+                    && is_low(y, &c.0)
+                    && sides.iter().any(|s| of_cell(t, &c.0, *s) == Edge::Letters)
+            })
+        });
+        let pad = |inset: &mut Sides<Rel>, wide: bool, tall: bool| {
+            if wide {
+                (inset.left, inset.right) = (TABLE_INSET, TABLE_INSET);
+            }
+            if tall {
+                (inset.top, inset.bottom) = (TABLE_INSET, TABLE_INSET);
+            }
+        };
+        let own = t.inset.unwrap_or(Sides::splat(Rel::ZERO));
+        let mut inset = own;
+        pad(&mut inset, wide, tall);
+        let lows: Vec<Vec<bool>> = rows()
+            .enumerate()
+            .map(|(y, row)| row.0.cells.iter().map(|c| is_low(y, &c.0)).collect())
+            .collect();
+        t.inset = Some(inset);
+        if tall {
+            t.apart = Apart::Within;
+        }
+        let rows = t.header.iter_mut().chain(&mut t.rows).chain(&mut t.footer);
+        for (row, lows) in rows.zip(lows) {
+            for (cell, is_low) in row.0.cells.iter_mut().zip(lows) {
+                let cell = &mut cell.0;
+                // What a cell says of one direction leaves the other open.
+                match &mut cell.inset {
+                    Some(inset) => {
+                        let (wide, tall) = (wide && !cell.given.across, tall && !cell.given.down);
+                        pad(inset, wide, tall && is_low);
+                    }
+                    None if !is_low => {
+                        let mut inset = own;
+                        pad(&mut inset, wide, false);
+                        cell.inset = Some(inset);
+                    }
+                    None => {}
+                }
+            }
+        }
+        return;
+    }
     if !is_said("row_gutter") && !is_high {
         t.row_gutter = Rel::em(0.65);
+        t.apart = Apart::Between;
     }
     if !is_said("column_gutter") && is_natural && !is_measured && count <= MOST {
         t.column_gutter = Rel::em(1.0);
@@ -4120,11 +4257,7 @@ fn keep_apart(t: &mut Table, m: &Map<String, Value>) {
 
 /// Whether a grid draws or pads its cells, or holds nothing but shapes.
 fn is_drawn(t: &Table) -> bool {
-    let is_zero = |p: &StrokeParts| p.thickness.is_some_and(|t| t.is_zero());
-    let line = |s: &StrokeSpec| matches!(s, StrokeSpec::Line(p) if !is_zero(p));
-    let fill = |f: &Fill| matches!(f, Fill::Paint(_));
-    let sides =
-        |s: &Sides<StrokeSpec>| [&s.left, &s.top, &s.right, &s.bottom].into_iter().any(line);
+    use crate::apart::{has_line as sides, is_filled as fill, is_line as line};
     let pads = |inset: &Option<Sides<Rel>>| {
         let is_some = |s: &Sides<Rel>| {
             [s.left, s.top, s.right, s.bottom]

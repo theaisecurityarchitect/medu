@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::grid::{Body, GCell, GridInput, GridLines, layout_grid};
 use super::inline::{halign_factor, layout_par};
 use super::{Engine, Error, Regions, Result};
+use crate::apart::{self, Edge};
 use crate::frame::{
     ArtifactKind, Destination, Frame, Item, PathItem, Role, Shape, Tag, ellipse_path,
 };
@@ -2590,6 +2591,7 @@ impl Flow<'_, '_, '_> {
                 rows: texts.len(),
                 col_gutter: 0.0,
                 row_gutter: spacing,
+                apart: model::Apart::No,
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
@@ -3993,7 +3995,7 @@ pub fn layout_table(
     let default_inset = if t.grid {
         Sides::splat(0.0)
     } else {
-        Sides::splat(5.0)
+        Sides::splat(model::TABLE_INSET.length.abs)
     };
     let table_inset = t.inset.map_or(default_inset, |i| i.resolve(fs, base));
 
@@ -4176,6 +4178,7 @@ pub fn layout_table(
         rows: nrows,
         col_gutter: t.column_gutter.resolve(fs, regions.width).max(0.0),
         row_gutter: t.row_gutter.resolve(fs, regions.full).max(0.0),
+        apart: t.apart,
         cells,
         header_rows,
         footer_rows: t.footer.len(),
@@ -4284,6 +4287,7 @@ fn layout_list_inner(
                 rows: l.items.len(),
                 col_gutter: 0.0,
                 row_gutter: gutter(l.spacing, l.tight),
+                apart: model::Apart::No,
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
@@ -4363,6 +4367,7 @@ fn layout_list_inner(
                 rows: l.items.len(),
                 col_gutter: 0.0,
                 row_gutter: gutter(l.spacing, l.tight),
+                apart: model::Apart::No,
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
@@ -4437,6 +4442,7 @@ fn layout_list_inner(
                 rows: leads.len(),
                 col_gutter: 0.0,
                 row_gutter: gutter(l.spacing, l.tight),
+                apart: model::Apart::No,
                 cells,
                 header_rows: 0,
                 footer_rows: 0,
@@ -4571,6 +4577,34 @@ fn layout_fitted(
     Ok((frame, st))
 }
 
+/// How far letters such as "g" reach below their line, in their size.
+const DEPTH: f64 = 0.25;
+
+/// How far the letters of the last line reach below the frame they stand in.
+/// What was placed elsewhere, or runs over a given height, does not count.
+pub fn below_edge(frame: &Frame) -> Abs {
+    // How far something ends above the foot; nothing if it ends below it.
+    let above = |y: Abs| Some(frame.size.h - y).filter(|room| *room > -0.01);
+    let mut reach: Abs = 0.0;
+    for (at, item) in &frame.items {
+        reach = reach.max(match item {
+            Item::Text(run) => above(at.y).map_or(0.0, |room| DEPTH * run.size - room),
+            // What is turned or scaled does not end with its letters.
+            Item::Group(g) if g.transform.is_identity() && g.clip.is_none() => {
+                above(at.y + g.frame.size.h).map_or(0.0, |room| below_edge(&g.frame) - room)
+            }
+            _ => continue,
+        });
+    }
+    reach
+}
+
+/// How much further letters reach than those of the size `fs` do. The usual
+/// distance of two lines has room for these.
+pub fn further(reach: Abs, fs: Abs) -> Abs {
+    (reach - DEPTH * fs).max(0.0)
+}
+
 /// Lays out a stack into one frame.
 fn layout_stack(
     engine: &mut Engine,
@@ -4588,19 +4622,27 @@ fn layout_stack(
     enum Piece {
         Frame(Frame),
         Abs(Abs),
+        /// A gap that nobody asked for.
+        Usual(Abs),
         Fr(f64),
     }
     let mut pieces = Vec::new();
     let mut prev_content = false;
+    // What the item before shows where the next one begins, and how far its
+    // letters reach beyond it, unless a gap was asked for.
+    let (end, start) = apart::facing(s.dir);
+    let mut before: Option<(Edge, Abs)> = None;
     for item in &s.items {
         match item {
             model::StackItem::Space(Spacing::Rel(rel)) => {
                 pieces.push(Piece::Abs(rel.resolve(fs, main_base)));
                 prev_content = false;
+                before = None;
             }
             model::StackItem::Space(Spacing::Fr(f)) => {
                 pieces.push(Piece::Fr(*f));
                 prev_content = false;
+                before = None;
             }
             model::StackItem::Content(c) => {
                 if prev_content && let Some(sp) = s.spacing {
@@ -4615,11 +4657,34 @@ fn layout_stack(
                 };
                 let frames = layout_flow(engine, &c.0, style, r)?;
                 if let Some(mut f) = frames.into_iter().next() {
+                    let mut inset = Sides::splat(0.0);
+                    let edge = apart::of_content(c, start);
+                    if s.spacing.is_none() && edge != Edge::Nothing {
+                        let below = below_edge(&f);
+                        if let Some((last, reach)) = before
+                            && apart::need_gap(last, edge)
+                        {
+                            let is_positive = s.dir.is_positive();
+                            pieces.push(Piece::Usual(if horizontal {
+                                let side = if is_positive {
+                                    &mut inset.left
+                                } else {
+                                    &mut inset.right
+                                };
+                                *side = Length::em(1.0).at(fs);
+                                *side
+                            } else {
+                                let upper = if is_positive { reach } else { below };
+                                style.abs(style.leading) + further(upper, fs)
+                            }));
+                        }
+                        before = Some((apart::of_content(c, end), below));
+                    }
                     if engine.says_words && horizontal {
                         let slot = crate::frame::Area::Slot {
                             place: None,
                             align: VAlign::Top,
-                            inset: Sides::splat(0.0),
+                            inset,
                             panel: None,
                         };
                         let tags = engine.tag(Role::Area(slot.into()));
@@ -4640,7 +4705,7 @@ fn layout_stack(
                 main += if horizontal { f.size.w } else { f.size.h };
                 cross = cross.max(if horizontal { f.size.h } else { f.size.w });
             }
-            Piece::Abs(a) => main += a,
+            Piece::Abs(a) | Piece::Usual(a) => main += a,
             Piece::Fr(f) => fr_total += f,
         }
     }
@@ -4674,7 +4739,7 @@ fn layout_stack(
     let vfactor = style.valign.factor();
     for p in pieces {
         match p {
-            Piece::Abs(a) => pos += a,
+            Piece::Abs(a) | Piece::Usual(a) => pos += a,
             Piece::Fr(f) => {
                 if fr_total > 0.0 {
                     pos += fr_space * f / fr_total;

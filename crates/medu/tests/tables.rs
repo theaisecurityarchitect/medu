@@ -492,15 +492,35 @@ fn rows_and_columns_of_a_grid_stand_apart() {
     // What is said counts, and one of the two alone as well.
     let one = gaps(json!({ "row-gutter": 2 }));
     assert!(near(one.0, touching.0 + 2.0) && near(one.1, usual.1));
-    // Where something is drawn or measured the cells may be meant to touch.
+    // Where something is drawn the cells touch, with the padding of a table.
     for more in [
         json!({ "stroke": "1pt" }),
         json!({ "fill": "#eeeeee" }),
         json!({ "rows": [[{ "type": "cell", "fill": "red", "content": "Net" }, "1000"], ["Total", "1190"]] }),
     ] {
         let found = gaps(more.clone());
-        assert!(near(found.0, touching.0), "{more} {found:?} {touching:?}");
+        assert!(
+            near(found.0, touching.0 + 10.0) && near(found.1, touching.1 + 10.0),
+            "{more} {found:?} {touching:?}"
+        );
+        // What is said counts there as well.
+        for (key, down, across) in [
+            ("inset", 0.0, 0.0),
+            ("row_gutter", 0.0, 10.0),
+            ("column-gutter", 10.0, 0.0),
+        ] {
+            let mut more = more.clone();
+            more[key] = json!(0);
+            let found = gaps(more.clone());
+            assert!(
+                near(found.0, touching.0 + down) && near(found.1, touching.1 + across),
+                "{more} {found:?} {touching:?}"
+            );
+        }
     }
+    // Rows and columns of a fixed size keep their room.
+    let small = gaps(json!({ "stroke": "1pt", "columns": [40, 40], "row_heights": [12, 12] }));
+    assert!(near(small.0, 12.0) && near(small.1, 40.0), "{small:?}");
     let padded = gaps(json!({ "inset": 1 }));
     assert!(near(padded.0, touching.0 + 2.0), "{padded:?}");
     // Nothing is drawn or padded here.
@@ -531,4 +551,299 @@ fn rows_and_columns_of_a_grid_stand_apart() {
         near(halves.1, 130.0) && near(halves.0, usual.0),
         "{halves:?}"
     );
+}
+
+#[test]
+fn large_letters_in_a_grid_do_not_reach_into_the_next_row() {
+    let down = |size: f64, more: Value| {
+        let mut grid = json!({ "type": "grid", "columns": 2, "rows": [
+            [{ "type": "paragraph", "text": "Energy", "size": size }, "beside"], ["Share", "x"]] });
+        for (key, value) in more.as_object().unwrap() {
+            grid[key] = value.clone();
+        }
+        let (pieces, _) = layout(json!([grid]));
+        let y = |text: &str| pieces.iter().find(|p| p.text == text).unwrap().y;
+        (y("Share") - y("Energy"), y("Energy") - y("beside"))
+    };
+    let usual = down(10.0, json!({}));
+    let large = down(50.0, json!({}));
+    // A quarter of what the letters are larger.
+    assert!(
+        (large.0 - usual.0 - 10.0).abs() < 0.01,
+        "{usual:?} {large:?}"
+    );
+    // The room is below the row: at its foot all stand on one line.
+    let foot = down(50.0, json!({ "align": "bottom" }));
+    assert!(
+        foot.1.abs() < 0.01 && (foot.0 - large.0).abs() < 0.01,
+        "{foot:?}"
+    );
+    let said = down(50.0, json!({ "row_gutter": 0 }));
+    assert!(said.0 < 10.0, "{said:?}");
+}
+
+#[test]
+fn text_in_a_stack_stands_apart() {
+    let gaps = |items: Value, more: Value| {
+        let mut stack = json!({ "type": "stack", "items": items });
+        for (key, value) in more.as_object().unwrap() {
+            stack[key] = value.clone();
+        }
+        let (pieces, warnings) = layout(json!([stack]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let last = pieces.last().unwrap();
+        (last.y - pieces[0].y, last.x - pieces[0].x)
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    let none = json!({});
+    let zero = json!({ "spacing": 0 });
+    let two = json!(["Street", "Hamburg"]);
+    let touching = gaps(two.clone(), zero.clone()).0;
+    let usual = gaps(two.clone(), none.clone()).0;
+    // The same as two lines of one paragraph.
+    let lines = json!([{ "type": "paragraph",
+        "text": ["Street", { "type": "linebreak" }, "Hamburg"] }]);
+    assert!(near(usual, gaps(lines, none.clone()).0), "{usual}");
+    assert!(near(usual, touching + 6.5), "{usual} {touching}");
+    assert!(near(
+        gaps(two.clone(), json!({ "leading": 3 })).0,
+        touching + 3.0
+    ));
+    assert!(near(gaps(two.clone(), json!({ "dir": "btt" })).0, -usual));
+    let block = |more: Value| {
+        let mut block = json!({ "type": "block", "content": ["Hamburg"] });
+        for (key, value) in more.as_object().unwrap() {
+            block[key] = value.clone();
+        }
+        json!(["Street", block])
+    };
+    for items in [
+        json!([{ "type": "paragraph", "text": "Street" }, { "type": "paragraph", "text": "Hamburg" }]),
+        json!([["Street"], ["Hamburg"]]),
+        json!(["Street", { "type": "stack", "items": ["Hamburg"] }]),
+        json!(["Street", { "type": "grid", "columns": 1, "rows": [["Hamburg"]] }]),
+        json!(["Street", { "type": "mark", "name": "a", "text": "b" }, "Hamburg"]),
+        block(none.clone()),
+        block(json!({ "fill": "#eeeeee" })),
+    ] {
+        let found = gaps(items.clone(), none.clone()).0;
+        assert!(near(found, usual), "{items}: {found} {usual}");
+    }
+    // Space that was asked for is all there is.
+    for (items, more) in [
+        (
+            json!(["Street", { "type": "space", "amount": 2 }, "Hamburg"]),
+            2.0,
+        ),
+        (
+            json!(["Street", { "type": "space", "amount": 0 }, "Hamburg"]),
+            0.0,
+        ),
+        (block(json!({ "inset": 2 })), 2.0),
+        (
+            json!(["Street", { "type": "pad", "padding": 2, "content": ["Hamburg"] }]),
+            2.0,
+        ),
+        // Next to a box with a ground there is a gap, and its padding.
+        (block(json!({ "inset": 2, "fill": "#eeeeee" })), 8.5),
+    ] {
+        let found = gaps(items.clone(), none.clone()).0;
+        assert!(near(found, touching + more), "{items}: {found} {touching}");
+    }
+    // Large letters reach further down.
+    let large = json!([{ "type": "paragraph", "text": "Energy", "size": 50 }, "Share"]);
+    let more = gaps(large.clone(), none.clone()).0 - gaps(large, zero.clone()).0;
+    assert!(near(more, 16.5), "{more}");
+    // Side by side the words do not run together.
+    let beside = |more: Value| {
+        let mut all = json!({ "dir": "ltr" });
+        for (key, value) in more.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        gaps(two.clone(), all).1
+    };
+    assert!(near(beside(none.clone()), beside(zero) + 10.0));
+    // Shapes touch.
+    let shape = json!({ "type": "rect", "width": 20, "height": 20, "fill": "red" });
+    let (pieces, _) = layout(json!([{ "type": "stack", "items": [shape, shape] }]));
+    assert!(near(pieces[1].y - pieces[0].y, 20.0), "{pieces:?}");
+}
+
+#[test]
+fn only_letters_make_room_for_themselves() {
+    let shape = json!({ "type": "rect", "width": 20, "height": 20, "fill": "red" });
+    let square = json!({ "type": "box", "width": 20, "height": 20, "fill": "red" });
+    let place = json!({ "type": "place", "dy": 150, "content": "W" });
+    let low = json!({ "type": "block", "height": 10, "content": ["A", "B", "C", "D"] });
+    let large = |size: f64| json!({ "type": "paragraph", "text": "Ag", "size": size });
+    let stack = |items: Value| json!({ "type": "stack", "items": items });
+    let grid = |more: Value| {
+        let mut grid = json!({ "type": "grid" });
+        for (key, value) in more.as_object().unwrap() {
+            grid[key] = value.clone();
+        }
+        grid
+    };
+    // Where "E" stands.
+    let end = |element: Value| {
+        let (pieces, _) = layout(json!([element]));
+        pieces.iter().find(|p| p.text == "E").unwrap().y
+    };
+    let same = |a: Value, b: Value| {
+        let (y, z) = (end(a.clone()), end(b.clone()));
+        assert!((y - z).abs() < 0.01, "{a} {y}\n{b} {z}");
+    };
+    // What is placed takes no room, nor does what runs over a given height.
+    same(stack(json!([["A", place], "E"])), stack(json!(["A", "E"])));
+    same(
+        grid(json!({ "rows": [[{ "type": "cell", "content": ["A", place] }], ["E"]] })),
+        grid(json!({ "rows": [["A"], ["E"]] })),
+    );
+    let block = json!({ "type": "block", "height": 10 });
+    same(stack(json!([low, "E"])), stack(json!([block, "E"])));
+    // Shapes touch in a line and in a figure as well.
+    let figure = json!({ "type": "figure", "content": [shape] });
+    let link = json!({ "type": "link", "to": "https://example.com", "text": [square] });
+    for item in [&square, &figure, &link, &json!([square])] {
+        let items = |more: Value| {
+            let mut stack = json!({ "type": "stack", "items": [item, item, "E"] });
+            for (key, value) in more.as_object().unwrap() {
+                stack[key] = value.clone();
+            }
+            stack
+        };
+        let gap = end(items(json!({}))) - end(items(json!({ "spacing": 0 })));
+        assert!((gap - 6.5).abs() < 0.01, "{item} {gap}");
+    }
+    // A text that is missing is as high as before, but has no gap of its own.
+    let touching = json!({ "type": "stack", "spacing": 0, "items": ["A", "", "E"] });
+    let gap = end(stack(json!(["A", "", "E"]))) - end(touching);
+    assert!((gap - 6.5).abs() < 0.01, "{gap}");
+    // Large letters on a ground stay on it.
+    let ground = |size: f64| {
+        end(grid(
+            json!({ "fill": "#eee", "rows": [[large(size)], ["E"]] }),
+        ))
+    };
+    let plain = |size: f64| end(grid(json!({ "rows": [[large(size)], ["E"]] })));
+    assert!((ground(50.0) - ground(10.0) - (plain(50.0) - plain(10.0))).abs() < 0.01);
+    // A gap of the usual size that was given counts as given.
+    let given = |gap: &str| grid(json!({ "row_gutter": gap, "rows": [[large(50.0)], ["E"]] }));
+    assert!((end(given("0.65em")) - end(given("6.5pt"))).abs() < 0.01);
+    // There is room below the letters already.
+    let high = json!({ "type": "rect", "width": 20, "height": 100 });
+    same(
+        grid(json!({ "columns": 2, "rows": [[large(50.0), high], ["E"]] })),
+        grid(json!({ "columns": 2, "rows": [["Ag", high], ["E"]] })),
+    );
+    // Rows of a given height keep their text.
+    let rows = |more: Value| {
+        let mut all = json!({ "fill": "#ddd", "row_heights": [12], "rows": [["E"], ["b"]] });
+        for (key, value) in more.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        grid(all)
+    };
+    same(rows(json!({})), rows(json!({ "inset": 0 })));
+    // Padding that was given for one direction says nothing on the other.
+    let padded = |inset: Value| grid(json!({ "inset": inset, "rows": [["A"], ["E"]] }));
+    same(padded(json!({ "x": 5 })), padded(json!(5)));
+    same(padded(json!({ "x": 5, "y": 1 })), padded(json!(1)));
+}
+
+#[test]
+fn a_row_that_ends_a_page_needs_no_room_below() {
+    let text = json!({ "type": "paragraph", "text": "Ag", "size": 48 });
+    let (pieces, _) = layout(json!([{ "type": "grid", "columns": 1, "rows": [
+        [{ "type": "block", "height": 1, "content": "x" }], [text], ["end"]] }]));
+    let y = pieces.iter().find(|p| p.text == "Ag").unwrap().y;
+    // As much above it as makes it end just at the foot of the page.
+    let foot = 180.0;
+    let (pieces, _) = layout(json!([{ "type": "grid", "columns": 1, "rows": [
+        [{ "type": "block", "height": foot - y + 0.9, "content": "x" }], [text], ["end"]] }]));
+    let page = |text: &str| pieces.iter().find(|p| p.text == text).unwrap().page;
+    assert_eq!((page("Ag"), page("end")), (0, 1));
+}
+
+#[test]
+fn letters_never_reach_into_the_next_row() {
+    let big = json!({ "type": "paragraph", "text": "Agy", "size": 60 });
+    let bar = json!({ "type": "rect", "width": 9, "height": 41 });
+    let find = |content: Value, text: &str| {
+        let (pieces, _) = layout(content);
+        let found = pieces.iter().rfind(|p| p.text == text);
+        found.unwrap_or_else(|| panic!("{text}")).clone()
+    };
+    // A quarter of the size is below the line, and "E" is 7 high.
+    let clear = |content: Value| {
+        let (above, below) = (find(content.clone(), "Agy"), find(content.clone(), "E"));
+        assert_eq!(above.page, below.page);
+        assert!(
+            below.y - above.y >= 15.0 + 6.5,
+            "{content} {above:?} {below:?}"
+        );
+    };
+    let row = json!({ "type": "stack", "dir": "ltr", "items": [big, bar] });
+    clear(json!([{ "type": "stack", "items": [row, "E"] }]));
+    let inner = json!({ "type": "grid", "columns": 2, "rows": [[big, bar]] });
+    clear(json!([{ "type": "grid", "rows": [[inner], ["E"]] }]));
+    let block = json!({ "type": "block", "inset": 1, "content": big });
+    clear(json!([{ "type": "grid", "rows": [[block], ["E"]] }]));
+    // A cell that ends with a row of a given height.
+    for (more, align) in [
+        (json!(null), "top"),
+        (json!("#eee"), "top"),
+        (json!("#eee"), "bottom"),
+    ] {
+        clear(
+            json!([{ "type": "grid", "columns": 2, "fill": more, "align": align, "row_heights": ["auto", 12],
+            "rows": [[{ "type": "cell", "rowspan": 2, "content": big }, "a"], ["b"], ["E", "d"]] }]),
+        );
+    }
+    // The last part of a row over several pages.
+    let words: Vec<Value> = (0..4)
+        .flat_map(|_| [json!("Agy"), json!({ "type": "linebreak" })])
+        .collect();
+    let text = json!({ "type": "paragraph", "text": words, "size": 60 });
+    clear(json!([{ "type": "grid", "columns": 1, "fill": "#eee", "rows": [[text], ["E"]] }]));
+
+    let down = |grid: Value| {
+        let mut grid = grid;
+        grid["type"] = json!("grid");
+        find(json!([grid]), "E").y - find(json!([grid]), "A").y
+    };
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 0.01, "{a} {b}");
+    let rows = json!([["A"], ["E"]]);
+    let usual = down(json!({ "rows": rows }));
+    // A share of the height is as high as the text.
+    near(
+        down(json!({ "rows": rows, "row_heights": ["1fr", "1fr"] })),
+        usual,
+    );
+    // A cell that has padding at its sides has none above and below yet.
+    let cell = |text: &str| json!([{ "type": "cell", "inset": { "x": 5 }, "content": text }]);
+    near(
+        down(json!({ "rows": [cell("A"), cell("E")] })),
+        down(json!({ "rows": rows, "inset": 5 })),
+    );
+    // A cell that goes on below a row of a given height has its padding.
+    let grid = json!({ "columns": 2, "stroke": 1, "row_heights": [12], "rows": [
+        [{ "type": "cell", "rowspan": 2, "content": ["A"] }, "a"], ["b"], ["E", "d"]] });
+    let text = |grid: &Value, text: &str| {
+        let mut grid = grid.clone();
+        grid["type"] = json!("grid");
+        find(json!([grid]), text).y
+    };
+    near(text(&grid, "A") - text(&grid, "a"), 5.0);
+}
+
+#[test]
+fn large_letters_far_above_the_footer_take_no_room_from_it() {
+    let (pieces, _) = layout(
+        json!([{ "type": "grid", "columns": 1, "footer": [["F"]], "rows": [
+        [{ "type": "paragraph", "text": "Ag", "size": 100 }],
+        [{ "type": "block", "height": 125, "content": "x" }], ["end"]] }]),
+    );
+    let page = |text: &str| pieces.iter().find(|p| p.text == text).unwrap().page;
+    assert_eq!((page("Ag"), page("x"), page("end")), (0, 1, 1));
 }

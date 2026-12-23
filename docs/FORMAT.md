@@ -289,7 +289,7 @@ part of the text that is read out, so say it there as well if it matters.
 | `heading` | `text`, `level` 1 to 6, `numbering` such as `"1.1"`, `label`, `outlined`, `bookmarked` |
 | `block` | A box around `content`: `width`, `height`, `inset`, `outset`, `fill`, `stroke`, `radius`, `clip`, `breakable`, `sticky`, `spacing` |
 | `pad` | `content` with `padding` around it |
-| `stack` | `items` one below the other with `spacing`; `above` and `below` in them do nothing |
+| `stack` | `items` one below the other with `spacing`, or side by side with `dir`: `"ltr"`; `above` and `below` in them do nothing. Without `spacing`, text stands as far from its neighbours as the lines of a paragraph, side by side `1em`; shapes and pictures touch each other. `"spacing": 0` lets everything touch |
 | `table`, `grid` | See below |
 | `list`, `enum`, `terms` | See below |
 | `space` | Vertical space: `amount`, `weak` |
@@ -1396,9 +1396,14 @@ is a table without lines and padding, for arranging things. Its rows stand
 `0.65em` apart. Up to 6 columns stand `1em` apart if one of them is as wide as
 its content (`auto`) and neither a column nor the grid has a given width.
 `row_gutter` and `column_gutter` say it otherwise; `0` lets the cells touch.
-Where lines, fills or an `inset` are drawn for the grid or some of its cells,
-where all cells hold shapes only, and between rows that all have a given height,
-there are no gaps by default.
+A row with large letters gets a little more, so that they do not reach into the
+next one. Where all cells hold shapes only, and between rows that all have a
+given height, there are no gaps by default. Neither are there where lines, fills
+or an `inset` are drawn for the grid or some of its cells: if text would touch
+the edges there, the cells without an `inset` have that of a table, `5pt`. A gap
+or an `inset` that you give counts instead. Rows with a given height have no
+such padding above and below; there is none at the sides with more than 6
+columns or with one of a fixed length.
 
 Rows, places and headings can be set one by one:
 

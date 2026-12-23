@@ -449,6 +449,20 @@ fn columns_and_grids_keep_their_form() {
 }
 
 #[test]
+fn a_gap_before_words_does_not_part_the_shapes_beside_them() {
+    let shape = json!({ "type": "rect", "width": 20, "height": 20, "fill": "red" });
+    let html = made(&json!({ "medu": 1, "size": "10pt", "content": [
+        { "type": "stack", "dir": "ltr", "items": [shape, shape, "Words"] }] }))
+    .html;
+    assert!(html.contains("column-gap:0"), "{html}");
+    assert_eq!(
+        html.matches("padding:0rem 0rem 0rem 1rem").count(),
+        1,
+        "{html}"
+    );
+}
+
+#[test]
 fn columns_over_pages_are_one_element() {
     let text = "Words that fill the page in two columns. ".repeat(40);
     let html = body_of(&json!({ "medu": 1, "page": { "columns": 2 },

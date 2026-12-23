@@ -12,6 +12,7 @@
 
 #![warn(missing_docs)]
 
+mod apart;
 pub mod barcode;
 pub mod bib;
 mod border;
