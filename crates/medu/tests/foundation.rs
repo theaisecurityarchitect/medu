@@ -62,7 +62,12 @@ fn smallest_document() {
 
 #[test]
 fn version_is_required_and_checked() {
-    let p = problems(r#"{"content":["x"]}"#);
+    // What has content is meant as a document of this version.
+    let out = medu::render_pdf(r#"{"content":["x"]}"#, &FontBook::new(), &Limits::default());
+    let warnings = out.unwrap().warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("write \"medu\": 1"), "{warnings:?}");
+    let p = problems(r#"{"rows":["x"]}"#);
     assert!(p.iter().any(|(_, m, _)| m.contains("version")), "{p:?}");
     let p = problems(r#"{"medu":2,"content":["x"]}"#);
     assert_eq!(p[0].0, "/medu");

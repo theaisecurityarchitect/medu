@@ -467,3 +467,68 @@ fn odd_heights_and_numbers() {
         layout(json!([{ "type": "enum", "reversed": true, "items": ["a", "b", "c"] }]));
     assert!(warnings.is_empty(), "{warnings:?}");
 }
+
+#[test]
+fn rows_and_columns_of_a_grid_stand_apart() {
+    let rows = json!([["Net", "1000"], ["Total", "1190"]]);
+    // How far the second row is below the first, and the second column from the
+    // first one.
+    let gaps = |more: Value| {
+        let mut grid = json!({ "type": "grid", "columns": 2, "rows": rows });
+        for (key, value) in more.as_object().unwrap() {
+            grid[key] = value.clone();
+        }
+        let (pieces, warnings) = layout(json!([grid]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let of = |text: &str| pieces.iter().find(|p| p.text == text).unwrap();
+        (of("Total").y - of("Net").y, of("1000").x - of("Net").x)
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    let none = json!({ "row_gutter": 0, "column-gutter": 0 });
+    let touching = gaps(none);
+    let usual = gaps(json!({}));
+    assert!(near(usual.0, touching.0 + 6.5), "{usual:?} {touching:?}");
+    assert!(near(usual.1, touching.1 + 10.0), "{usual:?} {touching:?}");
+    // What is said counts, and one of the two alone as well.
+    let one = gaps(json!({ "row-gutter": 2 }));
+    assert!(near(one.0, touching.0 + 2.0) && near(one.1, usual.1));
+    // Where something is drawn or measured the cells may be meant to touch.
+    for more in [
+        json!({ "stroke": "1pt" }),
+        json!({ "fill": "#eeeeee" }),
+        json!({ "rows": [[{ "type": "cell", "fill": "red", "content": "Net" }, "1000"], ["Total", "1190"]] }),
+    ] {
+        let found = gaps(more.clone());
+        assert!(near(found.0, touching.0), "{more} {found:?} {touching:?}");
+    }
+    let padded = gaps(json!({ "inset": 1 }));
+    assert!(near(padded.0, touching.0 + 2.0), "{padded:?}");
+    // Nothing is drawn or padded here.
+    for more in [
+        json!({ "stroke": "none" }),
+        json!({ "stroke": 0 }),
+        json!({ "fill": "none" }),
+        json!({ "inset": 0 }),
+        json!({ "row_heights": [30] }),
+    ] {
+        let found = gaps(more.clone());
+        assert!(
+            found.0 >= usual.0 && near(found.1, usual.1),
+            "{more} {found:?}"
+        );
+    }
+    let narrow = gaps(json!({ "width": 60 }));
+    assert!(near(narrow.0, usual.0), "{narrow:?}");
+    let (pieces, _) = layout(json!([{ "type": "grid", "columns": 2, "rows": [
+        [{ "type": "rect", "width": 20, "height": 20, "fill": "red" }, ""],
+        [{ "type": "rect", "width": 20, "height": 20, "fill": "red" }]] }]));
+    assert!(near(pieces[1].y - pieces[0].y, 20.0), "{pieces:?}");
+    let high = gaps(json!({ "row_heights": [20, 20] }));
+    assert!(near(high.0, 20.0), "{high:?}");
+    // Columns of a given width could become too wide with a gap.
+    let halves = gaps(json!({ "columns": ["50%", "50%"] }));
+    assert!(
+        near(halves.1, 130.0) && near(halves.0, usual.0),
+        "{halves:?}"
+    );
+}

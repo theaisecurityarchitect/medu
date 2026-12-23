@@ -73,6 +73,9 @@ pub struct Cx<'a> {
     /// Keys of the next object that are left out, since it was said already
     /// what is wrong with them.
     pub(crate) skip: Vec<&'static str>,
+    /// What was understood though it is written otherwise: what to say, the
+    /// first place, and how many there are.
+    notes: Vec<(&'static str, String, usize)>,
     /// Texts that look like Markdown.
     pub(crate) marks: crate::markdown::Marks,
     serial: u32,
@@ -104,6 +107,7 @@ impl<'a> Cx<'a> {
             pictures: None,
             in_choice: false,
             skip: Vec::new(),
+            notes: Vec::new(),
             marks: crate::markdown::Marks::default(),
             serial: 0,
         }
@@ -207,6 +211,23 @@ impl<'a> Cx<'a> {
     /// How many problems were found so far.
     pub(crate) fn count(&self) -> usize {
         self.problems.len() + self.dropped
+    }
+
+    /// Notes that something was understood though it is written otherwise.
+    pub(crate) fn note(&mut self, what: &'static str) {
+        match self.notes.iter_mut().find(|(known, ..)| *known == what) {
+            Some((_, _, n)) => *n += 1,
+            None => self.notes.push((what, self.pointer(), 1)),
+        }
+    }
+
+    /// The notes as warnings.
+    pub(crate) fn notes(&self) -> Vec<String> {
+        let one = |(what, place, n): &(&str, String, usize)| {
+            let place: String = place.chars().filter(|c| !crate::is_hidden(*c)).collect();
+            format!("at {place}{}: {what}", more_places(*n))
+        };
+        self.notes.iter().map(one).collect()
     }
 
     /// Whether each problem since the first `n` is at a place that `holds`.
@@ -400,6 +421,15 @@ pub fn decode_object<T: Object>(v: &Value, cx: &mut Cx) -> Option<T> {
         return None;
     };
     Some(decode_map(map, cx))
+}
+
+/// How many places there are besides the first one.
+pub(crate) fn more_places(n: usize) -> String {
+    match n.saturating_sub(1) {
+        0 => String::new(),
+        1 => " (and at 1 more place)".into(),
+        n => format!(" (and at {n} more places)"),
+    }
 }
 
 /// What the space between things is called here, if it was asked for by a name

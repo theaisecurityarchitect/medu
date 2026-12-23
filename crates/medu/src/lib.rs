@@ -249,7 +249,14 @@ fn parse_here(
 ) -> Result<Document, Error> {
     use decode::{Cx, Decode};
     let limits = &with_deadline(limits, std::time::Instant::now());
-    let value = expand(json, data, limits)?;
+    let mut value = expand(json, data, limits)?;
+    let serde_json::Value::Object(map) = &mut value else {
+        return Err(Error::Invalid(Vec::new()));
+    };
+    let has_version = map.contains_key("medu");
+    if !has_version {
+        map.insert("medu".into(), model::FORMAT_VERSION.into());
+    }
     let serde_json::Value::Object(map) = &value else {
         return Err(Error::Invalid(Vec::new()));
     };
@@ -313,7 +320,14 @@ fn parse_here(
         export::pdf::check(doc, listed, &mut cx);
     }
     seen.pictures = cx.pictures.take();
-    seen.warnings = cx.marks.warnings();
+    seen.warnings = cx.notes();
+    if !has_version {
+        seen.warnings.push(format!(
+            "the document does not say its format version, so it is read as version {0}; write \"medu\": {0} at its start",
+            model::FORMAT_VERSION
+        ));
+    }
+    seen.warnings.extend(cx.marks.warnings());
     let problems = cx.finish();
     match doc {
         Some(doc) if problems.is_empty() => Ok(doc),
@@ -385,6 +399,8 @@ pub fn expand(
         }])
     };
     match map.get("medu") {
+        // What has content is meant as a document.
+        None if map.contains_key("content") => {}
         None => {
             return Err(invalid(
                 "the document does not say its format version".into(),

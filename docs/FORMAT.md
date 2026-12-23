@@ -15,6 +15,19 @@ Only what is described here works today. The [roadmap](ROADMAP.md) says what
 is still to come. The part that will not change any more is in
 [CORE.md](CORE.md).
 
+Three things that are easily overlooked:
+
+- **Electronic invoices** (ZUGFeRD, Factur-X, XRechnung) are ready to use: give
+  the invoice as data in `pdf.e_invoice`, and Medu calculates it, writes the
+  XML and puts it into the PDF. See
+  [Electronic invoices](#electronic-invoices).
+- **What counts itself prints its own words.** A `ref` prints "Figure 1",
+  "Section 2.1" or "Equation 1", a `figure` with a caption "Figure 1: ...", a
+  numbered heading its number. Write "see ", not "see Equation ", in front of a
+  `ref`.
+- **`medu check` tells what is wrong**, with the place, and warns of what is
+  probably not meant.
+
 ## The smallest document
 
 ```json
@@ -22,7 +35,12 @@ is still to come. The part that will not change any more is in
 ```
 
 `medu` is the version of the format and must be `1`. `content` is what stands
-on the pages.
+on the pages. If `medu` is missing, a document with `content` is read as version
+1, with a warning.
+
+A few names that can mean only one thing are understood as well, with a warning
+that says the right one: `size` or `height` for the `amount` of a `space`, and
+a form of chart such as `"bar"` as the `type` of an element with `series`.
 
 ## Content
 
@@ -806,8 +824,10 @@ In JSON every backslash is written twice, so that `\\` at the end of a line of
 a formula becomes four.
 
 - `numbering` such as `"(1)"` numbers an equation. One with a `label` has a
-  number anyway, unless `numbering` is `"none"`. A `ref` shows "Equation 1" in
-  the language of the document; `supplement` is another word for it.
+  number anyway, unless `numbering` is `"none"`. A `ref` prints "Equation 1" in
+  the language of the document, so the text around it reads
+  `["as ", { "type": "ref", "to": "gauss" }, " shows"]` and comes out as "as
+  Equation 1 shows". `supplement` is another word for it.
 - `&` aligns several lines at a sign, also in more than one pair of columns.
 - In a line of text a formula may go on in the next line after a sign such as
   `+` or `=`.
@@ -1052,6 +1072,9 @@ language of the document.
 ```
 
 - `ref` writes "Figure 1", "Table 2" or "Section 1.1" and links to the target.
+  The first paragraph above comes out as "The share is shown in Figure 1, see
+  Section 1 on page 1." With the word in front it would stand there twice,
+  which gives a warning.
   `"form": "page"` writes the page instead. `supplement` replaces the word; an
   empty text leaves it out. A reference to a label that does not exist shows
   `??` and gives a warning.
@@ -1369,7 +1392,13 @@ named keep their default, and `"none"` removes a line. One stroke instead of
 an object draws every line with it.
 `fill` is one colour or an object with `header`, `footer`, `odd`, `even`,
 `all`; the stripes `odd` and `even` count the rows between headings. A `grid`
-is a table without lines and padding, for arranging things.
+is a table without lines and padding, for arranging things. Its rows stand
+`0.65em` apart. Up to 6 columns stand `1em` apart if one of them is as wide as
+its content (`auto`) and neither a column nor the grid has a given width.
+`row_gutter` and `column_gutter` say it otherwise; `0` lets the cells touch.
+Where lines, fills or an `inset` are drawn for the grid or some of its cells,
+where all cells hold shapes only, and between rows that all have a given height,
+there are no gaps by default.
 
 Rows, places and headings can be set one by one:
 

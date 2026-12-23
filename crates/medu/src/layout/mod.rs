@@ -1226,8 +1226,9 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// What a reference shows and where it leads.
-    pub fn reference(&mut self, r: &crate::model::Ref) -> (String, Option<Destination>) {
+    /// What a reference shows, the word in it before the number, and where it
+    /// leads.
+    pub fn reference(&mut self, r: &crate::model::Ref) -> (String, String, Option<Destination>) {
         let Some(target) = self.info.targets.get(&r.to).cloned() else {
             if self.warnings.len() < MAX_WARNINGS {
                 let mut names: Vec<&str> = self
@@ -1245,7 +1246,7 @@ impl<'a> Engine<'a> {
                     "a reference points to \"{shown}\", but no heading, figure, table or equation has that label{hint}"
                 ));
             }
-            return ("??".into(), None);
+            return ("??".into(), String::new(), None);
         };
         let dest = Some(Destination::Label(target.anchor.clone()));
         let lang = self.info.lang.clone();
@@ -1256,19 +1257,18 @@ impl<'a> Engine<'a> {
                 .clone()
                 .unwrap_or_else(|| pages::word(&lang, "page").to_owned());
             return if supplement.is_empty() {
-                (page, dest)
+                (page, supplement, dest)
             } else {
-                (format!("{supplement}\u{a0}{page}"), dest)
+                (format!("{supplement}\u{a0}{page}"), supplement, dest)
             };
         }
         let supplement = r.supplement.clone().unwrap_or(target.supplement);
-        let text = match (&target.number, supplement.is_empty()) {
-            (Some(n), true) => n.clone(),
-            (Some(n), false) => format!("{supplement}\u{a0}{n}"),
+        match (&target.number, supplement.is_empty()) {
+            (Some(n), true) => (n.clone(), supplement, dest),
+            (Some(n), false) => (format!("{supplement}\u{a0}{n}"), supplement, dest),
             // What has no number is referred to by its title.
-            (None, _) => target.title.clone(),
-        };
-        (text, dest)
+            (None, _) => (target.title.clone(), String::new(), dest),
+        }
     }
 
     /// Which of some places in the document counts on the page being set.

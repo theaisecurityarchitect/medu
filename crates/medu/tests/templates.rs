@@ -103,7 +103,7 @@ fn a_theme_lies_under_the_document() {
     assert!(theme::apply("{", &house, &Limits::default()).is_err());
     // The version is said by the document, not by its theme.
     let out = theme::apply(r#"{"content":[]}"#, &house, &Limits::default()).expect("applies");
-    assert!(medu::parse(&out, &Limits::default()).is_err());
+    assert!(!out.contains("\"medu\""), "{out}");
 }
 
 #[test]

@@ -844,10 +844,13 @@ fn check_made(task: &Value, made: &Made, text: &str) -> Vec<String> {
                     .all(|(_, below)| words(&format!("<body>{below}")).split(' ').count() >= 3),
                 "a part says nothing",
             );
-            let by_hand = made
-                .all(&["heading"])
-                .iter()
-                .any(|h| h["text"].to_string().contains('§'));
+            // The sign may stand in the text if a counter follows it.
+            let by_hand = made.all(&["heading"]).iter().any(|h| {
+                let mut text = String::new();
+                with_counters(&h["text"], &mut text);
+                let mut parts = text.split('§').skip(1);
+                parts.any(|after| !after.trim_start().starts_with(COUNTER))
+            });
             ask(!by_hand, "the numbers are written by hand");
             let (page, all) = made.numbers_pages();
             ask(
@@ -894,4 +897,27 @@ fn check_made(task: &Value, made: &Made, text: &str) -> Vec<String> {
 fn drawn(made: &Made, word: &str) -> bool {
     let charts = made.all(&["chart", "diagram"]);
     charts.iter().any(|c| c.to_string().contains(word))
+}
+
+/// Stands for a counter in the text of [`with_counters`].
+const COUNTER: char = '\u{1}';
+
+/// The words of a text in their order, with a sign for each counter.
+fn with_counters(text: &Value, out: &mut String) {
+    match text {
+        Value::String(words) => out.push_str(words),
+        Value::Array(all) => all.iter().for_each(|part| with_counters(part, out)),
+        // What is not seen is no number.
+        Value::Object(part) if part.get("type").is_some_and(|t| t == "hide") => {}
+        Value::Object(part) if part.get("type").is_some_and(|t| t == "counter") => {
+            if part.get("hidden") != Some(&Value::Bool(true)) {
+                out.push(COUNTER);
+            }
+        }
+        Value::Object(part) => {
+            let inner = part.get("text").or_else(|| part.get("content"));
+            with_counters(inner.unwrap_or(&Value::Null), out);
+        }
+        _ => {}
+    }
 }

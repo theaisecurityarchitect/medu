@@ -46,8 +46,11 @@ fn right_answers_are_told_from_wrong_ones() {
     let mut wrong = Vec::new();
     for task in tasks::tasks() {
         let id = task["id"].as_str().unwrap();
-        // Two right answers that are written in different ways.
-        for name in [format!("{id}-good"), format!("{id}-good2")] {
+        // Right answers that are written in different ways.
+        let names = ["good", "good2", "good3"].map(|n| format!("{id}-{n}"));
+        let is_there = |name: &String| answers.join(format!("{name}.json")).exists();
+        assert!(names[..2].iter().all(is_there), "{id}");
+        for name in names.into_iter().filter(is_there) {
             let found = faults(&task, &name, &read(&name));
             if !found.is_empty() {
                 wrong.push(format!("{name}: {found:?}"));

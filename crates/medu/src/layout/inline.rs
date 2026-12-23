@@ -559,7 +559,14 @@ fn collect(
                 out.push_space(width);
             }
             Node::Ref(r) => {
-                let (text, dest) = engine.reference(r);
+                let (text, word, dest) = engine.reference(r);
+                if ends_with_word(&out.text, &word) {
+                    let short = |s: &str| s.chars().take(80).collect::<String>();
+                    let (shown, word, text) = (short(&r.to), short(&word), short(&text));
+                    engine.warn(format!(
+                        "\"{word}\" is printed twice: the reference to \"{shown}\" prints \"{text}\" by itself, so leave out the word before it"
+                    ));
+                }
                 let st = style.apply(&r.style);
                 let st = match dest {
                     Some(dest) => {
@@ -865,6 +872,34 @@ fn is_invisible(c: char) -> bool {
             c,
             SHY | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
         )
+}
+
+/// Whether a text ends with a word or its plural, whether or not a space
+/// follows it.
+fn ends_with_word(text: &str, word: &str) -> bool {
+    if word.is_empty() || word.len() > 80 {
+        return false;
+    }
+    let text = text.trim_end();
+    // Short words with an ending are often others: "as" is no plural of "A".
+    let endings: &[&str] = match word.chars().count() {
+        0..=3 => &[""],
+        _ => &["", "s", "es", "e", "en", "n"],
+    };
+    endings.iter().any(|ending| {
+        let Some(at) = text.len().checked_sub(word.len() + ending.len()) else {
+            return false;
+        };
+        // Chinese and Japanese have no space before a word.
+        let is_whole = |before: &str| {
+            let next = word.chars().next().is_some_and(cjk::is_sign);
+            next || !before.ends_with(char::is_alphanumeric)
+        };
+        text.is_char_boundary(at)
+            && text.ends_with(ending)
+            && text[at..text.len() - ending.len()].to_lowercase() == word.to_lowercase()
+            && is_whole(&text[..at])
+    })
 }
 
 /// Another font that has all letters of a sign, looked for once.

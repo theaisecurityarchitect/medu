@@ -1720,9 +1720,9 @@ object! {
         pub inset: Option<Sides<Rel>>,
         /// The alignment of each column, in order. The last one applies to further columns.
         pub column_align: Vec<Align>,
-        /// The gap between columns.
+        /// The gap between columns. A grid has one of "1em" by default if it has up to 6 columns and one is as wide as its content; next to lines, fills, an `inset` or a given width there is none, nor in a table.
         pub column_gutter: Rel,
-        /// The gap between rows.
+        /// The gap between rows. A grid has one of "0.65em" by default, like that between lines; next to lines, fills, an `inset` or where all rows have a given height there is none, nor in a table.
         pub row_gutter: Rel,
         /// The width of the table. With "100%" columns of size auto share the space left.
         pub width: Sizing,
@@ -2829,7 +2829,7 @@ keyword! {
 }
 
 object! {
-    /// A reference to a labelled heading, figure, table or equation: "Figure 3", "Section 2.1", or its page.
+    /// A reference to a labelled heading, figure, table or equation. It prints the word and the number, such as "Figure 3", "Section 2.1" or "Equation 1", so that no such word is written in front of it; with `"form": "page"` it prints "page 7".
     pub struct Ref {
         /// The label of the target.
         pub to: String,
@@ -4070,6 +4070,102 @@ fn flat_rows(m: &Map<String, Value>, cx: &mut Cx) {
     cx.skip = flat;
 }
 
+/// The one other name under which a property was given, if it is missing under
+/// its own.
+fn other_name<'v>(
+    m: &'v Map<String, Value>,
+    name: &str,
+    others: &[&'static str],
+) -> Option<(&'static str, &'v Value)> {
+    if m.contains_key(name) {
+        return None;
+    }
+    let mut found = others.iter().filter_map(|o| Some((*o, m.get(*o)?)));
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// Gives a grid gaps where none are said. Its cells have no padding and are as
+/// high as their letters, so that without a gap the lines of two rows would
+/// run into each other. Where something is drawn or measured it stays as it
+/// is: there the cells are meant to touch.
+fn keep_apart(t: &mut Table, m: &Map<String, Value>) {
+    /// With more columns the gaps would take much of the room.
+    const MOST: usize = 6;
+    let is_said = |name: &str| m.contains_key(name) || m.contains_key(&name.replace('_', "-"));
+    let rows = || t.header.iter().chain(&t.rows).chain(&t.footer);
+    if is_drawn(t) {
+        return;
+    }
+    // Rows of a given height may touch, if all of them have one.
+    let heights = &t.row_heights.0;
+    let has_height = |(y, row): (usize, &RowSpec)| {
+        row.0.height != Sizing::Auto || heights.get(y).is_some_and(|h| *h != Sizing::Auto)
+    };
+    let is_high = rows().enumerate().all(has_height);
+    let columns = &t.columns.0;
+    let count = match columns.len() {
+        0 => crate::layout::flow::count_columns(t),
+        n => n,
+    };
+    let is_measured = columns.iter().any(|c| matches!(c, Sizing::Rel(_)))
+        || matches!(t.width, Sizing::Rel(width) if width.ratio == 0.0);
+    let is_natural = columns.is_empty() || columns.contains(&Sizing::Auto);
+    if !is_said("row_gutter") && !is_high {
+        t.row_gutter = Rel::em(0.65);
+    }
+    if !is_said("column_gutter") && is_natural && !is_measured && count <= MOST {
+        t.column_gutter = Rel::em(1.0);
+    }
+}
+
+/// Whether a grid draws or pads its cells, or holds nothing but shapes.
+fn is_drawn(t: &Table) -> bool {
+    let is_zero = |p: &StrokeParts| p.thickness.is_some_and(|t| t.is_zero());
+    let line = |s: &StrokeSpec| matches!(s, StrokeSpec::Line(p) if !is_zero(p));
+    let fill = |f: &Fill| matches!(f, Fill::Paint(_));
+    let sides =
+        |s: &Sides<StrokeSpec>| [&s.left, &s.top, &s.right, &s.bottom].into_iter().any(line);
+    let pads = |inset: &Option<Sides<Rel>>| {
+        let is_some = |s: &Sides<Rel>| {
+            [s.left, s.top, s.right, s.bottom]
+                .iter()
+                .any(|r| !r.is_zero())
+        };
+        inset.as_ref().is_some_and(is_some)
+    };
+    let lines = t.stroke.as_ref().is_some_and(|s| {
+        let l = &s.lines;
+        let places = [
+            &l.outer, &l.rows, &l.columns, &l.header, &l.footer, &l.top, &l.bottom,
+        ];
+        line(&s.all) || places.into_iter().any(line)
+    });
+    let f = &t.fill;
+    if lines
+        || !t.rules.is_empty()
+        || pads(&t.inset)
+        || [&f.all, &f.odd, &f.even, &f.header, &f.footer]
+            .into_iter()
+            .any(fill)
+    {
+        return true;
+    }
+    let rows = || t.header.iter().chain(&t.rows).chain(&t.footer);
+    let cells = || rows().flat_map(|row| &row.0.cells).map(|c| &c.0);
+    let is_empty = |node: &Node| matches!(node, Node::Text(text) if text.is_empty());
+    let is_shape = |node: &Node| match node {
+        Node::Rect(_) | Node::Ellipse(_) | Node::Polygon(_) | Node::Curve(_) => true,
+        Node::Block(b) => fill(&b.fill) || sides(&b.stroke),
+        // A cell without words.
+        Node::Par(p) => p.text.0.iter().all(is_empty),
+        node => is_empty(node),
+    };
+    rows().any(|row| fill(&row.0.fill))
+        || cells().any(|c| pads(&c.inset) || fill(&c.fill) || sides(&c.stroke))
+        || cells().any(|c| !c.content.0.is_empty())
+            && cells().all(|c| c.content.0.iter().all(is_shape))
+}
+
 /// Whether a place in a table lies within what one of its cells holds. A
 /// fault anywhere else may have left out a row, a cell or a column.
 fn is_within_cell(path: &str) -> bool {
@@ -4262,6 +4358,9 @@ impl Node {
                     }
                 }
                 t.grid = tag == "grid";
+                if t.grid {
+                    keep_apart(&mut t, m);
+                }
                 t.serial = Serial(cx.serial());
                 let odd = |r: &Rule| r.under.is_some() == r.after.is_some();
                 if cx.is_ok() && t.rules.iter().any(odd) {
@@ -4722,9 +4821,44 @@ impl Decode for Node {
             .iter()
             .find(|(a, _)| *a == tag)
             .map_or(tag.as_str(), |(_, t)| *t);
+        // A form of chart in place of the element.
+        let mut chart = None;
+        if map.contains_key("series") && !map.contains_key("kind") {
+            let form = tag.replace('_', "-");
+            if ChartKind::NAMES.contains(&form.as_str()) {
+                cx.note(
+                    "a form of chart as \"type\" is read as \"type\": \"chart\" with that \"kind\"",
+                );
+                let mut map = map.clone();
+                map.insert("type".into(), "chart".into());
+                map.insert("kind".into(), form.into());
+                chart = Some(map);
+            }
+        }
+        let (tag, map) = chart.as_ref().map_or((tag, map), |map| ("chart", map));
+        // Looked at before a style adds what the element does not say.
+        let mut amount = None;
+        let mut without = None;
+        if tag == "space"
+            && let Some((name, v)) = other_name(map, "amount", &["size", "height"])
+        {
+            cx.note(match name {
+                "size" => "\"size\" of a space is read as \"amount\", which is its name",
+                _ => "\"height\" of a space is read as \"amount\", which is its name",
+            });
+            amount = cx.key(name, |cx| crate::geom::Spacing::decode(v, cx));
+            let mut map = map.clone();
+            map.remove(name);
+            without = Some(map);
+        }
+        let map = without.as_ref().unwrap_or(map);
         let merged = merge_styles(tag, map, cx);
         let map = merged.as_ref().unwrap_or(map);
-        cx.nested(|cx| Self::decode_tagged(tag, map, cx))
+        let mut node = cx.nested(|cx| Self::decode_tagged(tag, map, cx));
+        if let (Some(Self::Space(space)), Some(amount)) = (&mut node, amount) {
+            space.amount = amount;
+        }
+        node
     }
 
     fn schema(defs: &mut Defs) -> Value {

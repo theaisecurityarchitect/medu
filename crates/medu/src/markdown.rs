@@ -58,11 +58,7 @@ impl Marks {
                 continue;
             };
             let place: String = place.chars().filter(|c| !crate::is_hidden(*c)).collect();
-            let more = match n - 1 {
-                0 => String::new(),
-                1 => " (and at 1 more place)".into(),
-                n => format!(" (and at {n} more places)"),
-            };
+            let more = crate::decode::more_places(*n);
             out.push(format!(
                 "the text at {place}{more} has {look}, which is printed as it stands, since Medu reads no Markdown; write {instead}"
             ));

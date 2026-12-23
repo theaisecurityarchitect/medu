@@ -109,7 +109,9 @@ fn names_people_look_for_lead_to_the_topic() {
     assert_eq!(like("each"), ["data"]);
     assert_eq!(like("heading-numbering")[0], "heading");
     assert!(like("heading-numbering").contains(&"counter"));
-    assert_eq!(like("e_invoice"), ["invoice"]);
+    for name in ["e_invoice", "ZUGFeRD", "Factur-X", "XRechnung"] {
+        assert_eq!(like(name)[0], "invoice", "{name}");
+    }
     assert_eq!(like("Document"), ["document"]);
     assert_eq!(like("page-break")[0], "pagebreak");
     assert_eq!(like("pictures"), ["image"]);
@@ -834,4 +836,90 @@ fn missing_fonts_and_letters_say_which_fonts_there_are() {
     assert!(of("no font has").contains("more; "), "{all:?}");
     let count = all.iter().filter(|w| w.starts_with("no font has")).count();
     assert_eq!(count, 1);
+}
+
+#[test]
+fn names_that_can_mean_one_thing_only_are_understood_with_a_note() {
+    let doc = |content: &str| medu::parse(content, &Limits::default());
+    let both = |written: &str, meant: &str, words: &str| {
+        let whole = |c: &str| format!(r#"{{ "medu": 1, "content": ["a", {c}] }}"#);
+        let (written, meant) = (whole(written), whole(meant));
+        assert_eq!(doc(&written).unwrap(), doc(&meant).unwrap());
+        assert_eq!(checked(&meant).unwrap(), Vec::<String>::new());
+        let all = checked(&written).unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(
+            all[0].starts_with("at /content/1") && all[0].contains(words),
+            "{all:?}"
+        );
+    };
+    let space = r#"{ "type": "space", "amount": "1cm" }"#;
+    both(r#"{ "type": "space", "size": "1cm" }"#, space, "\"amount\"");
+    both(
+        r#"{ "type": "space", "height": "1cm" }"#,
+        space,
+        "\"amount\"",
+    );
+    let chart = |form: &str| {
+        format!(
+            r#"{{ {form}, "alt": "x", "labels": ["A"], "series": [{{ "name": "s", "values": [1] }}] }}"#
+        )
+    };
+    both(
+        &chart(r#""type": "bar""#),
+        &chart(r#""type": "chart", "kind": "bar""#),
+        "\"kind\"",
+    );
+    // A style that says an amount is no second name on the element.
+    let json = r#"{ "medu": 1, "styles": { "space": { "amount": 5 } },
+        "content": ["a", { "type": "space", "size": "1cm" }] }"#;
+    assert_eq!(checked(json).unwrap().len(), 1);
+    assert_eq!(
+        doc(json).unwrap().content,
+        doc(&json.replace("size", "amount")).unwrap().content
+    );
+    // A line is a chart only with numbers.
+    let line = r#"{ "medu": 1, "content": [{ "type": "line", "length": "1cm" }] }"#;
+    assert_eq!(checked(line).unwrap(), Vec::<String>::new());
+    // What could mean two things is a problem as before, and a wrong value
+    // is told where it stands.
+    for (space, path) in [
+        (r#""size": 1, "height": 2"#, "/content/0/height"),
+        (r#""size": 1, "amount": 2"#, "/content/0/size"),
+        (r#""size": "big""#, "/content/0/size"),
+    ] {
+        let json = format!(r#"{{ "medu": 1, "content": [{{ "type": "space", {space} }}] }}"#);
+        let all = problems(checked(&json).unwrap_err());
+        assert!(all.iter().any(|p| p.0 == path), "{all:?}");
+    }
+}
+
+#[test]
+fn a_word_before_a_reference_that_prints_it_too_is_noticed() {
+    let with = |before: &str, more: &str| {
+        checked(&format!(
+            r#"{{ "medu": 1, "content": [{{ "type": "equation", "label": "e", "tex": "a = b" }},
+                ["{before}", {{ "type": "ref", "to": "e"{more} }}, "."]] }}"#
+        ))
+        .unwrap()
+    };
+    for before in ["See Equation ", "equation", "Equations "] {
+        let all = with(before, "");
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].contains("printed twice"), "{all:?}");
+    }
+    assert!(with("See ", "").is_empty() && with("Preequation ", "").is_empty());
+    assert!(with("as ", r#", "supplement": "A""#).is_empty());
+    let long = "x".repeat(5000);
+    let all = with(&long, &format!(r#", "supplement": "{long}""#));
+    assert!(all.iter().all(|w| w.len() < 1000), "{all:?}");
+    let title = r#"{ "medu": 1, "content": [{ "type": "heading", "label": "h", "text": "Medu\u00a0Pro" },
+        ["All on Medu ", { "type": "ref", "to": "h" }]] }"#;
+    assert_eq!(checked(title).unwrap(), Vec::<String>::new());
+    let chinese = r#"{ "medu": 1, "lang": "zh", "content": [
+        { "type": "figure", "label": "f", "caption": "x", "content": { "type": "rect", "width": 9, "height": 9, "fill": "red" } },
+        ["如图", { "type": "ref", "to": "f" }]] }"#;
+    let all = checked(chinese).unwrap();
+    assert!(all.iter().any(|w| w.contains("printed twice")), "{all:?}");
+    assert!(with("Equation ", r#", "supplement": """#).is_empty());
 }
